@@ -1055,7 +1055,7 @@ fn classify_scope(
 /// re-layout at a new width (a resize, or the transcript-focus gutter shift,
 /// both of which re-lay-out every visible entry) from re-running syntect on
 /// unchanged code. Callers get a shared handle, so a hit is a refcount bump.
-fn highlight_code(code: &str, lang: Option<&str>) -> Highlighted {
+pub fn highlight_code(code: &str, lang: Option<&str>) -> Highlighted {
     let key = highlight_key(code, lang);
     if let Some(hit) = HIGHLIGHT_CACHE.with(|cache| cache.borrow_mut().get(key)) {
         return hit;
@@ -1110,7 +1110,7 @@ fn highlight_code(code: &str, lang: Option<&str>) -> Highlighted {
 /// Highlighted code: one entry per source line, each a list of `(category,
 /// text)` runs. Shared out of [`HighlightCache`] so a hit is a refcount bump
 /// rather than a deep copy.
-type Highlighted = Rc<Vec<Vec<(Option<SyntaxCategory>, String)>>>;
+pub type Highlighted = Rc<Vec<Vec<(Option<SyntaxCategory>, String)>>>;
 
 /// Distinct code blocks remembered per thread. Comfortably covers a viewport's
 /// worth of code, which is all a resize or gutter shift re-lays-out at once.

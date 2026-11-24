@@ -112,6 +112,14 @@ impl MarkdownStyles {
         }
     }
 
+    /// Apply syntax colours without changing the caller's code-block styling.
+    pub(crate) fn code_style(&self, category: Option<SyntaxCategory>, base: Style) -> Style {
+        Style {
+            fg: category.map_or(base.fg, |cat| self.syntax[syntax_index(cat)]),
+            ..base
+        }
+    }
+
     /// Resolve `span`'s vaxis style. Plain text (and table cells, which have no
     /// dedicated token) start from the segment's `base`, every other role from
     /// its palette color. A syntax category overrides the foreground, then the

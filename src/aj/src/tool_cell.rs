@@ -602,7 +602,14 @@ fn header_line(
         span(" ", styles.text),
         span(&entry.tool, styles.bold),
         span("(", styles.text),
-        span(format_args(&entry.args), styles.dim),
+        span(
+            if entry.tool == "exec" {
+                "…".into()
+            } else {
+                format_args(&entry.args)
+            },
+            styles.dim,
+        ),
         span(")", styles.text),
     ];
     if let Some(badge) = task_badge(entry, tasks) {
@@ -635,6 +642,68 @@ fn bash_command_line(command: &str, styles: &TranscriptStyles) -> Line {
     )
 }
 
+/// Exec input and output fold separately so a large script cannot hide its result.
+fn exec_body(
+    entry: &ToolEntry,
+    expanded: bool,
+    syntax_highlight: bool,
+    styles: &TranscriptStyles,
+) -> Vec<Line> {
+    let source = sanitize_terminal_output(entry.args.as_str().unwrap_or_default());
+    let mut code = if syntax_highlight {
+        aj_app::markdown::highlight_code(&source, Some("javascript"))
+            .iter()
+            .map(|runs| {
+                runs.iter()
+                    .map(|(category, text)| {
+                        span(text, styles.markdown.code_style(*category, styles.dim))
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Line>>()
+    } else {
+        source.lines().map(|text| line(text, styles.dim)).collect()
+    };
+    if !expanded && code.len() > TEXT_COLLAPSED_LINES {
+        let more = code.len() - TEXT_COLLAPSED_LINES;
+        code.truncate(TEXT_COLLAPSED_LINES);
+        code.push(line(expand_hint(more, HintKind::More), styles.dim));
+    }
+    code.push(line("", styles.dim));
+    let Some(details) = &entry.details else {
+        code.push(line("── Output so far ──", styles.dim));
+        code.push(line("Waiting for output…", styles.dim));
+        return code;
+    };
+    code.push(line("── Output ──", styles.dim));
+    if let ToolDetails::Text { summary, body } = details {
+        // The runtime prefixes its body with its status. Replay may instead
+        // supply the tool name as summary. Neither is script output.
+        let body = if matches!(
+            summary.as_str(),
+            "Script completed" | "Script failed" | "Script terminated"
+        ) || summary.starts_with("Script running with cell ID ")
+        {
+            body.strip_prefix(summary)
+                .map(|rest| rest.strip_prefix('\n').unwrap_or(rest))
+                .unwrap_or(body)
+        } else {
+            body.as_str()
+        };
+        if summary != "exec" && summary != "Script completed" {
+            code.push(line(sanitize_terminal_output(summary), styles.dim));
+        }
+        if body.is_empty() {
+            code.push(line("∅", styles.dim));
+        } else {
+            code.extend(text_details_body("", body, expanded, styles, false));
+        }
+    } else {
+        code.extend(details_body(details, expanded, styles));
+    }
+    code
+}
+
 /// Build the widget for `entry` under the current expansion flag.
 ///
 /// In `compact` mode a tool cell renders header-only, except a bash cell keeps
@@ -653,6 +722,7 @@ pub(crate) fn build_tool_cell(
     tasks: &BTreeMap<TaskId, TaskInfo>,
     expanded: bool,
     compact: bool,
+    syntax_highlight: bool,
     styles: &TranscriptStyles,
     image: ImageRender,
 ) -> Bubble {
@@ -712,6 +782,10 @@ pub(crate) fn build_tool_cell(
             lines.push(bash_command_line(command, styles));
         }
     } else {
+        if entry.tool == "exec" {
+            lines.extend(exec_body(entry, expanded, syntax_highlight, styles));
+            return Bubble::entry(flatten_lines(lines, styles), Some(bg), styles.text);
+        }
         if expanded && entry.tool == "apply_patch" {
             lines.extend(apply_patch_input_lines(&entry.args, styles));
         }
@@ -844,13 +918,194 @@ mod tests {
         cell.draw(&draw_ctx(width))
     }
 
+    #[test]
+    fn exec_renders_source_and_results_with_independent_folds() {
+        let s = styles();
+        let source = (0..14)
+            .map(|n| format!("text({n});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (summary, body, error, expected) in [
+            (
+                "Script completed",
+                "Script completed\nhello",
+                false,
+                "hello",
+            ),
+            ("Script completed", "Script completed", false, "∅"),
+            (
+                "Script failed",
+                "Script failed\nbefore\nScript error: boom",
+                true,
+                "Script error: boom",
+            ),
+            (
+                "exec",
+                "Previous session was interrupted before this tool call completed.",
+                true,
+                "Previous session was interrupted",
+            ),
+            (
+                "Script running with cell ID 7",
+                "Script running with cell ID 7\npartial",
+                false,
+                "partial",
+            ),
+        ] {
+            let mut e = done_entry(
+                "exec",
+                ToolDetails::Text {
+                    summary: summary.into(),
+                    body: body.into(),
+                },
+                error,
+            );
+            e.args = Value::String(source.clone());
+            for highlighted in [false, true] {
+                let mut cell = build_tool_cell(
+                    &e,
+                    &no_tasks(),
+                    false,
+                    false,
+                    highlighted,
+                    &s,
+                    ImageRender::Disabled,
+                );
+                let rendered = rows(&draw(&mut cell, 90)).join("\n");
+                assert!(rendered.contains("exec(…)"), "{rendered}");
+                assert!(rendered.contains("text(0);"), "{rendered}");
+                assert!(!rendered.contains("text(13);"), "{rendered}");
+                assert!(rendered.contains("4 more lines"), "{rendered}");
+                assert!(rendered.contains(expected), "{rendered}");
+                assert!(!rendered.contains("Script completed"), "{rendered}");
+                assert!(!rendered.lines().any(|line| line.trim() == "exec"));
+            }
+            let mut cell = build_tool_cell(
+                &e,
+                &no_tasks(),
+                true,
+                false,
+                false,
+                &s,
+                ImageRender::Disabled,
+            );
+            assert!(rows(&draw(&mut cell, 90)).join("\n").contains("text(13);"));
+        }
+    }
+
+    #[test]
+    fn exec_empty_output_layout_and_compact_mode() {
+        let s = styles();
+        let mut e = done_entry(
+            "exec",
+            ToolDetails::Text {
+                summary: "Script completed".into(),
+                body: "Script completed".into(),
+            },
+            false,
+        );
+        e.args = Value::String("store(\"value\", 42);".into());
+        let mut cell = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
+        assert_eq!(
+            rows(&draw(&mut cell, 60)),
+            vec![
+                "",
+                " ✓ exec(…)",
+                " store(\"value\", 42);",
+                "",
+                " ── Output ──",
+                " ∅",
+                "",
+                "",
+            ]
+        );
+        let mut compact = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            true,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
+        assert_eq!(
+            rows(&draw(&mut compact, 60)),
+            vec!["", " ✓ exec(…)", "", ""]
+        );
+        let mut expanded = build_tool_cell(
+            &e,
+            &no_tasks(),
+            true,
+            true,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
+        assert!(
+            rows(&draw(&mut expanded, 60))
+                .iter()
+                .any(|row| row.contains("store("))
+        );
+    }
+
+    #[test]
+    fn exec_code_uses_bash_base_style_and_respects_highlighting() {
+        let s = styles();
+        let e = entry(
+            "exec",
+            Value::String("const value = 42;\ntext(value);".into()),
+        );
+        let plain = exec_body(&e, false, false, &s);
+        assert!(plain[0].iter().all(|span| span.style == s.dim));
+        let highlighted = exec_body(&e, false, true, &s);
+        assert!(highlighted[0].iter().any(|span| span.style.fg != s.dim.fg));
+        for lines in [&plain, &highlighted] {
+            assert_eq!(
+                lines[0]
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>(),
+                "const value = 42;"
+            );
+            assert_eq!(
+                lines[1]
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>(),
+                "text(value);"
+            );
+        }
+        assert!(
+            plain
+                .iter()
+                .flatten()
+                .any(|span| span.text == "Waiting for output…")
+        );
+    }
+
     // ---- Header and bubble frame ---------------------------------------
 
     #[test]
     fn pending_cell_renders_bubble_with_padding_and_header() {
         let e = entry("read_file", serde_json::json!({"path": "/tmp/foo.txt"}));
         let s = styles_with_distinct_tints();
-        let mut cell = build_tool_cell(&e, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut cell, 60);
         let rows = rows(&surface);
         // One padding row above, one below the single content row,
@@ -910,6 +1165,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -935,7 +1191,15 @@ mod tests {
             false,
         );
         let s = styles_with_distinct_tints();
-        let mut cell = build_tool_cell(&ok, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &ok,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut cell, 60);
         let r = rows(&surface);
         assert_eq!(r[1], " ✓ read_file()");
@@ -952,7 +1216,15 @@ mod tests {
             },
             true,
         );
-        let mut cell = build_tool_cell(&err, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &err,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut cell, 60);
         assert_eq!(rows(&surface)[1], " ✗ bash()");
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_error_bg);
@@ -971,6 +1243,7 @@ mod tests {
         let mut cell = build_tool_cell(
             &e,
             &no_tasks(),
+            false,
             false,
             false,
             &styles_with_distinct_tints(),
@@ -997,7 +1270,15 @@ mod tests {
     fn nonzero_bash_exit_is_neutral_and_is_error_fails() {
         let s = styles_with_distinct_tints();
         let e = done_entry("bash", bash_details("", Some(1), None), false);
-        let mut cell = build_tool_cell(&e, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut cell, 40);
         let r = rows(&surface);
         assert!(r[1].starts_with(" •"), "{r:?}");
@@ -1005,7 +1286,15 @@ mod tests {
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_success_bg);
 
         let e = done_entry("bash", bash_details("", None, None), true);
-        let mut cell = build_tool_cell(&e, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut cell, 40);
         assert!(rows(&surface)[1].starts_with(" ✗"));
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_error_bg);
@@ -1018,6 +1307,7 @@ mod tests {
             let mut cell = build_tool_cell(
                 &e,
                 &no_tasks(),
+                false,
                 false,
                 false,
                 &styles(),
@@ -1075,6 +1365,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1102,6 +1393,7 @@ mod tests {
         let mut cell = build_tool_cell(
             &e,
             &no_tasks(),
+            false,
             false,
             false,
             &styles(),
@@ -1192,6 +1484,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1208,6 +1501,7 @@ mod tests {
             &e,
             &no_tasks(),
             true,
+            false,
             false,
             &styles(),
             ImageRender::Disabled,
@@ -1267,15 +1561,30 @@ mod tests {
         });
         let s = styles();
 
-        let mut collapsed =
-            build_tool_cell(&e, &no_tasks(), false, false, &s, ImageRender::Disabled);
+        let mut collapsed = build_tool_cell(
+            &e,
+            &no_tasks(),
+            false,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         assert!(
             !rows(&draw(&mut collapsed, 80))
                 .iter()
                 .any(|row| row == " Input:")
         );
 
-        let mut expanded = build_tool_cell(&e, &no_tasks(), true, false, &s, ImageRender::Disabled);
+        let mut expanded = build_tool_cell(
+            &e,
+            &no_tasks(),
+            true,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let surface = draw(&mut expanded, 80);
         let rendered = rows(&surface);
         assert!(rendered.iter().any(|row| row == " Input:"), "{rendered:?}");
@@ -1319,7 +1628,15 @@ mod tests {
         );
         let s = styles();
 
-        let mut cell = build_tool_cell(&e, &no_tasks(), true, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(
+            &e,
+            &no_tasks(),
+            true,
+            false,
+            false,
+            &s,
+            ImageRender::Disabled,
+        );
         let rendered = rows(&draw(&mut cell, 80));
 
         assert!(rendered.iter().any(|row| row == " Input:"), "{rendered:?}");
@@ -1354,6 +1671,7 @@ mod tests {
             &no_tasks(),
             false,
             true,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1371,6 +1689,7 @@ mod tests {
             &no_tasks(),
             false,
             true,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1393,6 +1712,7 @@ mod tests {
             &no_tasks(),
             true,
             true,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1557,6 +1877,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles_with_images(),
             ImageRender::Transmitted(9),
         );
@@ -1585,6 +1906,7 @@ mod tests {
         let mut cell = build_tool_cell(
             &e,
             &no_tasks(),
+            false,
             false,
             false,
             &styles_with_images(),
@@ -1654,6 +1976,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles_with_distinct_tints(),
             ImageRender::Disabled,
         );
@@ -1685,6 +2008,7 @@ mod tests {
             &no_tasks(),
             false,
             false,
+            false,
             &styles(),
             ImageRender::Disabled,
         );
@@ -1695,6 +2019,7 @@ mod tests {
         let mut cell = build_tool_cell(
             &fg,
             &no_tasks(),
+            false,
             false,
             false,
             &styles(),
@@ -1716,6 +2041,7 @@ mod tests {
         let mut cell = build_tool_cell(
             &entry,
             &tasks,
+            false,
             false,
             false,
             &styles(),
@@ -1745,7 +2071,7 @@ mod tests {
             agent_id: 1,
             task: "investigate".into(),
         };
-        let mut cell = build_tool_cell(&e, &tasks, false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(&e, &tasks, false, false, false, &s, ImageRender::Disabled);
         let surface = draw(&mut cell, 60);
         let r = rows(&surface);
         assert!(!r.iter().any(|l| l.contains("[task #")), "{r:?}");
@@ -1790,7 +2116,8 @@ mod tests {
         for (status, badge, tint, glyph) in cases {
             let e = done_entry("bash", bash_details("", None, Some(4)), false);
             let tasks = task_map(4, status);
-            let mut cell = build_tool_cell(&e, &tasks, false, false, &s, ImageRender::Disabled);
+            let mut cell =
+                build_tool_cell(&e, &tasks, false, false, false, &s, ImageRender::Disabled);
             let surface = draw(&mut cell, 60);
             let r = rows(&surface);
             assert!(r[1].contains(badge), "{status:?}: {r:?}");
@@ -1800,7 +2127,7 @@ mod tests {
         // A still-running task keeps the plain badge and base tint.
         let e = done_entry("bash", bash_details("", None, Some(4)), false);
         let tasks = task_map(4, TaskStatus::Running);
-        let mut cell = build_tool_cell(&e, &tasks, false, false, &s, ImageRender::Disabled);
+        let mut cell = build_tool_cell(&e, &tasks, false, false, false, &s, ImageRender::Disabled);
         let surface = draw(&mut cell, 60);
         assert!(rows(&surface)[1].contains("[task #4]"));
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_success_bg);

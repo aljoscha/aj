@@ -1213,6 +1213,7 @@ pub(crate) fn build_entry_widget(
             chat.tasks(),
             display.tools_expanded,
             display.transcript_mode == aj_conf::TranscriptMode::Compact,
+            display.syntax_highlight,
             styles,
             image,
         )),
