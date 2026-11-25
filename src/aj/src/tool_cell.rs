@@ -122,6 +122,11 @@ pub(crate) fn derive_status(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo
     let Some(task) = tasks.get(&id) else {
         return base;
     };
+    // Reports from task_stop/task_output refer to the task too, but their
+    // success is independent of the outcome of the call that launched it.
+    if task.call_id != entry.call_id {
+        return base;
+    }
     match task.status {
         TaskStatus::Running => base,
         TaskStatus::Exited(Some(0)) => VisualStatus::Succeeded,
@@ -2076,6 +2081,37 @@ mod tests {
         let r = rows(&surface);
         assert!(!r.iter().any(|l| l.contains("[task #")), "{r:?}");
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_error_bg);
+    }
+
+    #[test]
+    fn task_reports_keep_their_own_status_when_the_task_is_killed() {
+        let s = styles_with_distinct_tints();
+        let tasks = task_map(1, TaskStatus::Killed);
+        for tool in ["task_stop", "task_output"] {
+            for is_error in [false, true] {
+                let mut e = done_entry(tool, bash_details("", None, Some(1)), is_error);
+                e.call_id = "report-call".into();
+                let mut cell =
+                    build_tool_cell(&e, &tasks, false, false, false, &s, ImageRender::Disabled);
+                let surface = draw(&mut cell, 80);
+                let rendered = rows(&surface).join("\n");
+                assert!(rendered.contains("task #1 · killed"), "{rendered}");
+                let tint = if is_error {
+                    s.tool_error_bg
+                } else {
+                    s.tool_success_bg
+                };
+                assert_eq!(flatten(&surface)[0][0].style.bg, tint, "{tool}");
+                assert_eq!(
+                    derive_status(&e, &tasks),
+                    if is_error {
+                        VisualStatus::Failed
+                    } else {
+                        VisualStatus::Succeeded
+                    }
+                );
+            }
+        }
     }
 
     #[test]
