@@ -1667,17 +1667,20 @@ struct RowPos {
 /// so the final frame can land on the exact position the snap computes,
 /// correcting any drift the estimate-based travel accrued.
 ///
-/// `Top` and `Bottom` keep [`FOCUS_SCROLL_MARGIN`] rows of context on the side
-/// we scrolled from, so a stepped-to message never sits flush against a
-/// viewport edge.
+/// `Top` and `Bottom` keep a margin of context on the side we scrolled from
+/// (see [`focus_margin`]), so a stepped-to message never sits flush against a
+/// viewport edge that has room to spare.
 #[derive(Clone, Copy)]
 enum FocusAnchor {
     /// The message's top sits `margin` rows below the viewport top (stepping
     /// to an older message, or hugging the top). `margin` is 0 for a message
     /// taller than the viewport, which is pinned to the top so its head shows.
+    /// Otherwise it is what the content above allows, and the snap fits it to
+    /// the viewport once the message is measured.
     Top { margin: u16 },
     /// The message's bottom sits `margin` rows above the viewport bottom
     /// (stepping to a newer message below the fold, or hugging the bottom).
+    /// `margin` is what the content below allows, fitted like `Top`'s.
     Bottom { margin: u16 },
     /// The message is already framed with context on both sides. The snap only
     /// keeps it in view via `ensure_scroll`, it does not reframe.
@@ -1722,6 +1725,22 @@ const SCROLL_ANIM_MIN_LINES: f64 = 2.0;
 /// it was scrolled toward, so the message never lands flush against the top or
 /// bottom. Clamped away at the transcript ends, where there is nothing to show.
 const FOCUS_SCROLL_MARGIN: u16 = 3;
+
+/// Rows of context a focus step keeps on each side of entry `idx`:
+/// [`FOCUS_SCROLL_MARGIN`], or half the rows the viewport has to spare beside
+/// the entry when it cannot fit that on both sides.
+///
+/// Fitting the margin to both sides is what makes a resting frame stable. With
+/// the full margin in a viewport too short for it, no frame satisfies both
+/// sides, and focusing a message at rest moves it from one anchor to the other.
+fn focus_margin(list: &ListView, idx: usize) -> u16 {
+    let item_h = list
+        .item_top_line(idx + 1)
+        .saturating_sub(list.item_top_line(idx));
+    let spare = u64::from(list.viewport_height().unwrap_or(0)).saturating_sub(item_h);
+    u16::try_from(spare / 2).map_or(FOCUS_SCROLL_MARGIN, |half| half.min(FOCUS_SCROLL_MARGIN))
+}
+
 /// Terminal mouse reports do not carry the desktop's configured double-click
 /// interval. Five hundred milliseconds matches the common desktop default.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -2314,7 +2333,6 @@ impl TranscriptView {
     /// land immediately instead of animating.
     fn start_focus_scroll(&mut self, ctx: &mut EventContext, idx: usize) {
         let count = self.entry_count();
-        let margin = f64::from(FOCUS_SCROLL_MARGIN);
         let (anchor, total) = {
             let list = self.list.borrow();
             let vh = f64::from(list.viewport_height().unwrap_or(0));
@@ -2326,6 +2344,12 @@ impl TranscriptView {
             let target_top = line_as_f64(list.item_top_line(idx));
             let target_bottom = line_as_f64(list.item_top_line(idx + 1));
             let item_h = target_bottom - target_top;
+
+            // The margin is fitted to the viewport (see [`focus_margin`]), and
+            // the same value decides below whether the message is already
+            // framed, so a frame this plan rests on is one it keeps.
+            let fitted = focus_margin(&list, idx);
+            let margin = f64::from(fitted);
 
             // Cap the margin by the content on that side, so a message at the
             // transcript's start or end hugs the edge rather than baring a
@@ -2342,24 +2366,24 @@ impl TranscriptView {
             let bottom_margin = cap(below);
 
             // Choose the resting frame, keeping the (capped) margin of context
-            // on the side we scrolled from. A message too tall to frame with a
-            // full margin is pinned to the top so its head shows. An older
+            // on the side we scrolled from. A message as tall as the viewport
+            // or taller is pinned to the top so its head shows. An older
             // target (or one hugging the top) rests below the top; a newer one
             // below the fold (or hugging the bottom) rests above the bottom; an
             // already-framed one does not move.
-            let (anchor, ldest) = if item_h + margin >= vh {
+            let (anchor, ldest) = if item_h >= vh {
                 (FocusAnchor::Top { margin: 0 }, target_top)
             } else if idx <= top0 || target_top - margin < l0 {
                 (
                     FocusAnchor::Top { margin: top_margin },
-                    target_top - f64::from(top_margin),
+                    target_top - f64::from(top_margin.min(fitted)),
                 )
             } else if target_bottom + margin > l0 + vh {
                 (
                     FocusAnchor::Bottom {
                         margin: bottom_margin,
                     },
-                    target_bottom + f64::from(bottom_margin) - vh,
+                    target_bottom + f64::from(bottom_margin.min(fitted)) - vh,
                 )
             } else {
                 (FocusAnchor::Keep, l0)
@@ -2488,13 +2512,14 @@ impl TranscriptView {
                 .saturating_sub(list.item_top_line(idx)),
         )
         .unwrap_or(vh);
-        // Rows of the preceding entries to reveal above the message. Both
-        // anchors clamp against the measured height so the message never lands
-        // with its bottom past the viewport: a message too tall for the margin
-        // gets less context (or none, pinned to the top), staying fully in view.
+        // Rows of the preceding entries to reveal above the message. The
+        // margin is refitted to the measured height, so the frame is the one
+        // the plan keeps when it next reads this layout, and the message lands
+        // fully in view unless it is taller than the viewport.
+        let fitted = focus_margin(&list, idx);
         let rows_above = match anchor {
-            FocusAnchor::Top { margin } => i32::from(margin).min(vh - item_h),
-            FocusAnchor::Bottom { margin } => vh - i32::from(margin) - item_h,
+            FocusAnchor::Top { margin } => i32::from(margin.min(fitted)),
+            FocusAnchor::Bottom { margin } => vh - i32::from(margin.min(fitted)) - item_h,
             FocusAnchor::Keep => unreachable!("handled above"),
         };
         list.jump_to_item(cursor);
@@ -4690,6 +4715,12 @@ mod tests {
     /// entries land at the even indices (0, 2, 4, ...) with an assistant reply
     /// between them, so transcript-focus stepping must skip the assistant
     /// entries to move message to message.
+    /// Where turn `i`'s prompt stands in a transcript of
+    /// [`chat_with_user_messages`]: a turn is its prompt and the response.
+    fn user_row(i: u32) -> u32 {
+        i * 2
+    }
+
     fn chat_with_user_messages(n: usize) -> Rc<RefCell<ChatState>> {
         let chat = empty_chat();
         let mut life = AgentLifecycle::default();
@@ -5799,6 +5830,109 @@ mod tests {
             cursor,
             "still on the last user message"
         );
+    }
+
+    /// Focusing the message the cursor already rests on leaves the viewport
+    /// where it is, also when the viewport is too short to keep the margin of
+    /// context on both sides of it.
+    #[test]
+    fn focusing_a_message_at_rest_again_does_not_move_a_short_viewport() {
+        // The last turn's response and usage row are five rows, more than
+        // the margin, and a four-row bubble with both margins is ten rows.
+        let chat = chat_with_user_messages(6);
+        let ctx = draw_ctx(40, 8);
+        let view = Rc::new(RefCell::new(transcript_view(&chat)));
+        view.borrow_mut().set_widget_ref(Rc::downgrade(&view));
+        let _ = view.borrow_mut().draw(&ctx);
+        view.borrow_mut()
+            .handle_event(&mut EventContext::new(), &Event::FocusIn);
+        let _ = view.borrow_mut().draw(&ctx);
+        settle_scroll_anim(&view, &ctx);
+
+        view.borrow_mut().scroll_to_bottom(&mut EventContext::new());
+        assert!(
+            view.borrow().scroll_anim.is_none(),
+            "the message is at rest, so focusing it again moves nothing"
+        );
+    }
+
+    /// Where a focus step rests is a frame the same step keeps, at every
+    /// viewport height around the one that fits a message with its margin of
+    /// context on both sides: focusing the message again shows the same rows,
+    /// and those rows include the message's top border.
+    #[test]
+    fn focusing_a_message_at_rest_again_shows_the_same_rows_at_any_height() {
+        /// How the cursor reaches the message: stepping toward older messages
+        /// from the last one, or toward newer ones from the first, which rest
+        /// on opposite anchors.
+        #[derive(Clone, Copy, Debug)]
+        enum Approach {
+            FromBelow,
+            FromAbove,
+        }
+        // A bubble is four rows, so these run from a viewport shorter than
+        // the message, through every height that fits it with less than
+        // FOCUS_SCROLL_MARGIN rows on both sides, to ones that fit both.
+        for height in 3..=11u16 {
+            // The first, a middle and the last of six turns.
+            for turn in [0u32, 3, 5] {
+                for approach in [Approach::FromBelow, Approach::FromAbove] {
+                    let case = format!("height {height}, turn {turn}, {approach:?}");
+                    let chat = chat_with_user_messages(6);
+                    let ctx = draw_ctx(40, height);
+                    let view = Rc::new(RefCell::new(transcript_view(&chat)));
+                    view.borrow_mut().set_widget_ref(Rc::downgrade(&view));
+                    let _ = view.borrow_mut().draw(&ctx);
+                    view.borrow_mut()
+                        .handle_event(&mut EventContext::new(), &Event::FocusIn);
+                    let _ = view.borrow_mut().draw(&ctx);
+                    settle_scroll_anim(&view, &ctx);
+
+                    let target = user_row(turn);
+                    if matches!(approach, Approach::FromAbove) {
+                        view.borrow_mut().scroll_to_top(&mut EventContext::new());
+                        settle_scroll_anim(&view, &ctx);
+                    }
+                    loop {
+                        let cursor = view.borrow().list.borrow().cursor;
+                        if cursor == target {
+                            break;
+                        }
+                        let mut ec = EventContext::new();
+                        if cursor > target {
+                            view.borrow_mut().focus_prev_user_message(&mut ec);
+                        } else {
+                            view.borrow_mut().focus_next_user_message(&mut ec);
+                        }
+                        assert_ne!(
+                            view.borrow().list.borrow().cursor,
+                            cursor,
+                            "{case}: the step moved the cursor"
+                        );
+                        settle_scroll_anim(&view, &ctx);
+                    }
+                    let _ = view.borrow_mut().draw(&ctx);
+                    assert!(view.borrow().scroll_anim.is_none(), "{case}: at rest");
+                    let at_rest = crate::test_support::rows(&view.borrow_mut().draw(&ctx));
+                    assert!(
+                        at_rest.iter().any(|r| r.contains('\u{250f}')),
+                        "{case}: the focused message's top border is on screen: {at_rest:#?}"
+                    );
+
+                    let idx = usize::try_from(target).expect("index fits usize");
+                    view.borrow_mut().focus_item(&mut EventContext::new(), idx);
+                    assert!(
+                        view.borrow().scroll_anim.is_none(),
+                        "{case}: focusing the message again starts no glide"
+                    );
+                    let again = crate::test_support::rows(&view.borrow_mut().draw(&ctx));
+                    assert_eq!(
+                        again, at_rest,
+                        "{case}: focusing the message again shows the same rows"
+                    );
+                }
+            }
+        }
     }
 
     /// An instant editor-mode scroll (Home) cancels an in-flight page glide, so
