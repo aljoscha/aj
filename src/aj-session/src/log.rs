@@ -757,8 +757,9 @@ pub struct LogSnapshot {
 /// - in a read of the model context, the user's messages that the
 ///   compactions from `from` on kept. The last one's are part of it.
 ///
-/// and the meta entries, which belong to every branch. `from` is at or
-/// before the start of the branch's model context.
+/// and the meta entries, which belong to every branch. `from` is the
+/// start of the branch's model context, or of the display tail in a read
+/// for a client.
 ///
 /// A client that shows the branch starts at `from` in the state one that
 /// showed the whole session would be in there. `usage` carries what the
@@ -766,6 +767,8 @@ pub struct LogSnapshot {
 /// not, so a client does not count the one it meets there again.
 ///
 /// A sub-agent run that ended before `from` is not held and not shown.
+/// [`runs_in_window`] says what a client's read holds of one that
+/// reaches past `from`.
 ///
 /// A snapshot that holds everything has `from == 1` and nothing carried.
 #[derive(Debug, Clone)]
@@ -797,9 +800,8 @@ struct BranchPlan {
 /// How much of a branch a read returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
-    /// A client's window: the model context and the display tail,
-    /// whichever starts earlier, with the sub-agent runs that reach into
-    /// it whole.
+    /// A client's window: the display tail, with what the sub-agent runs
+    /// that reach into it show there (see [`runs_in_window`]).
     Window,
     /// The main agent's model context, with the state entries of the
     /// sub-agent runs that reach into it: how each was spawned and ended.
@@ -850,9 +852,9 @@ struct LoadedBranch {
     window: Window,
     /// The entries read, each with its position and thread.
     entries: BTreeMap<u64, (usize, LogEntry)>,
-    /// Where the branch's display tail starts. Only a read of
-    /// [`Scope::Window`] looks for it.
-    shown_from: u64,
+    /// What the sub-agents whose runs reach into a [`Scope::Window`]
+    /// reported before it.
+    sub_usage: BTreeMap<usize, aj_models::types::Usage>,
 }
 
 impl BranchRead {
@@ -934,11 +936,11 @@ impl BranchPlan {
         let path = threads.path(Some(head));
         let ancestry = threads.ancestry(Some(head));
         let end = self.count.saturating_add(1);
-        let loaded = |plan: Self, entries, window, shown_from| LoadedBranch {
+        let loaded = |plan: Self, entries, window, sub_usage| LoadedBranch {
             plan,
             window,
             entries,
-            shown_from,
+            sub_usage,
         };
         if let Scope::Runs(n) = scope {
             let mut entries = BTreeMap::new();
@@ -953,7 +955,7 @@ impl BranchPlan {
                     }
                 }
             }
-            return Ok(loaded(self, entries, Window::default(), 1));
+            return Ok(loaded(self, entries, Window::default(), BTreeMap::new()));
         }
         let mut entries = branch_state(store, threads, &ancestry, self.count)?;
         if scope == Scope::State {
@@ -964,43 +966,36 @@ impl BranchPlan {
             {
                 entries.insert(seq, (thread, entry));
             }
-            return Ok(loaded(self, entries, Window::default(), 1));
+            return Ok(loaded(self, entries, Window::default(), BTreeMap::new()));
         }
 
-        // Where the model context starts: at the first entry the branch's
-        // last compaction kept.
-        let compaction = entries
-            .values()
-            .rev()
-            .find_map(|(_, entry)| match &entry.entry {
-                LogEntryKind::Compaction {
-                    first_kept_entry_id,
-                    ..
-                } if entry.thread == ThreadKind::Main => Some(first_kept_entry_id.clone()),
-                _ => None,
-            });
-        let mut context_start = 1;
-        if let Some(first_kept) = compaction
-            && let Some(at) = store.locate(session, &first_kept)?
-            && let Some(thread) = threads.thread_of(at.thread)
-            && on_branch(&ancestry, thread, at.seq)
-        {
-            context_start = at.seq;
-        }
-        let (from, shown_from) = match scope {
-            Scope::Window => {
-                let tail = stored_page_start(
-                    store,
-                    threads,
-                    &path,
-                    head,
-                    AgentId::Main,
-                    end,
-                    DISPLAY_TAIL,
-                )?;
-                (context_start.min(tail), tail)
+        let from = if scope == Scope::Window {
+            // A client's window starts at the display tail, which is all
+            // it shows before it asks for a page.
+            let main = AgentId::Main;
+            stored_page_start(store, threads, &path, head, main, end, DISPLAY_TAIL)?
+        } else {
+            // The model context starts at the first entry the branch's
+            // last compaction kept.
+            let compaction = entries
+                .values()
+                .rev()
+                .find_map(|(_, entry)| match &entry.entry {
+                    LogEntryKind::Compaction {
+                        first_kept_entry_id,
+                        ..
+                    } if entry.thread == ThreadKind::Main => Some(first_kept_entry_id.clone()),
+                    _ => None,
+                });
+            let mut context_start = 1;
+            if let Some(first_kept) = compaction
+                && let Some(at) = store.locate(session, &first_kept)?
+                && let Some(thread) = threads.thread_of(at.thread)
+                && on_branch(&ancestry, thread, at.seq)
+            {
+                context_start = at.seq;
             }
-            _ => (context_start, context_start),
+            context_start
         };
 
         // The branch from there on, and the sub-agent runs that reach
@@ -1016,11 +1011,16 @@ impl BranchPlan {
                 }
             }
         }
-        for index in runs_reaching(threads, &path, from..end) {
-            let run = threads.get(index).expect("a thread of the plan");
-            if let Some(span) = span(threads, index, run.tip) {
-                for (seq, entry) in store.entries(span, scope != Scope::Window)? {
-                    entries.insert(seq, (index, entry));
+        let mut sub_usage = BTreeMap::new();
+        if scope == Scope::Window {
+            sub_usage = runs_in_window(store, session, threads, &path, from..end, &mut entries)?;
+        } else {
+            for index in runs_reaching(threads, &path, from..end) {
+                let run = threads.get(index).expect("a thread of the plan");
+                if let Some(span) = span(threads, index, run.tip) {
+                    for (seq, entry) in store.entries(span, true)? {
+                        entries.insert(seq, (index, entry));
+                    }
                 }
             }
         }
@@ -1051,7 +1051,7 @@ impl BranchPlan {
             from,
             usage: usage_before(store, threads, &ancestry, from)?,
         };
-        Ok(loaded(self, entries, window, shown_from))
+        Ok(loaded(self, entries, window, sub_usage))
     }
 }
 
@@ -1136,6 +1136,7 @@ impl BranchRead {
         let whole = ViewStart {
             from: 1,
             usage: Default::default(),
+            sub_usage: BTreeMap::new(),
             shown_from: 1,
         };
         if !self.stored {
@@ -1162,7 +1163,8 @@ impl BranchRead {
                 let start = ViewStart {
                     from: branch.window.from,
                     usage: branch.window.usage,
-                    shown_from: branch.shown_from,
+                    sub_usage: branch.sub_usage,
+                    shown_from: branch.window.from,
                 };
                 (Some(start), branch.entries)
             }
@@ -1186,6 +1188,7 @@ impl BranchRead {
                 start: 1,
                 end: before,
                 usage: None,
+                sub_usage: BTreeMap::new(),
                 entries: Entries::default(),
             });
         };
@@ -1242,8 +1245,9 @@ impl BranchPlan {
 
     /// `agent`'s page of history before `before` (see [`BranchRead::page`]).
     /// The main agent's page comes with what a window that starts at it
-    /// needs (see [`Window`]) and the sub-agent runs that reach into it,
-    /// whole. A sub-agent's page comes with its runs on the branch, whole.
+    /// needs (see [`Window`]) and what the sub-agent runs that reach into
+    /// it show there (see [`runs_in_window`]). A sub-agent's page comes
+    /// with its runs on the branch, whole.
     fn read_page(
         &self,
         store: &crate::sqlite::SqliteStore,
@@ -1259,6 +1263,7 @@ impl BranchPlan {
         let start = stored_page_start(store, threads, &path, head, owner, before, limit)?;
         let mut entries = BTreeMap::new();
         let mut usage = None;
+        let mut sub_usage = BTreeMap::new();
         let runs = match owner {
             AgentId::Main => {
                 let ancestry = threads.ancestry(Some(head));
@@ -1279,7 +1284,9 @@ impl BranchPlan {
                     entries.insert(seq, (thread, entry));
                 }
                 usage = Some(usage_before(store, threads, &ancestry, start)?);
-                runs_reaching(threads, &path, start..before)
+                let range = start..before;
+                sub_usage = runs_in_window(store, session, threads, &path, range, &mut entries)?;
+                Vec::new()
             }
             // The agent's runs on the branch.
             _ => {
@@ -1304,6 +1311,7 @@ impl BranchPlan {
             start,
             end: before,
             usage,
+            sub_usage,
             entries: entries_of(threads, entries.collect()),
         })
     }
@@ -1395,9 +1403,8 @@ fn span(
     })
 }
 
-/// The sub-agent runs on `path` with a message in `range`. A run with
-/// entries on both sides of a window's start is held whole, so its box,
-/// report, usage and tool calls project as from a whole log.
+/// The sub-agent runs on `path` that started before `range` ends and
+/// reach into it.
 fn runs_reaching(
     threads: &crate::threads::Threads,
     path: &crate::threads::Path,
@@ -1412,6 +1419,65 @@ fn runs_reaching(
     };
     let runs = threads.iter().enumerate().filter(reaches);
     runs.map(|(index, _)| index).collect()
+}
+
+/// What a window over `range` holds of the sub-agent runs on `path` that
+/// reach into it, put into `entries`. Returns what the completed
+/// responses of each such sub-agent reported before the window.
+///
+/// Of a run that started before the window it holds
+///
+/// - the run's first entry, which says how it was spawned
+/// - its state entries before the window: its settings, and its end
+/// - its entries from its last response before the window on, up to the
+///   window's end. A response's calls are answered before the next
+///   response, so no call from before that response is open there, and
+///   the response is the run's report while it has no later one. A run
+///   without a response before the window comes from its first entry.
+///
+/// A reader that walks these starts the run's part of the window in the
+/// state a reader of the whole run is in there: its box, its settings,
+/// its open calls and its report. The usage returned stands in for the
+/// responses it does not meet.
+fn runs_in_window(
+    store: &crate::sqlite::SqliteStore,
+    session: &str,
+    threads: &crate::threads::Threads,
+    path: &crate::threads::Path,
+    range: std::ops::Range<u64>,
+    entries: &mut BTreeMap<u64, (usize, LogEntry)>,
+) -> Result<BTreeMap<usize, aj_models::types::Usage>, SqliteError> {
+    let mut reported = BTreeMap::new();
+    for index in runs_reaching(threads, path, range.clone()) {
+        let run = threads.get(index).expect("a thread of the plan");
+        let (AgentId::Sub(n), Some(whole)) = (run.owner, span(threads, index, run.tip)) else {
+            continue;
+        };
+        let own = [(index, run.tip)];
+        let mut part = whole;
+        part.upto = part.upto.min(range.end - 1);
+        if let Some((response, _)) = last_response(store, threads, &own, range.start)? {
+            let mut before = whole;
+            before.upto = response;
+            let mut first = BTreeMap::new();
+            store.walk(&[before], false, None, |row| {
+                first.insert(row.seq, index);
+                false
+            })?;
+            for (seq, _, entry) in read_entries(store, session, first)? {
+                entries.insert(seq, (index, entry));
+            }
+            for (seq, entry) in store.entries(before, true)? {
+                entries.insert(seq, (index, entry));
+            }
+            part.after = response - 1;
+        }
+        for (seq, entry) in store.entries(part, false)? {
+            entries.insert(seq, (index, entry));
+        }
+        reported.insert(n, usage_before(store, threads, &own, range.start)?);
+    }
+    Ok(reported)
 }
 
 /// Where `owner`'s page of history ending before `before` starts on the
@@ -1939,17 +2005,11 @@ impl LogSnapshot {
     }
 
     /// A reader's cache of the branch it is given, holding nothing yet.
-    /// A client keeps what a host sends it in one.
-    pub fn for_reader(session_id: String, start: &ViewStart) -> Self {
-        let mut cache = Self::new(session_id);
-        cache.move_window(start.from, start.usage.clone());
-        cache
-    }
-
-    /// Start a reader's window at `from`, before which the main agent's
-    /// responses reported `usage`.
-    pub fn move_window(&mut self, from: u64, usage: aj_models::types::Usage) {
-        self.window = Window { from, usage };
+    /// A client keeps what a host sends it in one. What stands in for
+    /// the entries it is not given is the reader's to keep (see
+    /// [`ViewStart`]): this value has no window.
+    pub fn for_reader(session_id: String) -> Self {
+        Self::new(session_id)
     }
 
     /// Take in entries a reader was given. An entry after every one taken
@@ -1957,7 +2017,7 @@ impl LogSnapshot {
     /// only entries before those are taken, for a page of history, whose
     /// later entries the reader is given as they were committed. An entry
     /// already held is left as it is. A sub-agent's run that a page
-    /// brings ends where its last entry is.
+    /// brings ends where the last entry given of it is.
     pub fn absorb(&mut self, given: Entries, earlier: bool) -> Result<(), UnknownThread> {
         for info in given.threads {
             if self.threads.thread_of(info.id).is_some() {
@@ -1982,9 +2042,9 @@ impl LogSnapshot {
                     self.land(thread, placed.entry, placed.seq);
                 }
             } else if !self.held.contains_key(&placed.seq) {
-                // A sub-agent's run is given whole, so its last entry is
-                // where the run reaches. A run a page brings is known by
-                // that, as one a block or a commit brings is.
+                // A run the reader knew reaches where it was told. One a
+                // page brings has no entry after the page, so it reaches
+                // as far as the last entry given of it.
                 let run = self.threads.get(thread);
                 if run.is_some_and(|run| run.owner != AgentId::Main && run.tip < placed.seq) {
                     self.threads.land(thread, &placed.entry, placed.seq);

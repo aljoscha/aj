@@ -19,6 +19,22 @@
           "total": 0.0
         }
       },
+      "sub_usage": {
+        "1": {
+          "input": 3,
+          "output": 1,
+          "cache_read": 0,
+          "cache_write": 0,
+          "total_tokens": 4,
+          "cost": {
+            "input": 0.0,
+            "output": 0.0,
+            "cache_read": 0.0,
+            "cache_write": 0.0,
+            "total": 0.0
+          }
+        }
+      },
       "shown_from": 7
     },
     "threads": [

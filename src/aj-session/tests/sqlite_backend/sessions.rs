@@ -87,6 +87,73 @@ pub fn a_long_compacted_session(store: &ProjectSessions) -> String {
     log.session_id().to_owned()
 }
 
+/// A session of 5,000 entries that was never compacted: turns of a
+/// prompt, a call, a result of a kilobyte and an answer. With `helper`, a
+/// background sub-agent that started early works beside every fifth turn
+/// to the end, so its run reaches into any tail. Returns its id.
+pub fn a_long_uncompacted_session(store: &ProjectSessions, helper: bool) -> String {
+    use aj_models::types::{StopReason, TextContent, Usage};
+    let said = |text: String, tokens: u64| {
+        let usage = Usage {
+            input: tokens,
+            output: 1,
+            ..Usage::default()
+        };
+        let text = TextContent {
+            text,
+            text_signature: None,
+        };
+        Message::Assistant(AssistantMessage {
+            content: vec![AssistantContent::Text(text)],
+            usage,
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::empty()
+        })
+    };
+    let sub = |log: &mut SessionLog, message: Message| {
+        let message = AgentMessage::wire(message);
+        let entry = LogEntryKind::Message { message };
+        log.append(AgentId::Sub(1), entry).unwrap();
+    };
+    let mut log = SessionLog::create(store).unwrap();
+    log.set_system_prompt("system".into()).unwrap();
+    let output = "x".repeat(1024);
+    let mut turn = 0;
+    while log.last_seq() < 5_000 {
+        append(&mut log, &format!("prompt {turn}"));
+        add(&mut log, call(&format!("call-{turn}")));
+        add(&mut log, result(&format!("call-{turn}"), &output));
+        add(&mut log, said(format!("answer {turn}"), 100));
+        if helper && turn == 20 {
+            let head = log.head().cloned().unwrap();
+            let settings = aj_agent::events::AgentSettings {
+                context_window: 1000,
+                provider: "p".into(),
+                model_id: "m".into(),
+                thinking: "off".into(),
+                thinking_display: String::new(),
+                speed: "default".into(),
+                verbosity: "default".into(),
+            };
+            log.append_subagent_spawn(1, head, "help", "agent", None, true, &settings)
+                .unwrap();
+            sub(&mut log, Message::User(UserMessage::text("help")));
+        }
+        if helper && turn > 20 && turn % 5 == 0 {
+            let id = format!("sub-{turn}");
+            let mut asked = call(&id);
+            if let Message::Assistant(asked) = &mut asked {
+                asked.stop_reason = StopReason::ToolUse;
+                asked.usage.input = 7;
+            }
+            sub(&mut log, asked);
+            sub(&mut log, result(&id, &output));
+        }
+        turn += 1;
+    }
+    log.session_id().to_owned()
+}
+
 /// A session of a few thousand entries from `seed`: tool turns, model
 /// changes, background sub-agents whose entries fall between the main
 /// agent's, compactions and branches. Returns the heads of the branches

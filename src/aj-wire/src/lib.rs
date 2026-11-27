@@ -85,6 +85,8 @@ impl<'de> Deserialize<'de> for HistoryPage {
             #[serde(default)]
             usage: Option<aj_models::types::Usage>,
             #[serde(default)]
+            sub_usage: std::collections::BTreeMap<usize, aj_models::types::Usage>,
+            #[serde(default)]
             threads: Vec<ThreadInfo>,
             entries: Vec<PlacedEntry<SentEntry>>,
         }
@@ -96,6 +98,7 @@ impl<'de> Deserialize<'de> for HistoryPage {
                 start: fields.start,
                 end: fields.end,
                 usage: fields.usage,
+                sub_usage: fields.sub_usage,
                 entries: Entries {
                     threads: fields.threads,
                     entries: fields.entries,

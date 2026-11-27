@@ -254,7 +254,7 @@ internally tagged with `kind`:
   the thread continues from, absent for the session's first thread. A
   fork and a sub-agent's run are announced this way, with their first
   entry.
-  `start` is `{from, usage, shown_from}`, present on the first frame of
+  `start` is `{from, usage, sub_usage?, shown_from}`, present on the first frame of
   an attach block that starts afresh (section 5.5).
 - `event`: `{kind, session, epoch, event}` where `event` is a
   serialized `AgentEvent`, except that a `message_update` omits the
@@ -510,22 +510,30 @@ Live frames for the session follow. A host sends a block's entries
 before anything else of it.
 
 A block that starts afresh says so with `start` on its first `entries`
-frame, which it sends also when it has no entry. `start` is what a
+frame, which it sends also when it has no entry. Such a block holds what
+the client shows first and not the model context: a window of the branch
+that starts a few hundred entries before its end, however long the
+branch is and wherever its last compaction kept from. `start` is what a
 reader of a window needs and cannot derive from it:
 
-- `from`: the position the window starts at, which is at or before the
-  start of the model context. Of the branch before it the block carries
-  the state entries (settings, goals, the environment, compactions) and
-  the main agent's last response. A sub-agent's run that reaches into the window comes
-  whole. One that ended before it does not come and is not shown.
+- `from`: the position the window starts at, a main-agent message or
+  `1`. Of the branch before it the block carries the state entries
+  (settings, goals, the environment, compactions) and the main agent's
+  last response. A sub-agent's run that ended before the window does
+  not come and is not shown. Of a run that started before the window
+  and reaches into it the block carries the run's first entry, its
+  state entries, and its entries from its last response before the
+  window on. That is what its box and its transcript in the window are
+  made from: how it was spawned, its settings, whether it ended, its
+  report so far and the calls that response left open.
 - `usage`: what the main agent's completed responses before `from`
-  reported. A client's totals are this plus what the entries it holds
-  report. No usage is announced beside the entries.
-- `shown_from`: the position the client shows the branch from, a
-  main-agent message a few hundred entries before the end of the branch
-  or `1`. Above `1`, earlier history exists and the client fetches it
-  in pages (section 5.7). The entries between `from` and `shown_from`
-  are held and not shown until a page reaches them.
+  reported. A client's totals are this plus what the entries from
+  `from` on report. No usage is announced beside the entries.
+- `sub_usage`: the same for each sub-agent whose run reaches into the
+  window, by the sub-agent's number. Absent when there is none.
+- `shown_from`: the position the client shows the branch from. A host
+  sends `from`. Above `1`, earlier history exists and the client
+  fetches it in pages (section 5.7).
 
 A block that continues from the cursor carries no `start`. A client that holds
 nothing of the branch has nothing to continue, so for it a block without
@@ -973,7 +981,7 @@ for a host setting.
   mixed or unknown totals carry none. Clients label missing modes `unknown` and
   keep the requested settings distinct from the reported usage.
 - `GET /v1/sessions/{id}/history?before=N&limit=M[&agent=K]`: `HistoryPage`
-  in `aj-wire`, `{epoch, agent, start, end, usage?, threads, entries}`.
+  in `aj-wire`, `{epoch, agent, start, end, usage?, sub_usage?, threads, entries}`.
   One page of one agent's history before position `before`: the main
   agent's, or sub-agent `K`'s. History is paged per agent because each
   transcript is read on its own. `end` is `before` clamped to the
@@ -981,11 +989,12 @@ for a host setting.
   entries earlier, or `1` when it has none. The main agent's pages count
   the entries the selected branch shows, a sub-agent's count its own.
   The host caps `limit` at 4000. `threads` and `entries` are as in an
-  `entries` frame. The main agent's page carries the branch's entries
-  from `start` to `end`, the sub-agent runs that reach into that range,
-  whole, and what a window that starts at `start` needs (section 5.5),
-  with `usage` as in a block's `start`. A sub-agent's page carries its
-  runs on the branch, whole.
+  `entries` frame. The main agent's page is a window from `start` to
+  `end`: it carries the branch's entries in that range and what a
+  window that starts at `start` needs of the main agent and of the
+  sub-agent runs that reach into it (section 5.5), with `usage` and
+  `sub_usage` as in a block's `start`. A sub-agent's page carries its
+  runs on the branch, whole, and neither.
 
   A fresh block shows every agent from `shown_from`, so that is where
   each agent's history starts until a page moves it. The client takes a

@@ -834,7 +834,7 @@ fn tail_block(log: &SessionLog) -> (aj_session::ViewStart, aj_session::Entries) 
 }
 
 /// Of a long session a host reads the model context and little else, and
-/// a client's fresh block starts at a recent turn.
+/// a client's fresh block starts at a recent turn and holds the tail.
 #[test]
 fn a_long_session_reopens_partially() {
     let root = tempfile::tempdir().unwrap();
@@ -874,9 +874,11 @@ fn a_long_session_reopens_partially() {
     let stats = log.stats().unwrap();
     assert_eq!(stats.tool_results, 300, "the whole session is counted");
 
+    // The client's block starts at the display tail, after the start of
+    // the model context here.
     let (start, _) = tail_block(&log);
-    assert_eq!(start.from, snapshot.window_start());
-    assert!(1 < start.shown_from && start.shown_from < last);
+    assert_eq!(start.from, start.shown_from);
+    assert!(snapshot.window_start() < start.shown_from && start.shown_from < last);
     assert_eq!(u64::try_from(log.all().len()).ok(), Some(log.last_seq()));
     drop(log);
 
@@ -927,14 +929,18 @@ fn a_block_and_its_pages_reach_back_to_the_first_entry() {
     let read = log.client_read();
     let block = read.block(None).unwrap();
     let start = block.start.expect("a block without a cursor starts afresh");
-    // The window starts where the compaction kept from, which is further
-    // back than what a client shows first.
-    assert_eq!(start.from, 301);
-    assert!(start.from < start.shown_from && start.shown_from < last);
+    // The block starts at the display tail. The compaction kept from
+    // further back, and that range is model context, which is not sent.
+    assert_eq!(start.from, start.shown_from);
+    assert!(301 < start.shown_from && start.shown_from < last);
     assert_eq!(block.last_seq, last);
     let given = u64::try_from(block.entries.entries.len()).unwrap();
-    // The prompt the compaction kept is model context and is not sent.
-    assert_eq!(given, last - 300 + 1, "the window and a call");
+    // Before the tail the block holds the main agent's last response.
+    assert_eq!(
+        given,
+        last - start.shown_from + 1 + 1,
+        "the tail and a call"
+    );
 
     let mut before = start.shown_from;
     let mut pages = 0;
@@ -945,6 +951,29 @@ fn a_block_and_its_pages_reach_back_to_the_first_entry() {
         (before, pages) = (page.start, pages + 1);
     }
     assert!(pages > 2, "the history took {pages} pages");
+}
+
+/// A fresh block of a long branch that was never compacted holds about a
+/// display tail of entries, not the branch. A sub-agent's run that
+/// reaches into the tail from far back adds what its box and its
+/// transcript there are made from, not the run.
+#[test]
+fn a_fresh_block_of_a_long_uncompacted_branch_holds_a_display_tail() {
+    for helper in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = project(root.path(), "p");
+        let id = sessions::a_long_uncompacted_session(&store, helper);
+        let log = SessionLog::resume(&store, &id).unwrap();
+        let last = log.last_seq();
+        assert!(last >= 5_000);
+        let block = log.client_read().block(None).unwrap();
+        let start = block.start.clone().expect("a block that starts afresh");
+        let given = u64::try_from(block.entries.entries.len()).unwrap();
+        assert_eq!(start.from, start.shown_from, "the block starts at the tail");
+        let tail = last - start.shown_from + 1;
+        assert!(tail >= aj_session::DISPLAY_TAIL && tail < aj_session::DISPLAY_TAIL + 10);
+        assert!(given < tail + 10, "{given} entries for a tail of {tail}");
+    }
 }
 
 /// A client that offers its position is given the entries after it and
@@ -1367,15 +1396,10 @@ fn a_partly_held_session_reads_like_the_whole_one() {
                 "{what}"
             );
         }
-        // A client's window starts where the model context does, or at its
-        // display tail when that starts earlier.
+        // A client's block starts where the client shows from, wherever
+        // the model context starts.
         let (start, _) = tail_block(log);
-        assert_eq!(
-            start.from,
-            held.window_start().min(start.shown_from),
-            "{seed}"
-        );
-        assert!(start.from <= start.shown_from, "{seed}");
+        assert_eq!(start.from, start.shown_from, "{seed}");
         (held.held(), whole.held())
     }
 

@@ -10295,6 +10295,7 @@ mod tests {
             let whole = aj_session::ViewStart {
                 from: 1,
                 usage: Default::default(),
+                sub_usage: Default::default(),
                 shown_from: 1,
             };
             let mut shown = aj_app::chat::ClientView::new(String::new(), &whole);

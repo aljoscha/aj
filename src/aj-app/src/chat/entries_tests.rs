@@ -309,7 +309,7 @@ fn collect_suffix(log: &SessionLog, cursor: Option<u64>, live_subs: &BTreeSet<us
 /// What a view shows that holds all of `log` and no run of which goes
 /// on: every run without an end record is closed.
 fn whole(log: &LogSnapshot) -> Walked {
-    let mut fold = Fold::carried(log);
+    let mut fold = Fold::default();
     let (mut chat, mut lifecycle) = (empty_chat(), AgentLifecycle::default());
     let mut out = Out {
         chat: &mut chat,
@@ -1575,7 +1575,7 @@ fn a_result_whose_call_is_not_held_gets_a_generic_cell() {
 /// each agent at its end.
 fn assert_usage_totals_agree(log: &SessionLog) {
     let all = log.all();
-    let mut fold = Fold::carried(&all);
+    let mut fold = Fold::default();
     let mut out = Out {
         chat: &mut ChatState::new(fallback_settings()),
         lifecycle: &mut AgentLifecycle::default(),

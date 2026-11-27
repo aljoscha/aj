@@ -98,10 +98,9 @@ pub struct ClientView {
 impl ClientView {
     /// A view that starts afresh at `start` and holds nothing yet.
     pub fn new(session_id: String, start: &ViewStart) -> Self {
-        let log = LogSnapshot::for_reader(session_id, start);
         Self {
-            fold: Fold::carried(&log),
-            log,
+            fold: Fold::starting(start.from, &start.usage, &start.sub_usage),
+            log: LogSnapshot::for_reader(session_id),
             next: 1,
             shown_from: start.shown_from,
         }
@@ -160,8 +159,7 @@ impl ClientView {
     /// belongs to its parent's page, and what the sub-agent did to its
     /// own.
     ///
-    /// The page is walked from the state its window starts in, and costs
-    /// its own entries. A run the page leaves without an end record reads
+    /// The page is walked from the state its window starts in. A run the page leaves without an end record reads
     /// as the page's entries leave it. One that goes on past the page's
     /// end needs no care here: the client already shows its box, and that
     /// box takes the place of the page's. The caller settles `chat` once
@@ -174,9 +172,6 @@ impl ClientView {
         live_subs: &BTreeSet<usize>,
     ) -> Result<(), UnknownThread> {
         self.log.absorb(page.entries, true)?;
-        if let Some(usage) = page.usage {
-            self.log.move_window(page.start, usage);
-        }
         // The page is history: its lifecycle describes the past.
         let mut out = Out {
             chat: older,
@@ -185,7 +180,12 @@ impl ClientView {
             redraw: false,
         };
         let shown_after = page.start.saturating_sub(1);
-        let mut fold = Fold::carried(&self.log);
+        // A page of the main agent is a window that starts at it. A
+        // sub-agent's page brings its runs whole.
+        let mut fold = match &page.usage {
+            Some(usage) => Fold::starting(page.start, usage, &page.sub_usage),
+            None => Fold::default(),
+        };
         fold.walk(&self.log, 1..page.end, shown_after, &mut out);
         fold.settle(out.chat, live_subs);
         Ok(())
@@ -267,24 +267,25 @@ struct Fold {
     /// Agents with a message walked. A settings entry shows a notice only
     /// for these: the entries that seed a thread stay silent.
     seen_message: HashSet<AgentId>,
-    /// The main agent's responses before this position are not counted:
-    /// the walk started with what they reported (see [`Self::carried`]).
+    /// Responses before this position are not counted: the walk started
+    /// with what they reported (see [`Self::starting`]).
     counted_from: u64,
 }
 
 impl Fold {
-    /// The state a walk of `log` starts from: the usage of the main
-    /// agent's responses before the log's window that the walk will not
-    /// meet. Empty for a log that holds its whole session.
-    fn carried(log: &LogSnapshot) -> Self {
-        let mut fold = Self {
-            counted_from: log.window_start(),
+    /// The state a walk of a window that starts at `from` starts in:
+    /// what the responses before it reported, the main agent's and those
+    /// of each sub-agent whose run reaches into the window. The walk
+    /// meets some of those responses and counts none of them.
+    fn starting(from: u64, main: &Usage, subs: &BTreeMap<usize, Usage>) -> Self {
+        let subs = subs
+            .iter()
+            .map(|(n, usage)| (AgentId::Sub(*n), usage.clone()));
+        Self {
+            counted_from: from,
+            usage: subs.chain([(AgentId::Main, main.clone())]).collect(),
             ..Self::default()
-        };
-        if let Some(usage) = log.carried() {
-            fold.usage.insert(AgentId::Main, usage.clone());
         }
-        fold
     }
 
     /// Walk the entries of `log`'s branch at the positions in `range`.
@@ -602,7 +603,7 @@ impl Fold {
                 // its retry is what reports. The discriminator cannot be
                 // the token counts: a completed response may report zero.
                 let completed = response.stop_reason.completed();
-                if completed && (agent != AgentId::Main || seq >= self.counted_from) {
+                if completed && seq >= self.counted_from {
                     let usage = self.account_usage(agent, &response.usage);
                     if shows {
                         show_usage(out.chat, agent, usage, durable_id(message.id()));

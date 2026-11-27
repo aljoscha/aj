@@ -2204,6 +2204,7 @@ mod tests {
             start: shown_from.map(|shown_from| aj_wire::ViewStart {
                 from: 1,
                 usage: Default::default(),
+                sub_usage: Default::default(),
                 shown_from,
             }),
             entries: all,
@@ -2243,6 +2244,7 @@ mod tests {
                 start: 1,
                 end: 4,
                 usage: Some(Usage::default()),
+                sub_usage: Default::default(),
                 entries,
             },
         };

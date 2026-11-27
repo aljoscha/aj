@@ -394,6 +394,7 @@ impl View {
             start: Some(aj_session::ViewStart {
                 from: 1,
                 usage: Default::default(),
+                sub_usage: Default::default(),
                 shown_from: 1,
             }),
             entries: Default::default(),
@@ -1020,6 +1021,7 @@ pub fn fresh_block(session: &str, epoch: &str) -> aj_wire::Frame {
         start: Some(aj_wire::ViewStart {
             from: 1,
             usage: Default::default(),
+            sub_usage: Default::default(),
             shown_from: 1,
         }),
         entries: Default::default(),

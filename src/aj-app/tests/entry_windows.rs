@@ -60,6 +60,7 @@ fn whole_view(log: &SessionLog, shown_from: u64) -> ClientView {
     let start = ViewStart {
         from: 1,
         usage: Default::default(),
+        sub_usage: Default::default(),
         shown_from,
     };
     client_view(log, &start, &block.entries)
@@ -127,7 +128,10 @@ fn a_client_pages_back_from_its_block_to_the_whole_history() {
 
     let read = log.client_read();
     let (start, tail) = tail_block(&log);
-    assert!(start.from < start.shown_from && start.shown_from < log.last_seq());
+    // The block starts where the client shows from, and holds no
+    // history before it.
+    assert_eq!(start.from, start.shown_from);
+    assert!(1 < start.shown_from && start.shown_from < log.last_seq());
     let mut view = client_view(&log, &start, &tail);
     let mut paged = show(&mut view, &live);
     paged.set_history_start(start.shown_from);
@@ -201,9 +205,9 @@ fn a_client_with_a_position_shows_what_one_given_everything_shows() {
 }
 
 /// A client is given part of a branch. What it shows of it is what a
-/// client that holds the whole session shows: the recent tail, everything
-/// from its window's start, each page of earlier history of each agent,
-/// and the same again after a switch to another branch.
+/// client that holds the whole session shows: the recent tail, each page
+/// of earlier history of each agent, and the same again after a switch
+/// to another branch.
 #[test]
 fn a_partly_held_session_shows_like_the_whole_one() {
     fn compare(seed: u64, log: &SessionLog) {
@@ -214,14 +218,6 @@ fn a_partly_held_session_shows_like_the_whole_one() {
             let given = show(&mut client_view(log, &start, &tail), &live);
             let all = show(&mut whole_view(log, start.shown_from), &live);
             same(&format!("{seed} tail"), &given, &all);
-            // Everything the client holds, from the window's start on.
-            let window = ViewStart {
-                shown_from: start.from,
-                ..start.clone()
-            };
-            let given = show(&mut client_view(log, &window, &tail), &live);
-            let all = show(&mut whole_view(log, start.from), &live);
-            same(&format!("{seed} window"), &given, &all);
             // Every few sub-agents, once: each page read walks the session.
             let paged = subs.iter().step_by(5).map(|n| AgentId::Sub(*n));
             let paged = paged.filter(|_| live.is_empty());
@@ -266,9 +262,56 @@ fn a_partly_held_session_shows_like_the_whole_one() {
     }
 }
 
-/// A sub-agent run that ended before the window starts is not held, and a
+/// A run from before spawn entries existed leads with its task's message.
+/// When it started long before the block and reaches into it, the block
+/// brings that message, so its box states the task as it does for a
+/// client that holds the whole branch.
+#[test]
+fn a_run_led_by_its_task_keeps_it_when_the_block_starts_inside_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let mut log = SessionLog::create(&store).unwrap();
+    tool_turn(&mut log, 0);
+    let parent = log.head().cloned().unwrap();
+    log.start_run(1, parent, message("child task")).unwrap();
+    let sub = |log: &mut SessionLog, message: Message| {
+        let message = AgentMessage::wire(message);
+        log.append(AgentId::Sub(1), LogEntryKind::Message { message })
+            .unwrap();
+    };
+    sub(&mut log, call("inner"));
+    for turn in 1..200 {
+        tool_turn(&mut log, turn);
+    }
+    sub(&mut log, result("inner", "done"));
+    let id = log.session_id().to_owned();
+    drop(log);
+
+    let log = SessionLog::resume(&store, &id).unwrap();
+    let (start, tail) = tail_block(&log);
+    assert!(start.from > 10, "the run started long before the block");
+    assert!(
+        u64::try_from(tail.entries.len()).unwrap() < log.last_seq() - start.from + 5,
+        "the block holds the tail and little of the run"
+    );
+    let live = BTreeSet::from([1]);
+    let given = show(&mut client_view(&log, &start, &tail), &live);
+    let all = show(&mut whole_view(&log, start.shown_from), &live);
+    same("a run led by its task", &given, &all);
+    let task = rows(&given).into_iter().find_map(|(agent, rows)| {
+        let mut rows = rows.into_iter();
+        let task = rows.find_map(|row| match row {
+            CanonicalEntry::SubAgent { task, .. } => Some(task),
+            _ => None,
+        });
+        task.filter(|_| agent == AgentId::Main)
+    });
+    assert_eq!(task.as_deref(), Some("child task"));
+}
+
+/// A sub-agent run that ended before the block starts is not held, and a
 /// view that starts there shows no box for it: the view of a client given
-/// the window, and that of a client that holds the whole branch, alike.
+/// the block, and that of a client that holds the whole branch, alike.
 #[test]
 fn a_run_finished_before_the_window_shows_no_box() {
     let root = tempfile::tempdir().unwrap();
@@ -299,7 +342,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
     sub(&mut log, result("inner", "done"));
     add(&mut log, result("long", "done"));
     let kept = append(&mut log, "kept");
-    let start = log.last_seq();
+    let ended = log.last_seq();
     for turn in 1..150 {
         tool_turn(&mut log, turn);
     }
@@ -320,12 +363,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
 
     let log = SessionLog::resume(&store, &id).unwrap();
     let (given, tail) = tail_block(&log);
-    assert_eq!(given.from, start);
-    // The client shows everything it holds, from the window's start on.
-    let window = ViewStart {
-        shown_from: start,
-        ..given
-    };
+    assert!(ended < given.from, "the run ended before the block starts");
     let boxes = |mut view: ClientView| -> Vec<(usize, SubAgentStatus)> {
         let chat = show(&mut view, &BTreeSet::new());
         let agents = chat.agents().into_iter();
@@ -336,6 +374,6 @@ fn a_run_finished_before_the_window_shows_no_box() {
             })
             .collect()
     };
-    assert_eq!(boxes(client_view(&log, &window, &tail)), []);
-    assert_eq!(boxes(whole_view(&log, start)), []);
+    assert_eq!(boxes(client_view(&log, &given, &tail)), []);
+    assert_eq!(boxes(whole_view(&log, given.shown_from)), []);
 }

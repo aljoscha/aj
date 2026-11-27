@@ -1349,6 +1349,8 @@ fn an_entries_frame_carries_its_entries_uninterpreted() {
         panic!("expected an entries frame");
     };
     assert_eq!(start.as_ref().map(|start| start.shown_from), Some(7));
+    let reported = start.as_ref().map(|start| start.sub_usage[&1].input);
+    assert_eq!(reported, Some(3));
     assert_eq!(frame.value().durable_seq(), Some(8));
     let placed = &entries.entries[0];
     assert_eq!((placed.seq, placed.thread), (7, 1));
@@ -1373,6 +1375,7 @@ fn a_history_page_is_one_flat_object_and_carries_its_entries_as_they_came() {
         "start": 7,
         "end": 9,
         "usage": frame["start"]["usage"],
+        "sub_usage": frame["start"]["sub_usage"],
         "threads": frame["threads"],
         "entries": frame["entries"],
     });
@@ -1381,6 +1384,7 @@ fn a_history_page_is_one_flat_object_and_carries_its_entries_as_they_came() {
     let page: aj_wire::HistoryPage = serde_json::from_str(&text).expect("a page decodes");
     assert_eq!(page.epoch, "epoch-1");
     assert_eq!((page.page.start, page.page.end), (7, 9));
+    assert_eq!(page.page.sub_usage[&1].input, 3);
     assert_eq!(page.page.entries.threads[1].parent, Some((1, 7)));
     assert!(page.page.entries.entries[1].entry.read().is_ok());
     assert_eq!(serde_json::to_value(&page).unwrap(), value);

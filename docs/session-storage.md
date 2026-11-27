@@ -152,10 +152,11 @@ Everything else is read from the store when it is wanted.
 
 An open reads what the main agent continues from: the branch from where its
 model context starts, and the settings, goal and environment in force there.
-A session that was never compacted has its whole branch as model context. A
-client is sent the same range, however long it is, and the recent tail as
-well when that starts earlier. It shows the recent tail and fetches history
-from before what it was sent in pages
+A session that was never compacted has its whole branch as model context.
+
+A client that attaches is sent what it shows, not the model context: the
+recent tail of the branch, a few hundred entries, with the state in force
+where the tail starts. It fetches history from before the tail in pages
 ([remote control](remote-control-spec.md), section 5).
 
 Nothing stores which branch a session is on. An open lands on the main

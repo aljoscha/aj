@@ -6,6 +6,7 @@
 //! [`Entries::sent`] and [`Entries::read`] go from one to the other and
 //! copy no entry.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use aj_agent::events::AgentId;
@@ -110,13 +111,18 @@ impl Entries<SentEntry> {
 pub struct ViewStart {
     /// Position the window starts at. Of the branch before it the
     /// reader is given the state entries and the main agent's last
-    /// response.
+    /// response, and of a sub-agent's run that reaches into the window
+    /// what stands in for its entries before it.
     pub from: u64,
     /// What the main agent's completed responses before `from` reported.
     pub usage: Usage,
-    /// Position the reader shows the branch from. It is at or after
-    /// `from`: the entries between are the model context, which a reader
-    /// folds and pages back to.
+    /// What the completed responses before `from` reported of each
+    /// sub-agent whose run reaches into the window, by its number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_usage: BTreeMap<usize, Usage>,
+    /// Position the reader shows the branch from, at or after `from`. A
+    /// host's block starts where it shows from, so there the two are
+    /// equal.
     pub shown_from: u64,
 }
 
@@ -134,6 +140,10 @@ pub struct Page<E = Arc<LogEntry>> {
     /// window then starts at `start`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// What the completed responses before `start` reported of each
+    /// sub-agent whose run reaches into a page of the main agent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_usage: BTreeMap<usize, Usage>,
     #[serde(flatten)]
     pub entries: Entries<E>,
 }
@@ -146,6 +156,7 @@ impl Page {
             start: self.start,
             end: self.end,
             usage: self.usage,
+            sub_usage: self.sub_usage,
             entries: self.entries.sent(),
         }
     }
@@ -159,6 +170,7 @@ impl Page<SentEntry> {
             start: self.start,
             end: self.end,
             usage: self.usage,
+            sub_usage: self.sub_usage,
             entries: self.entries.read()?,
         })
     }
