@@ -39,8 +39,8 @@
 //!   meaningful once the command has ended.
 //! - **Cancellation / timeout.** Both stop the command's whole process
 //!   group: `SIGTERM`, then `SIGKILL` after [`KILL_GRACE`]. A cancel
-//!   mostly arrives as a drop, because the agent drops a cancelled call's
-//!   future instead of polling it again. See [`detached`] for what a drop
+//!   arrives as a drop: the agent drops a cancelled call's future and
+//!   stores the call's result itself. See [`detached`] for what a drop
 //!   does.
 //! - **The host ending.** A foreground command never outlives the process
 //!   that runs it, however that process ends. See [`detached`].
@@ -346,8 +346,6 @@ enum ChildExit {
     /// The command ran to its end, with the status the shell reports: a
     /// command killed by signal `N` has exit code `128 + N`.
     Exited(i32),
-    /// `ToolContext::cancellation` fired during execution.
-    Cancelled,
     /// The configured timeout elapsed before the command ended.
     TimedOut,
     /// The command's process is gone and left no exit status.
@@ -583,7 +581,6 @@ fn build_wire_content(
     let trailer = match outcome {
         ChildExit::Exited(0) => return wire,
         ChildExit::Exited(code) => format!("Command failed with exit code: {code}"),
-        ChildExit::Cancelled => "Command cancelled".to_string(),
         ChildExit::TimedOut => format!("Command timed out after {timeout_secs} seconds"),
         ChildExit::Lost => "Command lost: its process is gone and left no exit status. \
                             It was killed, or the machine restarted."
@@ -1313,128 +1310,6 @@ esac
         }
     }
 
-    /// Cancellation kills the process and surfaces an `is_error: true`
-    /// outcome with no exit code.
-    #[tokio::test]
-    async fn cancellation_kills_command_and_marks_error() {
-        let (mut ctx, _updates) = RecordingCtx::new();
-        let token = ctx.cancellation();
-        let gate = BashGate::new().await;
-
-        let start = Instant::now();
-        let tool = BashTool::default();
-        let call = tool.execute(
-            &mut ctx,
-            BashInput {
-                command: gate.command(),
-                timeout: 60,
-                description: "test cancellation".to_string(),
-                run_in_background: false,
-            },
-        );
-        tokio::pin!(call);
-        let _held = tokio::select! {
-            outcome = &mut call => panic!("command ended before cancellation: {outcome:?}"),
-            held = gate.ready() => held,
-        };
-        token.cancel();
-        let outcome = call.await.expect("execute");
-        let elapsed = start.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "cancellation should be near-instant, took {elapsed:?}"
-        );
-        assert!(outcome.is_error, "cancellation should mark is_error");
-        match &outcome.details {
-            ToolDetails::Bash { exit_code, .. } => {
-                assert!(exit_code.is_none(), "killed process has no exit code");
-            }
-            other => panic!("expected Bash details, got {other:?}"),
-        }
-        let wire = extract_text(&outcome.content);
-        assert!(wire.contains("Command cancelled"), "wire: {wire:?}");
-    }
-
-    /// A command that ignores `SIGTERM` is still killed: once the grace
-    /// window elapses we escalate to `SIGKILL`, so cancellation finishes
-    /// long before the command's natural runtime. Without escalation the
-    /// whole group would shrug off the `SIGTERM` and run for the full
-    /// timeout.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "slow: waits for the SIGKILL escalation grace"
-    )]
-    async fn cancellation_escalates_to_sigkill_when_sigterm_is_ignored() {
-        let dir = TempDir::new().expect("tempdir");
-        let pid_path = dir.path().join("command.pid");
-        let (mut ctx, _updates) = RecordingCtx::new();
-        let registry = ctx.task_registry();
-        let token = ctx.cancellation();
-        let ready = pid_path.clone();
-        let canceller = tokio::spawn(async move {
-            wait_until(
-                || std::fs::metadata(&ready).is_ok_and(|metadata| metadata.len() > 0),
-                "the cancellation fixture to publish its pid",
-            )
-            .await;
-            token.cancel();
-        });
-
-        let start = Instant::now();
-        let outcome = BashTool::default()
-            .execute(
-                &mut ctx,
-                BashInput {
-                    // `trap '' TERM` makes the shell ignore SIGTERM; the
-                    // loop keeps it (and thus the group) alive until the
-                    // escalation SIGKILL lands.
-                    command: format!(
-                        "trap '' TERM; printf '%s' $$ > '{}'; while true; do sleep 0.2; done",
-                        pid_path.display()
-                    ),
-                    timeout: 60,
-                    description: "test sigkill escalation".to_string(),
-                    run_in_background: false,
-                },
-            )
-            .await
-            .expect("execute");
-        canceller.await.expect("cancellation fixture");
-        let elapsed = start.elapsed();
-        let pid = read_pid(&pid_path);
-
-        // We waited out the grace window (proving SIGTERM alone did not
-        // end it) but still finished far short of the 60s timeout.
-        assert!(
-            elapsed >= KILL_GRACE,
-            "should have waited the grace window before SIGKILL, took {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "escalation should kill shortly after the grace window, took {elapsed:?}"
-        );
-        assert!(outcome.is_error, "cancellation should mark is_error");
-        match &outcome.details {
-            ToolDetails::Bash { exit_code, .. } => {
-                assert!(exit_code.is_none(), "killed process has no exit code");
-            }
-            other => panic!("expected Bash details, got {other:?}"),
-        }
-        let wire = extract_text(&outcome.content);
-        assert!(wire.contains("Command cancelled"), "wire: {wire:?}");
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "cancellation returned before its command leader was reaped"
-        );
-        assert!(
-            registry.quiesce(Duration::ZERO).await,
-            "cancellation returned with process cleanup still owned"
-        );
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[cfg_attr(
@@ -1724,66 +1599,6 @@ esac
             wire.contains("Command timed out after 1 seconds"),
             "wire: {wire:?}"
         );
-    }
-
-    /// The same for a cancel that reaches bash's own arm, the window
-    /// where the token fires while a poll is in flight.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_process_outside_the_group_does_not_hold_a_cancelled_call_open() {
-        let dir = TempDir::new().expect("create temp dir");
-        let pid_path = dir.path().join("session-leader-pid");
-
-        let command = format!(
-            "setsid bash -c \"echo \\$$ > '{pid}'; \
-                while [ -d '{dir}' ] && [ \\$SECONDS -lt 30 ]; do sleep 0.05; done\" & \
-             until [ -s '{pid}' ]; do sleep 0.01; done; \
-             sleep 30",
-            pid = pid_path.display(),
-            dir = dir.path().display(),
-        );
-
-        let mut ctx = DummyToolContext::default();
-        let token = ctx.cancellation.clone();
-        let ready = pid_path.clone();
-        tokio::spawn(async move {
-            wait_until(
-                || std::fs::metadata(&ready).is_ok_and(|m| m.len() > 0),
-                "the holder to be up before the cancel",
-            )
-            .await;
-            token.cancel();
-        });
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(6),
-            tool_in(&dir).execute(
-                &mut ctx,
-                BashInput {
-                    command,
-                    timeout: 60,
-                    description: "test cancel with a holder outside the group".to_string(),
-                    run_in_background: false,
-                },
-            ),
-        )
-        .await;
-
-        let pid = read_pid(&pid_path);
-        let _straggler = Straggler(pid);
-        let outcome = result
-            .unwrap_or_else(|_| {
-                panic!("the cancelled call was still waiting on a holder no signal reaches")
-            })
-            .expect("execute");
-
-        assert!(
-            process_is_live(pid),
-            "the holder is in its own session, so no kill of ours reaches it"
-        );
-        assert!(outcome.is_error, "cancellation marks the outcome");
-        let wire = extract_text(&outcome.content);
-        assert!(wire.contains("Command cancelled"), "wire: {wire:?}");
     }
 
     /// The output directory is user configuration, so an unwritable or

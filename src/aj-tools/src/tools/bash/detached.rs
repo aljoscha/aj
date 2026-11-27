@@ -996,7 +996,6 @@ pub(super) async fn run(
     working_dir: PathBuf,
     timeout_secs: u64,
 ) -> Result<ToolOutcome, aj_agent::BoxError> {
-    let cancellation = ctx.cancellation();
     let spawned = match Spawned::start(tool, ctx, &command, &executed, &working_dir)? {
         Ok(spawned) => spawned,
         Err(outcome) => return Ok(outcome),
@@ -1035,9 +1034,8 @@ pub(super) async fn run(
 
         tokio::select! {
             biased;
-            // Reached only when the token fires while this future is being
-            // polled. Otherwise the agent drops it, and the guard acts.
-            _ = cancellation.cancelled() => break ChildExit::Cancelled,
+            // A cancel is not waited for here: the agent drops this
+            // future, and the guard stops the command.
             _ = tokio::time::sleep_until(timeout_at) => break ChildExit::TimedOut,
             _ = guard.watch.ended(&process) => {
                 break match process.exit_code() {
@@ -1049,7 +1047,7 @@ pub(super) async fn run(
         }
     };
 
-    if matches!(end, ChildExit::Cancelled | ChildExit::TimedOut) {
+    if matches!(end, ChildExit::TimedOut) {
         process.stop().await;
         guard.watch.reaped().await;
     }
@@ -1121,7 +1119,7 @@ fn awaited_outcome(
         push_marker(&mut wire, &format!("Output capture failed: {error}"));
     }
 
-    // A timeout, a cancel and a lost command are exceptional outcomes the
+    // A timeout and a lost command are exceptional outcomes the
     // model should know to recover from. A non-zero exit code from a
     // command that ran to its end is a normal "the command failed" signal
     // that the wire content already conveys.
