@@ -4,8 +4,9 @@
 //! [`SessionClient`] is the consumer contract a session host has to
 //! satisfy. A host sends committed state as entries, by position: in an
 //! attach block, in pages of earlier history, and one frame per commit.
-//! The client keeps them in a [`ClientView`], which puts what they show into
-//! the chat model, the same way whenever it was given them. What is in
+//! The client gives them to a [`ClientView`], which puts what they show into
+//! the chat model, the same way whenever it was given them, and keeps no
+//! message it has shown. What is in
 //! flight (stream deltas, tool progress, notices) arrives as
 //! events and is folded on top.
 //!

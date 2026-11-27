@@ -2056,6 +2056,23 @@ impl LogSnapshot {
         Ok(())
     }
 
+    /// Let go of every message held. A reader that has shown what it
+    /// was given reads no message again, and what it shows is its copy.
+    /// The state entries stay: a page of earlier history is read from
+    /// the ones before it. A message a page gives again is held again.
+    pub fn release_messages(&mut self) {
+        let Self {
+            held, positions, ..
+        } = self;
+        held.retain(|_, (_, entry)| {
+            let state = !entry.entry.is_message();
+            if !state {
+                positions.remove(&entry.id);
+            }
+            state
+        });
+    }
+
     /// Hold a stored entry.
     fn hold(&mut self, seq: u64, thread: usize, entry: LogEntry) {
         self.positions.insert(entry.id.clone(), seq);

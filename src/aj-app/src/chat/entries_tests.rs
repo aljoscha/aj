@@ -4295,6 +4295,50 @@ fn every_fixture_shows_alike_attached_watched_and_paged() {
     }
 }
 
+/// A view keeps no message it has shown: the chat model has what the
+/// message shows. It keeps the state entries, which a page of earlier
+/// history is folded from. This holds after a block, after a commit and
+/// after a page, whose messages it holds only until they are shown.
+#[test]
+fn a_view_lets_go_of_the_messages_it_has_shown() {
+    let (_dir, mut log) = seeded_log();
+    let id = log.session_id().to_string();
+    let live = BTreeSet::new();
+    let block = log.client_read().block(None).expect("read the block");
+    let placed = block.entries.entries.iter();
+    let states = placed.filter(|placed| !placed.entry.entry.is_message());
+    let states = states.count();
+    assert!(0 < states && states < block.entries.entries.len());
+    // The client shows the last entry, so a page of history precedes it.
+    let mut start = block.start.expect("a block that starts afresh");
+    start.shown_from = block.last_seq;
+    let mut view = ClientView::new(id, &start);
+    let (mut chat, mut lifecycle) = (empty_chat(), AgentLifecycle::default());
+
+    view.hold(block.entries).expect("known threads");
+    assert!(view.log.held() > states, "held until shown");
+    let _ = view.show(&mut chat, &mut lifecycle, &live);
+    assert_eq!(view.log.held(), states, "after the block");
+
+    AgentLog::main(&mut log)
+        .add_message(user_msg("more"))
+        .expect("a commit");
+    let commit = log.client_read().block(Some(block.last_seq));
+    view.hold(commit.expect("read the commit").entries)
+        .expect("known threads");
+    let _ = view.show(&mut chat, &mut lifecycle, &live);
+    assert_eq!(view.log.held(), states, "after a commit");
+
+    let page = log.client_read().page(AgentId::Main, start.shown_from, 2);
+    let page = page.expect("a page");
+    assert!(page.entries.entries.len() >= 2, "the page brings messages");
+    let mut older = empty_chat();
+    view.show_page(&mut older, page, &live)
+        .expect("known threads");
+    assert!(!older.transcripts.is_empty(), "the page shows rows");
+    assert_eq!(view.log.held(), states, "after a page");
+}
+
 /// A goal reaches a client in the host's state. Its entry shows nothing.
 #[test]
 fn a_goal_change_shows_nothing() {

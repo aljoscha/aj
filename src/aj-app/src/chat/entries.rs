@@ -2,7 +2,7 @@
 //!
 //! A client is given a session's committed entries by position: in an
 //! attach block, in a page of earlier history, and one frame per commit.
-//! [`ClientView`] holds them and puts what they show into a
+//! [`ClientView`] takes them and puts what they show into a
 //! [`ChatState`], the same way however they arrived. So a client that
 //! attaches late shows what one that watched shows. What is in flight is
 //! the model's other input, [`super::reduce`].
@@ -80,12 +80,17 @@ use crate::chat::reducer::{
 };
 use crate::session::AgentLifecycle;
 
-/// The entries a client was given of one branch, and how far it has
-/// shown them.
+/// The entries a client was given of one branch and has not shown yet,
+/// and how far it has shown them.
 ///
 /// The walk that shows them keeps its state between calls, so a commit
-/// costs its own entries.
+/// costs its own entries. Once shown, a message is let go: the chat
+/// model has what it shows, and nothing reads it again. The state
+/// entries are kept, for the pages of earlier history that start after
+/// them.
 pub struct ClientView {
+    /// The threads and positions of everything given, the entries not
+    /// shown yet, and every state entry.
     log: LogSnapshot,
     fold: Fold,
     /// The first position not shown yet.
@@ -136,6 +141,9 @@ impl ClientView {
         let range = self.next..u64::MAX;
         self.fold.walk(&self.log, range, shown_after, &mut out);
         self.next = self.log.last_seq() + 1;
+        // What the entries show is in `chat` now, and the walk keeps
+        // what it needs of them.
+        self.log.release_messages();
         let settled = self.fold.settle(out.chat, live_subs);
         Redraw(out.redraw || settled)
     }
@@ -159,7 +167,9 @@ impl ClientView {
     /// belongs to its parent's page, and what the sub-agent did to its
     /// own.
     ///
-    /// The page is walked from the state its window starts in. A run the page leaves without an end record reads
+    /// The page is walked from the state its window starts in: the walk
+    /// passes the state entries held before the page, then the page's
+    /// own entries. So a page costs its entries and those few. A run the page leaves without an end record reads
     /// as the page's entries leave it. One that goes on past the page's
     /// end needs no care here: the client already shows its box, and that
     /// box takes the place of the page's. The caller settles `chat` once
@@ -188,6 +198,7 @@ impl ClientView {
         };
         fold.walk(&self.log, 1..page.end, shown_after, &mut out);
         fold.settle(out.chat, live_subs);
+        self.log.release_messages();
         Ok(())
     }
 }
