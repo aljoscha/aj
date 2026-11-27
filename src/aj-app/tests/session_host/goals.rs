@@ -678,6 +678,59 @@ async fn a_goal_change_whose_commit_is_refused_leaves_the_old_goal_in_effect() {
     h.host.shutdown().await;
 }
 
+/// A cancel of the main agent stops its turn whether or not the goal's
+/// pause can be committed: the cancel is accepted and the turn's inference
+/// is cancelled while the store refuses the goal's record. The pause holds
+/// pursuit meanwhile, so the goal starts no turn again, and it is
+/// committed once the store takes writes.
+#[tokio::test]
+async fn a_cancel_stops_the_turn_while_the_goals_pause_cannot_be_committed() {
+    let (h, provider) = recorded(Vec::new());
+    let session = h.create().await;
+    let mut client = Client::attach(&h.host, &session).await;
+    let handles = h.host.local_handles(&session).await.unwrap();
+    let held = hold_first(&h, &session, Arc::clone(&provider)).await;
+    action(&h.host, &session, create()).await;
+    let (_stream, cancel) = bounded("the goal's first inference", held).await.unwrap();
+    assert!(!cancel.is_cancelled());
+
+    // A log that rejects a goal record without fusing (see
+    // `a_goal_change_whose_commit_is_refused_leaves_the_old_goal_in_effect`).
+    let rejecting = {
+        let persistence = ProjectSessions::new(h._dir.path().join("refused-creation"));
+        let mut replacement = SessionLog::create(&persistence).unwrap();
+        aj_session::fail_sqlite_commits(&mut replacement);
+        replacement
+    };
+    let original = std::mem::replace(&mut *handles.log.lock().await, rejecting);
+    let main = AgentId::Main;
+    let cancelled = h.host.command(&session, Command::Cancel { agent: main });
+    let cancelled = bounded("the cancel", cancelled).await;
+    assert!(cancelled.is_ok(), "the cancel was refused: {cancelled:?}");
+    bounded("the turn's inference to be cancelled", cancel.cancelled()).await;
+    // The refused pause is reported, and the goal in effect is unchanged.
+    frames_until(&mut client.stream, "the unsaved goal", |frame| {
+        matches!(frame, Frame::Event { event, .. }
+            if matches!(event.known(), Some(AgentEvent::Error { text, .. })
+                if text.contains("goal's state could not be saved")))
+    })
+    .await;
+    {
+        let mut log = handles.log.lock().await;
+        assert!(log.write_failure().is_none());
+        *log = original;
+    }
+
+    // The next pass commits the pause, and nothing was started meanwhile.
+    let paused = wait_goal(&h, &session, GoalStatus::Paused).await;
+    assert_eq!(paused.status, GoalStatus::Paused);
+    let stored = h.stored(&session).to_string();
+    assert!(stored.contains(r#""status":"paused""#), "{stored}");
+    assert_eq!(provider.contexts.lock().unwrap().len(), 1);
+    drop(handles);
+    h.host.shutdown().await;
+}
+
 #[tokio::test]
 async fn goal_pause_and_clear_leave_the_current_inference_running() {
     for clear in [false, true] {

@@ -769,10 +769,13 @@ impl Driver {
                 self.steer(agent, text).await
             }
             Command::Cancel { agent } => {
+                // The cancel touches no store and comes first, so nothing
+                // the store refuses can keep the turn running.
+                let outcome = self.cancel(agent);
                 if agent == AgentId::Main {
-                    self.pause_goal().await?;
+                    self.pause_goal();
                 }
-                self.cancel(agent)
+                outcome
             }
             Command::KillAgent { agent } => self.kill_agent(agent),
             Command::Queue(op) => self.queue_op(op).await,

@@ -506,19 +506,13 @@ impl Driver {
         });
     }
 
-    /// Pause an active goal for a cancel of the main agent. A pause that
-    /// cannot be committed refuses the cancel.
-    pub(super) async fn pause_goal(&mut self) -> Result<(), HostError> {
-        if self.goal.active() {
-            self.goal.elapsed();
-            let mut next = self.goal.current.clone();
-            if let Some(goal) = &mut next {
-                goal.status = GoalStatus::Paused;
-            }
-            self.commit_goal(next).await.map_err(host_error)?;
-            self.steer_goal_state();
-        }
-        Ok(())
+    /// Decide that a goal being pursued is paused, for a cancel of the main
+    /// agent. Pursuit is held from here on, so the goal does not start the
+    /// turn again. The pause is committed by the driver's next
+    /// [`Self::checkpoint_goal`], which reports a refusal and tries again,
+    /// so a store that takes no write does not refuse the cancel.
+    pub(super) fn pause_goal(&mut self) {
+        self.goal.stop_pursuit();
     }
 
     /// Apply a goal action: validate it, compute the goal it leads to,
