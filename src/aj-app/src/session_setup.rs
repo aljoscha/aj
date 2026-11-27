@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn scripted_launch_model_overrides_still_outrank_persisted_defaults() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from([
             "aj",
@@ -1073,7 +1073,7 @@ mod tests {
     /// lookup, and never produces a `RestoreContext`.
     #[test]
     fn scripted_run_config_uses_merged_provider_id() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from([
             "aj",
@@ -1098,7 +1098,7 @@ mod tests {
 
     #[test]
     fn scripted_run_config_defaults_provider_id_when_unset() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from(["aj", "--scripted", "streaming-text"]);
         let (run_config, _restore) = build_initial_run_config(
@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn startup_and_new_sessions_resolve_independent_role_defaults() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let auth = empty_auth(&dir);
         let args = Args::parse_from(["aj"]);
@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn session_defaults_reresolve_live_config_but_freeze_model_url() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from(["aj"]);
         let mut config = Config {
@@ -1293,7 +1293,7 @@ mod tests {
 
     #[test]
     fn launch_values_stay_above_later_config_defaults() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from([
             "aj",
@@ -1343,7 +1343,7 @@ mod tests {
 
     #[test]
     fn partial_launch_model_overrides_merge_with_live_config_per_field() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
 
         let args = Args::parse_from(["aj", "--model-api", "openai-codex"]);
@@ -1416,7 +1416,7 @@ mod tests {
     /// `stream_options` the agent build reads directly.
     #[test]
     fn prepare_log_stamps_session_id_onto_run_config() {
-        let registry = Arc::new(ModelRegistry::load());
+        let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from(["aj", "--scripted", "streaming-text"]);
         let config = Config::default();
@@ -1532,7 +1532,7 @@ pub fn compose_host(
     let name = args
         .host_name()
         .map_err(|err| anyhow::anyhow!("--name: {err}"))?;
-    let registry = Arc::new(ModelRegistry::try_load()?);
+    let registry = Arc::new(ModelRegistry::try_load(aj_conf::aj_home().as_deref())?);
     let (run_config, restore) = build_initial_run_config(
         args,
         &config,

@@ -11,7 +11,7 @@
 //! last and never written by catalog refresh.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -387,34 +387,38 @@ pub struct ModelRegistry {
 impl ModelRegistry {
     /// Load the registry from the canonical sources, in priority order:
     ///
-    /// 1. User cache at `~/.aj/models.json` if present and parseable.
+    /// 1. The user's catalog, `models.json` in `user_dir`, if present and
+    ///    parseable.
     /// 2. Bundled seed at `data/models.json` (always available).
     ///
     /// Overrides from the bundled `data/overrides.json` are applied on
     /// top of the chosen catalog. Emits a one-line warning via `tracing`
     /// when the active catalog is older than [`STALENESS_THRESHOLD_DAYS`].
-    /// Custom models from `~/.aj/models-custom.json` are merged last.
+    /// Custom models from `models-custom.json` in `user_dir` are merged last.
+    ///
+    /// `user_dir` is the user's state directory, which the caller resolves.
+    /// This crate reads no location from the environment. `None` loads the
+    /// bundled catalog alone.
     ///
     /// # Panics
     /// Panics if the custom file cannot be read or validated. Startup callers
     /// should use [`Self::try_load`] to report configuration errors gracefully.
-    pub fn load() -> Self {
-        Self::try_load().unwrap_or_else(|error| panic!("{error}"))
+    pub fn load(user_dir: Option<&Path>) -> Self {
+        Self::try_load(user_dir).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Load catalog metadata, then replace matching `(provider, id)` entries
-    /// with custom models from `~/.aj/models-custom.json`. Invalid custom files fail
-    /// the load rather than silently selecting a different endpoint.
-    pub fn try_load() -> Result<Self, CustomModelsError> {
-        let mut registry = Self::load_catalog();
-        if let Some(path) = aj_conf::aj_home().map(|dir| dir.join("models-custom.json")) {
-            registry.load_custom_file(&path)?;
+    /// [`Self::load`], with an invalid custom models file as an error. It
+    /// fails the load rather than silently selecting a different endpoint.
+    pub fn try_load(user_dir: Option<&Path>) -> Result<Self, CustomModelsError> {
+        let mut registry = Self::load_catalog(user_dir);
+        if let Some(dir) = user_dir {
+            registry.load_custom_file(&dir.join("models-custom.json"))?;
         }
         Ok(registry)
     }
 
-    fn load_catalog() -> Self {
-        let (catalog, source) = load_active_catalog();
+    fn load_catalog(user_dir: Option<&Path>) -> Self {
+        let (catalog, source) = load_active_catalog(user_dir);
         let overrides = bundled_overrides();
         Self::from_catalog_with_overrides(catalog, overrides, source)
     }
@@ -742,14 +746,14 @@ pub fn supported_thinking_levels(model: &ModelInfo) -> Vec<ThinkingLevel> {
 
 /// Pick the active catalog, in priority order:
 ///
-/// 1. User cache at `~/.aj/models.json` if present and parseable.
+/// 1. The user's catalog in `user_dir` if present and parseable.
 /// 2. Bundled seed (always succeeds — a malformed seed is a build-time
 ///    bug we surface via panic).
 ///
 /// A user cache that exists but fails to parse logs a warning and falls
 /// through to the seed. A missing cache falls through silently.
-fn load_active_catalog() -> (Catalog, String) {
-    if let Some(path) = user_cache_path()
+fn load_active_catalog(user_dir: Option<&Path>) -> (Catalog, String) {
+    if let Some(path) = user_dir.map(user_cache_path)
         && path.exists()
     {
         match std::fs::read_to_string(&path) {
@@ -870,10 +874,9 @@ pub fn splice_seed(models: &mut Vec<ModelInfo>, seed: Vec<ModelInfo>) -> usize {
     appended
 }
 
-/// Resolve the user-cache path (`~/.aj/models.json`). Returns `None` if
-/// the home directory cannot be determined.
-pub fn user_cache_path() -> Option<PathBuf> {
-    Some(aj_conf::aj_home()?.join("models.json"))
+/// The user's catalog file in their state directory.
+pub fn user_cache_path(user_dir: &Path) -> PathBuf {
+    user_dir.join("models.json")
 }
 
 /// Apply a single override entry to the model list, in place. Targets
@@ -1890,12 +1893,12 @@ mod tests {
         assert_eq!(models.len(), 1);
     }
 
-    /// `ModelRegistry::load()` must surface the Codex models, even
+    /// `ModelRegistry::load(None)` must surface the Codex models, even
     /// when the bundled `models.json` snapshot predates the codex
     /// seed.
     #[test]
     fn load_surfaces_codex_models() {
-        let reg = ModelRegistry::load();
+        let reg = ModelRegistry::load(None);
         assert!(reg.providers().contains(&"openai-codex"));
         let codex = reg.models("openai-codex");
         assert!(!codex.is_empty());

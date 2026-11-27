@@ -136,7 +136,7 @@ fn classify(msg: AssistantMessage) -> Outcome {
 /// active registry so the test uses the real base URL, adaptive-thinking
 /// flag, and token limits rather than a hand-built stand-in.
 fn registry_model(provider: &str, id: &str) -> ModelInfo {
-    ModelRegistry::load()
+    ModelRegistry::load(None)
         .get(provider, id)
         .unwrap_or_else(|| panic!("model {provider}/{id} not found in the active catalog"))
         .clone()
@@ -145,7 +145,14 @@ fn registry_model(provider: &str, id: &str) -> ModelInfo {
 /// Resolve the bearer credential for `provider_id` through the shared auth
 /// store (handles OAuth refresh and env-var fallbacks).
 async fn resolve_key(provider_id: &str) -> String {
-    let auth = AuthStorage::at_default_path().expect("auth.json path (HOME unset?)");
+    // A live test runs on the developer's own credentials, so it names
+    // their state directory itself, as the application does for the library.
+    let state_dir = std::env::var_os("AJ_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".aj")))
+        .expect("AJ_HOME or HOME names the state directory");
+    let auth = AuthStorage::new(state_dir.join("auth.json"));
     auth.get_api_key(provider_id, None)
         .await
         .unwrap_or_else(|e| panic!("failed to resolve credentials for {provider_id:?}: {e}"))

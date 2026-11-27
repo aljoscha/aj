@@ -112,7 +112,7 @@ async fn verbosity_resolves_at_each_openai_request_boundary() {
 fn stale_cache_loads_catalog_verbosity_defaults() {
     const CHILD: &str = "AJ_TEST_VERBOSITY_CACHE_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let registry = ModelRegistry::load();
+        let registry = ModelRegistry::load(None);
         for id in ["gpt-6-astra", "gpt-6.1-sol"] {
             let model = registry.get("openai-codex", id).unwrap();
             assert!(model.supports_verbosity);

@@ -430,7 +430,7 @@ mod tests {
     fn merge_replaces_identity_preserves_neighbors_and_is_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models-custom.json");
-        let mut registry = ModelRegistry::load_catalog();
+        let mut registry = ModelRegistry::load_catalog(None);
         let catalog_model = registry.models("openai")[0].clone();
         let before = registry.models("openai").len();
         let updated_at = registry.updated_at;

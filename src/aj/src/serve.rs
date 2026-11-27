@@ -126,7 +126,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
         project_path: Config::project_config_file_path(),
         writes: Default::default(),
     };
-    let auth = AuthStorage::at_default_path().context("failed to open ~/.aj/auth.json")?;
+    let auth = AuthStorage::new(aj_conf::Config::auth_file_path()?);
     let sessions_dir = Config::get_sessions_dir_path()?;
     let persistence = ConversationPersistence::new(sessions_dir);
 

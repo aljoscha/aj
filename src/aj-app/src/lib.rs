@@ -183,7 +183,8 @@ fn session_line(session: &SessionMetadata, archived: bool) -> String {
 /// price-changes counts plus total + destination path) suitable
 /// for scripting.
 pub async fn handle_update_models_command() -> Result<()> {
-    let summary = aj_models::refresh::refresh_user_cache().await?;
+    let user_dir = aj_conf::Config::get_config_dir()?;
+    let summary = aj_models::refresh::refresh_user_cache(&user_dir).await?;
     println!("{}", summary.one_line());
     Ok(())
 }

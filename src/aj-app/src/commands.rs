@@ -293,7 +293,9 @@ pub const COMMANDS: &[Command] = &[
 /// plus overrides) and flattens by provider in catalog order so the
 /// resulting list preserves the registry's intentional ordering.
 pub fn load_model_catalog() -> anyhow::Result<Arc<Vec<ModelInfo>>> {
-    Ok(model_catalog(&ModelRegistry::try_load()?))
+    Ok(model_catalog(&ModelRegistry::try_load(
+        aj_conf::aj_home().as_deref(),
+    )?))
 }
 
 /// Flatten an existing registry in provider/catalog order.

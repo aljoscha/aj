@@ -31,9 +31,6 @@ use crate::types::{Speed, ThinkingLevel};
 /// temp-file rename errors that the caller only ever renders.
 #[derive(Debug, thiserror::Error)]
 pub enum RefreshError {
-    /// The user cache path couldn't be determined (e.g. `HOME` unset).
-    #[error("could not determine user cache path; HOME env var may be unset")]
-    NoCachePath,
     /// A catalog source couldn't be fetched (transport, DNS, TLS, or
     /// reading the response body).
     #[error("fetching {url}")]
@@ -367,18 +364,19 @@ impl RefreshSummary {
 /// fatal. An OpenRouter fetch failure is not: we warn and carry forward
 /// the OpenRouter rows from the existing cache (if any) so a third-party
 /// outage never blocks a first-party refresh.
-pub async fn refresh_user_cache() -> Result<RefreshSummary, RefreshError> {
-    refresh_user_cache_from(MODELS_DEV_URL, OPENROUTER_MODELS_URL).await
+pub async fn refresh_user_cache(user_dir: &Path) -> Result<RefreshSummary, RefreshError> {
+    refresh_user_cache_from(user_dir, MODELS_DEV_URL, OPENROUTER_MODELS_URL).await
 }
 
 /// Same as [`refresh_user_cache`] but lets the caller override the
 /// upstream URLs. The override form exists for tests that point at a
 /// local fixture server, and for any future override needs.
 pub async fn refresh_user_cache_from(
+    user_dir: &Path,
     models_dev_url: &str,
     openrouter_url: &str,
 ) -> Result<RefreshSummary, RefreshError> {
-    let dest = user_cache_path().ok_or(RefreshError::NoCachePath)?;
+    let dest = user_cache_path(user_dir);
     let models_dev_body = fetch_url(models_dev_url).await?;
 
     // A reachable OpenRouter gives the live catalog. When it is

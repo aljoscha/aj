@@ -335,9 +335,6 @@ pub enum AuthError {
     /// Couldn't acquire the file lock within the timeout.
     #[error("auth storage lock timed out")]
     LockTimeout,
-    /// `HOME` isn't set, so we can't compute the default `~/.aj/auth.json` path.
-    #[error("home directory not found")]
-    HomeNotFound,
 }
 
 // ---------------------------------------------------------------------------
@@ -439,14 +436,6 @@ impl AuthStorage {
         #[cfg(any(test, feature = "test-support"))]
         self.credential_reads.fetch_add(1, Ordering::Relaxed);
         read_auth_file(&self.path)
-    }
-
-    /// Build a storage at the default location, `~/.aj/auth.json`.
-    ///
-    /// Errors if `HOME` isn't set. Doesn't actually create the file —
-    /// that happens lazily on first write.
-    pub fn at_default_path() -> Result<Self, AuthError> {
-        Ok(Self::new(default_path()?))
     }
 
     /// Path to the underlying `auth.json` file.
@@ -1088,14 +1077,6 @@ fn default_oauth_providers() -> HashMap<String, Arc<dyn OAuthProvider>> {
     map.insert(anthropic.id().to_string(), anthropic);
     map.insert(openai.id().to_string(), openai);
     map
-}
-
-/// `auth.json` in AJ's state directory. Errors when that is unknown:
-/// neither `AJ_HOME` nor `HOME` is set.
-fn default_path() -> Result<PathBuf, AuthError> {
-    Ok(aj_conf::aj_home()
-        .ok_or(AuthError::HomeNotFound)?
-        .join("auth.json"))
 }
 
 // ---------------------------------------------------------------------------

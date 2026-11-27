@@ -7277,7 +7277,7 @@ pub async fn run(args: Args) -> Result<()> {
         layers.effective().image_auto_resize,
     )?;
 
-    let auth = AuthStorage::at_default_path().context("failed to open ~/.aj/auth.json")?;
+    let auth = AuthStorage::new(aj_conf::Config::auth_file_path()?);
     let sessions_dir = Config::get_sessions_dir_path()?;
     let persistence = ConversationPersistence::new(sessions_dir);
 

@@ -193,6 +193,14 @@ impl Config {
         Ok(aj_home().ok_or(ConfigError::HomeNotFound)?.join(".env"))
     }
 
+    /// The credentials file, `auth.json` in [`aj_home`]. Resolving it creates
+    /// no directories or files.
+    pub fn auth_file_path() -> Result<PathBuf, ConfigError> {
+        Ok(aj_home()
+            .ok_or(ConfigError::HomeNotFound)?
+            .join("auth.json"))
+    }
+
     /// Get the sessions directory path for the current project. The sessions
     /// are stored in subdirectories based on the git root directory. For
     /// example, if the git root is /Users/user/Dev/project, the subdirectory

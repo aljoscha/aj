@@ -109,7 +109,7 @@ pub async fn run(args: Args) -> Result<()> {
     // Resolve the credential store up front: the registry path of
     // `build_initial_run_config` installs the lazy API-key resolver
     // against it, and the `--api-key` override below targets it.
-    let auth = AuthStorage::at_default_path().context("failed to open ~/.aj/auth.json")?;
+    let auth = AuthStorage::new(aj_conf::Config::auth_file_path()?);
 
     let sessions_dir = Config::get_sessions_dir_path()?;
     let conversation_persistence = ConversationPersistence::new(sessions_dir);
@@ -217,7 +217,9 @@ async fn run_inner<W: Write + Send + 'static>(
         &auth,
         thinking,
         speed,
-        Arc::new(aj_models::registry::ModelRegistry::try_load()?),
+        Arc::new(aj_models::registry::ModelRegistry::try_load(
+            aj_conf::aj_home().as_deref(),
+        )?),
     )?;
     configure_model(&mut run_config.main);
     let run_config = Arc::new(std::sync::Mutex::new(run_config));
