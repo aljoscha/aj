@@ -30,6 +30,7 @@ impl ScratchServer {
             .args(["--listen=127.0.0.1:0", "--auth=open", mode])
             .current_dir(home.path())
             .env("HOME", home.path())
+            .env_remove("AJ_HOME")
             .env_remove("AJ_LOG_FILE")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())

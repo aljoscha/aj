@@ -137,6 +137,7 @@ dependencies = [
 name = "aj-models"
 version = "0.1.0"
 dependencies = [
+ "aj-conf",
  "aj-models",
  "anthropic-sdk",
  "async-trait",

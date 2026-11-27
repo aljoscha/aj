@@ -1090,10 +1090,12 @@ fn default_oauth_providers() -> HashMap<String, Arc<dyn OAuthProvider>> {
     map
 }
 
-/// Compute `~/.aj/auth.json`. Errors if `HOME` isn't set.
+/// `auth.json` in AJ's state directory. Errors when that is unknown:
+/// neither `AJ_HOME` nor `HOME` is set.
 fn default_path() -> Result<PathBuf, AuthError> {
-    let home = std::env::var("HOME").map_err(|_| AuthError::HomeNotFound)?;
-    Ok(PathBuf::from(home).join(".aj").join("auth.json"))
+    Ok(aj_conf::aj_home()
+        .ok_or(AuthError::HomeNotFound)?
+        .join("auth.json"))
 }
 
 // ---------------------------------------------------------------------------

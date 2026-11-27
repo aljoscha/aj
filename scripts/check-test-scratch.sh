@@ -48,8 +48,9 @@ trap 'rm -rf "$scratch" "$scan"' EXIT
 # The tests run with an empty home directory. Code under test reads user state
 # from `~/.aj`, such as the model catalog, custom models, and skills, and a
 # test that reaches it would otherwise pass or fail by what the developer
-# happens to keep there. The toolchain is found through the real home, so its
-# locations are pinned before `HOME` moves.
+# happens to keep there. `AJ_HOME` is emptied so that state stays under this
+# home. The toolchain is found through the real home, so its locations are
+# pinned before `HOME` moves.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 home="$(mktemp -d)"
@@ -59,7 +60,7 @@ if (( $# == 0 )); then
     set -- --workspace
 fi
 cargo test --no-run --quiet "$@"
-HOME="$home" TMPDIR="$scratch" cargo test --quiet "$@"
+HOME="$home" AJ_HOME= TMPDIR="$scratch" cargo test --quiet "$@"
 
 # Bash does not propagate a process substitution's status through its reader,
 # so materialize the NUL stream before accepting an empty scan as clean.

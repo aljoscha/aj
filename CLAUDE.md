@@ -65,7 +65,8 @@ so that is enough.
 
 ## Runtime contracts
 
-Persistent state lives under `~/.aj/`. Secrets come from `.env` and are never
+Persistent state lives under `~/.aj/`, or under `$AJ_HOME` when that is set.
+Every user-level `.aj` path derives from `aj_conf::aj_home`. Secrets come from `.env` and are never
 committed. The project `.aj/config.toml` overlays the user
 `~/.aj/config.toml`, which overlays builtin defaults. For model selection,
 explicit CLI values override their `MODEL_*` environment bindings. Both

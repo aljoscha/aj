@@ -154,8 +154,9 @@ pub fn discover_skills_at(
 /// Skill directory roots in precedence order, most specific first:
 /// `.aj/skills`, `.agents/skills`, and `.claude/skills` under each
 /// directory from `working_directory` up to `git_root` (inclusive), then
-/// the same three under `home`. Outside a git repository only the working
-/// directory itself contributes project roots.
+/// the user's own: `skills` under [`crate::paths::aj_home`], then
+/// `.agents/skills` and `.claude/skills` under `home`. Outside a git
+/// repository only the working directory itself contributes project roots.
 fn skill_roots(
     home: Option<&Path>,
     working_directory: &Path,
@@ -167,8 +168,11 @@ fn skill_roots(
             roots.push(dir.join(sub).join("skills"));
         }
     }
+    if let Some(aj_home) = crate::paths::aj_home_under(home) {
+        roots.push(aj_home.join("skills"));
+    }
     if let Some(home) = home {
-        for sub in [".aj", ".agents", ".claude"] {
+        for sub in [".agents", ".claude"] {
             roots.push(home.join(sub).join("skills"));
         }
     }

@@ -494,6 +494,7 @@ impl SettingsProcess {
             ])
             .env("AJ_SETTINGS_HOST_PROCESS", root.path())
             .env("HOME", root.path().join("home"))
+            .env_remove("AJ_HOME")
             .current_dir(root.path().join("project"))
             .stdin(std::process::Stdio::piped())
             .stdout(log.try_clone().unwrap())

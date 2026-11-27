@@ -407,7 +407,7 @@ impl ModelRegistry {
     /// the load rather than silently selecting a different endpoint.
     pub fn try_load() -> Result<Self, CustomModelsError> {
         let mut registry = Self::load_catalog();
-        if let Some(path) = home_dir().map(|home| home.join(".aj/models-custom.json")) {
+        if let Some(path) = aj_conf::aj_home().map(|dir| dir.join("models-custom.json")) {
             registry.load_custom_file(&path)?;
         }
         Ok(registry)
@@ -873,21 +873,7 @@ pub fn splice_seed(models: &mut Vec<ModelInfo>, seed: Vec<ModelInfo>) -> usize {
 /// Resolve the user-cache path (`~/.aj/models.json`). Returns `None` if
 /// the home directory cannot be determined.
 pub fn user_cache_path() -> Option<PathBuf> {
-    let mut p = home_dir()?;
-    p.push(".aj");
-    p.push("models.json");
-    Some(p)
-}
-
-/// Local `home_dir` helper. `std::env::home_dir` was un-deprecated in
-/// 1.86 but still carries the `deprecated` attribute on older toolchains
-/// we want to build on; the `allow` keeps us compatible without pulling
-/// in the `dirs` crate for one lookup.
-fn home_dir() -> Option<PathBuf> {
-    #[allow(deprecated)]
-    {
-        std::env::home_dir()
-    }
+    Some(aj_conf::aj_home()?.join("models.json"))
 }
 
 /// Apply a single override entry to the model list, in place. Targets

@@ -313,6 +313,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
             .args(["--exact", test, "--nocapture", "--format=pretty"])
             .env(CHILD, "1")
             .env("HOME", home.path())
+            .env_remove("AJ_HOME")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -482,6 +483,7 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
             .args(["--exact", test, "--nocapture", "--format=pretty"])
             .env(CHILD, "1")
             .env("HOME", home.path())
+            .env_remove("AJ_HOME")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

@@ -9012,6 +9012,7 @@ mod tests {
             ])
             .env(CHILD, test)
             .env("HOME", home.path())
+            .env_remove("AJ_HOME")
             .env_remove("AJ_DISABLE_SANDBOX_WARNING")
             .output()
             .expect("run isolated test");

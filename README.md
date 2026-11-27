@@ -129,7 +129,9 @@ requires `--print`.
 
 ## Configuration
 
-Configuration lives in `~/.aj/config.toml`. The settings window (open it from
+Configuration lives in `~/.aj/config.toml`. Set `AJ_HOME` to keep all of AJ's
+state (config, credentials, sessions, model catalog) in another directory
+instead of `~/.aj`. The settings window (open it from
 the command palette) covers every option and writes your changes there. You can
 also edit the file by hand.
 

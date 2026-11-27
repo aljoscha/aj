@@ -18,6 +18,31 @@ pub fn home_dir() -> Option<PathBuf> {
     env::var("HOME").ok().map(PathBuf::from)
 }
 
+/// The directory that holds AJ's own user state: config, credentials, the
+/// session database, the model catalog, themes and user skills. It is
+/// `$AJ_HOME` when that is set and not empty, and `~/.aj` otherwise. `None`
+/// when neither is known.
+///
+/// Every user-level `.aj` path derives from here, so one variable moves the
+/// whole state: a second AJ beside the first, or a test's own directory. The
+/// shared `~/.agents` and `~/.claude` directories are not AJ's and stay under
+/// the home directory.
+pub fn aj_home() -> Option<PathBuf> {
+    aj_home_under(home_dir().as_deref())
+}
+
+/// [`aj_home`] for an explicit home directory.
+pub fn aj_home_under(home: Option<&Path>) -> Option<PathBuf> {
+    aj_home_from(env::var_os("AJ_HOME"), home)
+}
+
+fn aj_home_from(aj_home: Option<std::ffi::OsString>, home: Option<&Path>) -> Option<PathBuf> {
+    match aj_home.filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value)),
+        None => home.map(|home| home.join(".aj")),
+    }
+}
+
 pub(crate) fn find_git_root(start_path: &Path) -> Option<PathBuf> {
     let mut current = start_path;
 
@@ -126,10 +151,10 @@ fn path_to_dir_name(path: &Path) -> String {
 }
 
 impl Config {
-    /// Returns the path to the `~/.aj/` config directory, creating it if
+    /// Returns the path to the [`aj_home`] directory, creating it if
     /// necessary.
     pub fn get_config_dir() -> Result<PathBuf, ConfigError> {
-        let aj_dir = home_dir().ok_or(ConfigError::HomeNotFound)?.join(".aj");
+        let aj_dir = aj_home().ok_or(ConfigError::HomeNotFound)?;
 
         if !aj_dir.exists() {
             fs::create_dir_all(&aj_dir)?;
@@ -165,10 +190,7 @@ impl Config {
     /// probes this before command validation, so a refused invocation must not
     /// leave configuration state behind merely by looking for secrets.
     pub fn get_dotenv_file_path() -> Result<PathBuf, ConfigError> {
-        Ok(home_dir()
-            .ok_or(ConfigError::HomeNotFound)?
-            .join(".aj")
-            .join(".env"))
+        Ok(aj_home().ok_or(ConfigError::HomeNotFound)?.join(".env"))
     }
 
     /// Get the sessions directory path for the current project. The sessions
@@ -247,6 +269,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aj_home_is_the_variable_when_set_and_dot_aj_under_home_otherwise() {
+        let home = Path::new("/home/test-user");
+        let set = Some(std::ffi::OsString::from("/elsewhere/aj"));
+        assert_eq!(
+            aj_home_from(set.clone(), Some(home)),
+            Some(PathBuf::from("/elsewhere/aj")),
+        );
+        assert_eq!(
+            aj_home_from(set, None),
+            Some(PathBuf::from("/elsewhere/aj")),
+            "the variable needs no home directory",
+        );
+        assert_eq!(
+            aj_home_from(None, Some(home)),
+            Some(PathBuf::from("/home/test-user/.aj")),
+        );
+        assert_eq!(
+            aj_home_from(Some(std::ffi::OsString::new()), Some(home)),
+            Some(PathBuf::from("/home/test-user/.aj")),
+            "an empty variable is unset",
+        );
+        assert_eq!(aj_home_from(None, None), None);
+    }
 
     #[test]
     fn test_display_path_tildifies_home() {

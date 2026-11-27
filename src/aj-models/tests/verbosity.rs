@@ -148,6 +148,7 @@ fn stale_cache_loads_catalog_verbosity_defaults() {
                 "--nocapture",
             ])
             .env("HOME", home.path())
+            .env_remove("AJ_HOME")
             .env(CHILD, "1")
             .output()
             .unwrap();

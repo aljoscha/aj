@@ -13,6 +13,7 @@ fn run_aj(home: &TempDir, cwd: &TempDir, args: &[&str]) -> Output {
         .args(args)
         .current_dir(cwd.path())
         .env("HOME", home.path())
+        .env_remove("AJ_HOME")
         .env_remove("AJ_THINKING")
         .env_remove("AJ_SPEED")
         .env_remove("AJ_LISTEN")

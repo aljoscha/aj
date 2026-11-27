@@ -831,10 +831,9 @@ fn user_theme_path(name: &str) -> Option<PathBuf> {
 }
 
 /// Return `~/.aj/themes/`. Doesn't create the directory; callers
-/// only ever read from it. `None` when `$HOME` is unset.
+/// only ever read from it. `None` when AJ's state directory is unknown.
 fn user_themes_dir() -> Option<PathBuf> {
-    let home = env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".aj").join("themes"))
+    Some(aj_conf::aj_home()?.join("themes"))
 }
 
 // ============================================================================
