@@ -63,6 +63,35 @@ with its `-wal` and `-shm` files. `aj doctor` reports these conditions,
 `integrity_check` findings and foreign-key violations, and lists every
 task record with whether its process still runs. It changes nothing.
 
+## Turn state
+
+Each thread stores the state of its agent's turn. It is one of three:
+
+- **Idle.** No turn runs.
+- **Working.** A turn runs. The turn's first entry stores this.
+- **Stopped.** No turn runs and the agent waits for the user. The user
+  cancelled its turn, a compaction of its context failed, or its run as a
+  sub-agent ended failed, which includes a run that was cancelled or cut
+  short.
+
+The state changes in the commit of the entry that changes it, where there is
+one: a prompt, the last message of a turn, the aborted message of a
+cancelled turn, the record of a failed compaction, the end of a sub-agent's
+run. A turn that ends without such an entry, one cancelled while a tool ran
+for example, has its end stored by its agent in a commit of its own.
+
+A thread found working while no host runs its turn was cut short by a host
+that ended. An open reads it as interrupted and leaves it stored as working,
+so every later open reads the same until a turn starts there.
+
+An agent that is stopped or interrupted waits for the user. Inputs and task
+notifications for it are accepted and stored as always, and nothing starts a
+turn for it by itself: not a task that ends, not an input that waits, not a
+goal. The user ends the wait with a prompt, with `continue`, or by resuming
+the goal. For a sub-agent it is a message sent to it. The turn that starts
+then takes everything that waited. The wait is stored with the thread, so it
+holds across hosts and belongs to the branch.
+
 ## Commit strength
 
 SQLite runs in WAL mode with `synchronous=NORMAL`. A commit survives a crash
@@ -136,8 +165,9 @@ Every exit of a host looks the same to the store, so there is one way back
 in. An open writes what settles the session, in this order:
 
 1. The main agent's tool calls without a result are answered as interrupted.
-2. A sub-agent's run that was left with its turn open is closed, and the
-   open tool calls of every sub-agent that was left work are answered
+2. A sub-agent's run that was left with its turn open is closed, which
+   leaves the sub-agent stopped, and the open tool calls of every
+   sub-agent that was left work are answered
    ([sub-agent steering](subagent-steering-spec.md), section 4).
 3. A recorded task whose command ended unwatched has its task notification
    saved and its record removed
@@ -149,3 +179,8 @@ an open leaves a session the next open settles to the same result. An open
 starts no turn. Inputs and undelivered task notifications stay stored, and
 their agent takes them at its next turn. An interrupted turn of the main
 agent waits for the user's `continue`.
+
+A recorded task that is still running is watched again. When it ends, its
+task notification is saved. It wakes its agent only if that agent is idle. An
+agent whose turn was interrupted or that is stopped is not woken: the
+notification waits with it for the user ("Turn state").

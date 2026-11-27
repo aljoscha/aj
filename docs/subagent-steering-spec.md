@@ -131,6 +131,12 @@ and answers its open tool calls. The parent is told once: a foreground run's
 a task notification ([background tasks](background-tasks-spec.md),
 section 7).
 
+A sub-agent whose run ended failed, by a cancel, a kill, a cut or an error,
+is stopped, and so is one whose turn the user cancelled. Nothing starts a
+turn for it by itself, not a command of its own that ends later. A message
+sent to it starts a turn that takes what waited
+([background tasks](background-tasks-spec.md), section 4).
+
 A run that the user or its parent stops while the host lives (`task_stop`,
 the picker's kill, a cancel aimed at the sub-agent) is closed as failed with
 `turn aborted by client`, and a background run's parent gets a `killed` task

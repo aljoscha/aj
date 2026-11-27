@@ -211,8 +211,11 @@ compactions.
 
 A threshold compaction runs before the host wakes an agent for an input or a
 task notification ([background tasks](background-tasks-spec.md), section 4),
-so that work runs against the reduced context. After a failed compaction the
-host holds automatic wakes of the main agent until the user starts a turn.
+so that work runs against the reduced context. A failed compaction leaves
+the main agent stopped: the host starts no turn for it until the user
+prompts it or continues, so that what waits is not taken into the context
+that could not be compacted. The record of the failure stores this, so it
+holds across a restart.
 
 ### 5.3 Policy
 

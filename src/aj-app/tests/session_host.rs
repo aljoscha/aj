@@ -49,6 +49,9 @@ mod interruptions;
 mod prompts;
 #[path = "session_host/recovery.rs"]
 mod recovery;
+#[cfg(target_os = "linux")]
+#[path = "session_host/stopped.rs"]
+mod stopped;
 #[path = "session_host/storage.rs"]
 mod storage;
 #[path = "session_host/sub_agents.rs"]
@@ -9579,10 +9582,22 @@ async fn a_prompt_to_a_finished_sub_agent_leaves_its_box_as_it_was() {
     }
 
     // A sub-agent's turn does not move `working`, so each client is pumped
-    // to the `state` that says the sub-agent no longer runs.
+    // to where it was told both that the turn ended and that the sub-agent
+    // no longer runs. The turn's end is stored before it is announced, so
+    // the `state` that says so may come before the turn's last entry. The
+    // `agent_end` comes after it.
     for client in [&mut rewinding, &mut fresh, &mut all_along] {
+        let (mut ended, mut idle) = (false, false);
         let frames = frames_until(&mut client.stream, "the sub-agent's turn to end", |frame| {
-            matches!(frame, Frame::State { sub_agents, .. } if !sub_agents.running.contains(&1))
+            match frame {
+                Frame::Event { event, .. } => {
+                    ended |= matches!(event.known(),
+                        Some(AgentEvent::AgentEnd { agent_id, .. }) if *agent_id == AgentId::Sub(1));
+                }
+                Frame::State { sub_agents, .. } => idle = !sub_agents.running.contains(&1),
+                _ => {}
+            }
+            ended && idle
         })
         .await;
         for frame in &frames {

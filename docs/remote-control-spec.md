@@ -158,8 +158,20 @@ interface and the same commands.
   next open settles the turn as it settles one a dead host left.
 - **Compaction.** [Compaction](compaction-spec.md) describes when the host
   compacts. `state.working` stays true through a compaction inside a turn.
-  After a failed compaction the host holds automatic wakes of the main
-  agent until the user starts a turn. The hold is not stored.
+  A failed compaction leaves the main agent stopped (see "Waiting for
+  the user" below).
+- **Waiting for the user.** An agent whose turn the user cancelled is
+  stopped, and so is the main agent after a failed compaction and a
+  sub-agent whose run ended failed. An agent whose turn a host that ended
+  cut short is interrupted. Either waits for the user: inputs and task
+  notifications for it are stored as always, and the host starts no turn
+  for it by itself, not for a task that ends, an input that waits or a
+  goal. A prompt, a steer that starts a turn, `continue` and resuming the
+  goal end the wait, and the turn that starts takes what waited. An input
+  sent after a cancel, while the cancelled turn is still ending, starts a
+  turn once it has ended. The wait is stored with the thread
+  ([session storage](session-storage.md), "Turn state"). A stopped agent
+  is idle in `state`. An interrupted main agent is `turn_interrupted`.
 
 ## 5. Wire protocol
 
@@ -277,7 +289,8 @@ internally tagged with `kind`:
   row is finalized by the entry of its response. `agent_start` and
   `agent_end` say the moment a turn of an agent starts and ends, and a
   client keeps no running state from them: which agents run is `state`'s
-  to say. A host wakes an agent with pending work at its `agent_end`. A
+  to say. A host wakes an agent with pending work at its `agent_end`,
+  unless the agent waits for the user (section 4). A
   client takes the main agent's `agent_start` as having observed that
   turn start live (see `turn_outcome`), and drops what it still shows of
   a response in flight at the agent's `agent_end`. An event names no entry:
@@ -794,7 +807,7 @@ agent" locally take an optional `agent` field (default: the main agent).
 | `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag is part of the creation and is stored with the session's first input. The first prompt is applied afterwards under the session's own lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
 | `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. One the selected branch shows no run of is 409 `conflict`, here and for `steer` and `settings`. |
 | `.../{id}/steer` | `{text, agent?}` | Queue steering, or promote the waiting follow-up when `text` is empty. |
-| `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. A foreground child stays assigned while its parent delegation remains pending. Prompts, queued follow-ups, and task notifications can start its next turn, just as for the main agent. Its final report completes the original call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
+| `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. The agent is stopped: a prompt starts its next turn, and inputs queued before the cancel and task notifications wait for one (section 4). A foreground child stays assigned while its parent delegation remains pending. Its final report completes the original call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
 | `.../{id}/kill-agent` | `{agent}` | Explicitly terminate a sub-agent assignment, or a running independent continuation. The main agent is not a kill target. |
 | `.../{id}/queue` | `{op: "remove", agent?}` or `{op: "clear"}` | Withdraw one agent's input, or clear the session's inputs. A withdrawal answers 200 `{text?}` with the text it took, which is what makes the dequeue-into-the-editor gesture work. An input with image content, which a restart or a failed turn can leave, is not withdrawn: 409 `conflict`. A clear discards it. One agent holds at most one input, so there is no index. A clear answers 202. |
 | `.../{id}/compact` | `{instructions?}` | Manual compaction. |

@@ -1237,6 +1237,21 @@ impl Agent {
             outcome = Err(TurnError::Fatal(error));
         }
 
+        // The turn's end is stored before it is announced, so whoever
+        // hears of the end finds the agent as it left it. A turn that is
+        // dropped or panics never gets here, and whoever joins its task
+        // ends it.
+        let end = match &outcome {
+            Ok(()) => store::TurnEnd::Finished,
+            Err(TurnError::Aborted) => store::TurnEnd::Cancelled,
+            Err(_) => store::TurnEnd::Failed,
+        };
+        if let Err(error) = self.store.turn_ended(self.agent_id, end).await
+            && outcome.is_ok()
+        {
+            outcome = Err(TurnError::Fatal(error));
+        }
+
         let reply = if matches!(outcome, Err(TurnError::Aborted)) {
             None
         } else {
@@ -8241,6 +8256,8 @@ mod event_protocol_tests {
     #[derive(Default)]
     struct TestStore {
         calls: Arc<Mutex<Vec<String>>>,
+        /// The turn ends the store was told of.
+        ends: Arc<Mutex<Vec<(AgentId, crate::store::TurnEnd)>>>,
         messages: std::sync::atomic::AtomicUsize,
         refuse: Option<usize>,
         /// What waits. An item it takes is stored as any message is, so
@@ -8275,6 +8292,15 @@ mod event_protocol_tests {
 
     impl crate::store::SessionStore for TestStore {
         fn turn_started(&self, _: AgentId) -> crate::store::StoreFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn turn_ended(
+            &self,
+            agent: AgentId,
+            end: crate::store::TurnEnd,
+        ) -> crate::store::StoreFuture<'_, ()> {
+            self.ends.lock().unwrap().push((agent, end));
             Box::pin(async { Ok(()) })
         }
 
@@ -8371,6 +8397,42 @@ mod event_protocol_tests {
         ];
         let expected: Vec<String> = durable.iter().map(|item| format!("store {item}")).collect();
         assert_eq!(*store.calls.lock().unwrap(), expected);
+    }
+
+    /// An agent tells the store that its turn ended and how, once, before
+    /// it announces the end.
+    #[tokio::test]
+    async fn an_agent_tells_the_store_how_its_turn_ended_before_it_announces_it() {
+        use crate::store::TurnEnd;
+        let fired = CancellationToken::new();
+        fired.cancel();
+        let cases = [
+            (None, CancellationToken::new(), TurnEnd::Finished),
+            // Message 0 is the prompt, message 1 the response.
+            (Some(1), CancellationToken::new(), TurnEnd::Failed),
+            (None, fired, TurnEnd::Cancelled),
+        ];
+        for (refuse, cancel, expected) in cases {
+            let mut agent = build_agent(vec![finalize_script(finalize_text("done"))], Vec::new());
+            let store = Arc::new(TestStore {
+                refuse,
+                ..TestStore::default()
+            });
+            agent.set_store(Arc::<TestStore>::clone(&store));
+            let told = Arc::clone(&store.ends);
+            let at_announcement = Arc::new(Mutex::new(None));
+            let seen = Arc::clone(&at_announcement);
+            let _handle = agent.subscribe(listener_from_sync(move |event| {
+                if matches!(event, AgentEvent::AgentEnd { .. }) {
+                    *seen.lock().unwrap() = Some(told.lock().unwrap().clone());
+                }
+            }));
+
+            let _ = agent.prompt("hello".to_string(), cancel).await;
+            let ends = vec![(AgentId::Main, expected)];
+            assert_eq!(*at_announcement.lock().unwrap(), Some(ends.clone()));
+            assert_eq!(*store.ends.lock().unwrap(), ends);
+        }
     }
 
     /// A response the store refuses is not held, and the turn ends.

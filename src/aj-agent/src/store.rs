@@ -38,6 +38,17 @@ pub struct SubAgentStart {
     pub settings: AgentSettings,
 }
 
+/// How a turn ended, as its agent tells the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The turn ran to its end.
+    Finished,
+    /// An error ended the turn.
+    Failed,
+    /// The turn was cancelled. Its agent waits for the user from here on.
+    Cancelled,
+}
+
 /// What an agent stores, one method per kind. Every method returns once
 /// its commit landed. A position it returns is the entry's place in the
 /// session's order of commits.
@@ -45,6 +56,12 @@ pub trait SessionStore: Send + Sync {
     /// Note that `agent` runs a turn from now on. This stores nothing: the
     /// turn's first entry stores it as open.
     fn turn_started(&self, agent: AgentId) -> StoreFuture<'_, ()>;
+
+    /// Store that `agent`'s turn ended, and how. After a cancelled turn
+    /// the agent waits for the user: what is accepted for it is stored
+    /// and waits, and no turn starts for it by itself. An error means
+    /// the end is not stored, and the session ends over it.
+    fn turn_ended(&self, agent: AgentId, end: TurnEnd) -> StoreFuture<'_, ()>;
 
     /// Store a finished message on `agent`'s thread.
     fn message<'a>(&'a self, agent: AgentId, message: &'a AgentMessage) -> StoreFuture<'a, u64>;
@@ -94,7 +111,7 @@ mod memory {
 
     use aj_models::types::{Message, ToolResultMessage, UserContent};
 
-    use super::{SessionStore, StoreFuture, SubAgentStart};
+    use super::{SessionStore, StoreFuture, SubAgentStart, TurnEnd};
     use crate::error::BoxError;
     use crate::events::{AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, AgentMessageKind, TaskNotification};
@@ -262,6 +279,10 @@ mod memory {
 
     impl SessionStore for MemoryStore {
         fn turn_started(&self, _: AgentId) -> StoreFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn turn_ended(&self, _: AgentId, _: TurnEnd) -> StoreFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
 

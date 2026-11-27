@@ -139,7 +139,11 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
         let settled = if sub.working {
             settle_working_sub_agent(log, n)
         } else {
-            settle_interrupted_calls(log, AgentId::Sub(n)).map(|_| TurnState::Idle)
+            // Its turn is read so that a stopped sub-agent is known as
+            // one: the task or the input that makes it one with work
+            // must not start a turn for it.
+            let turn = log.pick_up_turn(n).map_err(anyhow::Error::from);
+            turn.and_then(|turn| settle_interrupted_calls(log, AgentId::Sub(n)).map(|_| turn))
         };
         match settled {
             Ok(turn) => left.push((n, turn == TurnState::Interrupted)),
@@ -462,19 +466,20 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 ///
 /// A run with an end record needs no closing: the turn left working is a
 /// later one, or an earlier open appended the record and ended before it
-/// stored the turn idle. Its open tool calls are answered, and its turn
+/// stored the turn's end. Its open tool calls are answered, and its turn
 /// is read as the main agent's is: interrupted while the thread
 /// leaves input unanswered, which it stays stored as, and idle otherwise.
 /// The reading is returned.
 ///
 /// A run closed here has its open tool calls answered and its turn stored
-/// idle, so later opens do not read it.
+/// as stopped, so later opens do not read it and nothing starts a turn
+/// for its agent before it is sent a message.
 ///
 /// Exactly once across opens and a host that ends in between: the notification
 /// has one id from the run's start to its delivery, whoever saves it, and
 /// a save under that id replaces or is dropped as delivered. The end
 /// record is appended after the notification is known to be saved, and the turn
-/// is stored idle last.
+/// is stored as stopped last.
 fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
     let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
@@ -484,7 +489,7 @@ fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState>
     if let Some(end) = run.entries().iter().position(ended) {
         // A later turn starts with a message that is not a tool result.
         // Without one, an earlier open closed the run and ended before it
-        // stored the turn idle, and this one finishes that.
+        // stored the turn's end, and this one finishes that.
         let later_turn = run.entries()[end + 1..].iter().any(|entry| {
             let LogEntryKind::Message { message } = &entry.entry else {
                 return false;
@@ -498,8 +503,8 @@ fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState>
         if later_turn {
             return Ok(log.pick_up_turn(n)?);
         }
-        log.set_turn(AgentId::Sub(n), TurnState::Idle)?;
-        return Ok(TurnState::Idle);
+        log.set_turn(AgentId::Sub(n), TurnState::Stopped)?;
+        return Ok(TurnState::Stopped);
     }
     {
         let background = run.entries().iter().any(|entry| {
@@ -536,6 +541,6 @@ fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState>
         log.append_subagent_end(n, SubAgentConclusion::Failed, report)?;
     }
     settle_interrupted_calls(log, AgentId::Sub(n))?;
-    log.set_turn(AgentId::Sub(n), TurnState::Idle)?;
-    Ok(TurnState::Idle)
+    log.set_turn(AgentId::Sub(n), TurnState::Stopped)?;
+    Ok(TurnState::Stopped)
 }

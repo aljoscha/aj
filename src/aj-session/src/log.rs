@@ -3056,7 +3056,8 @@ impl SessionLog {
     /// Note that this process runs `agent`'s turn from now on. Nothing is
     /// stored: the turn's first entry stores it as working (see
     /// [`crate::turn`]). A turn this log read as interrupted is
-    /// stored as working already, and is no longer interrupted.
+    /// stored as working already, and is no longer interrupted. A stopped
+    /// agent stays stopped until that first entry.
     pub fn start_turn(&mut self, agent: AgentId) {
         // Under the connection's lock, as every change of what is held.
         let writer = self.store.lock().expect("SQLite mutex poisoned");
@@ -3375,9 +3376,9 @@ impl SessionLog {
 
     /// Store `turn` for `agent`, for a turn that ends without an entry
     /// that says so. A refused save leaves the state as it was. An agent
-    /// without a thread holds no turn, so a state other than the idle it
-    /// is in is an error. A hosted session's driver stores a turn's end
-    /// through [`crate::Journal::set_turn`], which does not wait for the
+    /// without a thread holds no turn, so storing it as working is an
+    /// error. A hosted session stores a turn's end through its journal
+    /// (see [`crate::Journal::set_turn`]), which does not wait for the
     /// log.
     pub fn set_turn(&self, agent: AgentId, turn: crate::TurnState) -> Result<(), SessionError> {
         self.writer().set_turn(agent, turn)
@@ -3727,6 +3728,18 @@ impl SessionLog {
             )));
         }
         Ok(found)
+    }
+
+    /// End the session because the end of a turn could not be stored:
+    /// refuse every later write and tell the session's driver, as a
+    /// failed write of an entry does. The stored state is what says
+    /// whether an agent is busy, so a host that went on would hold an
+    /// agent busy that no turn will ever end.
+    pub(crate) fn fail_turn_end(&mut self, error: &SessionError) {
+        if self.write_failure().is_none() {
+            let text = format!("the end of a turn could not be stored ({error})");
+            self.fuse(std::io::Error::other(text));
+        }
     }
 
     /// The first persistence error that fused this live object, if any.

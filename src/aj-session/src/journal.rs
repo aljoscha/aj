@@ -13,10 +13,10 @@
 //! ([`Journal::start_task`] and its siblings) is written where a command
 //! was just spawned and nothing may await before its record exists. A
 //! turn's end ([`Journal::set_turn`]) and a task's end
-//! ([`Journal::finish_task`]) are written by drivers that must finish
-//! while a client's request holds the log. They append no entry, so they
-//! publish nothing, and they write on the same connection as the log
-//! does, one write at a time.
+//! ([`Journal::finish_task`]) are written by an agent's turn and by
+//! drivers that must finish while a client's request holds the log. They
+//! append no entry, so they publish nothing, and they write on the same
+//! connection as the log does, one write at a time.
 //!
 //! A session hands its [`Journal`] to its agents as their
 //! [`SessionStore`]. An agent calls it for each thing it wants stored, and
@@ -72,7 +72,7 @@ use aj_agent::bus::{EventSubscriptions, SubscriptionHandle, listener_from_sync};
 use aj_agent::events::{AgentEvent, AgentId, CompactionReason, SubAgentConclusion};
 use aj_agent::message::AgentMessage;
 use aj_agent::queue::{QueueEdit, WaitingKind, WaitingList};
-use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart};
+use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart, TurnEnd};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 
@@ -320,6 +320,15 @@ impl Journal {
         self.held().working_subs()
     }
 
+    /// The agents of the selected branch whose turn reads as interrupted
+    /// and waits for the user's `continue`: the main agent first, then
+    /// sub-agents by number. A sub-agent is among them once its turn was
+    /// read, which an open does for each one its last host left work for.
+    /// Reads no database, takes no log lock and waits for no write.
+    pub fn interrupted(&self) -> Vec<AgentId> {
+        self.held().interrupted()
+    }
+
     /// Store `turn` for `agent`. An append stores the state its entry
     /// leaves, so this is for a turn that ends without an entry that says
     /// so. A refused save leaves the state as it was, and the caller does
@@ -509,6 +518,33 @@ impl SessionStore for Journal {
         })
     }
 
+    /// Only a turn that is stored as working has an end to store. One
+    /// whose last entry ended it, and one that stored nothing, leave the
+    /// state as it is: a stopped agent whose next turn fails before its
+    /// first entry is still stopped.
+    ///
+    /// A write the store refuses, after a busy database was waited out,
+    /// ends the session (see [`SessionLog::fail_turn_end`]). A session
+    /// that is closed for writing is ending already.
+    fn turn_ended(&self, agent: AgentId, end: TurnEnd) -> StoreFuture<'_, ()> {
+        Box::pin(async move {
+            if self.turn(agent) != TurnState::Working {
+                return Ok(());
+            }
+            let turn = match end {
+                TurnEnd::Finished | TurnEnd::Failed => TurnState::Idle,
+                TurnEnd::Cancelled => TurnState::Stopped,
+            };
+            let ended = self.set_turn(agent, turn).await;
+            if let Err(error) = &ended
+                && !self.is_closed()
+            {
+                self.0.log.lock().await.fail_turn_end(error);
+            }
+            Ok(ended?)
+        })
+    }
+
     /// The message goes to the thread the main agent is on, or to the
     /// sub-agent's run on the selected branch.
     fn message<'a>(&'a self, agent: AgentId, message: &'a AgentMessage) -> StoreFuture<'a, u64> {
@@ -614,9 +650,11 @@ mod tests {
 
     use aj_agent::bus::EventBus;
     use aj_agent::error::BoxError;
-    use aj_agent::events::{AgentEvent, AgentId, AgentSettings, SubAgentConclusion};
+    use aj_agent::events::{
+        AgentEvent, AgentId, AgentSettings, CompactionReason, SubAgentConclusion,
+    };
     use aj_agent::message::AgentMessage;
-    use aj_agent::store::{SessionStore, SubAgentStart};
+    use aj_agent::store::{SessionStore, SubAgentStart, TurnEnd};
     use aj_agent::tool::ToolDetails;
     use aj_models::types::{
         AssistantContent, AssistantMessage, Message, TextContent, ToolResultMessage, UserMessage,
@@ -1100,6 +1138,104 @@ mod tests {
         assert_eq!(turns.turn(AgentId::Main), crate::TurnState::Idle);
         let rival = SessionLog::resume(&persistence, &session_id).expect("resume");
         assert_eq!(rival.turn(AgentId::Main), crate::TurnState::Idle);
+    }
+
+    /// A cancelled turn leaves its agent stopped: with its aborted
+    /// message where it has one, by its agent's word otherwise. A reopen
+    /// finds the agent stopped. Only a turn that is open has an end to
+    /// store, so a turn that stored nothing leaves a stopped agent
+    /// stopped.
+    #[tokio::test]
+    async fn a_cancelled_turn_leaves_its_agent_stopped() {
+        use crate::TurnState::{Idle, Stopped, Working};
+        let (dir, log) = fresh_log();
+        let agent = TestAgent::new(&log);
+        let turns = &agent.journal;
+        let main = AgentId::Main;
+        let store = |message| async { agent.message(main, message).await.expect("store") };
+        let ended = |end| async move { turns.turn_ended(main, end).await.expect("end") };
+        let session_id = log.lock().await.session_id().to_owned();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let reopened = || {
+            let rival = SessionLog::resume(&persistence, &session_id).expect("resume");
+            rival.turn(main)
+        };
+
+        // The aborted message stores the state in its own commit.
+        store(user_msg("hi")).await;
+        let mut aborted = AssistantMessage::empty();
+        aborted.stop_reason = aj_models::types::StopReason::Aborted;
+        store(AgentMessage::wire(Message::Assistant(aborted))).await;
+        assert_eq!((turns.turn(main), reopened()), (Stopped, Stopped));
+        ended(TurnEnd::Cancelled).await;
+        assert_eq!((turns.turn(main), reopened()), (Stopped, Stopped));
+
+        // A turn that failed before it stored anything ended nothing.
+        ended(TurnEnd::Failed).await;
+        assert_eq!((turns.turn(main), reopened()), (Stopped, Stopped));
+
+        // A cancel while tools ran stores no aborted message.
+        store(user_msg("again")).await;
+        assert_eq!(turns.turn(main), Working);
+        ended(TurnEnd::Cancelled).await;
+        assert_eq!((turns.turn(main), reopened()), (Stopped, Stopped));
+
+        // A failed turn leaves its agent idle, and so does a finished one.
+        store(user_msg("once more")).await;
+        ended(TurnEnd::Failed).await;
+        assert_eq!((turns.turn(main), reopened()), (Idle, Idle));
+
+        // A failed compaction stops the agent with its record.
+        let reason = CompactionReason::Threshold;
+        let failed = turns.compaction_failed(main, reason, 9, "no summary");
+        failed.await.expect("store the failure");
+        assert_eq!((turns.turn(main), reopened()), (Stopped, Stopped));
+    }
+
+    /// A run's end record leaves its agent idle when the run completed
+    /// and stopped when it did not.
+    #[tokio::test]
+    async fn a_run_that_ended_failed_leaves_its_agent_stopped() {
+        let (_dir, log) = fresh_log();
+        let agent = TestAgent::new(&log);
+        agent.message(AgentId::Main, user_msg("go")).await.unwrap();
+        let turns = &agent.journal;
+        let cases = [
+            (1, SubAgentConclusion::Completed, crate::TurnState::Idle),
+            (2, SubAgentConclusion::Truncated, crate::TurnState::Idle),
+            (3, SubAgentConclusion::Failed, crate::TurnState::Stopped),
+        ];
+        for (n, conclusion, expected) in cases {
+            agent.start(sub_start(n, "task")).await.expect("start");
+            assert_eq!(turns.turn(AgentId::Sub(n)), crate::TurnState::Working);
+            let ended = turns.sub_agent_end(AgentId::Main, n, conclusion, "report");
+            ended.await.expect("end the run");
+            assert_eq!(turns.turn(AgentId::Sub(n)), expected, "{conclusion:?}");
+        }
+    }
+
+    /// The end of a turn that the store refuses ends the session, as a
+    /// failed write of an entry does: the log takes no more writes and
+    /// its owner is told.
+    #[tokio::test]
+    async fn a_turn_end_the_store_refuses_ends_the_session() {
+        let (dir, log) = fresh_log();
+        let agent = TestAgent::new(&log);
+        let main = AgentId::Main;
+        agent.message(main, user_msg("hi")).await.expect("store");
+        let (failure_signal, mut failures) = tokio::sync::oneshot::channel();
+        log.lock().await.install_failure_signal(failure_signal);
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        persistence.refuse_sqlite_turn_end_writes(true);
+
+        let ended = agent.journal.turn_ended(main, TurnEnd::Failed).await;
+        let error = ended.expect_err("the end is refused").to_string();
+        assert!(error.contains("injected turn write failure"), "{error}");
+        assert_eq!(agent.journal.turn(main), crate::TurnState::Working);
+        let failure = failures.try_recv().expect("the owner is told");
+        assert!(failure.to_string().contains("the end of a turn"));
+        let refused = agent.message(main, user_msg("more")).await;
+        refused.expect_err("the log takes no more writes");
     }
 
     #[tokio::test]

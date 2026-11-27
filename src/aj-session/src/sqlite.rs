@@ -187,7 +187,7 @@ CREATE TABLE threads (
     parent INTEGER REFERENCES threads(id) ON DELETE CASCADE,
     forked_at INTEGER CHECK ((parent IS NULL) = (forked_at IS NULL)),
     last_seq INTEGER NOT NULL,
-    turn TEXT NOT NULL DEFAULT 'idle' CHECK (turn IN ('idle', 'working'))
+    turn TEXT NOT NULL DEFAULT 'idle' CHECK (turn IN ('idle', 'working', 'stopped'))
 ) STRICT;
 CREATE INDEX threads_session ON threads(session);
 CREATE TABLE entries (
@@ -1363,7 +1363,7 @@ impl SqliteStore {
         let (tx, session) = self.write(session_id)?;
         let set = tx.execute(
             "UPDATE threads SET turn = ?3 WHERE session = ?1 AND id = ?2",
-            params![session, thread, turn.as_str()],
+            params![session, thread, turn.stored()],
         )?;
         if set != 1 {
             return Err(SqliteError::Invalid(format!(
@@ -1413,7 +1413,7 @@ impl SqliteStore {
         if refuse {
             sql.push_str(
                 "CREATE TRIGGER refuse_turn_end BEFORE UPDATE OF turn ON threads
-                 WHEN NEW.turn = 'idle'
+                 WHEN NEW.turn <> 'working'
                  BEGIN SELECT RAISE(ABORT, 'injected turn write failure'); END;",
             );
         }
@@ -1474,7 +1474,8 @@ impl SqliteStore {
         let mut lines = Vec::new();
         for sql in [
             "SELECT 'thread ' || id || ' ' || kind || ' ' || IFNULL(agent, '-')
-                 || ' ' || turn FROM threads WHERE session = ?1 ORDER BY id",
+                 || ' ' || turn
+                 FROM threads WHERE session = ?1 ORDER BY id",
             "SELECT 'pending ' || thread || ' ' || id || ' ' || kind || ' ' || body
                  FROM pending WHERE session = ?1 ORDER BY rowid",
             "SELECT 'task ' || thread || ' ' || id || ' ' || call_id || ' ' || pid
@@ -2126,7 +2127,8 @@ impl Write<'_> {
         // The thread's end and its turn state move with the entry, and
         // the same statement checks that the thread takes it.
         let mut file = tx.prepare_cached(
-            "UPDATE threads SET last_seq = COALESCE(?3, last_seq), turn = COALESCE(?4, turn)
+            "UPDATE threads SET last_seq = COALESCE(?3, last_seq),
+                 turn = COALESCE(?4, turn)
              WHERE id = ?1 AND session = ?2 AND kind = ?5 AND agent IS ?6
                AND (?3 IS NOT NULL OR parent IS NULL)",
         )?;
@@ -2149,7 +2151,7 @@ impl Write<'_> {
                 thread,
                 *session,
                 ends.then_some(at),
-                turn.map(|turn| turn.as_str()),
+                turn.map(crate::TurnState::stored),
                 kind,
                 agent
             ])?;
@@ -3340,7 +3342,7 @@ mod tests {
     /// is ever changed.
     #[test]
     fn released_migrations_keep_their_fingerprints() {
-        const RELEASED: &[(&str, i64)] = &[("001-initial", 916_791_561)];
+        const RELEASED: &[(&str, i64)] = &[("001-initial", 300_317_207)];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {
                 (

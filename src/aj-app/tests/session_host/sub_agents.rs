@@ -441,12 +441,14 @@ fn left(harness: &Harness, session: &str) -> Vec<aj_session::LeftSubAgent> {
 
 /// Open `session` on `harness`'s host and assert that the open built no
 /// sub-agent and left none with a turn stored as working or other work.
+/// The run an open closed as interrupted leaves its sub-agent stopped:
+/// it waits for a message.
 async fn opens_with_nothing_to_pick_up(harness: &Harness, session: &str) {
     let handles = harness.host.local_handles(session).await.unwrap();
     assert!(handles.registry.ids().is_empty(), "built on first use");
     let mut log = handles.log.lock().await;
     assert_eq!(log.sub_agents_with_work().unwrap(), []);
-    assert_eq!(log.pick_up_turn(1).unwrap(), aj_session::TurnState::Idle);
+    assert_eq!(log.pick_up_turn(1).unwrap(), aj_session::TurnState::Stopped);
 }
 
 /// Prompt sub-agent 1, which `harness`'s host holds no agent for, and
@@ -693,10 +695,10 @@ async fn a_foreground_run_left_working_answers_its_call_and_takes_a_prompt() {
 }
 
 /// A run an open closed is not picked up again. The open that closes it
-/// stores its turn idle, so that open and every later one build no agent
-/// for it, and the sub-agent is built when it is prompted.
+/// stores its turn as stopped, so that open and every later one build no
+/// agent for it, and the sub-agent is built when it is prompted.
 #[tokio::test]
-async fn a_closed_run_is_stored_idle_and_built_on_first_use() {
+async fn a_closed_run_is_stored_stopped_and_built_on_first_use() {
     let (harness, session, _running) = background_run().await;
     let (revived, mut requests, _store) = crashed(harness, &session).await;
     assert_eq!(

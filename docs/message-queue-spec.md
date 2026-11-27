@@ -87,8 +87,9 @@ An agent takes what waits for it at two points:
 
 A follow-up is delivered as a new turn, which the host starts when a turn
 ends with an input waiting ([background tasks](background-tasks-spec.md),
-section 4). A turn that fails with a fatal error is not followed by one. The
-input stays, and `continue` or the next prompt delivers it.
+section 4). A turn that fails with a fatal error is not followed by one, and
+neither is a turn the user cancelled. The input stays, and `continue` or the
+next prompt delivers it.
 
 The store owns inputs ([principles](principles.md), rules 2 and 3). A prompt,
 a steer or a removal takes effect once it is committed, and a refused commit
@@ -98,8 +99,10 @@ carry what the store holds and are not stored themselves.
 ## 3. Cancellation
 
 Cancelling the viewed agent's turn does not drop its input. The client first
-pulls the input back into the editor, then cancels. Otherwise the turn the
-host starts after the cancelled one would deliver it.
+pulls the input back into the editor, then cancels. An input left in place
+waits with the stopped agent, and the next prompt or `continue` delivers it.
+An input sent after the cancel, while the cancelled turn is still ending,
+starts a turn once it has ended.
 
 When nothing is running the cancel chord falls through to the quit sequence
 and an input stays.

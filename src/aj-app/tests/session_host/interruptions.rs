@@ -164,19 +164,32 @@ async fn cancel_turn(h: &Harness, session: &str, client: &mut Client, child: usi
     frames
 }
 
-/// [`cancel_turn`] for a child nothing starts again: apply the frames up
-/// to the `state` that says its turn ended and its assignment stands.
+/// Cancel `child`'s turn where nothing starts it again, and apply the
+/// frames up to where a client knows both that its turn ended and that
+/// its assignment stands. The turn's end is stored before it is
+/// announced, so the `state` that says so may come before the `AgentEnd`.
 async fn interrupt(h: &Harness, session: &str, client: &mut Client, child: usize) -> Vec<Frame> {
-    let mut frames = cancel_turn(h, session, client, child).await;
-    let idle = frames_until(&mut client.stream, "child idle", |frame| {
-        matches!(frame,
-            Frame::State { sub_agents, .. }
-                if !sub_agents.running.contains(&child) && sub_agents.assigned.contains(&child)
-        )
+    let cancel = Command::Cancel {
+        agent: AgentId::Sub(child),
+    };
+    command(h, session, cancel).await;
+    let (mut ended, mut idle) = (false, false);
+    let frames = frames_until(&mut client.stream, "child idle", |frame| {
+        match frame {
+            Frame::Event { event, .. } => {
+                ended |= matches!(event.known(),
+                    Some(AgentEvent::AgentEnd { agent_id, assignment_pending: true, .. })
+                        if *agent_id == AgentId::Sub(child));
+            }
+            Frame::State { sub_agents, .. } => {
+                idle = !sub_agents.running.contains(&child) && sub_agents.assigned.contains(&child);
+            }
+            _ => {}
+        }
+        ended && idle
     })
     .await;
-    apply(client, &idle);
-    frames.extend(idle);
+    apply(client, &frames);
     assert_assigned_idle(client, child);
     frames
 }
@@ -373,8 +386,12 @@ async fn queued_follow_up_survives_successful_initial_assignment_completion() {
     h.host.shutdown().await;
 }
 
+/// A follow-up that was queued before the user cancelled the child's turn
+/// waits with the stopped child: the cancel is the later word, so nothing
+/// starts a turn for it. The next message to the child runs one turn that
+/// takes both, and its end fulfils the original call.
 #[tokio::test]
-async fn queued_follow_up_wakes_interrupted_initial_and_continued_assignments() {
+async fn a_follow_up_queued_before_a_cancel_waits_for_the_next_message() {
     for continued in [false, true] {
         let (h, mut requests) = held();
         let session = h.create().await;
@@ -391,15 +408,22 @@ async fn queued_follow_up_wakes_interrupted_initial_and_continued_assignments() 
         };
         resume(&h, &session, 1, "queued follow-up evidence").await;
         assert!(!running.cancel.is_cancelled());
-        frames.extend(cancel_turn(&h, &session, &mut client, 1).await);
+        frames.extend(interrupt(&h, &session, &mut client, 1).await);
         assert!(running.cancel.is_cancelled());
         assert_eq!(result_count(&frames), 0);
-        let awakened = next(&mut requests).await;
+        held_back(&h, &session, &mut requests).await;
+        let handles = h.host.local_handles(&session).await.unwrap();
+        let waiting = handles.journal.all_waiting();
         assert!(
-            serde_json::to_string(&awakened.context)
-                .unwrap()
-                .contains("queued follow-up evidence")
+            matches!(&waiting[..], [(AgentId::Sub(1), list)] if list.input().is_some()),
+            "the follow-up still waits"
         );
+
+        resume(&h, &session, 1, "go on with it").await;
+        let awakened = next(&mut requests).await;
+        let context = serde_json::to_string(&awakened.context).unwrap();
+        assert!(context.contains("queued follow-up evidence"));
+        assert!(context.contains("go on with it"));
         awakened.answer(finalized_text_message("follow-up evidence verified"));
         let parent = next(&mut requests).await;
         assert!(!parent_result(&parent).is_error);
@@ -408,7 +432,7 @@ async fn queued_follow_up_wakes_interrupted_initial_and_continued_assignments() 
                 .unwrap()
                 .contains("follow-up evidence verified")
         );
-        parent.answer(finalized_text_message("completed after ordinary wake"));
+        parent.answer(finalized_text_message("completed after the message"));
         frames.extend(client.pump_until_idle().await);
         assert_eq!(result_count(&frames), 1);
         assert_no_dangling(&client.chat);
@@ -416,8 +440,26 @@ async fn queued_follow_up_wakes_interrupted_initial_and_continued_assignments() 
     }
 }
 
+/// Assert that nothing started a turn for sub-agent 1, which is stopped
+/// while its parent's call still waits for it. The parent's turn runs, so
+/// the session's row cannot say this: the driver is given a moment to
+/// start a turn, and the model must not have been asked.
+async fn held_back(h: &Harness, session: &str, requests: &mut mpsc::UnboundedReceiver<Inference>) {
+    let fence = Command::Goal(aj_agent::goal::GoalAction::Get.into());
+    command(h, session, fence).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(requests.try_recv().is_err(), "a turn started by itself");
+    let handles = h.host.local_handles(session).await.unwrap();
+    let turn = handles.journal.turn(AgentId::Sub(1));
+    assert_eq!(turn, aj_session::TurnState::Stopped);
+}
+
+/// A foreground child whose turn the user cancelled is stopped, and the
+/// end of a command it started in the background does not wake it: the
+/// notification waits. A message to the child runs a turn that takes it,
+/// and that turn's end fulfils the original call.
 #[tokio::test]
-async fn background_task_notice_wakes_idle_assignment_and_fulfills_original_call() {
+async fn a_task_notice_waits_for_a_stopped_assignment_and_a_message_fulfills_the_call() {
     let (h, mut requests) = held();
     let session = h.create().await;
     let mut client = Client::attach(&h.host, &session).await;
@@ -456,6 +498,18 @@ async fn background_task_notice_wakes_idle_assignment_and_fulfills_original_call
     )
     .await
     .unwrap();
+    let ended = handles.task_registry.wait_terminal(tasks[0].id);
+    bounded("the command to end", ended).await;
+    bounded("the notification to be saved", async {
+        while handles.task_registry.pending_notices(AgentId::Sub(1)) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    held_back(&h, &session, &mut requests).await;
+    assert_eq!(handles.task_registry.pending_notices(AgentId::Sub(1)), 1);
+
+    resume(&h, &session, 1, "what did the evidence say?").await;
     let awakened = next(&mut requests).await;
     let context = serde_json::to_string(&awakened.context).unwrap();
     assert!(context.contains("verified background evidence"));
@@ -467,7 +521,7 @@ async fn background_task_notice_wakes_idle_assignment_and_fulfills_original_call
             .unwrap()
             .contains("background evidence report")
     );
-    parent.answer(finalized_text_message("completed after task notification"));
+    parent.answer(finalized_text_message("completed after the message"));
     frames.extend(client.pump_until_idle().await);
     assert_eq!(result_count(&frames), 1);
     assert_no_dangling(&client.chat);

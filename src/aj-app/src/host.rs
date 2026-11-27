@@ -56,7 +56,7 @@ use aj_models::registry::{ModelInfo, default_thinking_level, validate_thinking_l
 use aj_models::types::{Speed, UserContent};
 use aj_models::{speed_from_name, thinking_config_from_name, verbosity_from_name};
 use aj_session::{
-    EntryId, LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog,
+    EntryId, LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog, TurnState,
     normalize_tag, validate_session_env,
 };
 use aj_wire::{
@@ -2242,7 +2242,7 @@ impl SessionHost {
             sub_agents: aj_wire::LiveSubAgents::default(),
             draft_context: log.draft_context(),
             session_working: false,
-            turn_interrupted: core.interrupted.contains(&AgentId::Main),
+            turn_interrupted: core.journal.turn(AgentId::Main) == TurnState::Interrupted,
             turn_outcome: None,
             settings,
             oracle_settings,

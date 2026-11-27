@@ -4,7 +4,8 @@ The model can run `bash` commands and sub-agents in the background. The tool
 call returns at once with a task ID. The model observes the task with
 `task_output` and `task_stop`, and receives a task notification in its
 transcript when the task ends. A task notification that arrives while the
-owning agent is idle wakes it.
+owning agent is idle wakes it, unless the agent waits for the user
+(section 4).
 
 A background `bash` command is a process of its own. It outlives the host and
 is found again by the next host that opens the session (section 7).
@@ -194,8 +195,15 @@ A wake turn is an ordinary turn. The user can cancel it, and it shows in the
 spinner and footer. A sub-agent is woken in its own view, also after its run
 ended. Nothing is passed on to the main agent.
 
-A failed compaction holds automatic wakes of the main agent. See
-[compaction](compaction-spec.md), section 5.
+An agent that waits for the user is not woken at any of these points. It
+waits when the user cancelled its turn, when a host that ended cut its turn
+short, when a compaction of its context failed
+([compaction](compaction-spec.md), section 5), and, for a sub-agent, when its
+run ended failed. Its task notifications and inputs are stored and wait. The
+user's next prompt to it, or `continue` for the main agent, starts a turn
+that takes them. The wait is stored, so a task that ends after the session
+was opened again does not wake such an agent either
+([session storage](session-storage.md), "Turn state").
 
 ## 5. Cancellation and shutdown
 

@@ -293,9 +293,6 @@ pub struct SessionCore {
     pub goal: Option<aj_agent::goal::Goal>,
     /// Whether the session ever recorded a goal.
     pub goal_history: bool,
-    /// The agents whose turn the last host left unfinished (see
-    /// [`crate::recovery::Recovered::interrupted`]).
-    pub interrupted: Vec<AgentId>,
     /// What this open owes the first client it serves, each once: that
     /// its resume repaired an interrupted final write, and one notice for
     /// each sub-agent it could not restore.
@@ -530,7 +527,6 @@ impl SessionCore {
             restore_notices,
             goal: recovered.goal.take(),
             goal_history: recovered.goal_history,
-            interrupted: std::mem::take(&mut recovered.interrupted),
             open_notices: StdMutex::new(std::mem::take(&mut recovered.notices)),
             watch: StdMutex::new(Vec::new()),
             journal,

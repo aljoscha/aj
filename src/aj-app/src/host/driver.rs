@@ -26,6 +26,7 @@
 //! switch) delays every other client's, which is why refusals are cheap and
 //! independent reads bypass this task entirely.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aj_agent::TurnError;
@@ -38,7 +39,6 @@ use aj_wire::Frame;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
-use crate::compaction::CompactionFailure;
 use crate::host::live::{self, LiveSession, ReleaseOutcome, ReleasedRow, Request, settings_of};
 use crate::host::{
     Command, CommandOutcome, HeadTarget, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp,
@@ -119,10 +119,13 @@ pub(crate) struct Driver {
     /// polled again and a turn that failed on that same write does not report
     /// the storage error a second time.
     persistence_failed: bool,
-    /// Failed compaction leaves Main idle for inspection. Retain queued input
-    /// and task notifications until the user starts work again, rather than waking
-    /// into the same oversized context. This is not a session-persistent pause.
-    compaction_failed: bool,
+    /// The agents whose turn the user cancelled and that has not ended
+    /// yet, each with whether the user queued input for it since. That
+    /// input is the user acting after the cancel, so the turn's end is
+    /// followed by a wake although it leaves the agent stopped. Input
+    /// queued before the cancel waits with the agent. The store cannot
+    /// tell the two apart: it learns of the cancel when the turn ends.
+    cancelling: HashMap<AgentId, bool>,
     /// Explicit yield. Only synthetic goal continuation is held: queued input
     /// and task notifications retain their ordinary wake paths.
     waiting_for_input: bool,
@@ -130,10 +133,6 @@ pub(crate) struct Driver {
     /// the earlier objective must not swallow that request to continue.
     goal_resume_pending: bool,
     goal: goal::GoalRun,
-    /// The agents whose turn the open found interrupted and that still
-    /// wait for [`Self::continue_turn`]. An agent leaves when a turn
-    /// starts on it.
-    interrupted: Vec<AgentId>,
     /// Set once this materialization was ended from inside a request (see
     /// [`Self::stop_with`]). The driver loop returns when it sees it.
     stopped: bool,
@@ -153,7 +152,6 @@ impl Driver {
     ) -> Self {
         let turns = Turns::new();
         let goal = goal::GoalRun::new(session.status().goal.clone());
-        let interrupted = session.core.interrupted.clone();
         Self {
             session,
             shared,
@@ -162,11 +160,10 @@ impl Driver {
             requests,
             persistence_failure,
             persistence_failed: false,
-            compaction_failed: false,
+            cancelling: HashMap::new(),
             waiting_for_input: false,
             goal_resume_pending: false,
             goal,
-            interrupted,
             stopped: false,
             goal_revision,
         }
@@ -260,7 +257,7 @@ impl Driver {
                     }
                 },
 
-                Some(committed) = self.events.recv() => self.on_committed(committed).await,
+                Some(committed) = self.events.recv() => self.on_committed(committed),
 
                 joined = self.turns.join_next() => self.on_join(joined).await,
             }
@@ -288,7 +285,7 @@ impl Driver {
     /// the frames this task emits at the join (a cancellation notice) belong
     /// after them.
     async fn catch_up(&mut self) {
-        self.drain_events().await;
+        self.drain_events();
         while let Some(joined) = self.turns.try_join_next() {
             self.on_join(joined).await;
         }
@@ -298,10 +295,10 @@ impl Driver {
 
     /// Fold one item of the journal's stream. This is the only place the
     /// driver learns that the log grew.
-    async fn on_committed(&mut self, committed: Committed) {
+    fn on_committed(&mut self, committed: Committed) {
         match committed {
             Committed::Entries(entries) => self.on_entries(entries),
-            Committed::Event { event } => self.on_event(event).await,
+            Committed::Event { event } => self.on_event(event),
         }
     }
 
@@ -337,18 +334,16 @@ impl Driver {
     /// Fold one announcement of the session's stream: note what a turn's
     /// start or end means here, publish the frame, and start a wake if the
     /// event earned one.
-    async fn on_event(&mut self, event: AgentEvent) {
+    fn on_event(&mut self, event: AgentEvent) {
         self.observe_goal_event(&event);
         // Captured off a borrow, because `publish` below takes the
-        // event by value. The wake it decides on has to wait until after
-        // `mark_idle`: a wake does nothing for a busy owner, and a
-        // sub-agent that no turn of this task drives is busy until its
-        // turn's end is stored, so waking any earlier would find it busy
-        // and drop the wake. `TaskEnd` wakes
-        // unconditionally so a task notification reaches the model the moment
-        // its task finishes. `AgentEnd` only when something is actually
-        // queued, because a sub-agent's initial run ends inside its parent's
-        // turn and never reaches the join arm.
+        // event by value. An agent stores its turn's end before it
+        // announces it, so a sub-agent that no turn of this task drives
+        // is no longer busy when its `AgentEnd` is folded here. `TaskEnd`
+        // wakes whatever waits, so a task notification reaches the model
+        // the moment its task finishes. `AgentEnd` only when something is
+        // actually queued, because a sub-agent's initial run ends inside
+        // its parent's turn and never reaches the join arm.
         let trigger = match &event {
             AgentEvent::TaskEnd { agent_id, .. } => Some((*agent_id, false)),
             AgentEvent::AgentEnd { agent_id, .. } => Some((*agent_id, true)),
@@ -361,13 +356,13 @@ impl Driver {
             AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
         );
         self.observe_turn_bracket(&event);
-        if let AgentEvent::AgentEnd { agent_id, .. } = event {
-            self.mark_idle(agent_id).await;
-        }
         self.publish_event(event);
-        if !self.session.is_draining()
-            && let Some((owner, conditional)) = trigger
-            && self.automatic_wake_allowed(owner)
+        // A turn this task drives ends at its join, which is where what
+        // the user asked for since a cancel is looked at.
+        let asked = matches!(trigger, Some((owner, true))
+            if !self.turns.is_driving(owner) && self.asked_since_cancel(owner));
+        if let Some((owner, conditional)) = trigger
+            && (asked || self.may_start_unasked(owner))
             && (!conditional || !self.session.waiting(owner).is_empty())
         {
             self.wake(owner);
@@ -381,12 +376,10 @@ impl Driver {
     /// busy is not folded from these (see [`Self::is_busy`]).
     fn observe_turn_bracket(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::AgentStart { agent_id, .. } => {
-                self.interrupted.retain(|agent| agent != agent_id);
-                if *agent_id == AgentId::Main {
-                    self.waiting_for_input = false;
-                }
-            }
+            AgentEvent::AgentStart {
+                agent_id: AgentId::Main,
+                ..
+            } => self.waiting_for_input = false,
             AgentEvent::AgentEnd {
                 agent_id: AgentId::Main,
                 waiting,
@@ -406,42 +399,25 @@ impl Driver {
     /// takes turns this task does not drive, inside its parent's tool call
     /// and as a background task, so for it the turn state the session
     /// holds answers as well: working from the entry that starts the turn
-    /// until an entry or [`Self::mark_idle`] ends it.
+    /// until an entry or its agent ends it.
     fn is_busy(&self, agent: AgentId) -> bool {
         self.turns.is_driving(agent)
             || (matches!(agent, AgentId::Sub(_))
                 && self.session.core.journal.turn(agent) == TurnState::Working)
     }
 
-    /// Handle one completed turn: store its end, end the sub-agent turns
-    /// it left behind, wake on pending work, and surface the outcome.
+    /// Handle one completed turn: end the turns its task left open, wake
+    /// on pending work, and surface the outcome.
     async fn on_join(&mut self, joined: Joined) {
         // A producer can emit its final events and finish after the select
         // loop polled an empty event channel but before it polls this join.
         // Fold those events before goal accounting and what this publishes.
-        self.drain_events().await;
+        self.drain_events();
         let Joined { agent, outcome } = joined;
         if agent == AgentId::Main {
-            // Main was driven until this join, so no automatic wake can precede
-            // this decision. Failure control uses the result, not its UI event.
-            if matches!(&outcome, Ok(Err(TurnError::Recoverable(error))) if error.is::<CompactionFailure>())
-            {
-                self.compaction_failed = true;
-            }
             self.goal.finish(&outcome);
         }
-        self.mark_idle(agent).await;
-        if agent == AgentId::Main {
-            // A main turn's end bounds every sub-agent turn it started in
-            // the foreground. One that was dropped, by a cancel or a panic,
-            // stored no end and announced none. A turn this task drives
-            // and a background run are not the main turn's and go on.
-            for n in self.session.core.journal.working_subs() {
-                if !self.session.core.task_registry.agent_task_running(n) {
-                    self.mark_idle(AgentId::Sub(n)).await;
-                }
-            }
-        }
+        self.end_unended_turns(agent).await;
         if self.stopped {
             return;
         }
@@ -478,9 +454,9 @@ impl Driver {
         // failed before it took its pending work, and a wake would then
         // fail the same way, again and again. The work waits for the user.
         let fatal = matches!(result, Err(TurnError::Fatal(_)));
-        if !self.session.is_draining()
-            && !fatal
-            && self.automatic_wake_allowed(agent)
+        let asked = self.asked_since_cancel(agent);
+        if !fatal
+            && (asked || self.may_start_unasked(agent))
             && !self.session.waiting(agent).is_empty()
         {
             self.wake(agent);
@@ -516,22 +492,43 @@ impl Driver {
         self.shared.fanout.mark_list_dirty();
     }
 
-    fn automatic_wake_allowed(&self, owner: AgentId) -> bool {
-        owner != AgentId::Main || !self.compaction_failed
+    /// Whether a turn may start for `agent` that the user did not ask
+    /// for: for a task that ended, for input that waited, for a goal's
+    /// continuation. Everything that starts a turn in reaction to
+    /// something asks here first.
+    ///
+    /// It may not while the agent waits for the user: its turn was
+    /// cancelled, cut short by a host that ended, or stopped over a
+    /// failed compaction (see [`TurnState::waits_for_user`]). What is
+    /// accepted for it is stored and waits with it. A prompt, a steer
+    /// that starts a turn and `continue` do not ask here, and the turn
+    /// they start takes what waited. Resuming a goal takes its agent out
+    /// of the wait (see [`Self::goal_action`]).
+    ///
+    /// The state is the one the session's store holds for the agent's
+    /// thread on the selected branch, so a head switch and a reopen
+    /// change the answer with it.
+    fn may_start_unasked(&self, agent: AgentId) -> bool {
+        !self.session.is_draining() && !self.session.core.journal.turn(agent).waits_for_user()
+    }
+
+    /// Whether the user queued input for `agent` after cancelling the turn
+    /// that has now ended (see [`Self::cancelling`]). Asked once, where
+    /// that turn's end is handled.
+    fn asked_since_cancel(&mut self, agent: AgentId) -> bool {
+        !self.session.is_draining() && self.cancelling.remove(&agent) == Some(true)
     }
 
     /// Start a wake on `owner`: a turn that takes its pending input and
     /// task notifications. A no-op for a busy owner, whose running turn
     /// takes them, and for one with no live handle. A wake that finds
     /// nothing to deliver starts no turn and stores nothing.
+    ///
+    /// A caller that wakes in reaction to something asks
+    /// [`Self::may_start_unasked`] first.
     fn wake(&mut self, owner: AgentId) {
         if self.is_busy(owner) {
             return;
-        }
-        // Reactive callers check the hold. A user-resumed goal can also
-        // wake pending work, and that deliberate start releases it.
-        if owner == AgentId::Main {
-            self.compaction_failed = false;
         }
         self.prepare_goal_turn(owner, false);
         self.turns.spawn(
@@ -543,12 +540,17 @@ impl Driver {
         self.refresh_state();
     }
 
-    /// Store that `agent`'s turn ended in this process, whether it
-    /// finished, failed or was cancelled. Its entries stored it as
-    /// working, so a turn that stored none, or whose last entry ended
-    /// it, has nothing to end and this writes nothing. A no-op
-    /// while this task drives a turn of the agent: that turn ends when it
-    /// is joined.
+    /// Store as idle the turns that the joined task of `agent` left
+    /// stored as working. An agent stores its own turn's end (see
+    /// [`aj_agent::store::SessionStore::turn_ended`]), so this is for a
+    /// turn that never got there, and it is the one place that ends a
+    /// turn for its agent:
+    ///
+    /// - `agent`'s own, when its task panicked.
+    /// - A sub-agent's that the main agent's turn ran inside a tool call
+    ///   and dropped, by a cancel or a panic. A main turn's end bounds
+    ///   every such turn. A turn this task drives and a background run
+    ///   are not the main turn's and go on.
     ///
     /// A draining session is closed for writing (see [`Self::wind_down`]),
     /// so nothing is stored for it. A turn the host stops stays marked
@@ -561,14 +563,29 @@ impl Driver {
     /// sub-agent is busy, so a host that went on would hold an agent busy
     /// that no turn will ever end. The next open settles the turn as it
     /// settles one a dead host left.
-    async fn mark_idle(&mut self, agent: AgentId) {
-        if self.session.is_draining() || self.turns.is_driving(agent) {
-            return;
+    async fn end_unended_turns(&mut self, agent: AgentId) {
+        let journal = self.session.core.journal.clone();
+        let mut left = vec![agent];
+        if agent == AgentId::Main {
+            let tasks = &self.session.core.task_registry;
+            let dropped = journal.working_subs().into_iter();
+            left.extend(
+                dropped
+                    .filter(|n| !tasks.agent_task_running(*n))
+                    .map(AgentId::Sub),
+            );
         }
-        let journal = &self.session.core.journal;
-        if let Err(error) = journal.set_turn(agent, TurnState::Idle).await {
-            tracing::warn!("could not record that {agent:?}'s turn ended: {error}");
-            self.stop_with(turn_end_unsaved_message(&error)).await;
+        for agent in left {
+            if self.session.is_draining()
+                || self.turns.is_driving(agent)
+                || journal.turn(agent) != TurnState::Working
+            {
+                continue;
+            }
+            if let Err(error) = journal.set_turn(agent, TurnState::Idle).await {
+                tracing::warn!("could not record that {agent:?}'s turn ended: {error}");
+                self.stop_with(turn_end_unsaved_message(&error)).await;
+            }
         }
     }
 
@@ -744,9 +761,9 @@ impl Driver {
     /// caller drains because something it does next has to come after what
     /// is already committed: a frame it publishes itself, a decision it
     /// takes on the folded state, or a stream it is about to close.
-    async fn drain_events(&mut self) {
+    fn drain_events(&mut self) {
         while let Ok(committed) = self.events.try_recv() {
-            self.on_committed(committed).await;
+            self.on_committed(committed);
         }
     }
 
@@ -771,6 +788,9 @@ impl Driver {
                 // The cancel touches no store and comes first, so nothing
                 // the store refuses can keep the turn running.
                 let outcome = self.cancel(agent);
+                if outcome.is_ok() && self.is_busy(agent) {
+                    self.cancelling.entry(agent).or_insert(false);
+                }
                 if agent == AgentId::Main {
                     self.pause_goal();
                 }
@@ -857,6 +877,7 @@ impl Driver {
         }
         self.edit_queue(agent, QueueEdit::FollowUp(&content))
             .await?;
+        self.note_asked(agent);
         Ok(CommandOutcome::Accepted)
     }
 
@@ -872,12 +893,21 @@ impl Driver {
                 QueueEdit::Steer(&text)
             };
             self.edit_queue(agent, edit).await?;
+            self.note_asked(agent);
             return Ok(CommandOutcome::Accepted);
         }
         if text.is_empty() {
             return Ok(CommandOutcome::Accepted);
         }
         self.start_with(agent, &[UserContent::text(text)]).await
+    }
+
+    /// Note that the user queued input for busy `agent`, which matters
+    /// when they cancelled its turn before (see [`Self::cancelling`]).
+    fn note_asked(&mut self, agent: AgentId) {
+        if let Some(asked) = self.cancelling.get_mut(&agent) {
+            *asked = true;
+        }
     }
 
     /// Route a cancel to the mechanism that owns `agent`'s turn.
@@ -977,26 +1007,20 @@ impl Driver {
         })
     }
 
-    /// Continue every interrupted turn that still waits, for the main
-    /// agent and for sub-agents alike. Returns whether any turn started.
+    /// Continue every interrupted turn of the selected branch, for the
+    /// main agent and for sub-agents alike. Which those are is read from
+    /// the turn states the session's store holds, so a head switch
+    /// changes the answer with the branch. Returns whether any turn
+    /// started.
     async fn resume_interrupted(&mut self) -> Result<bool, HostError> {
         let mut resumed = false;
-        for agent in self.interrupted.clone() {
+        for agent in self.session.core.journal.interrupted() {
             if self.is_busy(agent) {
                 continue;
             }
-            // The main agent's turn may have been answered since: a prompt
-            // or a wake continues it as well as this does.
-            let unanswered = match agent {
-                AgentId::Main => self.main_turn_unanswered().await,
-                AgentId::Sub(_) => true,
-            };
-            self.interrupted.retain(|waiting| *waiting != agent);
-            if unanswered {
-                self.pick_up(agent).await?;
-                self.spawn(agent, TurnStart::Continue)?;
-                resumed = true;
-            }
+            self.pick_up(agent).await?;
+            self.spawn(agent, TurnStart::Continue)?;
+            resumed = true;
         }
         Ok(resumed)
     }
@@ -1137,9 +1161,6 @@ impl Driver {
             return Err(HostError::Internal(
                 format!("{} has no live agent", agent_label(agent)).into(),
             ));
-        }
-        if agent == AgentId::Main {
-            self.compaction_failed = false;
         }
         self.refresh_state();
         self.shared.fanout.mark_list_dirty();
@@ -1311,7 +1332,7 @@ impl Driver {
 
         // Fold the change's commit now, so it is published before the
         // `state` frame below and before the command is answered.
-        self.drain_events().await;
+        self.drain_events();
         let confirmation = outcome.unstored().then(|| outcome.notice.clone());
         let incomplete = (!outcome.notes.is_empty()).then(|| {
             format!(
@@ -1387,7 +1408,7 @@ impl Driver {
             .map_err(internal)?;
         choices.set(&provider, account.clone());
         // The change's commit goes out before the `state` frame.
-        self.drain_events().await;
+        self.drain_events();
         self.publish_state();
         Ok(confirmed(&entry, confirmation))
     }
@@ -1434,7 +1455,7 @@ impl Driver {
         };
         self.session.core.agent.lock().await.set_session_env(env);
         // The change's commit goes out before the `state` frame.
-        self.drain_events().await;
+        self.drain_events();
         self.publish_state();
         self.shared.fanout.mark_list_dirty();
         Ok(confirmed(&entry, "Session environment changed".to_string()))
@@ -1581,7 +1602,7 @@ impl Driver {
         // task's end wakes its owner). From the check to the head move only
         // this task could start work, and it does not: it takes no request
         // and folds no event until the switch returns.
-        self.drain_events().await;
+        self.drain_events();
         self.require_quiesced()?;
 
         // Cloned so the guard does not borrow `self`.
@@ -1698,7 +1719,7 @@ impl Driver {
             // The position of what the switch appended belongs to the row
             // of the branch it landed on. Nothing else is on the stream:
             // the session is quiesced and this task holds the log.
-            self.drain_events().await;
+            self.drain_events();
             let mut status = self.session.status();
             status.goal = self.goal.current.clone();
             (status.settings, status.oracle_settings) = settings_of(&self.session.core.run_config);

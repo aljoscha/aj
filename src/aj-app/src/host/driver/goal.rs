@@ -20,7 +20,7 @@ use aj_agent::TurnError;
 use aj_agent::events::{AgentEvent, AgentId};
 use aj_agent::goal::{Goal, GoalAction, GoalError, GoalRequest, GoalStatus};
 use aj_models::types::{AssistantContent, ErrorCategory, Message};
-use aj_session::LogEntryKind;
+use aj_session::{LogEntryKind, TurnState};
 
 use super::{Driver, HostError, TurnStart};
 
@@ -405,7 +405,10 @@ impl Driver {
     }
 
     pub(super) async fn continue_goal(&mut self) -> Result<(), GoalError> {
-        if self.session.is_draining() || !self.goal.pursuing() || self.is_busy(AgentId::Main) {
+        if !self.goal.pursuing()
+            || self.is_busy(AgentId::Main)
+            || !self.may_start_unasked(AgentId::Main)
+        {
             return Ok(());
         }
         if !self.goal_tools_available() {
@@ -688,8 +691,27 @@ impl Driver {
         if resumes_work {
             self.waiting_for_input = false;
             self.goal_resume_pending = self.is_busy(AgentId::Main);
+            self.stop_waiting_for_user().await?;
         }
         Ok(self.goal.current.clone())
+    }
+
+    /// Take the main agent out of its wait for the user, because the user
+    /// set its goal going: store its turn as idle, so that the goal's
+    /// continuation may start a turn for it. That turn takes what waited.
+    /// On an error the agent still waits, and asking again tries again.
+    async fn stop_waiting_for_user(&self) -> Result<(), GoalError> {
+        let journal = &self.session.core.journal;
+        if !self.goal.active()
+            || self.is_busy(AgentId::Main)
+            || !journal.turn(AgentId::Main).waits_for_user()
+        {
+            return Ok(());
+        }
+        let released = journal.set_turn(AgentId::Main, TurnState::Idle).await;
+        released.map_err(|err| GoalError::Storage(err.to_string()))?;
+        self.refresh_state();
+        Ok(())
     }
 
     pub(super) async fn goal_request(

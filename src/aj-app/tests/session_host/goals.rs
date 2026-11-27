@@ -1532,6 +1532,42 @@ async fn goal_main_cancel_pauses_but_attaching_to_live_work_does_not() {
     h.host.shutdown().await;
 }
 
+/// A cancel leaves the main agent stopped and its goal paused, and
+/// nothing goes on by itself. Resuming the goal is the user setting the
+/// agent going again: the goal's continuation starts a turn.
+#[tokio::test]
+async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
+    use super::interruptions::{command, held, next};
+    let (h, mut requests) = held();
+    let session = h.create().await;
+    let mut client = Client::attach(&h.host, &session).await;
+    action(&h.host, &session, create()).await;
+    let _pursuing = next(&mut requests).await;
+    let cancel = Command::Cancel {
+        agent: AgentId::Main,
+    };
+    command(&h, &session, cancel).await;
+    client.pump_until_idle().await;
+    wait_goal(&h, &session, GoalStatus::Paused).await;
+    let threads = || {
+        let rows = h.persistence.stored_rows(&session).into_iter();
+        rows.filter(|row| row.starts_with("thread"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(threads(), ["thread 1 main - stopped"]);
+    assert!(requests.try_recv().is_err(), "nothing goes on by itself");
+
+    action(&h.host, &session, GoalAction::Resume).await;
+    let resumed = next(&mut requests).await;
+    let done = json!({"status": "complete"});
+    resumed.answer(calling("verified", "complete", "update_goal", done));
+    let reporting = next(&mut requests).await;
+    reporting.answer(finalized_text_message("finished"));
+    wait_goal(&h, &session, GoalStatus::Complete).await;
+    assert_eq!(threads(), ["thread 1 main - idle"]);
+    h.host.shutdown().await;
+}
+
 #[tokio::test]
 async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a_prompt() {
     let h = Harness::new(Vec::new());

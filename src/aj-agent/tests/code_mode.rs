@@ -819,6 +819,10 @@ where
         Box::pin(async { Ok(()) })
     }
 
+    fn turn_ended(&self, _: AgentId, _: aj_agent::store::TurnEnd) -> StoreFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn message<'a>(&'a self, _: AgentId, _: &'a AgentMessage) -> StoreFuture<'a, u64> {
         Box::pin(async { Ok(1) })
     }
