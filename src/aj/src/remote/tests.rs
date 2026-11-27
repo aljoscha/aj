@@ -1253,6 +1253,8 @@ fn background_task_turn() -> Vec<AssistantMessage> {
 
 /// A host over a temp store, served on a loopback port, plus a client for it.
 struct Fixture {
+    /// Declared first, so it runs while the store is still there.
+    _tasks: aj_app::test_support::RecordedTasks,
     _dir: TempDir,
     host: SessionHost,
     server: RemoteServer,
@@ -1292,6 +1294,9 @@ impl Fixture {
             .expect("bind a loopback control port");
         let client = RemoteClient::new(&server.url()).expect("client");
         Self {
+            _tasks: aj_app::test_support::RecordedTasks(ProjectSessions::new(
+                dir.path().join("sessions"),
+            )),
             _dir: dir,
             host,
             server,
@@ -1883,6 +1888,8 @@ async fn frontend_shutdown_stops_accepting_before_host_teardown_finishes() {
         client: _,
         config: _,
         layers: _,
+        // Bound last, so it is dropped before the directory.
+        _tasks,
     } = fixture;
     let shutdown_host = host.clone();
     let shutdown = tokio::spawn(async move {

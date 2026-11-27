@@ -642,6 +642,20 @@ impl Default for Written {
     }
 }
 
+/// Stops the background commands the store still records when the test
+/// ends, however it ends, a panic included. A task record outlives its host
+/// by design, so nothing else would. Hold it so that it is dropped before
+/// the store's directory is removed: it reads the store to find them.
+pub struct RecordedTasks(pub ProjectSessions);
+
+impl Drop for RecordedTasks {
+    fn drop(&mut self) {
+        for pid in self.0.recorded_task_pids() {
+            drop(aj_tools::testing::Reaper(pid));
+        }
+    }
+}
+
 /// A directory of its own for one fixture's session, removed when the
 /// fixture drops. Made with `std` alone: this module is compiled into the
 /// crate under a feature, and the crate takes no dependency for it.

@@ -455,16 +455,6 @@ mod tests {
         }
     }
 
-    /// Kill background command `id` and wait until it is gone. A command
-    /// belongs to its record, so nothing else ends one a test leaves
-    /// running.
-    async fn stop_command(registry: &aj_agent::TaskRegistry, id: TaskId) {
-        assert!(registry.kill(id));
-        tokio::time::timeout(Duration::from_secs(10), registry.wait_terminal(id))
-            .await
-            .expect("the command stops");
-    }
-
     async fn read_task(
         ctx: &mut DummyToolContext,
         id: TaskId,
@@ -711,8 +701,6 @@ mod tests {
             .await
             .expect("task_stop executes");
         assert!(stop.is_error);
-
-        stop_command(&ctx.task_registry(), id).await;
     }
 
     /// `task_stop` kills the whole process group: a grandchild
@@ -928,8 +916,6 @@ mod tests {
             "wire: {wire:?}"
         );
         assert!(!wire.contains(&format!("#{foreign_id}")), "wire: {wire:?}");
-
-        stop_command(&registry, own_id).await;
     }
 
     /// Output source standing in for an agent-backed task: no
@@ -1009,7 +995,6 @@ mod tests {
 #[cfg(test)]
 mod production_identity_tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use aj_agent::events::AgentId;
     use aj_agent::tool::{TaskKind, TaskOutputSource, TaskRead};
@@ -1133,7 +1118,10 @@ mod production_identity_tests {
     /// wrapper rather than a test double.
     #[tokio::test]
     async fn sub_agent_resolves_its_own_task_but_not_mains() {
-        let registry = TaskRegistry::default();
+        // The child's command is recorded here, and killed when the test ends.
+        let store = aj_agent::store::MemoryStore::default();
+        let _commands = crate::testing::RecordedCommands(store.clone());
+        let registry = TaskRegistry::new(Arc::new(store.clone()));
         // Main's task takes id #1; the child's backgrounded command
         // takes #2, so the scripted calls can name both up front.
         let (main_task, _cancel) = registry.register_unowned_for_test(
@@ -1179,7 +1167,6 @@ mod production_identity_tests {
 
         // The child's task leaves its files here.
         let dir = tempfile::TempDir::new().expect("create temp dir");
-        let store = aj_agent::store::MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             vec![
@@ -1228,13 +1215,5 @@ mod production_identity_tests {
             main_wire.contains("Background task #1 belongs to another agent"),
             "wire: {main_wire}"
         );
-
-        // Main's stand-in entry has no driver, so only the real task is
-        // worth stopping. A command belongs to its record, so nothing
-        // else ends it.
-        assert!(registry.kill(2));
-        tokio::time::timeout(Duration::from_secs(5), registry.wait_terminal(2))
-            .await
-            .expect("the child's command stops");
     }
 }

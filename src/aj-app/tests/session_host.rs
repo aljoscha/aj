@@ -22,7 +22,7 @@ use aj_app::host::{
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{
-    CanonicalState, assert_canonical_eq, assert_no_dangling, finalized_text_message,
+    CanonicalState, RecordedTasks, assert_canonical_eq, assert_no_dangling, finalized_text_message,
     finalized_text_message_with_usage, queue_follow_up, queued_counts, queued_kind,
     queued_messages, queued_text, scripted_model_info, stored_messages,
 };
@@ -132,19 +132,6 @@ struct Harness {
     /// what a turn does (the compaction budget, say).
     config: Arc<StdMutex<Config>>,
     host: SessionHost,
-}
-
-/// Stops the background commands the store still records when the test
-/// ends, however it ends. A task record outlives its host by design,
-/// so nothing else would.
-struct RecordedTasks(ProjectSessions);
-
-impl Drop for RecordedTasks {
-    fn drop(&mut self) {
-        for pid in self.0.recorded_task_pids() {
-            kill_task_group(pid);
-        }
-    }
 }
 
 /// Kill the process group a recorded background command leads.

@@ -424,7 +424,9 @@ async fn background_task_notice_wakes_idle_assignment_and_fulfills_original_call
     let child = delegate(&h, &session, &mut requests).await;
     let gate = h._dir.path().join("evidence-gate");
     child.answer(calling("wait for evidence", "wait", "bash", json!({
-        "command": format!("mkfifo {gate:?}; read -r evidence < {gate:?}; printf '%s' \"$evidence\""),
+        // Opened for reading and writing, which does not wait for a writer,
+        // so the read can give up should nobody release it.
+        "command": format!("mkfifo {gate:?}; exec 3<>{gate:?}; read -r -t 120 evidence <&3; printf '%s' \"$evidence\""),
         "description": "collect evidence", "run_in_background": true
     })));
     let running = next(&mut requests).await;
@@ -679,8 +681,8 @@ async fn parent_cancel_stops_paused_and_resumed_assignments_but_preserves_detach
             "shell",
             "bash",
             json!({
-                "command":"mkfifo interruption-gate; read -r value < interruption-gate",
-                "description":"wait on an unopened FIFO", "run_in_background":true
+                "command":"mkfifo interruption-gate; exec 3<>interruption-gate; read -r -t 120 value <&3",
+                "description":"wait on a FIFO nobody writes", "run_in_background":true
             }),
         ));
         next(&mut requests).await.answer(calling(

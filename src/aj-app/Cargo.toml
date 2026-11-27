@@ -66,7 +66,8 @@ slow-tests = []
 # builders and a headless agent builder) to downstream crates' tests.
 # Kept behind a feature rather than `#[cfg(test)]` because a crate's
 # `cfg(test)` items are invisible to other crates.
-test-support = ["aj-agent/test-support", "aj-session/test-support"]
+# `aj-tools/testing` has the guard that kills a test's background commands.
+test-support = ["aj-agent/test-support", "aj-session/test-support", "aj-tools/testing"]
 
 [lints]
 workspace = true

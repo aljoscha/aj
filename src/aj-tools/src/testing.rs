@@ -10,11 +10,14 @@ use std::sync::Arc;
 use aj_agent::TaskRegistry;
 use aj_agent::bus::EventBus;
 use aj_agent::events::AgentId;
+use aj_agent::store::MemoryStore;
 use aj_agent::tool::{
     SpawnMode, SpawnResult, StartedTask, TaskEventSink, TaskKind, TaskOutputSource, ToolContext,
     ToolDetails,
 };
 use tokio_util::sync::CancellationToken;
+
+use crate::tools::bash::DetachedProcess;
 
 /// No-op [`ToolContext`] for exercising new-shape
 /// [`aj_agent::tool::ToolDefinition`] implementations from unit tests.
@@ -24,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 /// `spawn_agent` returns an error; `emit_update` discards
 /// snapshots; `cancellation` returns a fresh token that never fires.
 /// Background tasks register against the (default) `task_registry`,
-/// which records them in a memory store of its own, and emit on a bus with no subscribers, owned by `agent_id`, which
+/// which records them in `commands`, and emit on a bus with no subscribers, owned by `agent_id`, which
 /// defaults to [`AgentId::Main`]. Every call is `dummy-call`.
 pub struct DummyToolContext {
     /// Working directory returned by [`ToolContext::working_directory`].
@@ -40,6 +43,41 @@ pub struct DummyToolContext {
     /// Identity surfaced by [`ToolContext::agent_id`] and recorded as
     /// the owner of tasks started through this context.
     pub agent_id: AgentId,
+    /// The store `task_registry` starts on. Dropping the context kills the
+    /// background commands still recorded in it.
+    pub commands: RecordedCommands,
+}
+
+/// Kills the process group `pid` leads when dropped, so a command a test
+/// started ends however the test ends, a panic included. A background
+/// command outlives its host by design, so nothing else would end it.
+pub struct Reaper(pub u32);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        // Group 0 is our own and group 1 is the broadcast to everything.
+        #[cfg(unix)]
+        if let Some(pid) = i32::try_from(self.0).ok().filter(|pid| *pid > 1) {
+            use nix::sys::signal::{Signal, killpg};
+            let _ = killpg(nix::unistd::Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+}
+
+/// A [`Reaper`] for every background command recorded in the store and not
+/// ended when this is dropped. For a test whose task registry records in a
+/// [`MemoryStore`]: clones share one store.
+#[derive(Default)]
+pub struct RecordedCommands(pub MemoryStore);
+
+impl Drop for RecordedCommands {
+    fn drop(&mut self) {
+        for task in self.0.recorded_tasks() {
+            if let Ok(process) = serde_json::from_value::<DetachedProcess>(task.state) {
+                drop(Reaper(process.pid));
+            }
+        }
+    }
 }
 
 impl DummyToolContext {
@@ -53,12 +91,14 @@ impl DummyToolContext {
 
 impl Default for DummyToolContext {
     fn default() -> Self {
+        let commands = RecordedCommands::default();
         Self {
             working_directory: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             cancellation: CancellationToken::new(),
-            task_registry: TaskRegistry::default(),
+            task_registry: TaskRegistry::new(Arc::new(commands.0.clone())),
             bus: EventBus::new(),
             agent_id: AgentId::Main,
+            commands,
         }
     }
 }

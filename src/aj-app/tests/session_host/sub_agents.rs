@@ -354,7 +354,8 @@ async fn a_sub_agents_queued_message_survives_a_reopen() {
 /// End `harness`'s host as its process dying would: its drivers are aborted
 /// where they stand and nothing is written afterwards. Returns a host over
 /// the same store whose inferences the test answers, and what keeps the
-/// store alive.
+/// store alive. That drops the task guard before the directory, as the
+/// harness does, so the guard still finds the store.
 pub(super) async fn crashed(
     harness: Harness,
     session: &str,
@@ -382,7 +383,7 @@ pub(super) async fn crashed(
         }
     })
     .await;
-    (revived, requests, (_dir, _tasks))
+    (revived, requests, (_tasks, _dir))
 }
 
 /// The report on sub-agent `child`'s box in a fresh attach, with its status.

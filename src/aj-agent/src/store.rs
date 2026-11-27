@@ -129,6 +129,7 @@ mod memory {
         waiting: Mutex<HashMap<AgentId, WaitingList>>,
         stored: Mutex<Vec<Stored>>,
         watch: Mutex<Option<Watch>>,
+        tasks: Mutex<BTreeMap<TaskId, RecordedTask>>,
     }
 
     /// A store that holds in memory what it is given and what waits. For
@@ -189,6 +190,13 @@ mod memory {
                     _ => None,
                 })
                 .collect()
+        }
+
+        /// The tasks recorded here that have not ended, so a test can stop
+        /// what it started.
+        pub fn recorded_tasks(&self) -> Vec<RecordedTask> {
+            let tasks = self.0.tasks.lock().expect("memory store mutex poisoned");
+            tasks.values().cloned().collect()
         }
 
         /// Call `watch` with each thing stored from now on, before the
@@ -333,7 +341,9 @@ mod memory {
             Ok(())
         }
 
-        fn record(&self, _: &RecordedTask) -> Result<(), BoxError> {
+        fn record(&self, task: &RecordedTask) -> Result<(), BoxError> {
+            let mut tasks = self.0.tasks.lock().expect("memory store mutex poisoned");
+            tasks.insert(task.id, task.clone());
             Ok(())
         }
 
@@ -341,7 +351,15 @@ mod memory {
             Ok(())
         }
 
-        fn finish(&self, _: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError> {
+        fn finish(
+            &self,
+            id: TaskId,
+            owner: AgentId,
+            notice: &AgentMessage,
+        ) -> Result<(), BoxError> {
+            let mut tasks = self.0.tasks.lock().expect("memory store mutex poisoned");
+            tasks.remove(&id);
+            drop(tasks);
             self.notify(owner, notice.clone());
             Ok(())
         }

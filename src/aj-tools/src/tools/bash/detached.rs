@@ -1401,7 +1401,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::testing::DummyToolContext;
+    use crate::testing::{DummyToolContext, Reaper};
     use crate::tools::bash::BashInput;
     use aj_agent::tool::ToolDefinition;
 
@@ -1465,15 +1465,6 @@ mod tests {
         let ctx = DummyToolContext::default();
         ctx.task_registry().set_store(Arc::<Store>::clone(&store));
         (ctx, store)
-    }
-
-    /// Kills a command's process group when the test ends, however it ends.
-    struct Reaper(DetachedProcess);
-
-    impl Drop for Reaper {
-        fn drop(&mut self) {
-            self.0.signal(true);
-        }
     }
 
     async fn launch_in(
@@ -1618,6 +1609,24 @@ mod tests {
         wait_for(|| !running(command_pid), "the command to be killed").await;
     }
 
+    /// A test's context kills the background commands it still records
+    /// when it is dropped, so a test that fails leaves none running.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_the_test_context_kills_its_background_commands() {
+        let dir = scratch();
+        let pid_file = dir.path().join("pid");
+        let mut ctx = DummyToolContext::default();
+        let command = format!("echo $$ > '{}'; sleep 300", pid_file.display());
+        launch_in(&mut ctx, &dir, &command).await.expect("launch");
+        wait_for(|| pid_in(&pid_file).is_some(), "the command to start").await;
+        let command_pid = pid_in(&pid_file).unwrap();
+        assert!(running(command_pid));
+
+        drop(ctx);
+        wait_for(|| !running(command_pid), "the command to be killed").await;
+    }
+
     /// The status is the shell's, so a signal death is `128 + N`, whether
     /// the command or the wrapper itself was killed.
     #[tokio::test]
@@ -1637,7 +1646,7 @@ mod tests {
             .await
             .expect("launch");
         let process = store.process();
-        let _reaper = Reaper(process.clone());
+        let _reaper = Reaper(process.pid);
         assert!(process.alive());
         nix::sys::signal::kill(process.pgid().unwrap(), nix::sys::signal::Signal::SIGKILL)
             .expect("kill the wrapper");
@@ -1658,6 +1667,7 @@ mod tests {
             pid_file.display()
         );
         launch_in(&mut ctx, &dir, &command).await.expect("launch");
+        let _reaper = Reaper(store.process().pid);
         wait_for(|| pid_in(&pid_file).is_some(), "the child's pid").await;
         let child = pid_in(&pid_file).unwrap();
         assert!(running(child));
@@ -1703,7 +1713,7 @@ mod tests {
         ctx.task_registry().set_store(Arc::<Store>::clone(&store));
         let command = format!("sleep 300 & echo $! > '{}'; echo done", pid_file.display());
         launch_in(&mut ctx, &dir, &command).await.expect("launch");
-        let _reaper = Reaper(store.process());
+        let _reaper = Reaper(store.process().pid);
         assert_eq!(terminal(&ctx, 1).await, TaskStatus::Exited(Some(0)));
         let child = pid_in(&pid_file).expect("the child's pid");
         assert!(running(child), "the straggler is left alone");
@@ -1729,7 +1739,7 @@ mod tests {
         assert!(error.to_string().contains("was not run"), "{error}");
 
         let process = store.process();
-        let _reaper = Reaper(process.clone());
+        let _reaper = Reaper(process.pid);
         wait_for(|| !running(process.pid), "the wrapper to be gone").await;
         assert!(!marker.exists(), "the command ran unrecorded");
         wait_for(|| !process.group_alive(), "the wrapper to be reaped").await;
@@ -1792,7 +1802,7 @@ mod tests {
             .expect("start")
             .unwrap_or_else(|_| panic!("the wrapper spawns"));
         let (process, _watch, lifeline) = spawned.hold();
-        let _reaper = Reaper(process.clone());
+        let _reaper = Reaper(process.pid);
         wait_for(|| pid_in(&pid_file).is_some(), "the command to run").await;
 
         process.signal(false);
@@ -1907,7 +1917,7 @@ mod tests {
             .await
             .expect("launch");
         let process = store.process();
-        let _reaper = Reaper(process.clone());
+        let _reaper = Reaper(process.pid);
         let registry = recorded.task_registry();
         registry.shutdown();
         assert!(registry.quiesce(Duration::from_secs(5)).await);
@@ -2061,7 +2071,7 @@ mod tests {
             .expect("start")
             .unwrap_or_else(|_| panic!("the wrapper spawns"));
         let (process, _reaped) = spawned.go();
-        let _reaper = Reaper(process.clone());
+        let _reaper = Reaper(process.pid);
 
         let mut watch = Watch::Pid(Exit::default());
         let pending = tokio::time::timeout(Duration::from_millis(200), watch.ended(&process));
@@ -2173,6 +2183,7 @@ mod tests {
             .spawn()
             .expect("spawn");
         let pid = child.id();
+        let _reaper = Reaper(pid);
         let start_time = process_start_time(pid).expect("a running group leader");
         let process = |start_time| DetachedProcess {
             pid,

@@ -256,6 +256,9 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
  {
     let scenario = async {
         let dir = task_lifetime_dir();
+        let _tasks = crate::test_support::RecordedTasks(aj_session::ProjectSessions::new(
+            dir.path().join("sessions"),
+        ));
         let gate = dir.path().join("task-gate");
         assert!(
             std::process::Command::new("mkfifo")
@@ -272,7 +275,9 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
             id: "background-work".into(),
             name: "bash".into(),
             arguments: serde_json::json!({
-                "command": format!("read -r token < '{}'; printf 'LATE_TASK_RESULT\\n'", gate.display()),
+                // Opened for reading and writing, which does not wait for a
+                // writer, so the read can give up should nobody release it.
+                "command": format!("exec 3<>'{}'; read -r -t 120 token <&3; printf 'LATE_TASK_RESULT\\n'", gate.display()),
                 "description": "wait for test-controlled completion",
                 "run_in_background": true
             }),
