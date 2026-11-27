@@ -195,7 +195,7 @@ pub enum Severity {
 ///
 /// `Config::load` returns one of these per issue alongside the
 /// best-effort parsed config so the binary can surface them to the
-/// user (TUI chat scrollback, stderr in print mode) instead of
+/// user in the TUI chat scrollback instead of
 /// silently falling back to defaults.
 #[derive(Debug, Clone)]
 pub enum ConfigDiagnostic {
@@ -593,7 +593,7 @@ pub const MAX_SIDEBAR_COLS: u16 = 200;
 /// thinking_display = "summarized"
 /// verbosity = "low"
 /// theme = "dark"
-/// disabled_tools = ["todo_read", "todo_write"]
+/// disabled_tools = ["get_goal", "update_goal"]
 /// disabled_skills = ["example-skill"]
 /// show_thinking_block = false
 /// ```
@@ -652,7 +652,7 @@ pub struct Config {
     /// single italic "Thinking…" placeholder line. Toggled at
     /// runtime with the thinking-toggle chord.
     pub show_thinking_block: bool,
-    /// Show the inline per-turn "Token Usage - ..." rows in the
+    /// Show the inline per-response "Token Usage - ..." rows in the
     /// interactive TUI. Defaults to `true`. Usage is always
     /// recorded, this toggles only its visibility, so it takes
     /// effect at runtime.
@@ -692,16 +692,15 @@ pub struct Config {
     pub image_block: bool,
     /// Whether the interactive TUI syntax-highlights fenced code
     /// blocks when rendering markdown. Defaults to `false`, which
-    /// renders code-block bodies as plain text. Only affects
-    /// interactive rendering; print mode never highlights.
+    /// renders code-block bodies as plain text.
     pub syntax_highlighting: bool,
     /// Whether the agent automatically compacts context when occupancy
     /// crosses `compact_threshold`. Defaults to `true`. Also gates the
     /// reactive context-overflow recovery path.
     pub auto_compact: bool,
     /// Also check the main agent's provider-reported input occupancy after
-    /// each full tool batch, before the next inference, in interactive and
-    /// print mode. Requires `auto_compact` and uses `compact_threshold`.
+    /// each full tool batch, before the next inference.
+    /// Requires `auto_compact` and uses `compact_threshold`.
     /// Defaults to `false`. Never interrupts a streaming response.
     pub auto_compact_during_turn: bool,
     /// Fraction of the model's context window at which auto-compaction
@@ -727,12 +726,10 @@ pub struct Config {
     /// Use Codex-compatible JavaScript tool orchestration for models included
     /// in the bundled Codex Code Mode catalog. Other models use ordinary tools.
     pub code_mode: bool,
-    /// Directory for the spill files that carry a bash command's full
-    /// output: every background task's canonical output, and any
-    /// foreground run whose output was truncated for the model. Unset
-    /// uses the ambient temp directory (`TMPDIR`). Point it somewhere
-    /// with room when a small `/tmp` cannot hold what long-running
-    /// commands produce.
+    /// Directory for the files that carry a bash command's output. Unset,
+    /// they go to `~/.aj/tasks`: a command can outlive the process, and
+    /// the system cleans the temp directory. Point it somewhere with room
+    /// when that cannot hold what long-running commands produce.
     pub spill_dir: Option<String>,
     /// User keybinding overrides, `aj.*` action id to chord string (e.g.
     /// `"aj.palette.open" = "ctrl+p"`), parsed from the `[keybindings]`
@@ -1072,7 +1069,7 @@ impl Config {
         },
         ConfigOption {
             name: "show_token_usage",
-            description: "Show the inline per-turn token-usage rows in the TUI.",
+            description: "Show the inline per-response token-usage rows in the TUI.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.show_token_usage = v.try_into()?;
@@ -2865,7 +2862,7 @@ image_block = true
         config.thinking_display = Some(ConfigThinkingDisplay::Detailed);
         config.speed = Some(ConfigSpeed::Fast);
         config.theme = Some("light".to_string());
-        config.disabled_tools = vec!["bash".to_string(), "todo_read".to_string()];
+        config.disabled_tools = vec!["bash".to_string(), "get_goal".to_string()];
         config.show_thinking_block = true;
         config.show_token_usage = false;
         config.image_auto_resize = false;
@@ -2888,7 +2885,7 @@ image_block = true
         );
         assert_eq!(parsed.speed, Some(ConfigSpeed::Fast));
         assert_eq!(parsed.theme.as_deref(), Some("light"));
-        assert_eq!(parsed.disabled_tools, vec!["bash", "todo_read"]);
+        assert_eq!(parsed.disabled_tools, vec!["bash", "get_goal"]);
         assert!(parsed.show_thinking_block);
         assert!(!parsed.show_token_usage);
         assert!(!parsed.image_auto_resize);

@@ -1,187 +1,73 @@
-//! Catch-up equivalence for the client fold: a client that loses its
-//! connection mid-turn and re-attaches has to converge on the same
-//! durable-derived state as one that never dropped.
+//! Catch-up equivalence for the client fold: a client that attaches late,
+//! or loses its connection mid-turn and re-attaches, has to converge on
+//! the same state as one that watched the whole turn.
 //!
-//! The turn is a real scripted-provider run, so the frames are the exact
-//! shapes the agent emits, tagged with their log entries by the same
-//! forwarder a session host uses. The suffix a re-attach applies is the
-//! real `project_suffix` output, not a filtered replay of the live stream,
-//! and the fold under test is the real [`SessionClient`].
-
-use std::collections::BTreeSet;
+//! The turn is a real scripted-provider run. What a watching client is
+//! given is what the session's journal published: each commit's entries,
+//! and what the agent announced beside them. What an attaching client is
+//! given is a real block, read from the store for the position it offers.
+//! The fold under test is the real [`SessionClient`], which derives what it
+//! shows from the entries either way.
+//!
+//! What makes this converge is that a client is given each entry once, by
+//! position: a block carries the entries after the position the client
+//! offers, or starts the client afresh, and a commit that is both in a
+//! block and queued behind it is filtered by the host. The model does not
+//! make a second showing of an entry harmless, and nothing here relies on
+//! it.
 
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
-use aj_app::chat::{ChatState, EntryKind, SubAgentStatus, ToolStatus, reduce};
-use aj_app::client::SessionClient;
-use aj_app::session::AgentLifecycle;
+use aj_app::chat::{ChatState, EntryKind, SubAgentStatus, ToolStatus};
 use aj_app::test_support::{
-    CanonicalEntry, CanonicalState, assert_canonical_eq, assert_convergent_eq, assert_no_dangling,
-    build_tagged_test_agent, finalized_text_message, scripted_run_config,
+    CanonicalEntry, CanonicalState, FIXTURE_EPOCH, HostState, View, assert_canonical_eq,
+    assert_convergent_eq, assert_no_dangling, build_tagged_test_agent, finalized_text_message,
+    scripted_run_config,
 };
 use aj_models::types::{AssistantContent, AssistantError, ErrorCategory, StopReason, ToolCall};
-use aj_session::{ConversationPersistence, LogSnapshot, TaggedEvent, project_suffix};
-use aj_wire::{DurableEvent, Frame};
+use aj_session::{BranchRead, Committed, ProjectSessions};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-
-/// The session every frame in this harness belongs to.
-const SESSION: &str = "harness-session";
 
 /// The epoch the host serves under. One materialization means one epoch,
 /// which the client adopts on its first attach and keeps across every
 /// re-attach.
-const EPOCH: &str = "epoch-1";
+const EPOCH: &str = FIXTURE_EPOCH;
 
-/// One attached client: the fold under test plus the [`ChatState`] it
-/// folds into, which stays outside [`SessionClient`] because the TUI holds
-/// it behind widgets it cannot repoint.
-struct Client {
-    client: SessionClient,
-    chat: ChatState,
+/// A client that attached the session as soon as it was created. The
+/// store holds nothing of the session yet, so the block starts afresh
+/// and carries no entry: the turn's first commit creates the session
+/// and publishes its creation entries (its context notice) too.
+fn attached(seeded: &BranchRead) -> View {
+    let mut client = unattached();
+    reattach(&mut client, seeded, EPOCH);
+    client
 }
 
-impl Client {
-    /// A client that attached the session as soon as it was created: the
-    /// host serves the block of the seeded log, which holds the session's
-    /// creation records (its context notice) and no turn yet.
-    fn attached(seeded: &LogSnapshot) -> Self {
-        let mut this = Self {
-            client: SessionClient::new(SESSION.to_string()),
-            chat: ChatState::new(aj_agent::events::AgentSettings {
-                context_window: 200_000,
-                ..scripted_settings()
-            }),
-        };
-        this.reattach(seeded, EPOCH);
-        this
-    }
-
-    fn apply(&mut self, frame: Frame) {
-        let _ = self.client.apply(&mut self.chat, frame);
-    }
-
-    /// Apply one live frame of the recorded run.
-    fn live(&mut self, tagged: &TaggedEvent) {
-        self.apply(event_frame(EPOCH, tagged));
-    }
-
-    /// The attach block the host serves for the cursor this client offers:
-    /// the opening `state`, the projected suffix, `caught_up`, then the
-    /// conclusion sweep the host runs for every sub-agent it knows to be
-    /// idle.
-    fn reattach(&mut self, log: &LogSnapshot, epoch: &str) {
-        // A real client names its cursor in the stream request. A cursor
-        // from another epoch says nothing about this one, so the server
-        // serves everything instead.
-        let cursor = self
-            .client
-            .cursor()
-            .filter(|cursor| cursor.epoch == epoch)
-            .map(|cursor| cursor.seq);
-        // The projection leaves open exactly the brackets of the runs the
-        // host knows are still live. This attach is served against a
-        // finished log, so the host knows of none.
-        let mut backfill = project_suffix(log, cursor, &BTreeSet::new());
-        // The block's opening `state` carries the `working` seed, which no
-        // projected event can carry: a bracket whose `AgentEnd` fell into
-        // the disconnected window would otherwise leave a spinner running
-        // forever. This host is idle, the turn having finished.
-        self.apply(state_frame(epoch, false));
-        for tagged in backfill.by_ref() {
-            self.apply(event_frame(epoch, &tagged));
-        }
-        self.apply(caught_up_frame(epoch, log.last_seq()));
-        // After `caught_up` the host concludes every sub-agent it knows to
-        // be idle, which is what unwedges a box whose `SubAgentEnd` fell
-        // into the disconnected window with no durable entry behind it. It
-        // sweeps the runs the projection walked, not the log's full set,
-        // which is what keeps an abandoned branch's runs out of it.
-        for child in backfill.seen_subs().difference(&backfill.open_subs()) {
-            self.apply(agent_end_frame(epoch, AgentId::Sub(*child)));
-        }
-    }
-
-    fn canonical(&self) -> CanonicalState {
-        CanonicalState::of(&self.chat, &self.client)
-    }
+/// A client that has attached nothing yet.
+fn unattached() -> View {
+    View::new(aj_agent::events::AgentSettings {
+        context_window: 200_000,
+        ..scripted_settings()
+    })
 }
 
-fn event_frame(epoch: &str, tagged: &TaggedEvent) -> Frame {
-    Frame::Event {
-        session: SESSION.to_string(),
-        epoch: epoch.to_string(),
-        durability: tagged.entry.as_ref().map(|entry| DurableEvent {
-            seq: entry.seq,
-            entry_id: entry.id.clone(),
-            branch_settings: tagged.branch_settings.clone().map(|settings| {
-                aj_wire::BranchSettings {
-                    oracle_model: settings
-                        .oracle_model
-                        .map(|(api, name)| aj_wire::RecordedModel { api, name }),
-                    oracle_thinking: settings.oracle_thinking,
-                    oracle_speed: settings.oracle_speed,
-                    oracle_verbosity: settings.oracle_verbosity,
-                    model: settings
-                        .model
-                        .map(|(api, name)| aj_wire::RecordedModel { api, name }),
-                    thinking: settings.thinking,
-                    speed: settings.speed,
-                    verbosity: settings.verbosity,
-                    accounts: settings.accounts,
-                }
-            }),
-        }),
-        event: tagged.event.clone().into(),
-    }
+/// Apply the attach block a host that runs nothing serves under `epoch`
+/// for the cursor `client` offers. The block's opening `state` carries
+/// the `working` seed, which no entry can carry: a bracket whose
+/// `AgentEnd` fell into the disconnected window would otherwise leave a
+/// spinner running forever.
+fn reattach(client: &mut View, read: &BranchRead, epoch: &str) {
+    client.attach(read, epoch, &HostState::default());
 }
 
-/// The `state` an attach block opens with.
-fn state_frame(epoch: &str, working: bool) -> Frame {
-    Frame::State {
-        session: SESSION.to_string(),
-        epoch: epoch.to_string(),
-        opens_block: true,
-        working,
-        settings: scripted_settings(),
-        oracle_settings: None,
-        goal: None,
-        turn_outcome: None,
-        credential_warning: None,
-    }
-}
-
-fn caught_up_frame(epoch: &str, last_seq: u64) -> Frame {
-    Frame::CaughtUp {
-        session: SESSION.to_string(),
-        epoch: epoch.to_string(),
-        last_seq,
-        tasks: Default::default(),
-        queues: Default::default(),
-    }
-}
-
-fn agent_end_frame(epoch: &str, agent_id: AgentId) -> Frame {
-    Frame::Event {
-        session: SESSION.to_string(),
-        epoch: epoch.to_string(),
-        durability: None,
-        event: AgentEvent::AgentEnd {
-            agent_id,
-            assignment_pending: false,
-            messages: Vec::new(),
-            waiting: false,
-        }
-        .into(),
-    }
-}
-
-/// The three cumulative-snapshot events, the lossy frame class.
-fn is_lossy(event: &AgentEvent) -> bool {
+/// The two cumulative-snapshot events, the lossy frame class.
+fn is_lossy(item: &Committed) -> bool {
     matches!(
-        event,
-        AgentEvent::MessageUpdate { .. }
-            | AgentEvent::ToolExecutionUpdate { .. }
-            | AgentEvent::TaskOutput { .. }
+        item,
+        Committed::Event {
+            event: AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. },
+            ..
+        }
     )
 }
 
@@ -197,32 +83,33 @@ fn scripted_settings() -> AgentSettings {
     }
 }
 
-/// One scripted turn as a client would have seen it: the log as seeded at
-/// creation (what the first attach block serves), the tagged live frames the
-/// turn emitted, and the finished log.
+/// One scripted turn as a client would have seen it: the read of the
+/// session as it was created (what the first attach block serves), what
+/// the journal published during the turn, and the read of the finished
+/// session.
 struct Recorded {
     _dir: TempDir,
-    seeded: LogSnapshot,
-    frames: Vec<TaggedEvent>,
-    log: LogSnapshot,
+    seeded: BranchRead,
+    frames: Vec<Committed>,
+    log: BranchRead,
 }
 
 async fn scripted_tool_turn() -> Recorded {
-    let mut calling = finalized_text_message("let me check the list");
+    let mut calling = finalized_text_message("let me check");
     calling.content.push(AssistantContent::ToolCall(ToolCall {
         is_raw: false,
         id: "call-1".into(),
-        name: "todo_read".into(),
-        arguments: serde_json::json!({}),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command": "true", "description": "check"}),
     }));
     calling.stop_reason = StopReason::ToolUse;
     let run = recorded_turn(
-        vec![calling, finalized_text_message("nothing on it")],
-        "check the todos",
+        vec![calling, finalized_text_message("nothing there")],
+        "check",
     )
     .await;
     let client = uninterrupted(&run);
-    assert_completed_turn(&client.chat, "check the todos", "nothing on it");
+    assert_completed_turn(&client.chat, "check", "nothing there");
     let entries = client
         .chat
         .transcript(AgentId::Main)
@@ -237,7 +124,7 @@ async fn scripted_tool_turn() -> Recorded {
         .collect();
     assert_eq!(
         tools,
-        [("todo_read", ToolStatus::Done { is_error: false })],
+        [("bash", ToolStatus::Done { is_error: false })],
         "the tool completed once"
     );
     run
@@ -321,46 +208,146 @@ async fn scripted_retried_turn() -> Recorded {
     recorded_turn(vec![failed, recovered], "try that").await
 }
 
+/// Drive one scripted turn that spawns a blocking sub-agent and is
+/// cancelled while the sub-agent waits for its first response, so the
+/// cancel drops the run where it stands.
+///
+/// The agent stores the dropped run's end before it reports its own turn
+/// ended, so the run's box closes from that entry on every client.
+async fn scripted_cancelled_sub_agent_turn() -> Recorded {
+    let mut spawning = finalized_text_message("delegating that");
+    spawning.content.push(AssistantContent::ToolCall(ToolCall {
+        is_raw: false,
+        id: "call-sub".into(),
+        name: "agent".into(),
+        arguments: serde_json::json!({"task": "look into it"}),
+    }));
+    spawning.stop_reason = StopReason::ToolUse;
+    let cancel_at = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::MessageStart {
+                agent_id: AgentId::Sub(1),
+                ..
+            }
+        )
+    };
+    let run = recorded(
+        vec![spawning, finalized_text_message("never delivered")],
+        "delegate the search",
+        Some(Box::new(cancel_at)),
+    )
+    .await;
+
+    let reference = uninterrupted(&run);
+    let main = reference
+        .chat
+        .transcript(AgentId::Main)
+        .expect("main transcript");
+    let boxes: Vec<_> = main
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::SubAgent(sub) => Some((sub.status, sub.report.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        boxes,
+        [(SubAgentStatus::Failed, true)],
+        "the watcher shows the dropped run as failed, with its end record's report"
+    );
+    let sub = reference.chat.transcript(AgentId::Sub(1));
+    assert!(
+        sub.is_some_and(|sub| !sub
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Assistant(_)))),
+        "the run was dropped before its first response"
+    );
+    run
+}
+
 /// Drive `prompt` against a scripted agent replaying `messages`, and
 /// return the tagged frames it emitted plus the resulting log.
 async fn recorded_turn(
     messages: Vec<aj_models::types::AssistantMessage>,
     prompt: &str,
 ) -> Recorded {
+    recorded(messages, prompt, None).await
+}
+
+/// [`recorded_turn`], cancelling the turn once the agent has announced an
+/// event `cancel_at` accepts and waits for something: the cancel lands
+/// from outside the turn, as a host's does, while the work the event
+/// started is pending. Without `cancel_at` the turn has to complete, and
+/// with it the turn has to end as cancelled.
+async fn recorded(
+    messages: Vec<aj_models::types::AssistantMessage>,
+    prompt: &str,
+    cancel_at: Option<Box<dyn Fn(&AgentEvent) -> bool + Send + Sync>>,
+) -> Recorded {
     let dir = TempDir::new().expect("tempdir");
-    let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+    let persistence = ProjectSessions::new(dir.path().to_path_buf());
     let run_config = scripted_run_config(messages);
     let (mut agent, log, _handle, mut frames) = build_tagged_test_agent(&persistence, &run_config);
-    let seeded = log.lock().await.snapshot();
+    let seeded = log.lock().await.client_read();
 
-    agent
-        .prompt(prompt.to_string(), CancellationToken::new())
-        .await
-        .expect("scripted turn");
+    let cancel = CancellationToken::new();
+    let cancelling = cancel_at.is_some();
+    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let _subscription = cancel_at.map(|cancel_at| {
+        let reached = std::sync::Arc::clone(&reached);
+        agent.subscribe(std::sync::Arc::new(move |event| {
+            if cancel_at(event) {
+                reached.notify_one();
+            }
+            Box::pin(async { Ok(()) })
+        }))
+    });
+    let turn = agent.prompt(prompt.to_string(), cancel.clone());
+    let outcome = if cancelling {
+        // Polled after the turn, every time and in the same task: the
+        // cancel fires as soon as the turn has to wait for something.
+        let cancelled = async {
+            reached.notified().await;
+            cancel.cancel();
+        };
+        tokio::join!(biased; turn, cancelled).0
+    } else {
+        turn.await
+    };
+    match outcome {
+        Err(aj_agent::TurnError::Aborted) if cancelling => {}
+        outcome => {
+            assert!(!cancelling, "the turn was not cancelled: {outcome:?}");
+            outcome.expect("scripted turn");
+        }
+    }
 
     let mut recorded = Vec::new();
-    while let Ok(frame) = frames.try_recv() {
-        recorded.push(frame);
+    while let Ok(item) = frames.try_recv() {
+        recorded.push(item);
     }
-    let snapshot = log.lock().await.snapshot();
+    let finished = log.lock().await.client_read();
     Recorded {
         _dir: dir,
         seeded,
         frames: recorded,
-        log: snapshot,
+        log: finished,
     }
 }
 
 /// Fold every frame with no interruption: the reference state.
-fn uninterrupted(run: &Recorded) -> Client {
-    let mut client = Client::attached(&run.seeded);
+fn uninterrupted(run: &Recorded) -> View {
+    let mut client = attached(&run.seeded);
     for frame in &run.frames {
-        client.live(frame);
+        client.stream(frame.clone());
     }
     client
 }
 
-/// The comparison needs a completed conversation, not two equally empty folds.
+/// The comparison needs a completed turn, not two equally empty folds.
 /// Check the user-visible fixture content independently of the projection.
 fn assert_completed_turn(chat: &ChatState, prompt: &str, answer: &str) {
     let entries = chat
@@ -387,7 +374,7 @@ fn assert_completed_turn(chat: &ChatState, prompt: &str, answer: &str) {
     assert_eq!(
         entries
             .iter()
-            .filter(|entry| matches!(entry.kind, EntryKind::TurnUsage(_)))
+            .filter(|entry| matches!(entry.kind, EntryKind::RoundUsage(_)))
             .count(),
         2,
         "both successful inferences report usage, including zero-token usage"
@@ -407,11 +394,11 @@ fn sweep(run: &Recorded, expected: &CanonicalState) {
     } = run;
     for cut in 0..=frames.len() {
         for resume in cut..=frames.len() {
-            let mut client = Client::attached(seeded);
+            let mut client = attached(seeded);
             for frame in &frames[..cut] {
-                client.live(frame);
+                client.stream(frame.clone());
             }
-            client.reattach(log, EPOCH);
+            reattach(&mut client, log, EPOCH);
             for frame in &frames[resume..] {
                 // The server drops the lossy frames that were in flight
                 // when an attach was served, because a
@@ -419,12 +406,12 @@ fn sweep(run: &Recorded, expected: &CanonicalState) {
                 // that superseded it resurrects stale transient state: a
                 // `MessageUpdate` for a message the backfill already
                 // finalized would paint a second, unfinalized copy of it.
-                // This backfill is projected from the finished log, so it
+                // This block is read from the finished session, so it
                 // supersedes every snapshot left in the stream.
-                if is_lossy(&frame.event) {
+                if is_lossy(frame) {
                     continue;
                 }
-                client.live(frame);
+                client.stream(frame.clone());
             }
             assert_canonical_eq(
                 &client.canonical(),
@@ -456,6 +443,19 @@ async fn every_cut_and_resume_of_a_sub_agent_turn_converges() {
     sweep(&run, &expected);
 }
 
+/// A cancel of the parent's turn drops the sub-agent's run. The run's end
+/// is an entry, so a client that lost any part of the turn shows the box
+/// as the one that watched does.
+#[tokio::test]
+async fn every_cut_and_resume_of_a_cancelled_sub_agent_turn_converges() {
+    let run = scripted_cancelled_sub_agent_turn().await;
+    let reference = uninterrupted(&run);
+    let expected = reference.canonical();
+    assert_no_dangling(&reference.chat);
+
+    sweep(&run, &expected);
+}
+
 /// A host restart mints a fresh epoch, so the cursor the client offers is
 /// stale and the whole log comes back under the new epoch. The client
 /// drops everything it built under the old epoch and rebuilds from the
@@ -465,7 +465,7 @@ async fn an_attach_under_a_new_epoch_rebuilds_the_same_state() {
     for run in [scripted_tool_turn().await, scripted_sub_agent_turn().await] {
         let mut client = uninterrupted(&run);
         let expected = client.canonical();
-        client.reattach(&run.log, "epoch-2");
+        reattach(&mut client, &run.log, "epoch-2");
 
         assert_canonical_eq(
             &client.canonical(),
@@ -484,17 +484,17 @@ async fn an_attach_under_a_new_epoch_rebuilds_the_same_state() {
 #[tokio::test]
 async fn a_reattach_across_a_retried_inference_gains_no_usage_row() {
     let run = scripted_retried_turn().await;
-    let (frames, log) = (&run.frames, &run.log);
+    let log = &run.log;
 
     // The fixture only measures something if the failed attempt really was
     // persisted: that entry is what a projection can over-derive from.
-    let persisted_assistants = log
-        .entries_in_order()
-        .into_iter()
-        .filter(|entry| {
+    let stored = log.block(None).expect("read the session").entries.entries;
+    let persisted_assistants = stored
+        .iter()
+        .filter(|placed| {
             matches!(
-                entry.entry,
-                aj_session::ConversationEntryKind::Message { ref message }
+                placed.entry.entry,
+                aj_session::LogEntryKind::Message { ref message }
                     if matches!(message.as_stored_wire(), Some(aj_models::types::Message::Assistant(_)))
             )
         })
@@ -505,23 +505,13 @@ async fn a_reattach_across_a_retried_inference_gains_no_usage_row() {
          projection deriving usage per assistant message cannot go wrong here",
     );
 
-    // The live agent reports usage once: after the inference that completed.
-    let live_usage = frames
-        .iter()
-        .filter(|tagged| matches!(tagged.event, AgentEvent::UsageUpdate { .. }))
-        .count();
-    assert_eq!(
-        live_usage, 1,
-        "a retried turn reports usage once, for the attempt that completed",
-    );
-
     // The retry emits a "Retrying inference" notice with no durable origin,
     // which no backfill can hand over, so the tier for a client
     // that was disconnected is the convergent one. It masks that notice and
     // nothing else: usage rows stay under comparison, which is the point here.
     let expected = uninterrupted(&run).canonical().convergent();
-    let mut rebuilt = Client::attached(&run.seeded);
-    rebuilt.reattach(log, EPOCH);
+    let mut rebuilt = attached(&run.seeded);
+    reattach(&mut rebuilt, log, EPOCH);
     let rebuilt_state = rebuilt.canonical();
 
     // The harm is a usage row for an attempt that reported no usage, so name
@@ -535,12 +525,17 @@ async fn a_reattach_across_a_retried_inference_gains_no_usage_row() {
             .entries
             .iter()
             .filter_map(|entry| match entry {
-                CanonicalEntry::TurnUsage { source_entry, .. } => Some(source_entry.clone()),
+                CanonicalEntry::RoundUsage { source_entry, .. } => Some(source_entry.clone()),
                 _ => None,
             })
             .collect()
     };
     let live_rows = usage_rows(&uninterrupted(&run).canonical());
+    assert_eq!(
+        live_rows.len(),
+        1,
+        "a retried turn reports usage once, for the attempt that completed",
+    );
     assert_eq!(
         usage_rows(&rebuilt_state),
         live_rows,
@@ -556,62 +551,159 @@ async fn a_reattach_across_a_retried_inference_gains_no_usage_row() {
     assert_no_dangling(&rebuilt.chat);
 }
 
-/// The degenerate re-application: every event of the real projection,
-/// durable frames included, applied a second time onto complete state.
+/// The tool turn of [`scripted_tool_turn`], with the read a host would
+/// serve a client that attaches while the call runs, and the number of
+/// frames published by then.
 ///
-/// This folds through `reduce` rather than through [`SessionClient`]
-/// deliberately. The client's cursor invariant drops the durable frames of
-/// entries it already applied, and that invariant is a de-duplication
-/// optimization rather than the correctness mechanism.
-/// Idempotent application is, so this pins the property the invariant is
-/// not allowed to stand in for.
-#[tokio::test]
-async fn reapplying_the_whole_projected_suffix_changes_nothing() {
-    for run in [scripted_tool_turn().await, scripted_sub_agent_turn().await] {
-        let Recorded {
-            seeded,
-            frames,
-            log,
-            ..
-        } = &run;
-        let mut chat = ChatState::new(aj_agent::events::AgentSettings {
-            context_window: 200_000,
-            ..scripted_settings()
-        });
-        let mut life = AgentLifecycle::default();
-        // What a client attached at creation folded: the seeded log's block,
-        // then the turn live.
-        for tagged in project_suffix(seeded, None, &BTreeSet::new()) {
-            fold(&mut chat, &mut life, &tagged);
-        }
-        for tagged in frames {
-            fold(&mut chat, &mut life, tagged);
-        }
-        let before = CanonicalState::of_reduced(&chat, &life);
-        let mut backfill = project_suffix(log, None, &BTreeSet::new()).peekable();
-        assert!(
-            backfill.peek().is_some(),
-            "the projection emits events to re-apply",
-        );
+/// The read is planned when the call's start is taken off the stream. The
+/// turn is not polled between the two, so the call cannot have finished.
+async fn tool_turn_read_mid_call() -> (Recorded, usize, BranchRead) {
+    let mut calling = finalized_text_message("let me check");
+    calling.content.push(AssistantContent::ToolCall(ToolCall {
+        is_raw: false,
+        id: "call-1".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command": "true", "description": "check"}),
+    }));
+    calling.stop_reason = StopReason::ToolUse;
+    let dir = TempDir::new().expect("tempdir");
+    let persistence = ProjectSessions::new(dir.path().to_path_buf());
+    let run_config = scripted_run_config(vec![calling, finalized_text_message("nothing there")]);
+    let (mut agent, log, _handle, mut frames) = build_tagged_test_agent(&persistence, &run_config);
+    let seeded = log.lock().await.client_read();
 
-        for tagged in backfill {
-            fold(&mut chat, &mut life, &tagged);
+    let mut recorded = Vec::new();
+    let mut mid = None;
+    {
+        let turn = agent.prompt("check".to_string(), CancellationToken::new());
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                biased;
+                item = frames.recv() => {
+                    let item = item.expect("the journal's stream stays open");
+                    let started = matches!(
+                        &item,
+                        Committed::Event { event: AgentEvent::ToolExecutionStart { .. }, .. }
+                    );
+                    recorded.push(item);
+                    if started && mid.is_none() {
+                        mid = Some((recorded.len(), log.lock().await.client_read()));
+                    }
+                }
+                result = &mut turn => {
+                    result.expect("scripted turn");
+                    break;
+                }
+            }
         }
-
-        assert_canonical_eq(
-            &CanonicalState::of_reduced(&chat, &life),
-            &before,
-            "full backfill over complete state",
-        );
-        assert_no_dangling(&chat);
     }
+    while let Ok(item) = frames.try_recv() {
+        recorded.push(item);
+    }
+    let finished = log.lock().await.client_read();
+    let (at, mid) = mid.expect("the call started");
+    let run = Recorded {
+        _dir: dir,
+        seeded,
+        frames: recorded,
+        log: finished,
+    };
+    (run, at, mid)
 }
 
-/// Fold one tagged event straight into the reducer, handing it the log
-/// entry a durable frame's envelope would carry.
-fn fold(chat: &mut ChatState, life: &mut AgentLifecycle, tagged: &TaggedEvent) {
-    let Frame::Event { durability, .. } = event_frame(EPOCH, tagged) else {
-        unreachable!()
+/// A call's cell as a client shows it: where it sits in the main
+/// transcript, its call id and its status.
+fn tool_cells(chat: &ChatState) -> Vec<(usize, String, ToolStatus)> {
+    let entries = chat.transcript(AgentId::Main).expect("main transcript");
+    let cells = entries.entries().iter().enumerate();
+    cells
+        .filter_map(|(at, entry)| match &entry.kind {
+            EntryKind::Tool(tool) => Some((at, tool.call_id.clone(), tool.status)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client that attaches while a call runs shows the call's cell, in the
+/// place and under the identity a client that watched the turn shows it,
+/// and the two go on to the same state.
+#[tokio::test]
+async fn a_client_that_attaches_while_a_call_runs_shows_its_cell() {
+    let (run, at, mid) = tool_turn_read_mid_call().await;
+
+    // The fixture measures something only if the block the late client is
+    // given holds the call and not its result.
+    let block = mid.block(None).expect("read the block").entries.entries;
+    let stored = |wanted: fn(&aj_models::types::Message) -> bool| {
+        block.iter().any(|placed| {
+            matches!(
+                &placed.entry.entry,
+                aj_session::LogEntryKind::Message { message }
+                    if message.as_stored_wire().is_some_and(wanted)
+            )
+        })
     };
-    let _ = reduce(chat, life, tagged.event.clone(), durability.as_ref());
+    assert!(stored(|message| matches!(
+        message,
+        aj_models::types::Message::Assistant(response)
+            if response.content.iter().any(|part| matches!(part, AssistantContent::ToolCall(_)))
+    )));
+    assert!(!stored(|message| matches!(
+        message,
+        aj_models::types::Message::ToolResult(_)
+    )));
+
+    let working = HostState {
+        working: true,
+        ..HostState::default()
+    };
+    let mut watching = attached(&run.seeded);
+    // The host says the turn runs to the client that watches and to the
+    // one that attaches.
+    watching.host_says(EPOCH, &working);
+    for frame in &run.frames[..at] {
+        watching.stream(frame.clone());
+    }
+    let mut late = unattached();
+    late.attach(&mid, EPOCH, &working);
+
+    assert_eq!(
+        tool_cells(&late.chat),
+        [(4, "call-1".to_string(), ToolStatus::Running)],
+        "the call shows as running, after the session's notice, the prompt, \
+         the response that makes the call and its usage",
+    );
+    assert_convergent_eq(
+        &late.canonical().convergent(),
+        &watching.canonical().convergent(),
+        "attached while the call runs",
+    );
+
+    for frame in &run.frames[at..] {
+        watching.stream(frame.clone());
+        late.stream(frame.clone());
+    }
+    watching.host_says(EPOCH, &HostState::default());
+    late.host_says(EPOCH, &HostState::default());
+    assert_eq!(
+        tool_cells(&late.chat),
+        [(
+            4,
+            "call-1".to_string(),
+            ToolStatus::Done { is_error: false }
+        )],
+        "the result lands in the cell the call opened",
+    );
+    assert_convergent_eq(
+        &late.canonical().convergent(),
+        &watching.canonical().convergent(),
+        "after the turn",
+    );
+    assert_canonical_eq(
+        &watching.canonical(),
+        &uninterrupted(&run).canonical(),
+        "the watching client is the reference",
+    );
+    assert_no_dangling(&late.chat);
 }

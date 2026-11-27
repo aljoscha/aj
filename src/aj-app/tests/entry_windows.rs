@@ -1,0 +1,350 @@
+//! What a client shows of a long session: the tail it is given at an
+//! attach, the pages of earlier history it puts in front, and what
+//! follows a position. However the entries arrive, it shows what a client
+//! that holds the whole branch shows.
+
+#[path = "../../aj-session/tests/sqlite_backend/sessions.rs"]
+mod sessions;
+
+use std::collections::BTreeSet;
+
+use aj_agent::events::{AgentId, AgentSettings};
+use aj_agent::message::AgentMessage;
+use aj_app::chat::{ChatState, ClientView, SubAgentStatus};
+use aj_app::session::AgentLifecycle;
+use aj_app::test_support::{CanonicalEntry, CanonicalState, assert_no_dangling};
+use aj_models::types::{Message, UserMessage};
+use aj_session::{Entries, LogEntryKind, Page, SessionLog, ViewStart};
+use sessions::{
+    a_generated_session, a_long_compacted_session, add, append, call, message, project, result,
+    tool_turn,
+};
+
+fn chat() -> ChatState {
+    ChatState::new(AgentSettings {
+        context_window: 0,
+        provider: "p".into(),
+        model_id: "m".into(),
+        thinking: "off".into(),
+        thinking_display: String::new(),
+        speed: "default".into(),
+        verbosity: "default".into(),
+    })
+}
+
+/// A client's view that starts at `start` and holds `entries`, with
+/// nothing shown yet.
+fn client_view(log: &SessionLog, start: &ViewStart, entries: &Entries) -> ClientView {
+    let mut view = ClientView::new(log.session_id().to_owned(), start);
+    view.hold(entries.clone()).unwrap();
+    view
+}
+
+/// What a host reads from the store for a client that attaches to `log`
+/// without a cursor: where its view starts, and the recent tail of the
+/// selected branch.
+fn tail_block(log: &SessionLog) -> (ViewStart, Entries) {
+    let block = log.client_read().block(None).unwrap();
+    (
+        block.start.expect("a block that starts afresh"),
+        block.entries,
+    )
+}
+
+/// The view of a client that holds `log`'s selected branch from its first
+/// entry and shows it from position `shown_from`. It is given every
+/// entry after position zero, which a host reads without a window.
+fn whole_view(log: &SessionLog, shown_from: u64) -> ClientView {
+    let block = log.client_read().block(Some(0)).unwrap();
+    assert!(block.start.is_none(), "the block continues from a position");
+    let start = ViewStart {
+        from: 1,
+        usage: Default::default(),
+        shown_from,
+    };
+    client_view(log, &start, &block.entries)
+}
+
+/// Every transcript of `chat`, row by row. The occupancy a compaction
+/// reports is left out: it is estimated from the messages held, which may
+/// not reach back to the first entry an older compaction kept.
+fn rows(chat: &ChatState) -> Vec<(AgentId, Vec<CanonicalEntry>)> {
+    assert_no_dangling(chat);
+    let state = CanonicalState::of_reduced(chat, &AgentLifecycle::default());
+    let agents = state.agents.into_iter();
+    agents
+        .map(|agent| {
+            let mut entries = agent.entries;
+            for entry in &mut entries {
+                if let CanonicalEntry::Compaction { tokens_after, .. } = entry {
+                    *tokens_after = 0;
+                }
+            }
+            (agent.agent, entries)
+        })
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect()
+}
+
+/// Show what `view` holds and has not shown, in a model of its own.
+fn show(view: &mut ClientView, live: &BTreeSet<usize>) -> ChatState {
+    let mut chat = chat();
+    let _ = view.show(&mut chat, &mut AgentLifecycle::default(), live);
+    chat
+}
+
+/// Show a page of earlier history in a model of its own.
+fn show_page(view: &mut ClientView, page: Page, live: &BTreeSet<usize>) -> ChatState {
+    let mut older = chat();
+    view.show_page(&mut older, page, live).unwrap();
+    older
+}
+
+#[track_caller]
+fn same(what: &str, held: &ChatState, whole: &ChatState) {
+    let (held, whole) = (rows(held), rows(whole));
+    let agents: Vec<_> = held
+        .iter()
+        .map(|(agent, rows)| (*agent, rows.len()))
+        .collect();
+    for ((agent, held), (_, whole)) in held.iter().zip(&whole) {
+        let differs = held.iter().zip(whole).position(|(a, b)| a != b);
+        let at = differs.map(|at| (&held[at], &whole[at]));
+        let lengths = (held.len(), whole.len());
+        assert!(
+            held == whole,
+            "{what} {agent:?}: {lengths:?}, first difference {at:#?}"
+        );
+    }
+    let others: Vec<_> = whole
+        .iter()
+        .map(|(agent, rows)| (*agent, rows.len()))
+        .collect();
+    assert_eq!(agents, others, "{what}: the transcripts shown");
+}
+
+/// A client is given the recent tail of a long session and then pages of
+/// earlier history. What it shows of them adds up to exactly what a
+/// client that is given the whole session shows, without a gap or a
+/// duplicate.
+#[test]
+fn a_client_pages_back_from_its_block_to_the_whole_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let id = a_long_compacted_session(&store);
+    let log = SessionLog::resume(&store, &id).unwrap();
+    let live = BTreeSet::new();
+
+    let read = log.client_read();
+    let (start, tail) = tail_block(&log);
+    assert!(start.from < start.shown_from && start.shown_from < log.last_seq());
+    let mut view = client_view(&log, &start, &tail);
+    let mut paged = show(&mut view, &live);
+    paged.set_history_start(start.shown_from);
+    let before = rows(&paged);
+    let again = show(&mut view, &live);
+    assert!(rows(&again).is_empty(), "shown once");
+    assert_eq!(rows(&paged), before);
+    let mut before = start.shown_from;
+    let mut pages = 0;
+    while before > 1 {
+        let page = read.page(AgentId::Main, before, 150).unwrap();
+        assert_eq!(page.end, before);
+        (before, pages) = (page.start, pages + 1);
+        let older = show_page(&mut view, page, &live);
+        paged.prepend_history(older, AgentId::Main, before);
+    }
+    assert!(pages > 2, "the history took {pages} pages");
+
+    let full = show(&mut whole_view(&log, 1), &live);
+    same("the pages and the tail", &paged, &full);
+}
+
+/// A client that offers its position is given the entries after it. What
+/// it shows of them continues what it showed before: the same as a client
+/// that is given everything at once.
+#[test]
+fn a_client_with_a_position_shows_what_one_given_everything_shows() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let mut log = SessionLog::create(&store).unwrap();
+    tool_turn(&mut log, 0);
+    let parent = log.head().cloned().unwrap();
+    // A sub-agent's run that is going on when the first client attaches.
+    log.start_run(1, parent, message("child task")).unwrap();
+    let id = log.session_id().to_owned();
+    let running = BTreeSet::from([1]);
+    let idle = BTreeSet::new();
+
+    let first = log.client_read().block(None).unwrap();
+    let position = first.last_seq;
+    let mut watching = ClientView::new(id.clone(), &first.start.unwrap());
+    watching.hold(first.entries).unwrap();
+    let (mut seen, mut lifecycle) = (chat(), AgentLifecycle::default());
+    let _ = watching.show(&mut seen, &mut lifecycle, &running);
+    let status = |chat: &ChatState| {
+        let agents = chat.agents();
+        let child = agents.iter().find(|agent| agent.id == AgentId::Sub(1));
+        child.and_then(|agent| agent.status)
+    };
+    assert_eq!(status(&seen), Some(aj_app::chat::SubAgentStatus::Running));
+
+    let child = LogEntryKind::Message {
+        message: AgentMessage::wire(call("child-call")),
+    };
+    log.append(AgentId::Sub(1), child).unwrap();
+    let conclusion = aj_agent::events::SubAgentConclusion::Completed;
+    log.append_subagent_end(1, conclusion, "done").unwrap();
+    tool_turn(&mut log, 1);
+
+    let read = log.client_read();
+    let rest = read.block(Some(position)).unwrap();
+    watching.hold(rest.entries).unwrap();
+    let _ = watching.show(&mut seen, &mut lifecycle, &idle);
+
+    let late = read.block(None).unwrap();
+    let mut attached = ClientView::new(id, &late.start.unwrap());
+    attached.hold(late.entries).unwrap();
+    let whole = show(&mut attached, &idle);
+    same("watched and attached", &seen, &whole);
+    assert_eq!(status(&seen), Some(aj_app::chat::SubAgentStatus::Done));
+}
+
+/// A client is given part of a branch. What it shows of it is what a
+/// client that holds the whole session shows: the recent tail, everything
+/// from its window's start, each page of earlier history of each agent,
+/// and the same again after a switch to another branch.
+#[test]
+fn a_partly_held_session_shows_like_the_whole_one() {
+    fn compare(seed: u64, log: &SessionLog) {
+        let (start, tail) = tail_block(log);
+        let subs = log.sub_agent_ids();
+        for live in [BTreeSet::new(), subs.clone()] {
+            // The tail a fresh view shows.
+            let given = show(&mut client_view(log, &start, &tail), &live);
+            let all = show(&mut whole_view(log, start.shown_from), &live);
+            same(&format!("{seed} tail"), &given, &all);
+            // Everything the client holds, from the window's start on.
+            let window = ViewStart {
+                shown_from: start.from,
+                ..start.clone()
+            };
+            let given = show(&mut client_view(log, &window, &tail), &live);
+            let all = show(&mut whole_view(log, start.from), &live);
+            same(&format!("{seed} window"), &given, &all);
+            // Every few sub-agents, once: each page read walks the session.
+            let paged = subs.iter().step_by(5).map(|n| AgentId::Sub(*n));
+            let paged = paged.filter(|_| live.is_empty());
+            for agent in [AgentId::Main].into_iter().chain(paged) {
+                let mut before = start.shown_from;
+                while before > 1 {
+                    let page = log.client_read().page(agent, before, 150).unwrap();
+                    let from = page.start;
+                    assert_eq!((page.agent, page.end), (agent, before), "{seed}");
+                    assert!(from < before, "{seed} {agent:?}: a page reaches back");
+                    // The same page of a client that holds everything.
+                    let held_already = Page {
+                        usage: None,
+                        entries: Default::default(),
+                        ..page.clone()
+                    };
+                    let given = show_page(&mut client_view(log, &start, &tail), page, &live);
+                    let all = show_page(&mut whole_view(log, 1), held_already, &live);
+                    let what = format!("{seed} {agent:?} page {from}..{before}");
+                    same(&what, &given, &all);
+                    before = from;
+                }
+            }
+        }
+    }
+
+    for seed in 1..=4 {
+        let root = tempfile::tempdir().unwrap();
+        let store = project(root.path(), "p");
+        let mut log = SessionLog::create(&store).unwrap();
+        log.set_system_prompt("system".into()).unwrap();
+        let left = a_generated_session(&mut log, seed);
+        let id = log.session_id().to_owned();
+        drop(log);
+
+        let mut held = SessionLog::resume(&store, &id).unwrap();
+        compare(seed, &held);
+        if let Some(head) = left.last() {
+            held.set_head(head.clone()).unwrap();
+            compare(seed, &held);
+        }
+    }
+}
+
+/// A sub-agent run that ended before the window starts is not held, and a
+/// view that starts there shows no box for it: the view of a client given
+/// the window, and that of a client that holds the whole branch, alike.
+#[test]
+fn a_run_finished_before_the_window_shows_no_box() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let mut log = SessionLog::create(&store).unwrap();
+    log.set_system_prompt("system".into()).unwrap();
+    tool_turn(&mut log, 0);
+    add(&mut log, call("long"));
+    let settings = AgentSettings {
+        context_window: 0,
+        provider: "p".into(),
+        model_id: "m".into(),
+        thinking: "off".into(),
+        thinking_display: String::new(),
+        speed: "default".into(),
+        verbosity: "default".into(),
+    };
+    let head = log.head().cloned().unwrap();
+    log.append_subagent_spawn(1, head, "task", "agent", None, false, &settings)
+        .unwrap();
+    let sub = |log: &mut SessionLog, message: Message| {
+        let message = AgentMessage::wire(message);
+        let entry = LogEntryKind::Message { message };
+        log.append(AgentId::Sub(1), entry).unwrap();
+    };
+    sub(&mut log, Message::User(UserMessage::text("task")));
+    sub(&mut log, call("inner"));
+    sub(&mut log, result("inner", "done"));
+    add(&mut log, result("long", "done"));
+    let kept = append(&mut log, "kept");
+    let start = log.last_seq();
+    for turn in 1..150 {
+        tool_turn(&mut log, turn);
+    }
+    log.append_compaction(
+        AgentId::Main,
+        "SUMMARY".into(),
+        kept,
+        vec![],
+        1,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    tool_turn(&mut log, 150);
+    let id = log.session_id().to_owned();
+    drop(log);
+
+    let log = SessionLog::resume(&store, &id).unwrap();
+    let (given, tail) = tail_block(&log);
+    assert_eq!(given.from, start);
+    // The client shows everything it holds, from the window's start on.
+    let window = ViewStart {
+        shown_from: start,
+        ..given
+    };
+    let boxes = |mut view: ClientView| -> Vec<(usize, SubAgentStatus)> {
+        let chat = show(&mut view, &BTreeSet::new());
+        let agents = chat.agents().into_iter();
+        agents
+            .filter_map(|agent| match agent.id {
+                AgentId::Sub(n) => Some((n, agent.status?)),
+                AgentId::Main => None,
+            })
+            .collect()
+    };
+    assert_eq!(boxes(client_view(&log, &window, &tail)), []);
+    assert_eq!(boxes(whole_view(&log, start)), []);
+}

@@ -1,32 +1,28 @@
 //! Nested audit messages cross persistence, remote replay, and the frontend,
 //! but never the model-context boundary.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use aj_agent::bus::EventBus;
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_agent::message::{AgentMessage, AgentMessageKind};
+use aj_agent::store::SessionStore;
 use aj_agent::tool::ToolDetails;
-use aj_app::chat::{ChatState, EntryKind, ToolStatus, reduce};
+use aj_app::chat::{ChatState, ClientView, EntryKind, ToolStatus};
 use aj_app::session::AgentLifecycle;
 use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage,
 };
-use aj_session::{
-    ConversationLog, ConversationPersistence, ThreadFilter, persistence_listener, project_suffix,
-};
-use aj_wire::{DecodedFrame, DurableEvent, Frame};
+use aj_session::{Journal, ProjectSessions, SessionLog};
+use aj_wire::{DecodedFrame, Frame};
 use serde_json::json;
 use tokio::sync::Mutex;
 
 #[tokio::test]
 async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
-    let log = Arc::new(Mutex::new(ConversationLog::create(&persistence).unwrap()));
-    let bus = EventBus::new();
-    let _subscription = bus.subscribe(persistence_listener(Arc::clone(&log)));
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
+    let log = Arc::new(Mutex::new(SessionLog::create(&persistence).unwrap()));
+    let journal = Journal::new(Arc::clone(&log));
     let body = "nested output, not model input\n".repeat(30);
     let details = ToolDetails::Text {
         summary: "nested read".into(),
@@ -52,43 +48,37 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let call_entry = call_message.id().to_string();
     let audit_result =
         AgentMessage::tool_activity("cell".into(), Message::ToolResult(result.clone()));
-    let events = vec![
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: AgentMessage::wire(Message::User(UserMessage::text("prompt"))),
-        },
-        AgentEvent::ToolExecutionStart {
+    // What the agent does: store a message, or announce tool progress.
+    // A client that watches is given each as the journal publishes it.
+    enum Does {
+        Store(AgentMessage),
+        Announce(AgentEvent),
+    }
+    let does = vec![
+        Does::Store(AgentMessage::wire(Message::User(UserMessage::text(
+            "prompt",
+        )))),
+        Does::Announce(AgentEvent::ToolExecutionStart {
             agent_id: AgentId::Main,
             call_id: "nested".into(),
             tool: "read_file".into(),
             args: json!({"path":"nested.txt"}),
-        },
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: call_message,
-        },
-        AgentEvent::ToolExecutionEnd {
+        }),
+        Does::Store(call_message),
+        Does::Store(audit_result),
+        Does::Announce(AgentEvent::ToolExecutionEnd {
             agent_id: AgentId::Main,
             call_id: "nested".into(),
             tool: "read_file".into(),
-            result: details,
-            content: result.content.into(),
             is_error: false,
-        },
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: audit_result,
-        },
-        AgentEvent::ToolExecutionStart {
+        }),
+        Does::Announce(AgentEvent::ToolExecutionStart {
             agent_id: AgentId::Main,
             call_id: "unfinished".into(),
             tool: "read_file".into(),
             args: json!({"path":"nested.txt"}),
-        },
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: call("unfinished"),
-        },
+        }),
+        Does::Store(call("unfinished")),
     ];
     let settings = AgentSettings {
         context_window: 0,
@@ -99,33 +89,41 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
         speed: "standard".into(),
         verbosity: "default".into(),
     };
-    let mut live = ChatState::new(settings.clone());
-    let mut lifecycle = AgentLifecycle::default();
-    for event in events {
-        bus.emit(event.clone()).await.unwrap();
-        let _ = reduce(&mut live, &mut lifecycle, event, None);
+    let mut stream = journal.stream();
+    let mut watching = aj_app::test_support::View::watching([]);
+    for step in does {
+        match step {
+            Does::Store(message) => {
+                journal.message(AgentId::Main, &message).await.unwrap();
+            }
+            Does::Announce(event) => journal.announce(event),
+        }
+        while let Ok(item) = stream.try_recv() {
+            watching.stream(item);
+        }
     }
+    let live = watching.chat;
     let guard = log.lock().await;
-    let raw = std::fs::read_to_string(guard.path()).unwrap();
+    let stored = persistence.read_entries(guard.session_id()).unwrap();
+    let raw = serde_json::to_string(&stored).unwrap();
     assert!(
         raw.contains("body_ref"),
         "fixture must exercise detail hydration"
     );
-    let mut resumed = ConversationLog::resume(&persistence, guard.session_id()).unwrap();
+    let mut resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
     drop(guard);
-    let head = resumed.latest_leaf(ThreadFilter::USER).unwrap();
-    let conversation = resumed.linearize(&head, ThreadFilter::USER);
-    assert_eq!(conversation.agent_messages().len(), 4);
-    assert_eq!(conversation.messages().len(), 1);
-    assert!(matches!(&conversation.messages()[0], Message::User(_)));
-    let model_messages =
-        aj_agent::projection::transcript_to_messages(&conversation.agent_messages());
+    let head = resumed.latest_leaf(AgentId::Main).unwrap();
+    let branch = resumed.all().linearize(&head, AgentId::Main);
+    assert_eq!(branch.agent_messages().len(), 4);
+    assert_eq!(branch.messages().len(), 1);
+    assert!(matches!(&branch.messages()[0], Message::User(_)));
+    let model_messages = aj_agent::projection::transcript_to_messages(&branch.agent_messages());
     assert_eq!(
         serde_json::to_value(model_messages).unwrap(),
-        serde_json::to_value(conversation.messages()).unwrap(),
+        serde_json::to_value(branch.messages()).unwrap(),
         "the agent's inference projection of the resume seed excludes audit data"
     );
-    for audit in conversation.agent_messages().iter().skip(1) {
+    for audit in branch.agent_messages().iter().skip(1) {
         assert!(audit.as_stored_wire().is_none());
         assert!(audit.to_projected_wire().is_none());
     }
@@ -133,44 +131,40 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let mut replayed = ChatState::new(settings);
     let mut lifecycle = AgentLifecycle::default();
     let mut audit_count = 0;
-    for tagged in project_suffix(&resumed.snapshot(), None, &BTreeSet::new()) {
-        assert!(!matches!(tagged.event, AgentEvent::UsageUpdate { .. }));
-        let frame = Frame::Event {
-            session: "session".into(),
-            epoch: "epoch".into(),
-            durability: tagged.entry.map(|entry| DurableEvent {
-                seq: entry.seq,
-                entry_id: entry.id,
-                branch_settings: None,
-            }),
-            event: tagged.event.into(),
-        };
-        let wire = serde_json::to_string(&frame).unwrap();
-        let DecodedFrame::Known(decoded) = serde_json::from_str(&wire).unwrap() else {
-            panic!("known frame")
-        };
-        let Frame::Event {
-            event, durability, ..
-        } = decoded.value()
-        else {
-            panic!("event frame")
-        };
-        let event = event.known().expect("audit is a known event");
-        if let AgentEvent::MessageEnd { message, .. } = event
+    // The session as a client is given it: its entries, over the wire.
+    let block = resumed.client_read().block(None).unwrap();
+    let frame = Frame::Entries {
+        session: "session".into(),
+        epoch: "epoch".into(),
+        start: block.start,
+        entries: block.entries.sent(),
+    };
+    let wire = serde_json::to_string(&frame).unwrap();
+    let DecodedFrame::Known(decoded) = serde_json::from_str(&wire).unwrap() else {
+        panic!("known frame")
+    };
+    let Frame::Entries {
+        start: Some(start),
+        entries,
+        ..
+    } = decoded.value()
+    else {
+        panic!("an entries frame that starts afresh")
+    };
+    let entries = aj_app::test_support::entries_of(entries);
+    for placed in &entries.entries {
+        if let aj_session::LogEntryKind::Message { message } = &placed.entry.entry
             && let AgentMessageKind::ToolActivity(activity) = &message.kind
         {
             audit_count += 1;
             assert_eq!(activity.cell_id, "cell");
-            assert_eq!(message.id(), durability.as_ref().unwrap().entry_id);
+            assert_eq!(message.id(), placed.entry.id);
             assert!(message.to_projected_wire().is_none());
         }
-        let _ = reduce(
-            &mut replayed,
-            &mut lifecycle,
-            event.clone(),
-            durability.as_ref(),
-        );
     }
+    let mut view = ClientView::new("session".into(), start);
+    view.hold(entries).unwrap();
+    let _ = view.show(&mut replayed, &mut lifecycle, &Default::default());
     assert_eq!(audit_count, 3);
     let tool_rows = |state: &ChatState| {
         state
@@ -203,7 +197,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
 
     resumed
         .append_compaction(
-            ThreadFilter::USER,
+            AgentId::Main,
             "summary".into(),
             call_entry,
             vec![],
@@ -212,10 +206,10 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
             Default::default(),
         )
         .unwrap();
-    let resumed = ConversationLog::resume(&persistence, resumed.session_id()).unwrap();
-    let head = resumed.latest_leaf(ThreadFilter::USER).unwrap();
-    let conversation = resumed.linearize(&head, ThreadFilter::USER);
-    let messages = aj_agent::projection::transcript_to_messages(&conversation.agent_messages());
+    let resumed = SessionLog::resume(&persistence, resumed.session_id()).unwrap();
+    let head = resumed.latest_leaf(AgentId::Main).unwrap();
+    let branch = resumed.all().linearize(&head, AgentId::Main);
+    let messages = aj_agent::projection::transcript_to_messages(&branch.agent_messages());
     assert_eq!(
         messages.len(),
         1,

@@ -3,34 +3,33 @@
 //! quiescence.
 //!
 //! [`crate::compaction`] owns the compaction mechanics (`run_compaction`);
-//! this module owns the turn *lifecycle*. Both the interactive TUI and
-//! `--print` drive turns through [`drive_turn`], so the automatic
-//! compaction policy lives in exactly one place rather than being
-//! duplicated across the two frontends' loops.
+//! this module owns the turn *lifecycle*. Every turn runs through
+//! [`drive_turn`], so the automatic compaction policy lives in one place.
 //!
-//! Delivering queued work (task notices, follow-up messages) is *not*
-//! the driver's job: the host starts a [`TurnStart::Wake`] turn when an
-//! agent goes idle with work pending, and that wake turn is itself
-//! driven here. Mid-turn steering is drained inside the agent's own
-//! turn loop, a layer below this.
+//! A prompt for an idle agent starts a [`TurnStart::Prompt`], which stores
+//! it as the turn's first message. A prompt for a busy agent is saved as
+//! its pending input (see [`aj_session::Journal::edit_input`]), and a
+//! [`TurnStart::Wake`] takes input that waited from the session's store
+//! with any task notifications. The host
+//! starts the same wake when an agent goes idle with work pending.
+//! Mid-turn steering is drained inside the agent's own round loop, a layer
+//! below this.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use aj_agent::events::{AgentEvent, AgentId, CompactionReason};
-use aj_agent::{Agent, TaskRegistry, TurnError, sub_agent_session_id};
+use aj_agent::{Agent, TurnError, sub_agent_session_id};
 use aj_conf::Config;
 use aj_models::errors::is_context_overflow;
-use aj_models::types::UserContent;
+use aj_session::Journal;
 use aj_session::compaction::should_compact;
-use aj_session::{AppendHandoff, ConversationLog};
 use aj_tools::builtin_tools_for_model;
-use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{CompactionFailure, run_compaction};
-use crate::session::{AgentLifecycle, SessionCore, SubAgentOverrides};
+use crate::session::{SessionCore, SubAgentOverrides};
 use crate::session_setup::{RunConfigSnapshot, builtin_tool_options};
 
 fn tools_for_turn(
@@ -51,18 +50,59 @@ fn tools_for_turn(
     tools
 }
 
+/// What the `agent` tool builds a sub-agent running `model` from under
+/// `config`: the main agent's tools without the ones that are the main
+/// agent's alone, and no prompt suffix. `session_id` is the session's
+/// prompt-cache key.
+pub(crate) fn sub_agent_config(
+    config: &Config,
+    model: &crate::session_setup::ModelConfig,
+    session_id: Option<String>,
+) -> aj_agent::tool::SpawnAgentConfig {
+    let mut stream_options = model.stream_options.clone();
+    stream_options.session_id = session_id;
+    aj_agent::tool::SpawnAgentConfig {
+        provider: Arc::clone(&model.provider),
+        model_info: Arc::clone(&model.model_info),
+        stream_options,
+        thinking: model.thinking.clone(),
+        speed: model.speed.clone(),
+        thinking_display: String::new(),
+        tools: tools_for_turn(
+            &builtin_tool_options(config),
+            &config.disabled_tools,
+            model.model_info.family.as_deref(),
+            false,
+        ),
+        system_prompt_suffix: String::new(),
+    }
+}
+
+/// What the model is told when the user continues an interrupted turn.
+const CONTINUE_CONTEXT: &str = "The previous turn was interrupted before it finished. \
+A tool call whose result says it was interrupted may or may not have run. \
+Check its effects before repeating it. Then continue where the turn left off.";
+
 /// How a turn sequence begins.
 pub enum TurnStart {
     /// Application-generated goal continuation, not a user-authored prompt.
     Goal(String),
-    /// A typed user prompt. Drives [`Agent::prompt`].
-    Prompt(String),
-    /// CLI launch content (text + `@file`/image blocks). Drives
-    /// [`Agent::prompt_with_content`].
-    Content(Vec<UserContent>),
-    /// Drain queued notices/messages and run. Drives [`Agent::wake`]; a
-    /// no-op (no events) when nothing is pending. Started by the host
-    /// when an idle agent has queued work.
+    /// Resume a turn that was cut short, with no new user message. The
+    /// model is told the turn was interrupted and what that means for
+    /// tool calls whose results were never saved.
+    Continue,
+    /// A prompt for an idle agent. The turn stores it as its first
+    /// message and then sends `stored`, which is when the prompt is
+    /// accepted. A turn that fails before that drops `stored` unsent.
+    Prompt {
+        content: Vec<aj_models::types::UserContent>,
+        stored: tokio::sync::oneshot::Sender<()>,
+    },
+    /// Take the agent's pending input and task notifications and run. This is
+    /// how a turn starts for input that waited: a prompt accepted while
+    /// the agent was busy, or one a restart restored. Drives
+    /// [`Agent::wake`], which does nothing and emits no event when nothing
+    /// is pending.
     Wake,
     /// Compact only — no turn. Drives `run_compaction` and returns.
     Compact {
@@ -73,20 +113,19 @@ pub enum TurnStart {
 
 /// Automatic compaction at the boundaries driven by [`drive_turn`].
 ///
-/// Constructed per caller: interactive Main enables overflow recovery
-/// and threshold compaction; a sub-agent continuation enables neither
-/// (compaction operates on the log's Main thread); print mode enables
-/// overflow recovery and opt-in mid-turn compaction.
+/// Constructed per agent: Main enables overflow recovery and threshold
+/// compaction. A sub-agent continuation enables neither (compaction
+/// operates on the log's Main thread).
 #[derive(Clone, Copy)]
 pub struct TurnPolicy {
     /// Compact and retry once when a turn fails with a context overflow.
     pub recover_overflow: bool,
     /// `Some(t)`: after a successful turn whose occupancy crossed `t` of
     /// the model's context window, compact (no re-drive). `None`
-    /// disables the threshold trigger (print mode, sub-agents).
+    /// disables the threshold trigger (sub-agents).
     pub auto_threshold: Option<f64>,
     /// `Some(t)`: compact after a completed tool batch before continuing
-    /// inference, without ending the run. `None` disables this boundary.
+    /// inference, without ending the turn. `None` disables this boundary.
     pub during_turn_threshold: Option<f64>,
     /// Shared verbatim budget for original user messages and the recent tail.
     pub keep_recent: u64,
@@ -95,7 +134,7 @@ pub struct TurnPolicy {
 /// Build the per-agent [`TurnPolicy`]. The Main agent gets reactive
 /// overflow recovery and threshold compaction (both gated on
 /// `auto_compact`); a sub-agent continuation gets neither, since
-/// compaction operates on the log's USER (Main) thread. Queued-work
+/// compaction operates on the log's USER (Main) thread. Pending-work
 /// delivery is not a policy knob — the loop wakes idle agents directly.
 fn turn_policy(target: AgentId, config: &Arc<std::sync::Mutex<Config>>) -> TurnPolicy {
     let c = config.lock().expect("config mutex poisoned");
@@ -219,7 +258,7 @@ pub(crate) fn apply_turn_config(
 }
 
 /// Message appended to the error chain when overflow recovery's retry
-/// overflows again. Shared so interactive and print word it identically.
+/// overflows again.
 const OVERFLOW_GIVEUP: &str =
     "context overflow recovery failed; reduce context or switch to a larger-context model";
 
@@ -234,15 +273,9 @@ pub struct Turns {
     ///
     /// A panicked task returns no value, so this is the only way to
     /// attribute it. Without the attribution the agent would keep its
-    /// cancel entry and its running mark and read busy forever, wedging
-    /// the session (see [`Joined`]).
+    /// cancel entry and read busy forever, wedging the session (see
+    /// [`Joined`]).
     tasks: HashMap<tokio::task::Id, AgentId>,
-    /// The session's compaction append handoff, threaded into every
-    /// `drive_turn` this spawns. A host that fans events out installs its
-    /// own so a compaction's `CompactionEnd` reaches the fan-out tagged
-    /// with the checkpoint entry; a host that does not gets the default,
-    /// which nothing reads.
-    handoff: AppendHandoff,
 }
 
 /// One turn the host was driving, as its join set reported it.
@@ -250,26 +283,15 @@ pub struct Joined {
     /// The agent the turn belonged to, known even for a panicked task.
     pub agent: AgentId,
     /// The turn's own outcome, or the join failure when its task panicked
-    /// or was aborted. A panicked turn emitted its `AgentStart` and will
-    /// never emit an `AgentEnd`, so the host has to reap `agent` on this
-    /// arm exactly as it does on the other.
+    /// or was aborted. A panicked turn will never emit an `AgentEnd`, so
+    /// the host ends `agent`'s turn on this arm exactly as it does on the
+    /// other.
     pub outcome: Result<Result<(), TurnError>, tokio::task::JoinError>,
 }
 
 impl Turns {
-    /// An empty set of driven turns with a handoff nothing reads.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// An empty set of driven turns that files compaction checkpoints on
-    /// `handoff`, which must be the same handoff the session's event
-    /// forwarder takes them from.
-    pub fn with_handoff(handoff: AppendHandoff) -> Self {
-        Self {
-            handoff,
-            ..Self::default()
-        }
     }
 
     /// Whether no driven turn is in flight.
@@ -283,7 +305,8 @@ impl Turns {
         self.set.len()
     }
 
-    /// Whether the host is driving a turn for `id`.
+    /// Whether the host is driving a turn for `id`: from the spawn until
+    /// the turn's task is joined.
     pub fn is_driving(&self, id: AgentId) -> bool {
         self.cancels.contains_key(&id)
     }
@@ -301,33 +324,22 @@ impl Turns {
     }
 
     /// Fire every driven turn's cancel token, leaving the turns in flight
-    /// to wind themselves down.
-    ///
-    /// This is the graceful counterpart to [`Self::shutdown`]: a
-    /// cancelled turn emits its synthetic aborted `MessageEnd`s and error
-    /// tool results, so the transcript stays consistent, which an abort
-    /// does not. The caller then drains [`Self::join_next`].
+    /// to wind themselves down as a user's cancel does: a cancelled turn
+    /// writes its aborted message and its error tool results. The caller
+    /// then drains [`Self::join_next`]. A host that lets a session go
+    /// uses [`Self::shutdown`] instead, which writes nothing.
     pub fn cancel_all(&self) {
         for token in self.cancels.values() {
             token.cancel();
         }
     }
 
-    /// Whether `id` is busy from the host's perspective: a driven turn
-    /// or a running turn observed on the bus. `is_running` alone
-    /// misses the gap between spawning a turn and its `AgentStart`
-    /// landing, and `is_driving` alone misses foreground sub-agent
-    /// spawns nested inside a main turn, so both are checked.
-    pub fn is_busy(&self, lifecycle: &AgentLifecycle, id: AgentId) -> bool {
-        self.is_driving(id) || lifecycle.is_running(id)
-    }
-
     /// Spawn a turn sequence for `target`: resolve the agent handle,
     /// mint the per-sequence cancel token (kept in the cancel map,
     /// which the host's Ctrl+C fires), and drive `start` plus its
     /// automatic continuations via [`drive_turn`]. Returns `false`
-    /// without spawning when `target` has no live handle (e.g. a
-    /// resumed sub-agent).
+    /// without spawning when `target` has no live handle: a sub-agent
+    /// the host has not built from its stored run.
     ///
     /// The compaction [`TurnPolicy`] is read from live `config` at each
     /// compaction boundary. The session's staged run config
@@ -335,8 +347,7 @@ impl Turns {
     /// sequence's first inference and before each automatic
     /// continuation, by [`apply_turn_config`].
     ///
-    /// Callers must not spawn for a target already being driven (they
-    /// gate via [`Turns::is_busy`] / [`Turns::spawn_wake`]): a second
+    /// Callers must not spawn for a target already being driven: a second
     /// spawn would overwrite the first turn's cancel token, leaving
     /// that turn uncancellable.
     pub fn spawn(
@@ -357,8 +368,7 @@ impl Turns {
         let config_for_turn = Arc::clone(config);
         let run_config_for_turn = Arc::clone(&core.run_config);
         let sub_overrides_for_turn = Arc::clone(&core.sub_overrides);
-        let log = Arc::clone(&core.log);
-        let handoff = self.handoff.clone();
+        let journal = core.journal.clone();
         let cleanup = core.task_registry.track_cleanup();
         let turn_cancel = match target {
             AgentId::Sub(n) => core
@@ -374,8 +384,7 @@ impl Turns {
             let mut a = handle.lock().await;
             let result = drive_turn(
                 &mut a,
-                &log,
-                &handoff,
+                &journal,
                 move || turn_policy(target, &config_for_policy),
                 start,
                 |agent: &mut Agent| {
@@ -394,27 +403,6 @@ impl Turns {
         });
         self.tasks.insert(handle.id(), target);
         true
-    }
-
-    /// Spawn a wake turn on `owner` if it is idle, delivering queued
-    /// notices / messages. This is the single post-turn wake path: the
-    /// driver itself does not deliver queued work, so the host starts a
-    /// wake here whenever an agent has work pending and no turn in
-    /// flight. A busy owner is left alone (its running turn drains
-    /// steering mid-flight). Both wake triggers may fire for the same
-    /// notice; `Agent::wake` returns `Empty` (emitting nothing) once
-    /// the queue is drained, so the loser is a cheap no-op.
-    pub fn spawn_wake(
-        &mut self,
-        owner: AgentId,
-        core: &SessionCore,
-        lifecycle: &AgentLifecycle,
-        config: &Arc<std::sync::Mutex<Config>>,
-    ) {
-        if self.is_busy(lifecycle, owner) {
-            return;
-        }
-        self.spawn(core, config, owner, TurnStart::Wake);
     }
 
     /// Await the next completed turn, or pend forever when no turn is
@@ -441,18 +429,16 @@ impl Turns {
         Some(self.attribute(joined))
     }
 
-    /// Resolve a join result to the agent whose turn it was.
+    /// Resolve a join result to the agent whose turn it was. The turn's
+    /// task is gone, so the agent is no longer driven from here on.
     fn attribute(
         &mut self,
         joined: Result<(tokio::task::Id, (AgentId, Result<(), TurnError>)), tokio::task::JoinError>,
     ) -> Joined {
-        match joined {
+        let (agent, outcome) = match joined {
             Ok((task, (agent, result))) => {
                 self.tasks.remove(&task);
-                Joined {
-                    agent,
-                    outcome: Ok(result),
-                }
+                (agent, Ok(result))
             }
             Err(err) => {
                 // A panicked task carries no return value, so the agent
@@ -460,48 +446,17 @@ impl Turns {
                 // and only a join or `shutdown` removes it, and neither
                 // can have happened for the task joining here.
                 let agent = self.tasks.remove(&err.id()).unwrap_or(AgentId::Main);
-                Joined {
-                    agent,
-                    outcome: Err(err),
-                }
+                (agent, Err(err))
             }
-        }
+        };
+        self.cancels.remove(&agent);
+        Joined { agent, outcome }
     }
 
-    /// Join-time bookkeeping for the just-completed turn of `id`: drop
-    /// its cancel token and mark it idle. On a Main completion, also
-    /// sweep leaked sub-agents: a main-turn completion bounds every
-    /// nested initial spawn it started, so any sub still marked running
-    /// that the host is not independently driving and that has no
-    /// running agent-backed registry task is marked idle too.
-    /// Independent continuations are in the cancel map, and detached
-    /// background runs have a Running registry entry. Both survive.
-    ///
-    /// Returns the joined agent plus every sub the sweep marked idle
-    /// (order unspecified) so the host can run its per-agent UI sync.
-    pub fn reap(
-        &mut self,
-        lifecycle: &mut AgentLifecycle,
-        registry: &TaskRegistry,
-        id: AgentId,
-    ) -> Vec<AgentId> {
-        self.cancels.remove(&id);
-        lifecycle.mark_idle(id);
-        let mut idled = vec![id];
-        if id == AgentId::Main {
-            for sub in lifecycle.running_agents() {
-                let AgentId::Sub(n) = sub else { continue };
-                if !self.is_driving(sub) && !registry.agent_task_running(n) {
-                    lifecycle.mark_idle(sub);
-                    idled.push(sub);
-                }
-            }
-        }
-        idled
-    }
-
-    /// Abort every in-flight turn and await them. Clears the cancel
-    /// map, since nothing is driven afterwards.
+    /// Abort every in-flight turn where it stands and await them. An
+    /// aborted turn runs none of its cancellation path, so it writes
+    /// nothing more, as a turn whose host died. Clears the cancel map,
+    /// since nothing is driven afterwards.
     pub async fn shutdown(&mut self) {
         self.set.shutdown().await;
         self.cancels.clear();
@@ -546,8 +501,8 @@ pub fn running_work_counts<'a>(
 /// Drive one turn and its automatic continuations to quiescence.
 ///
 /// `reconfigure` applies staged run-config at run start and idle compaction
-/// boundaries (interactive's `apply_turn_config`; a no-op in print mode).
-/// Mid-turn compaction uses the active run's model configuration. `policy`
+/// boundaries.
+/// Mid-turn compaction uses the active turn's model configuration. `policy`
 /// is read at each compaction boundary, so settings edits affect the next
 /// check without changing a compaction already underway.
 /// Returns the final turn result: `Ok` when the sequence
@@ -559,12 +514,11 @@ pub fn running_work_counts<'a>(
 /// The single `cancel` token covers the whole sequence: one fire stops
 /// the in-flight inference and every continuation.
 ///
-/// `handoff` is the session's compaction append handoff, threaded to
-/// every `run_compaction` this drives (see [`AppendHandoff`]).
+/// `journal` is the session's, which every `run_compaction` this drives
+/// records its checkpoint through.
 pub async fn drive_turn(
     agent: &mut Agent,
-    log: &Arc<TokioMutex<ConversationLog>>,
-    handoff: &AppendHandoff,
+    journal: &Journal,
     policy: impl Fn() -> TurnPolicy + Send + Sync + 'static,
     start: TurnStart,
     mut reconfigure: impl FnMut(&mut Agent),
@@ -573,22 +527,19 @@ pub async fn drive_turn(
     reconfigure(agent);
     let policy = Arc::new(policy);
     // The hook owns only application resources, never an agent lock. It is
-    // replaced for every driven run and is not inherited by spawned agents.
+    // replaced for every driven turn and is not inherited by spawned agents.
     // Install it even when disabled so a settings edit can enable it mid-turn.
     agent.set_before_continuation(Some({
-        let log = Arc::clone(log);
-        let handoff = handoff.clone();
+        let journal = journal.clone();
         let policy = Arc::clone(&policy);
         let hook: aj_agent::hooks::BeforeContinuationHook = Arc::new(move |agent, cancel| {
-            let log = Arc::clone(&log);
-            let handoff = handoff.clone();
+            let journal = journal.clone();
             let policy = policy();
             Box::pin(async move {
                 if let Some(threshold) = policy.during_turn_threshold {
                     compact_over_threshold(
                         agent,
-                        &log,
-                        &handoff,
+                        &journal,
                         threshold,
                         policy.keep_recent,
                         cancel,
@@ -609,8 +560,7 @@ pub async fn drive_turn(
         } => {
             return run_compaction(
                 agent,
-                log,
-                handoff,
+                journal,
                 reason,
                 instructions.as_deref(),
                 policy().keep_recent,
@@ -624,8 +574,20 @@ pub async fn drive_turn(
                 .prompt_context(text, Some("Continuing goal.".into()), cancel.clone())
                 .await
         }
-        TurnStart::Prompt(text) => agent.prompt(text, cancel.clone()).await,
-        TurnStart::Content(content) => agent.prompt_with_content(content, cancel.clone()).await,
+        TurnStart::Continue => {
+            agent
+                .prompt_context(
+                    CONTINUE_CONTEXT.into(),
+                    Some("Continuing the interrupted turn.".into()),
+                    cancel.clone(),
+                )
+                .await
+        }
+        TurnStart::Prompt { content, stored } => {
+            agent
+                .prompt_with_content(content, cancel.clone(), Some(stored))
+                .await
+        }
         TurnStart::Wake => agent.wake(cancel.clone()).await.map(|_| ()),
     };
 
@@ -644,11 +606,9 @@ pub async fn drive_turn(
         {
             if overflow_recovered {
                 // The raw overflow error already rendered in transcript
-                // order from the turn's terminal `MessageEnd`. Surface
+                // order from the turn's terminal response. Surface
                 // the actionable give-up guidance on the bus too, in
-                // order, so the interactive transcript shows it. The
-                // returned (wrapped) error keeps the same guidance for
-                // print mode's stderr path.
+                // order, so the transcript shows it.
                 let warning = AgentEvent::Warning {
                     agent_id: agent.agent_id(),
                     text: OVERFLOW_GIVEUP.to_string(),
@@ -660,8 +620,7 @@ pub async fn drive_turn(
             reconfigure(agent);
             run_compaction(
                 agent,
-                log,
-                handoff,
+                journal,
                 CompactionReason::Overflow,
                 None,
                 policy.keep_recent,
@@ -671,8 +630,8 @@ pub async fn drive_turn(
             .into_turn_result()?;
             // `run_compaction` trims the trailing failed assistant from
             // the reseed, so the transcript ends in a user/tool-result
-            // message and `continue_run`'s precondition holds.
-            result = agent.continue_run(cancel.clone()).await;
+            // message and `continue_turn`'s precondition holds.
+            result = agent.continue_turn(cancel.clone()).await;
             continue;
         }
 
@@ -683,7 +642,7 @@ pub async fn drive_turn(
         }
 
         // 3. Threshold compaction. Terminal for the sequence: the next
-        //    turn happens on the next prompt or wake. If queued work is
+        //    turn happens on the next prompt or wake. If pending work is
         //    waiting, the loop wakes the agent after this returns and
         //    that turn runs against the freshly reduced context — so we
         //    compact first rather than letting an over-threshold context
@@ -691,8 +650,7 @@ pub async fn drive_turn(
         if let Some(threshold) = policy.auto_threshold {
             compact_over_threshold(
                 agent,
-                log,
-                handoff,
+                journal,
                 threshold,
                 policy.keep_recent,
                 cancel.clone(),
@@ -708,8 +666,7 @@ pub async fn drive_turn(
 /// Each call follows new inference work, so a no-op never spins on stale usage.
 async fn compact_over_threshold(
     agent: &mut Agent,
-    log: &Arc<TokioMutex<ConversationLog>>,
-    handoff: &AppendHandoff,
+    journal: &Journal,
     threshold: f64,
     keep_recent: u64,
     cancel: CancellationToken,
@@ -721,8 +678,7 @@ async fn compact_over_threshold(
         reconfigure(agent);
         run_compaction(
             agent,
-            log,
-            handoff,
+            journal,
             CompactionReason::Threshold,
             None,
             keep_recent,
@@ -785,7 +741,7 @@ mod tests {
     use aj_agent::events::{AgentEvent, AgentId, CompactionReason};
     use aj_conf::Config;
     use aj_models::types::{AssistantContent, AssistantMessage};
-    use aj_session::{AppendHandoff, ConversationEntryKind, ConversationPersistence, ThreadFilter};
+    use aj_session::{LogEntryKind, ProjectSessions};
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
@@ -794,7 +750,7 @@ mod tests {
     };
     use crate::compaction::{CompactionOutcome, run_compaction};
     use crate::test_support::{
-        build_test_agent, finalized_text_message, finalized_text_message_with_usage,
+        build_test_agent, finalized_text_message, finalized_text_message_with_usage, queue_prompt,
         scripted_run_config, scripted_run_config_with_window,
     };
 
@@ -846,9 +802,9 @@ mod tests {
     #[test]
     fn main_turn_rebuilds_the_catalog_from_the_live_config() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![]);
-        let (mut agent, _log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, _journal) = build_test_agent(&persistence, &run_config);
         let config = Mutex::new(Config::default());
         let overrides = Mutex::new(HashMap::new());
         assert!(agent.tool_names().contains(&"bash"), "enabled at build");
@@ -868,9 +824,9 @@ mod tests {
     #[test]
     fn sub_turn_without_an_override_stamps_nothing() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![]);
-        let (mut agent, _log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, _journal) = build_test_agent(&persistence, &run_config);
         let config = Mutex::new(Config::default());
         let overrides = Mutex::new(HashMap::new());
         let tools: Vec<String> = agent.tool_names().iter().map(|n| n.to_string()).collect();
@@ -913,19 +869,19 @@ mod tests {
     #[tokio::test]
     async fn overflow_recovers_and_retries_succeeds() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![
             overflow_error_message(),
             finalized_text_message("recovered"),
         ]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         let policy = recover_policy();
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -950,17 +906,17 @@ mod tests {
     #[tokio::test]
     async fn repeat_overflow_returns_wrapped_giveup() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config =
             scripted_run_config(vec![overflow_error_message(), overflow_error_message()]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         let policy = recover_policy();
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -979,15 +935,15 @@ mod tests {
 
     /// On a repeat-overflow give-up the driver emits the actionable
     /// guidance as a `Warning` on the bus, so it renders in transcript
-    /// order alongside the in-band overflow error (which travels on its
-    /// own `MessageEnd`).
+    /// order alongside the in-band overflow error (which is on the
+    /// turn's terminal response).
     #[tokio::test]
     async fn overflow_giveup_emits_guidance_warning() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config =
             scripted_run_config(vec![overflow_error_message(), overflow_error_message()]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
 
         let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&warnings);
@@ -998,12 +954,12 @@ mod tests {
         }));
 
         let policy = recover_policy();
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -1022,21 +978,21 @@ mod tests {
     #[tokio::test]
     async fn overflow_not_recovered_when_policy_disabled() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![overflow_error_message()]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         let policy = TurnPolicy {
             recover_overflow: false,
             auto_threshold: None,
             during_turn_threshold: None,
             keep_recent: 20_000,
         };
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -1058,21 +1014,21 @@ mod tests {
     #[tokio::test]
     async fn successful_turn_without_triggers_returns_ok() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![finalized_text_message("done")]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         let policy = TurnPolicy {
             recover_overflow: false,
             auto_threshold: None,
             during_turn_threshold: None,
             keep_recent: 20_000,
         };
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -1088,7 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn over_threshold_turn_compacts_once() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         // Window 1000; the threshold turn reports 900 prompt tokens
         // (> 0.85 * 1000), which is sufficient to compact. The recent turn
         // fits in the tail, while the large older answer must be summarized.
@@ -1100,7 +1056,7 @@ mod tests {
             ],
             1000,
         );
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         // Warm-up turn so the log carries prior context for the
         // threshold compaction to summarize.
         agent
@@ -1113,12 +1069,12 @@ mod tests {
             during_turn_threshold: None,
             keep_recent: 10,
         };
+        queue_prompt(&journal, "next").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("next".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -1140,14 +1096,14 @@ mod tests {
     #[tokio::test]
     async fn compaction_after_branch_switch_summarizes_active_path() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![
             finalized_text_message(&"shared answer ".repeat(400)),
             finalized_text_message("active answer"),
             finalized_text_message("abandoned answer"),
             finalized_text_message("SUMMARY of shared work"),
         ]);
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, log, journal) = build_test_agent(&persistence, &run_config);
 
         // Turn 1 builds the common prefix; its tail is the divergence
         // point both branches chain from.
@@ -1196,13 +1152,15 @@ mod tests {
                 .set_head(active_head.clone())
                 .expect("head to branch A");
             let active_ids: HashSet<String> = guard
-                .linearize(&active_head, ThreadFilter::USER)
+                .all()
+                .linearize(&active_head, AgentId::Main)
                 .entries()
                 .iter()
                 .map(|e| e.id.clone())
                 .collect();
             let abandoned_ids: HashSet<String> = guard
-                .linearize(&abandoned_head, ThreadFilter::USER)
+                .all()
+                .linearize(&abandoned_head, AgentId::Main)
                 .entries()
                 .iter()
                 .map(|e| e.id.clone())
@@ -1212,8 +1170,7 @@ mod tests {
 
         let outcome = run_compaction(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             CompactionReason::Manual,
             None,
             100,
@@ -1230,10 +1187,11 @@ mod tests {
         let first_kept = {
             let guard = log.lock().await;
             guard
+                .all()
                 .entries_in_order()
                 .iter()
                 .find_map(|e| match &e.entry {
-                    ConversationEntryKind::Compaction {
+                    LogEntryKind::Compaction {
                         first_kept_entry_id,
                         ..
                     } => Some(first_kept_entry_id.clone()),
@@ -1274,24 +1232,24 @@ mod tests {
     #[tokio::test]
     async fn under_threshold_turn_does_not_compact() {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config_with_window(
             vec![finalized_text_message_with_usage("ok", 100)],
             1000,
         );
-        let (mut agent, log, _persistence) = build_test_agent(&persistence, &run_config);
+        let (mut agent, _log, journal) = build_test_agent(&persistence, &run_config);
         let policy = TurnPolicy {
             recover_overflow: false,
             auto_threshold: Some(0.85),
             during_turn_threshold: None,
             keep_recent: 10,
         };
+        queue_prompt(&journal, "hi").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("hi".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -1311,124 +1269,10 @@ mod tests {
 
 #[cfg(test)]
 mod turns_tests {
-    use std::sync::Arc;
-
-    use aj_agent::TaskRegistry;
     use aj_agent::events::AgentId;
-    use aj_agent::tool::{TaskKind, TaskOutputSource, TaskRead, TaskStatus};
     use tokio_util::sync::CancellationToken;
 
     use super::Turns;
-    use crate::session::AgentLifecycle;
-
-    struct StubOutput;
-
-    impl TaskOutputSource for StubOutput {
-        fn snapshot(&self) -> TaskRead {
-            TaskRead::default()
-        }
-    }
-
-    /// Register a background agent-backed task for `Sub(n)`, returning
-    /// the task id so a test can drive its status.
-    fn register_agent_task(registry: &TaskRegistry, n: usize) -> usize {
-        let (id, _cancel) = registry.register_unowned_for_test(
-            AgentId::Main,
-            "test-call".to_string(),
-            TaskKind::Agent {
-                agent_id: n,
-                task: "explore".to_string(),
-            },
-            "explore".to_string(),
-            Arc::new(StubOutput),
-        );
-        id
-    }
-
-    /// Reaping a joined id drops its cancel entry and marks it idle.
-    #[test]
-    fn reap_removes_cancel_and_marks_idle() {
-        let mut turns = Turns::new();
-        let mut lifecycle = AgentLifecycle::default();
-        let registry = TaskRegistry::default();
-        turns
-            .cancels
-            .insert(AgentId::Sub(1), CancellationToken::new());
-        lifecycle.mark_running(AgentId::Sub(1));
-
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Sub(1));
-
-        assert_eq!(idled, vec![AgentId::Sub(1)]);
-        assert!(!turns.is_driving(AgentId::Sub(1)));
-        assert!(!lifecycle.is_running(AgentId::Sub(1)));
-    }
-
-    /// A Main join sweeps a running sub that is neither driven nor
-    /// backed by a running registry task.
-    #[test]
-    fn main_reap_sweeps_leaked_sub() {
-        let mut turns = Turns::new();
-        let mut lifecycle = AgentLifecycle::default();
-        let registry = TaskRegistry::default();
-        turns
-            .cancels
-            .insert(AgentId::Main, CancellationToken::new());
-        lifecycle.mark_running(AgentId::Main);
-        lifecycle.mark_running(AgentId::Sub(1));
-
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Main);
-
-        assert!(idled.contains(&AgentId::Main));
-        assert!(idled.contains(&AgentId::Sub(1)), "leaked sub swept");
-        assert!(!lifecycle.is_running(AgentId::Sub(1)));
-    }
-
-    /// A Main join spares a sub the host is independently driving.
-    #[test]
-    fn main_reap_spares_driven_sub() {
-        let mut turns = Turns::new();
-        let mut lifecycle = AgentLifecycle::default();
-        let registry = TaskRegistry::default();
-        turns
-            .cancels
-            .insert(AgentId::Main, CancellationToken::new());
-        turns
-            .cancels
-            .insert(AgentId::Sub(1), CancellationToken::new());
-        lifecycle.mark_running(AgentId::Main);
-        lifecycle.mark_running(AgentId::Sub(1));
-
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Main);
-
-        assert_eq!(idled, vec![AgentId::Main]);
-        assert!(lifecycle.is_running(AgentId::Sub(1)), "driven sub spared");
-        assert!(turns.is_driving(AgentId::Sub(1)));
-    }
-
-    /// A Main join spares a sub with a Running agent-backed registry
-    /// task, and sweeps it once that task turns terminal.
-    #[test]
-    fn main_reap_spares_background_sub_until_terminal() {
-        let mut turns = Turns::new();
-        let mut lifecycle = AgentLifecycle::default();
-        let registry = TaskRegistry::default();
-        let task_id = register_agent_task(&registry, 1);
-        lifecycle.mark_running(AgentId::Sub(1));
-
-        lifecycle.mark_running(AgentId::Main);
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Main);
-        assert_eq!(idled, vec![AgentId::Main]);
-        assert!(
-            lifecycle.is_running(AgentId::Sub(1)),
-            "background sub spared while its task runs"
-        );
-
-        registry.set_status(task_id, TaskStatus::Exited(None));
-        lifecycle.mark_running(AgentId::Main);
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Main);
-        assert!(idled.contains(&AgentId::Sub(1)), "swept once terminal");
-        assert!(!lifecycle.is_running(AgentId::Sub(1)));
-    }
 
     /// `cancel` fires the driven turn's token and reports a miss for an
     /// agent the host is not driving.
@@ -1456,27 +1300,5 @@ mod turns_tests {
 
         assert!(!turns.is_driving(AgentId::Main));
         assert!(turns.is_empty());
-    }
-
-    /// Only a Main join sweeps: a sub's own completion never touches
-    /// another agent's running state.
-    #[test]
-    fn non_main_reap_never_sweeps() {
-        let mut turns = Turns::new();
-        let mut lifecycle = AgentLifecycle::default();
-        let registry = TaskRegistry::default();
-        turns
-            .cancels
-            .insert(AgentId::Sub(2), CancellationToken::new());
-        lifecycle.mark_running(AgentId::Sub(2));
-        lifecycle.mark_running(AgentId::Sub(1));
-
-        let idled = turns.reap(&mut lifecycle, &registry, AgentId::Sub(2));
-
-        assert_eq!(idled, vec![AgentId::Sub(2)]);
-        assert!(
-            lifecycle.is_running(AgentId::Sub(1)),
-            "no sweep on a sub join"
-        );
     }
 }

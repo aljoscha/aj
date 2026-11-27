@@ -37,8 +37,8 @@ use crate::events::{AgentEvent, AgentId, SubAgentConclusion};
 
 /// Per-tool execution mode.
 ///
-/// The agent partitions a single assistant turn's tool calls into
-/// contiguous groups: a maximal run of [`ExecutionMode::Parallel`]
+/// The agent partitions a single round's tool calls into
+/// contiguous groups: a maximal sequence of [`ExecutionMode::Parallel`]
 /// tools forms one group that runs concurrently, while each
 /// [`ExecutionMode::Sequential`] tool is its own singleton group and
 /// acts as an ordering barrier. Groups run one at a time in source
@@ -52,7 +52,7 @@ pub enum ExecutionMode {
     /// Runs alone, as a barrier: it never overlaps the calls before or
     /// after it in the batch.
     Sequential,
-    /// Runs concurrently with the adjacent run of `Parallel` calls.
+    /// Runs concurrently with the adjacent sequence of `Parallel` calls.
     Parallel,
     /// Operates on runtime control state rather than shared tool resources.
     /// May overlap a sequential call, so cancellation and observation cannot
@@ -87,8 +87,9 @@ pub enum CodeModeExposure {
 /// **rendering shape**, not per tool. Multiple tools may map onto the
 /// same variant (e.g. `read_file` and `agent` both render as
 /// [`ToolDetails::Text`]). The closed shape makes persistence cheap
-/// (round-trips through JSONL without per-tool deserialization) and
-/// keeps event listeners decoupled from concrete tool implementations.
+/// (it round-trips through a stored entry without per-tool
+/// deserialization) and keeps event listeners decoupled from concrete
+/// tool implementations.
 ///
 /// New tools whose rendering doesn't fit any variant fall back to
 /// [`ToolDetails::Json`]; new dedicated variants are added when a
@@ -109,27 +110,28 @@ pub enum ToolDetails {
     Diff(DiffDetails),
     /// Command-output rendering for `bash`.
     ///
-    /// Cross-field invariant: `stdout`/`stderr` carry a bounded rolling
-    /// tail. If either stream exceeded the cap the implementation
-    /// spills the full output to a temp file and surfaces its path
-    /// through `full_output_path`. Absent truncation fields on older
+    /// A command's stdout and stderr are one stream, carried in `stdout`
+    /// as a bounded rolling tail. `stderr` is empty, and holds text only
+    /// in sessions recorded when the streams were separate. When the tail
+    /// was cut, `full_output_path` names the file with the whole output.
+    /// Absent truncation fields on older
     /// persisted sessions fall back to the legacy `[Output truncated]`
     /// marker. The per-field docs carry each payload's contract.
     Bash {
         /// The exact command line executed.
         command: String,
-        /// Captured (and possibly truncated) standard output.
+        /// Captured (and possibly truncated) output.
         stdout: String,
-        /// Captured (and possibly truncated) standard error.
+        /// Empty, except in sessions recorded with separate streams.
         stderr: String,
         /// Process exit code, when the process exited normally.
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
-        /// True when at least one of `stdout` / `stderr` was truncated.
+        /// True when the output was truncated.
         #[serde(default)]
         truncated: bool,
-        /// Path to a temp file containing the full uncaptured output,
-        /// when truncation occurred.
+        /// Path of the file containing the full output, when truncation
+        /// occurred.
         #[serde(skip_serializing_if = "Option::is_none")]
         full_output_path: Option<PathBuf>,
         /// Structured truncation summary for `stdout` when that stream
@@ -160,14 +162,6 @@ pub enum ToolDetails {
         task: String,
         /// Final assistant text returned by the sub-agent.
         report: String,
-    },
-    /// Todo-list rendering for `todo_read` / `todo_write`. The
-    /// implementations also emit a [`ToolDetails::Text`] summary for
-    /// the LLM; this variant is the structured snapshot the UI
-    /// renders.
-    Todos {
-        /// Snapshot of the current todo list.
-        items: Vec<TodoItem>,
     },
     /// Image rendering for tools that return image content (today:
     /// `read_file` on image MIME types). The image bytes themselves
@@ -449,8 +443,8 @@ pub fn wire_diff(path: &str, old: &str, new: &str) -> WireDiff {
 
 /// Length of a backtick fence, at least three and longer than the longest
 /// backtick run in `body`, so a body with an embedded code fence stays
-/// enclosed. A single pass finds the longest run, avoiding a quadratic
-/// rescan on adversarial input with long backtick runs.
+/// enclosed. A single pass finds the longest sequence, avoiding a quadratic
+/// rescan on adversarial input with long backtick sequences.
 fn fence_len(body: &str) -> usize {
     let mut longest = 0;
     let mut run = 0;
@@ -593,6 +587,13 @@ fn is_diff_context(tags: &[ChangeTag], idx: usize, context: usize) -> bool {
     (lo..=hi).any(|index| !matches!(tags[index], ChangeTag::Equal))
 }
 
+/// One item of a stored [`ToolDetailsWire::Todos`].
+#[derive(Deserialize)]
+struct StoredTodo {
+    content: String,
+    status: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ToolDetailsWire {
@@ -623,8 +624,10 @@ enum ToolDetailsWire {
         task: String,
         report: String,
     },
+    /// What the removed todo tools stored. Read as text, so a session that
+    /// holds one still opens.
     Todos {
-        items: Vec<TodoItem>,
+        items: Vec<StoredTodo>,
     },
     Image {
         summary: String,
@@ -673,7 +676,14 @@ impl From<ToolDetailsWire> for ToolDetails {
                 task,
                 report,
             },
-            ToolDetailsWire::Todos { items } => Self::Todos { items },
+            ToolDetailsWire::Todos { items } => Self::Text {
+                summary: "todo list".to_owned(),
+                body: items
+                    .iter()
+                    .map(|item| format!("{}: {}", item.status, item.content))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
             ToolDetailsWire::Image {
                 summary,
                 mime_type,
@@ -706,8 +716,8 @@ impl<'de> Deserialize<'de> for ToolDetails {
 /// Per-stream truncation summary attached to [`ToolDetails::Bash`].
 ///
 /// Trimmed to the fields downstream renderers actually consume. The
-/// type is intentionally serializable so it round-trips through the
-/// JSONL session log alongside the rest of `ToolDetails`; older logs
+/// type is intentionally serializable so it round-trips through a
+/// stored entry alongside the rest of `ToolDetails`. Older entries
 /// that lack the field deserialize cleanly thanks to `#[serde(default)]`
 /// on the enclosing `Option`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,49 +764,14 @@ pub enum TruncationCause {
 }
 
 // ---------------------------------------------------------------------------
-// Todo item
-// ---------------------------------------------------------------------------
-
-/// A single todo entry, used by [`ToolDetails::Todos`] and the
-/// `todo_read` / `todo_write` tool implementations.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct TodoItem {
-    /// Stable identifier within the session.
-    pub id: String,
-    /// Human-readable description.
-    pub content: String,
-    /// Priority hint for ordering.
-    pub priority: TodoPriority,
-    /// Current status.
-    pub status: TodoStatus,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TodoPriority {
-    Low,
-    Medium,
-    High,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum TodoStatus {
-    Todo,
-    InProgress,
-    Completed,
-}
-
-// ---------------------------------------------------------------------------
 // Tool outcome
 // ---------------------------------------------------------------------------
 
 /// Structured result returned from [`ToolDefinition::execute`].
 ///
-/// The agent splits this into two channels: `content` rides on the
-/// wire `tool_result` message back to the model, while `details` is
-/// projected onto the [`crate::events::AgentEvent::ToolExecutionEnd`]
-/// event for UI rendering and persistence.
+/// The agent stores both in the call's `tool_result` message: `content`
+/// goes back to the model, while `details` is what a reader of the
+/// session renders.
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
     /// Optional programmatic result for callers composing tools. This is not
@@ -819,9 +794,7 @@ pub struct ToolOutcome {
 /// builtin) to construct a [`ToolDetails::SubAgentReport`] without
 /// looking up the freshly-allocated sub-agent id elsewhere. The
 /// `agent_id` is the `n` from this child's [`AgentId::Sub`] id, also
-/// surfaced on the bus through
-/// [`crate::events::AgentEvent::SubAgentStart`] /
-/// [`crate::events::AgentEvent::SubAgentEnd`].
+/// stored with the start and the end of the child's run.
 #[derive(Clone, Debug)]
 pub struct SpawnedAgent {
     /// The `n` from this sub-agent's [`AgentId::Sub`] id.
@@ -854,7 +827,7 @@ pub enum SpawnResult {
     Completed(SpawnedAgent),
     /// A background spawn started the child's run on a detached
     /// driver; the report arrives later through the task's completion
-    /// notice (and `task_output` once terminal).
+    /// notification (and `task_output` once terminal).
     Started {
         /// The `n` from this sub-agent's [`AgentId::Sub`] id.
         agent_id: usize,
@@ -878,13 +851,16 @@ pub type TaskId = usize;
 pub enum TaskStatus {
     /// The task's driver is still running.
     Running,
-    /// Process exited (code is `None` when signal-killed), or the
-    /// agent-backed run completed/failed.
+    /// The process exited, or the agent-backed run completed or failed. A
+    /// process killed by a signal has code `128 + signal`. The code is
+    /// `None` when the process is gone and left no exit status.
     Exited(Option<i32>),
-    /// The process exited, but its complete stdout/stderr could not be
+    /// The process exited, but its complete output could not be
     /// captured. The code retains the process's independent exit status.
     CaptureFailed(Option<i32>),
-    /// Killed via `task_stop`, the TUI, or shutdown.
+    /// Killed via `task_stop` or the TUI, or at the shutdown of a session
+    /// that does not record its commands. An agent run a session ends
+    /// under reads so too, in the registry only.
     Killed,
 }
 
@@ -950,6 +926,13 @@ pub trait TaskOutputSource: Send + Sync {
     /// totals, and the spill path. Stateless: repeated calls return
     /// overlapping content; the *caller* applies display truncation.
     fn snapshot(&self) -> TaskRead;
+
+    /// [`TaskRead::spill_path`] alone, for a caller that reads the file
+    /// itself. A source whose snapshot costs a read answers this without
+    /// one.
+    fn spill_path(&self) -> Option<PathBuf> {
+        self.snapshot().spill_path
+    }
 }
 
 /// Plumbing handed to a background task's detached driver by
@@ -958,8 +941,10 @@ pub struct StartedTask {
     /// The freshly minted task id.
     pub id: TaskId,
     /// Cancellation token for the driver — a child of the registry's
-    /// session-scoped root, NOT of the per-turn token, so the task
-    /// outlives the originating turn but dies on shutdown.
+    /// session-scoped root, NOT of the per-turn token, so the driver
+    /// outlives the originating turn and ends at shutdown. The driver of
+    /// a recorded task then leaves the work running unless
+    /// [`TaskEventSink::kill_requested`] says it was a kill.
     pub cancel: CancellationToken,
     /// Event sink the driver reports through.
     pub events: TaskEventSink,
@@ -970,12 +955,12 @@ pub struct StartedTask {
     pub driver: crate::TaskDriverRegistration,
 }
 
-/// Opening tag wrapping a harness-injected task-completion notice when
+/// Opening tag wrapping a harness-injected task-task notification when
 /// it is projected onto the wire. [`AgentMessage::to_projected_wire`]
-/// frames the notice body between this tag and
+/// frames the notification body between this tag and
 /// [`TASK_NOTIFICATION_CLOSE_TAG`] as a user message, marking it to the
 /// model as harness-injected rather than a user reply. The framing is
-/// projection-only: locally a notice is a typed
+/// projection-only: locally a notification is a typed
 /// [`AgentMessageKind::TaskNotification`], so the format lives here as
 /// the single source of truth for what the model sees.
 ///
@@ -986,14 +971,14 @@ pub(crate) const TASK_NOTIFICATION_OPEN_TAG: &str = "<task-notification>";
 /// Closing tag paired with [`TASK_NOTIFICATION_OPEN_TAG`].
 pub(crate) const TASK_NOTIFICATION_CLOSE_TAG: &str = "</task-notification>";
 
-/// Completion notice queued when a background task reaches a terminal
-/// status, drained into the owner's transcript at the next drain point
-/// as a typed [`AgentMessageKind::TaskNotification`].
+/// Task notification the session's store holds from when a background task
+/// reaches a terminal status, taken into the owner's transcript at the next
+/// drain point as a typed [`AgentMessageKind::TaskNotification`].
 ///
 /// [`AgentMessageKind::TaskNotification`]: crate::message::AgentMessageKind::TaskNotification
 #[derive(Clone, Debug)]
 pub struct TaskNotice {
-    /// The agent that started the task and receives the notice.
+    /// The agent that started the task and receives the notification.
     pub owner: AgentId,
     /// Id of the finished task.
     pub task_id: TaskId,
@@ -1003,18 +988,18 @@ pub struct TaskNotice {
     pub label: String,
     /// Terminal status the task ended with.
     pub status: TaskStatus,
-    /// Pre-rendered notice body. For bash: exit status, final output
+    /// Pre-rendered notification body. For bash: exit status, final output
     /// tail, and the spill path; for agents: the report verbatim.
     pub body: String,
 }
 
-/// How a detached task driver reaches the bus and the notice queue
+/// How a detached task driver reaches the bus and the task registry
 /// without holding the whole agent.
 ///
 /// Drivers are plain tokio tasks, so emits are properly awaited. Bus
 /// listener errors are logged and swallowed: a task finishing outside
-/// any turn has no turn to abort, and persistence never subscribes to
-/// task events.
+/// any turn has no turn to abort, and nothing is stored for a task
+/// event.
 #[derive(Clone)]
 pub struct TaskEventSink {
     bus: EventBus,
@@ -1046,7 +1031,7 @@ impl TaskEventSink {
         }
     }
 
-    /// The agent that owns the task (the notice recipient).
+    /// The agent that owns the task (the notification recipient).
     pub fn owner(&self) -> AgentId {
         self.owner
     }
@@ -1081,36 +1066,44 @@ impl TaskEventSink {
         }
     }
 
-    /// Emit a [`AgentEvent::TaskOutput`] snapshot (drivers
-    /// self-throttle, ~10/s).
-    pub async fn output(&self, partial: ToolDetails) {
-        let result = self
-            .bus
-            .emit(AgentEvent::TaskOutput {
-                agent_id: self.owner,
-                task_id: self.task_id,
-                call_id: self.call_id.clone(),
-                partial,
-            })
-            .await;
-        if let Err(err) = result {
-            tracing::warn!(
-                task_id = self.task_id,
-                "task output listener failed: {err:#}"
-            );
+    /// Commit the task's end (see [`TaskRegistry::save_end`]), trying
+    /// again for as long as [`crate::TASK_END_SAVE_RETRIES`] says. From
+    /// `true` on the notification waits for the owner in the session's
+    /// store. `false` means the end is not saved and the driver lets go
+    /// of the task: its owner is told nothing by this host, and what the
+    /// store holds, the task's record or its announced loss, is the
+    /// account a later host settles. A session that ends meanwhile is not
+    /// waited out.
+    pub async fn save_end(&self, notice: &TaskNotice) -> bool {
+        let mut retries = crate::TASK_END_SAVE_RETRIES.iter();
+        let session_over = self.registry.root_cancel.clone();
+        loop {
+            let error = match self.registry.save_end(self.task_id, notice) {
+                Ok(()) => return true,
+                Err(error) => error,
+            };
+            let task_id = self.task_id;
+            let wait = match retries.next() {
+                Some(wait) if !session_over.is_cancelled() => *wait,
+                _ => {
+                    tracing::error!(task_id, "could not save a task's end, letting go: {error}");
+                    return false;
+                }
+            };
+            tracing::warn!(task_id, "could not save a task's end: {error}");
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = session_over.cancelled() => return false,
+            }
         }
     }
 
-    /// Queue `notice`, record the terminal `status`, and emit
-    /// [`AgentEvent::TaskEnd`].
-    ///
-    /// The notice and the status land in the registry together, so
-    /// every observer that learns of the termination finds the notice
-    /// already present.
-    pub async fn finished(&self, status: TaskStatus, notice: TaskNotice) {
-        self.registry.finish(self.task_id, status, notice);
+    /// Record the terminal `status` of a task whose end
+    /// [`Self::save_end`] saved, and emit [`AgentEvent::TaskEnd`].
+    pub async fn publish_end(&self, status: TaskStatus) {
+        self.registry.set_status(self.task_id, status);
         // TaskEnd comes last: the binary's wake trigger fires off it,
-        // and the woken agent must find the notice already queued.
+        // and the woken agent must find the notification waiting.
         let result = self
             .bus
             .emit(AgentEvent::TaskEnd {
@@ -1124,6 +1117,23 @@ impl TaskEventSink {
         if let Err(err) = result {
             tracing::warn!(task_id = self.task_id, "task end listener failed: {err:#}");
         }
+    }
+
+    /// End the task: [`Self::save_end`], then [`Self::publish_end`].
+    /// `false` means the end could not be saved. Nothing waits or was
+    /// emitted then, and the task still runs as far as anyone can tell.
+    pub async fn finished(&self, status: TaskStatus, notice: TaskNotice) -> bool {
+        if !self.save_end(&notice).await {
+            return false;
+        }
+        self.publish_end(status).await;
+        true
+    }
+
+    /// Whether the task was asked to stop (see
+    /// [`TaskRegistry::kill_requested`]).
+    pub fn kill_requested(&self) -> bool {
+        self.registry.kill_requested(self.task_id)
     }
 }
 
@@ -1301,8 +1311,8 @@ pub struct SpawnAgentConfig {
 
 /// Runtime context passed to [`ToolDefinition::execute`].
 ///
-/// Provides access to agent-scoped state (working directory, todo
-/// list), sub-agent spawning, progress updates, and a cancellation
+/// Provides access to agent-scoped state (working directory),
+/// sub-agent spawning, progress updates, and a cancellation
 /// token tools must honor for long-running work.
 pub trait ToolContext: Send {
     /// Request a yield without another inference. Honored only when this is
@@ -1312,7 +1322,7 @@ pub trait ToolContext: Send {
         Err("Waiting is unavailable outside the hosted main agent.".into())
     }
 
-    /// Application-owned goal capability. Absent in print mode and subagents.
+    /// Application-owned goal capability. Absent in subagents.
     fn goal(&self, _action: crate::goal::GoalAction) -> crate::goal::GoalFuture {
         Box::pin(async { Err(crate::goal::GoalError::Unsupported) })
     }
@@ -1325,12 +1335,6 @@ pub trait ToolContext: Send {
     fn session_env(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
-
-    /// Current todo list snapshot.
-    fn get_todo_list(&self) -> Vec<TodoItem>;
-
-    /// Replace the session's todo list.
-    fn set_todo_list(&mut self, todos: Vec<TodoItem>);
 
     /// Spawn a sub-agent on the current bus.
     ///
@@ -1400,7 +1404,7 @@ pub trait ToolContext: Send {
     ///
     /// The task is recorded as owned by [`ToolContext::agent_id`],
     /// which is also the identity the `task_*` tools authorize
-    /// against and the recipient of the completion notice.
+    /// against and the recipient of the task notification.
     ///
     /// NOTE: ids are allocated by the registry, not by session state,
     /// so detached drivers never need the `&mut SessionState` borrow
@@ -1531,7 +1535,7 @@ mod tests {
 
     #[test]
     fn tool_details_round_trips_each_variant() {
-        // The persistence listener writes ToolDetails alongside each
+        // The journal writes ToolDetails alongside each
         // tool_result message. This locks the {"kind": "..."} framing
         // that the session log and the TUI renderer both depend on.
         let cases = [
@@ -1556,7 +1560,6 @@ mod tests {
                 task: "do thing".into(),
                 report: "done".into(),
             },
-            ToolDetails::Todos { items: Vec::new() },
             ToolDetails::Image {
                 summary: "/tmp/screenshot.png".into(),
                 mime_type: "image/png".into(),
@@ -1588,6 +1591,23 @@ mod tests {
         assert!(value.get("content_fingerprint").is_none());
         assert!(value.get("before").is_none());
         assert!(value.get("after").is_none());
+    }
+
+    /// The todo tools are gone, and a session that used them still opens.
+    #[test]
+    fn stored_todo_details_read_as_text() {
+        let stored = serde_json::json!({
+            "kind": "todos",
+            "items": [
+                {"id": "1", "content": "ship it", "priority": "high", "status": "completed"},
+                {"id": "2", "content": "test it", "priority": "low", "status": "in-progress"},
+            ],
+        });
+        let details: ToolDetails = serde_json::from_value(stored).expect("stored details read");
+        let ToolDetails::Text { body, .. } = details else {
+            panic!("expected text, got {details:?}");
+        };
+        assert_eq!(body, "completed: ship it\nin-progress: test it");
     }
 
     #[test]

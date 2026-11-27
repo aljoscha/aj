@@ -36,7 +36,8 @@ use aj_app::session_setup::RunConfigSnapshot;
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{
     CanonicalAgent, CanonicalEntry, CanonicalState, ConvergentState, assert_canonical_eq,
-    assert_convergent_eq, assert_no_dangling, finalized_text_message, scripted_model_info,
+    assert_convergent_eq, assert_no_dangling, finalized_text_message, queue_follow_up, queued_kind,
+    scripted_model_info,
 };
 use aj_conf::{Config, ConfigLayer};
 use aj_models::auth::AuthStorage;
@@ -48,7 +49,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Context, Message, SimpleStreamOptions, StopReason,
     StreamOptions, ToolCall,
 };
-use aj_session::ConversationPersistence;
+use aj_session::ProjectSessions;
 use aj_wire::{
     ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest, Cursor, DecodedFrame,
     ErrorResponse, Frame, HeadRequest, ModelSelection, PROTOCOL_VERSION, PromptInput,
@@ -84,6 +85,20 @@ const QUIET: Duration = LIST_COALESCE.saturating_add(Duration::from_millis(100))
 /// than the production default, which would put a second into every wait for
 /// a quiet stream.
 const LIST_COALESCE: Duration = Duration::from_millis(200);
+
+/// Whether `frame` commits an entry `wanted` accepts.
+fn commits(frame: &Frame, wanted: impl Fn(&aj_session::LogEntry) -> bool) -> bool {
+    let Frame::Entries { entries, .. } = frame else {
+        return false;
+    };
+    let entries = aj_app::test_support::entries_of(entries).entries;
+    entries.iter().any(|placed| wanted(&placed.entry))
+}
+
+/// Whether `entry` ends a sub-agent's run.
+fn ends_a_run(entry: &aj_session::LogEntry) -> bool {
+    matches!(entry.entry, aj_session::LogEntryKind::SubAgentEnd { .. })
+}
 
 /// Await `future`, failing the test rather than hanging.
 pub(crate) async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> T {
@@ -603,7 +618,7 @@ pub(crate) fn host_setup(
         catalog: Arc::new(vec![catalog_model()]),
         defaults: aj_app::session_setup::RunConfigDefaults::fixed(run_config),
         restore: None,
-        persistence: ConversationPersistence::new(dir.path().join("sessions")),
+        persistence: ProjectSessions::new(dir.path().join("sessions")),
         auth: handles.auth,
         working_directory: dir.path().to_path_buf(),
         name: name.map(str::to_string),
@@ -665,13 +680,13 @@ fn calling(text: &str, call_id: &str, tool: &str, args: serde_json::Value) -> As
     message
 }
 
-/// A turn that reads the todo list, then answers.
+/// A turn that reads the goal, then answers.
 fn tool_turn() -> Vec<AssistantMessage> {
     vec![
         calling(
             "let me check the list",
             "call-1",
-            "todo_read",
+            "get_goal",
             serde_json::json!({}),
         ),
         finalized_text_message("nothing on it"),
@@ -1214,7 +1229,7 @@ fn running_tool_and_sub_turn(report: &str, command: &str) -> Vec<AssistantMessag
         // Whoever asks next, which is the sub-agent.
         finalized_text_message(report),
         finalized_text_message("both of those are done"),
-        // The background sub's completion notice wakes the parent, which runs
+        // The background sub's task notification wakes the parent, which runs
         // one more inference to acknowledge it.
         finalized_text_message("noted, thanks"),
     ]
@@ -1529,6 +1544,19 @@ impl Attached {
         }
     }
 
+    /// The cell this client shows for the main agent's call `call_id`.
+    fn shown_tool(&self, call_id: &str) -> &aj_app::chat::ToolEntry {
+        let rows = self.chat.transcript(AgentId::Main).map(|t| t.entries());
+        let mut cells = rows
+            .into_iter()
+            .flatten()
+            .filter_map(|row| match &row.kind {
+                aj_app::chat::EntryKind::Tool(cell) if cell.call_id == call_id => Some(cell),
+                _ => None,
+            });
+        cells.next().expect("a cell for the call")
+    }
+
     /// Finish an idle attachment, including lifecycle repairs after caught_up.
     /// The initial list is read from the live queue only after the entire block
     /// producer has finished. Use this only on quiescent, list-enabled fixtures,
@@ -1668,10 +1696,7 @@ impl Attached {
         match &frame {
             // A block delivers whole and says so at its own mark.
             Frame::CaughtUp { last_seq, .. } => self.delivered = Some(*last_seq),
-            Frame::Event {
-                durability: Some(durable),
-                ..
-            } => self.delivered = Some(durable.seq),
+            Frame::Entries { .. } => self.delivered = frame.durable_seq().or(self.delivered),
             _ => {}
         }
         let _ = self.client.apply(&mut self.chat, frame);
@@ -1823,8 +1848,8 @@ async fn hello_reports_the_protocol_the_working_directory_and_the_name() {
 }
 
 /// Shared headless/interactive teardown stops the listener before it waits on
-/// host work. A held final flush keeps that ordering observable instead of
-/// letting both phases finish in one scheduler tick.
+/// host work. A command parked on a held log keeps that ordering observable
+/// instead of letting both phases finish in one scheduler tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frontend_shutdown_stops_accepting_before_host_teardown_finishes() {
     let fixture = Fixture::new(Vec::new()).await;
@@ -1837,10 +1862,18 @@ async fn frontend_shutdown_stops_accepting_before_host_teardown_finishes() {
         .expect("live session")
         .log;
     let held = log.lock().await;
-    assert!(
-        log.try_lock().is_err(),
-        "the fixture holds the final flush before shutdown"
-    );
+    // The driver runs commands in turn, so its teardown waits behind this
+    // one, which waits for the log.
+    let (command_host, command_session) = (fixture.host.clone(), session.clone());
+    let parked = tokio::spawn(async move {
+        let change = Command::Env {
+            key: "PARKED".to_string(),
+            value: Some("1".to_string()),
+        };
+        command_host.command(&command_session, change).await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!parked.is_finished(), "the command is parked on the log");
     let address = fixture.server.local_addr();
     let Fixture {
         _dir,
@@ -1872,6 +1905,10 @@ async fn frontend_shutdown_stops_accepting_before_host_teardown_finishes() {
     );
 
     drop(held);
+    bounded("the parked command", parked)
+        .await
+        .expect("command task")
+        .expect("the command finished before teardown");
     bounded("frontend shutdown", shutdown)
         .await
         .expect("shutdown task");
@@ -2154,27 +2191,23 @@ async fn control_never_drops_env_from_a_remote_create() {
         .expect("remote control carries session env");
     let mut attached = fixture.remote(&remote).await;
     fixture.prompt(&remote, "inspect it").await;
-    let output = attached
+    attached
         .pump_until("the bash result", |frame| {
             matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
             Some(AgentEvent::ToolExecutionEnd { call_id, .. }) if call_id == "env-call"))
         })
         .await;
-    let observed = output.iter().find_map(|frame| match frame {
-        Frame::Event { event, .. } => match event.known() {
-            Some(AgentEvent::ToolExecutionEnd {
-                call_id,
-                result:
-                    aj_agent::tool::ToolDetails::Bash {
-                        stdout, exit_code, ..
-                    },
-                is_error,
-                ..
-            }) if call_id == "env-call" => Some((stdout.as_str(), *exit_code, *is_error)),
-            _ => None,
-        },
+    // The result is the call's cell, as the attached client shows it.
+    let shown = attached.shown_tool("env-call");
+    let observed = match (&shown.details, shown.status) {
+        (
+            Some(aj_agent::tool::ToolDetails::Bash {
+                stdout, exit_code, ..
+            }),
+            aj_app::chat::ToolStatus::Done { is_error },
+        ) => Some((stdout.as_str(), *exit_code, is_error)),
         _ => None,
-    });
+    };
     assert_eq!(
         observed,
         Some((env["AJ_CREATE_ENV"].as_str(), Some(0), false)),
@@ -2192,13 +2225,13 @@ async fn control_never_drops_env_from_a_remote_create() {
     }
     for (id, env) in expected {
         let handles = fixture.host.local_handles(&id).await.unwrap();
-        assert_eq!(handles.log.lock().await.session_env(), env.as_ref());
+        assert_eq!(handles.log.lock().await.all().session_env(), env.as_ref());
     }
     fixture.host.shutdown().await;
-    let persistence = ConversationPersistence::new(fixture._dir.path().join("sessions"));
-    let log = aj_session::ConversationLog::resume(&persistence, &remote)
+    let persistence = ProjectSessions::new(fixture._dir.path().join("sessions"));
+    let log = aj_session::SessionLog::resume(&persistence, &remote)
         .expect("persisted log after the turn");
-    assert_eq!(log.session_env(), Some(&env));
+    assert_eq!(log.all().session_env(), Some(&env));
     fixture.shutdown().await;
 }
 
@@ -2206,7 +2239,7 @@ async fn control_never_drops_env_from_a_remote_create() {
 async fn invalid_create_environment_maps_mint_nothing() {
     let http = reqwest::Client::new();
     let fixture = Fixture::new(Vec::new()).await;
-    let persistence = ConversationPersistence::new(fixture._dir.path().join("sessions"));
+    let persistence = ProjectSessions::new(fixture._dir.path().join("sessions"));
     for env in [
         serde_json::json!({"BAD=KEY": "private-value"}),
         serde_json::json!({"": "private-value"}),
@@ -2239,7 +2272,7 @@ async fn invalid_create_environment_maps_mint_nothing() {
         .expect("an empty value is valid")
         .id;
     let handles = fixture.host.local_handles(&id).await.unwrap();
-    assert_eq!(handles.log.lock().await.session_env(), Some(&env));
+    assert_eq!(handles.log.lock().await.all().session_env(), Some(&env));
     fixture.shutdown().await;
 }
 
@@ -2288,6 +2321,56 @@ async fn a_list_value_the_host_does_not_know_is_refused() {
     fixture.shutdown().await;
 }
 
+/// A history page reads the same in process and over a connection, for the
+/// main agent and, by the `agent` parameter, for a sub-agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: remote catch-up quiet window"
+)]
+async fn history_pages_read_the_same_locally_and_remotely_per_agent() {
+    let fixture = Fixture::new(sub_agent_turn()).await;
+    let session = fixture.create().await;
+    let mut remote = fixture.remote(&session).await;
+    fixture.prompt(&session, "delegate").await;
+    remote.settle().await;
+
+    let (local, remote) = (
+        Control::local(fixture.host.clone()),
+        Control::remote(fixture.client()),
+    );
+    let mut pages = Vec::new();
+    let mut agents = vec![AgentId::Main];
+    while let Some(agent) = agents.pop() {
+        let page = local.history(&session, agent, u64::MAX, 100).await;
+        let page = serde_json::to_value(page.expect("local page")).unwrap();
+        let over = remote.history(&session, agent, u64::MAX, 100).await;
+        assert_eq!(
+            page,
+            serde_json::to_value(over.expect("remote page")).unwrap()
+        );
+        assert_eq!(page["start"], 1);
+        assert!(
+            !page["entries"].as_array().unwrap().is_empty(),
+            "{agent:?} {page}"
+        );
+        pages.push(page.to_string());
+        // The main page carries the run of the sub-agent whose page is read
+        // next.
+        if let Some((_, child)) = pages[0].split_once("\"agent_id\":")
+            && pages.len() == 1
+        {
+            let index = child.split(',').next().unwrap().parse().unwrap();
+            agents.push(AgentId::Sub(index));
+        }
+    }
+    assert_eq!(pages.len(), 2);
+    // A sub-agent's page carries its run and nothing of the main agent's.
+    assert!(
+        pages[1].contains("the sub found nothing") && !pages[1].contains("\"thread\":\"user\"")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -2311,9 +2394,9 @@ async fn the_tree_read_and_the_queue_withdrawal_answer() {
         .local_handles(&session)
         .await
         .expect("live session");
-    handles.queues.append_follow_up(AgentId::Main, "leftover");
+    queue_follow_up(&handles.journal, AgentId::Main, "leftover").await;
     assert!(
-        handles.queues.has_pending(AgentId::Main),
+        queued_kind(&handles.journal, AgentId::Main).is_some(),
         "the host holds the pending message",
     );
 
@@ -2328,7 +2411,7 @@ async fn the_tree_read_and_the_queue_withdrawal_answer() {
         .expect("queue clear with an unknown field");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(
-        handles.queues.has_pending(AgentId::Main),
+        queued_kind(&handles.journal, AgentId::Main).is_some(),
         "the queue was cleared before its unknown field was refused",
     );
 
@@ -3095,95 +3178,6 @@ async fn a_session_is_created_with_its_label() {
     fixture.shutdown().await;
 }
 
-/// A label the store will not write does not fail the create it was asked
-/// for: the session exists, so the route answers 200 with its id and says
-/// what did not land, and the client retags rather than creating a second
-/// session.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_label_the_store_cannot_write_still_answers_a_created_session() {
-    let fixture = Fixture::new(Vec::new()).await;
-    // The sidecar directory's own path, taken by a file, so no tag write
-    // can land.
-    let meta = fixture._dir.path().join("sessions").join("meta");
-    std::fs::write(&meta, b"not a directory").expect("block the sidecar directory");
-
-    let created = fixture
-        .client
-        .create_session(CreateSessionRequest {
-            tag: Some("fix-auth".to_string()),
-            ..CreateSessionRequest::default()
-        })
-        .await
-        .expect("a create that minted a session is not a failed create");
-    let incomplete = created
-        .incomplete
-        .as_deref()
-        .expect("the response says the label did not land");
-    assert!(
-        incomplete.contains("created, tag not applied"),
-        "the host's own words for what did not stick: {incomplete}",
-    );
-    assert!(
-        fixture
-            .client
-            .sessions()
-            .await
-            .expect("the sessions read")
-            .sessions
-            .iter()
-            .any(|entry| entry.id == created.id && entry.live),
-        "the session the create minted is live and in the directory",
-    );
-    assert_eq!(
-        remote_tag(&fixture, &created.id).await,
-        None,
-        "a label the store would not take is not published as if it had",
-    );
-    fixture.shutdown().await;
-}
-
-/// Both control arms report the same thing about a create whose label did
-/// not stick: a session that exists, named by id, not a create that failed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_control_arms_report_a_created_session_whose_label_did_not_stick() {
-    let fixture = Fixture::new(Vec::new()).await;
-    let meta = fixture._dir.path().join("sessions").join("meta");
-    std::fs::write(&meta, b"not a directory").expect("block the sidecar directory");
-
-    for control in [
-        Control::local(fixture.host.clone()),
-        Control::remote(fixture.client()),
-    ] {
-        let err = control
-            .create(None, None, None, Some("fix-auth".to_string()), None)
-            .await
-            .expect_err("the sidecar write cannot land");
-        assert!(
-            !err.conflict() && !err.invalid() && !err.unknown_entry(),
-            "a create that happened is none of the peer's refusals: {err}",
-        );
-        let ControlError::PartialCreate { session, message } = err else {
-            panic!("a created session is not a refusal: {err}");
-        };
-        assert!(
-            message.contains(&session) && message.contains("created, tag not applied"),
-            "the message names the session that exists: {message}",
-        );
-        assert!(
-            fixture
-                .client
-                .sessions()
-                .await
-                .expect("the sessions read")
-                .sessions
-                .iter()
-                .any(|entry| entry.id == session && entry.live),
-            "the session {session} the create minted is live and in the directory",
-        );
-    }
-    fixture.shutdown().await;
-}
-
 // ---------------------------------------------------------------------------
 // The status vocabulary
 // ---------------------------------------------------------------------------
@@ -3522,13 +3516,14 @@ async fn a_head_switch_before_an_entry_resolves_over_http() {
             .await
             .expect("the host holds the session live");
         let log = handles.log.lock().await;
-        let entries = log.entries_in_order();
+        let all = log.all();
+        let entries = all.entries_in_order();
         let user = entries
             .iter()
             .find(|entry| {
                 matches!(
                     &entry.entry,
-                    aj_session::ConversationEntryKind::Message { message }
+                    aj_session::LogEntryKind::Message { message }
                         if matches!(
                             message.as_stored_wire(),
                             Some(aj_models::types::Message::User(_))
@@ -3762,6 +3757,39 @@ async fn a_remote_settings_change_without_persistence_is_session_only() {
     fixture.shutdown().await;
 }
 
+/// A settings change that stores no entry is confirmed in the command's
+/// answer, and the answer crosses the HTTP seam: on a draft its body carries
+/// the confirmation for the client that asked. Once the session is stored
+/// the answer is empty, because the change's entry shows it to every client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_s_settings_change_is_confirmed_in_the_answer_over_the_wire() {
+    let fixture = Fixture::new(vec![finalized_text_message("answered")]).await;
+    let session = fixture.create().await;
+    let change = |level: &str| {
+        RemoteCommand::Settings(SettingsRequest {
+            persist: Default::default(),
+            agent: None,
+            change: SessionSettings {
+                thinking: Some(level.to_string()),
+                ..SessionSettings::default()
+            },
+        })
+    };
+    let drafted = fixture.client.command(&session, &change("high")).await;
+    let drafted = drafted.expect("the change applies to the draft");
+    assert!(
+        matches!(&drafted, CommandOutcome::Confirmed(text) if text.contains("high")),
+        "{drafted:?}",
+    );
+
+    // The prompt is accepted when it is stored, and the session with it.
+    fixture.prompt(&session, "store it").await;
+    let stored = fixture.client.command(&session, &change("low")).await;
+    let stored = stored.expect("the change applies to the stored session");
+    assert!(matches!(stored, CommandOutcome::Accepted), "{stored:?}");
+    fixture.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // The stream
 // ---------------------------------------------------------------------------
@@ -3776,7 +3804,7 @@ async fn a_prompt_drives_a_turn_observed_on_the_stream() {
     let session = fixture.create().await;
     let mut remote = fixture.remote(&session).await;
 
-    fixture.prompt(&session, "check the todos").await;
+    fixture.prompt(&session, "check the goal").await;
     remote.settle().await;
 
     let state = remote.canonical();
@@ -3912,7 +3940,14 @@ async fn a_streaming_burst_reaches_the_client_coalesced() {
                 Some(Ok(frame)) => frame,
                 other => panic!("the stream failed: {other:?}"),
             };
-            let Frame::Event { event, .. } = frame else {
+            // The response the frame commits, or what it announces.
+            for (_, message) in aj_app::test_support::stored_messages(std::slice::from_ref(&frame))
+            {
+                if let Some(Message::Assistant(message)) = message.as_stored_wire() {
+                    final_message = Some(message.clone());
+                }
+            }
+            let Frame::Event { event, .. } = &frame else {
                 continue;
             };
             match event.known() {
@@ -3920,11 +3955,6 @@ async fn a_streaming_burst_reaches_the_client_coalesced() {
                     updates.push(event.partial().clone());
                 }
                 Some(AgentEvent::MessageUpdate { .. }) => late += 1,
-                Some(AgentEvent::MessageEnd { message, .. }) => {
-                    if let Some(Message::Assistant(message)) = message.as_stored_wire() {
-                        final_message = Some(message.clone());
-                    }
-                }
                 Some(AgentEvent::AgentEnd {
                     agent_id: AgentId::Main,
                     ..
@@ -3935,7 +3965,7 @@ async fn a_streaming_burst_reaches_the_client_coalesced() {
     })
     .await;
 
-    let final_message = final_message.expect("the assistant's MessageEnd arrived");
+    let final_message = final_message.expect("the assistant's message was committed");
     assert!(
         updates.len() * 4 < DELTAS,
         "{} snapshots of {DELTAS} deltas reached the client, so they were not coalesced",
@@ -3949,7 +3979,7 @@ async fn a_streaming_burst_reaches_the_client_coalesced() {
     );
     assert_eq!(
         late, 0,
-        "a snapshot arrived after the MessageEnd published behind it"
+        "a snapshot arrived after the entry published behind it"
     );
     fixture.shutdown().await;
 }
@@ -4854,26 +4884,33 @@ async fn probe_every_route(
                 "POST /v1/sessions/{id}/steer" => Some((2, "steer reply")),
                 _ => None,
             };
+            if probe.route == "POST /v1/sessions/{id}/compact" {
+                // The compaction is a turn of a session that is not stored
+                // yet, and a prompt cannot queue behind one. Let it end: it
+                // says there is nothing to compact, then the session is idle.
+                attached
+                    .pump_until("the compaction's verdict", |frame| {
+                        matches!(frame, Frame::Event { event, .. }
+                            if matches!(event.known(), Some(AgentEvent::Notice { text, .. })
+                                if text.starts_with("Nothing to compact")))
+                    })
+                    .await;
+                finish_scripted_turn(attached).await;
+            }
             if let Some((expected, reply)) = expected {
                 // Earlier probes can leave idle states in the stream. Establish
                 // this request's reply before waiting for its idle tail, so the
                 // next route runs only after this inference has finished.
                 attached
                     .pump_until("the route's scripted reply", |frame| {
-                        let Frame::Event { event, .. } = frame else {
-                            return false;
-                        };
-                        let Some(AgentEvent::MessageEnd {
-                            agent_id: AgentId::Main,
-                            message,
-                            ..
-                        }) = event.known()
-                        else {
-                            return false;
-                        };
-                        matches!(message.as_stored_wire(), Some(Message::Assistant(message))
-                            if message.content.iter().any(|part| matches!(part,
-                                AssistantContent::Text(text) if text.text == reply)))
+                        let stored =
+                            aj_app::test_support::stored_messages(std::slice::from_ref(frame));
+                        stored.iter().any(|(agent, message)| {
+                            *agent == AgentId::Main
+                                && matches!(message.as_stored_wire(), Some(Message::Assistant(message))
+                                    if message.content.iter().any(|part| matches!(part,
+                                        AssistantContent::Text(text) if text.text == reply)))
+                        })
                     })
                     .await;
                 finish_scripted_turn(attached).await;
@@ -5087,21 +5124,10 @@ async fn an_http_client_converges_with_an_in_process_oracle() {
 /// started has to end up with the table a client that watched it start has,
 /// and with the same launch cell: badge, structured body and wire content.
 ///
-/// The scripted task is quiet, which is what makes the whole canonical state
-/// comparable here. A task that streamed output before the joiner attached
-/// would leave the two apart on that cell's structured body: `TaskOutput` is
-/// lossy, the newest snapshot is the only carrier of a task's rolling output,
-/// and nothing re-sends it to a client that was not connected for it.
-///
-/// The `details` comparison rides on that quiet a second way. Two events write
-/// the launch cell's structured body, the launch's own `ToolExecutionEnd` and
-/// the task driver's first `TaskOutput`, and `TaskStart` may land on either
-/// side of the launch result (the bash tool documents that race at its
-/// registration site). Whichever order they arrive in, the two clients agree
-/// because the driver's leading-edge snapshot of a task with no output yet is
-/// byte-identical to the launch result, `task_id` and `full_output_path`
-/// included. Whoever changes what that snapshot carries breaks this test, and
-/// the fix is here rather than in the ordering.
+/// The launch's own `ToolExecutionEnd` is the only event that writes the
+/// launch cell's body, so the two agree on it whichever side of that result
+/// `TaskStart` lands on (the bash tool documents that race at its
+/// registration site).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -5263,11 +5289,11 @@ impl CutScenario {
         }
     }
 
-    /// Independent expected conversation content keeps two equally broken
+    /// Independent expected transcript content keeps two equally broken
     /// folds from satisfying the convergence comparison.
     fn assert_completed(self, state: &CanonicalState) {
         let (answers, tools): (&[&str], &[&str]) = match self {
-            Self::ToolTurn => (&["let me check the list", "nothing on it"], &["todo_read"]),
+            Self::ToolTurn => (&["let me check the list", "nothing on it"], &["get_goal"]),
             Self::SubAgentTurn => (&["delegating that", "nothing to report"], &[]),
             Self::NoticeWhileAway => (
                 &[
@@ -5276,7 +5302,7 @@ impl CutScenario {
                     "delegating that",
                     "nothing to report",
                 ],
-                &["todo_read"],
+                &["get_goal"],
             ),
         };
         assert_eq!(
@@ -5569,7 +5595,7 @@ async fn a_cut_between_a_tool_end_and_its_durable_message_converges() {
     let session = fixture.create().await;
     let mut oracle = fixture.oracle(&session).await;
     let mut remote = fixture.remote(&session).await;
-    fixture.prompt(&session, "check the todos").await;
+    fixture.prompt(&session, "check the goal").await;
 
     remote
         .pump_until("the tool call to end", |frame| {
@@ -5663,8 +5689,7 @@ async fn a_cut_with_a_tool_and_a_sub_agent_running_converges() {
     }
     oracle
         .pump_until("the sub-agent to conclude", |frame| {
-            matches!(frame, Frame::Event { event, .. }
-                if matches!(event.known(), Some(AgentEvent::SubAgentEnd { .. })))
+            commits(frame, ends_a_run)
         })
         .await;
     bash.release().await;
@@ -5701,7 +5726,7 @@ async fn a_cut_with_a_tool_and_a_sub_agent_running_converges() {
 )]
 async fn a_task_that_ended_while_away_reads_as_ended_from_caught_up() {
     let mut script = background_task_turn();
-    // The kill's completion notice wakes the agent for one more turn.
+    // The kill's task notification wakes the agent for one more turn.
     script.push(finalized_text_message("noted the kill"));
     let fixture = Fixture::new(script).await;
     let session = fixture.create().await;
@@ -5757,24 +5782,19 @@ async fn a_task_that_ended_while_away_reads_as_ended_from_caught_up() {
     fixture.shutdown().await;
 }
 
-/// The named sharp edge: a re-attach where zero durable entries follow the
-/// cursor, yet a sub-agent concluded in the gap. Its `SubAgentEnd` is
-/// reliable-transient, so what has to conclude the client's box is the block
-/// itself: the host concludes every sub it knows to be idle after `caught_up`.
+/// A sub-agent's run ends while a client is away. The end is an entry in
+/// the log, so the client's cursor covers it and the re-attach serves it like
+/// any other entry: the box the client came back with is concluded by the
+/// block, with the run's report.
 ///
-/// The gap is real here: the client's box is `Running` when it comes back. The
-/// parent stays blocked on a slow command while the sub finishes, which is what
-/// keeps a durable entry from landing behind the cursor and turning this into an
-/// ordinary incremental resume. Two mechanisms then carry the conclusion, the
-/// bracketing the projection closes for a run the host knows is finished, and
-/// the post-`caught_up` sweep, and the test pins both: the first concludes the
-/// box, the second lands on it without disturbing it.
+/// The parent stays blocked on a slow command while the sub finishes, so the
+/// end record is the only entry behind the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: remote catch-up quiet window"
 )]
-async fn a_reattach_with_no_durable_suffix_still_concludes_a_sub_agent() {
+async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
     use futures::StreamExt;
 
     let mut bash = BashGate::new().await;
@@ -5800,81 +5820,49 @@ async fn a_reattach_with_no_durable_suffix_still_concludes_a_sub_agent() {
     // is its last durable entry and the last event that entry projects. So the
     // client has applied everything the log holds, and holds the entry back
     // from its committed cursor only because a trailing event might follow it.
-    remote
-        .pump_until("the sub-agent's usage update", |frame| {
-            matches!(frame, Frame::Event { event, .. }
-                if matches!(event.known(),
-                    Some(AgentEvent::UsageUpdate { agent_id: AgentId::Sub(1), .. })))
+    let held = remote
+        .pump_until("the sub-agent's response", |frame| {
+            commits(frame, |entry| {
+                let response = matches!(
+                    &entry.entry,
+                    aj_session::LogEntryKind::Message { message }
+                        if matches!(message.as_stored_wire(), Some(Message::Assistant(_)))
+                );
+                response && entry.agent() == Some(AgentId::Sub(1))
+            })
         })
         .await;
     remote.cut();
-    assert_eq!(
-        sub_box(&remote.canonical(), 1).0,
-        SubAgentStatus::Running,
-        "the box is open when the connection dies",
+    // The host may already have said that the sub-agent no longer runs,
+    // so the box can read as its last response left it. What the client
+    // does not hold is the run's end.
+    assert!(
+        !held.iter().any(|frame| commits(frame, ends_a_run)),
+        "the run has no end when the connection dies",
     );
 
-    // The sub concludes while this client is away. `SubAgentEnd` is
-    // reliable-transient, so nothing replays it.
+    // The sub concludes while this client is away.
     oracle
         .pump_until("the sub-agent to conclude", |frame| {
-            matches!(frame, Frame::Event { event, .. }
-                if matches!(event.known(), Some(AgentEvent::SubAgentEnd { .. })))
+            commits(frame, ends_a_run)
         })
         .await;
 
-    // The session's high-water mark, read off the host's own bookkeeping,
-    // under the epoch the fold adopted. The client applied every entry up to
-    // it, it only held the last one back from its committed cursor, so this is
-    // the boundary the reattach below has to be served at. A client may not
-    // turn a position it read in the directory into a cursor, the
-    // test is reading ground truth to build the case.
-    let epoch = remote.client.cursor().expect("a committed cursor").epoch;
-    let last_seq = fixture
-        .client
-        .sessions()
-        .await
-        .expect("the sessions read")
-        .sessions
+    let cursor = remote.client.cursor().expect("a committed cursor");
+    let block = remote.reattach_at(Some(cursor)).await;
+
+    let served_end = block
         .iter()
-        .find(|entry| entry.id == session)
-        .expect("the session")
-        .last_seq
-        .expect("a live session's row reports its position");
-
-    let block = remote
-        .reattach_at(Some(Cursor {
-            epoch,
-            seq: last_seq,
-        }))
-        .await;
-
+        .any(|frame| frame.durable_seq().is_some() && commits(frame, ends_a_run));
     assert!(
-        !block.iter().any(|frame| frame.durable_seq().is_some()),
-        "the suffix at the high-water mark is empty: {block:?}",
+        served_end,
+        "the run's end is an entry of the suffix: {block:?}"
     );
     assert_eq!(
         sub_box(&remote.canonical(), 1).0,
         SubAgentStatus::Done,
-        "the block's bracketing closed the box the client came back with: {block:?}",
+        "which concluded the box the client came back with: {block:?}",
     );
-    let sweep = remote
-        .pump_until("the conclusion sweep", |frame| {
-            matches!(frame, Frame::Event { event, .. }
-                if matches!(event.known(),
-                    Some(AgentEvent::AgentEnd { agent_id: AgentId::Sub(1), .. })))
-        })
-        .await;
-    assert!(
-        sweep.iter().all(|frame| frame.durable_seq().is_none()),
-        "the sweep is synthesized, so it carries no cursor: {sweep:?}",
-    );
-    assert_eq!(
-        sub_box(&remote.canonical(), 1).0,
-        SubAgentStatus::Done,
-        "and the sweep behind it is idempotent",
-    );
-
     let state = remote.canonical();
     let cells = running_cells(&state, "call-slow");
     assert_eq!(cells.len(), 1, "the parent stayed blocked: {state:?}");

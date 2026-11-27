@@ -319,6 +319,23 @@ impl Control {
         }
     }
 
+    /// One page of `agent`'s history before log position `before` (see
+    /// [`aj_wire::HistoryPage`]).
+    pub(crate) async fn history(
+        &self,
+        session: &str,
+        agent: AgentId,
+        before: u64,
+        limit: u64,
+    ) -> Result<aj_wire::HistoryPage, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local.host.history(session, agent, before, limit).await?),
+            Self::Remote(remote) => {
+                Ok(remote.client.history(session, agent, before, limit).await?)
+            }
+        }
+    }
+
     /// Export the host's complete log, not the client's attached transcript.
     pub(crate) async fn export_html(
         &self,
@@ -699,6 +716,7 @@ fn wire_command(command: Command) -> RemoteCommand {
         }
         Command::KillAgent { agent } => RemoteCommand::KillAgent(KillAgentRequest { agent }),
         Command::KillTask { task } => RemoteCommand::KillTask(task),
+        Command::Continue => RemoteCommand::Continue,
     }
 }
 
@@ -880,13 +898,20 @@ impl Stream {
 pub(crate) mod history_tests {
     use super::*;
     use crate::remote::tests::{
-        HostHandles, addr, bounded, history_updates, scripted, scripted_host,
+        HostHandles, addr, bounded, history_updates, host_setup, scripted, snapshot,
     };
     use crate::remote::{IdentityGate, RemoteServer};
     use std::time::Duration;
 
-    pub(crate) fn write_prompts(dir: &std::path::Path, name: &str, prompts: &[(&str, i64)]) {
+    /// Store a session `name` holding `prompts`, each with its time in
+    /// milliseconds, by importing a JSONL file that is left beside it.
+    pub(crate) fn write_prompts(
+        persistence: &aj_session::ProjectSessions,
+        name: &str,
+        prompts: &[(&str, i64)],
+    ) {
         use std::io::Write;
+        let dir = persistence.sessions_dir();
         std::fs::create_dir_all(dir).unwrap();
         let mut file = std::fs::File::create(dir.join(format!("{name}.jsonl"))).unwrap();
         for (i, (text, time)) in prompts.iter().enumerate() {
@@ -895,6 +920,7 @@ pub(crate) mod history_tests {
                 "{}",
                 serde_json::json!({
                     "id": i.to_string(), "thread": "user", "type": "message",
+                    "parent_id": i.checked_sub(1).map(|parent| parent.to_string()),
                     "timestamp": chrono::DateTime::from_timestamp_millis(*time).unwrap(),
                     "message": { "role": "user", "timestamp": time,
                         "content": [{"type": "text", "text": text}] }
@@ -902,28 +928,52 @@ pub(crate) mod history_tests {
             )
             .unwrap();
         }
+        drop(file);
+        persistence.migrate_jsonl(name).unwrap();
     }
 
     #[tokio::test]
     async fn prompt_history_adapters_scope_rank_dedup_and_cap_without_materializing() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("sessions");
-        // The newest prompt lives in the oldest-named file. Traversal-order
+        let other = dir.path().join("other-workspace");
+        let persistence = aj_session::ProjectSessions::for_project(
+            dir.path().join("sessions.sqlite3"),
+            store.clone(),
+            "sessions".into(),
+        );
+        let other_persistence = aj_session::ProjectSessions::for_project(
+            persistence.sqlite_path(),
+            other.clone(),
+            "other-workspace".into(),
+        );
+        // The newest prompt lives in the oldest-named session. Traversal-order
         // truncation or selecting a duplicate's first occurrence loses it.
         let text = format!("{}\nsearch-tail", "full prompt ".repeat(200));
-        write_prompts(&store, "a", &[(&text, 9000), (" shared ", 8000)]);
-        write_prompts(&store, "z", &[("shared", 1), ("workspace-only", 2)]);
-        let other = dir.path().join("other-workspace");
+        write_prompts(&persistence, "a", &[(&text, 9000), (" shared ", 8000)]);
+        write_prompts(&persistence, "z", &[("shared", 1), ("workspace-only", 2)]);
         let bulk = (0..2100).map(|i| format!("other-{i}")).collect::<Vec<_>>();
         let mut prompts = bulk.iter().map(|s| (s.as_str(), 3)).collect::<Vec<_>>();
         prompts.push(("shared", 10000));
-        write_prompts(&other, "z", &prompts);
-        let host = scripted_host(
+        write_prompts(&other_persistence, "z", &prompts);
+        // A session file that was never imported contributes nothing, and
+        // neither does a stale source or an intermediate database.
+        std::fs::write(
+            store.join("unimported.jsonl"),
+            std::fs::read(store.join("z.jsonl")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(store.join("a.jsonl"), b"stale source\n").unwrap();
+        std::fs::write(other.join("z.jsonl"), b"stale source\n").unwrap();
+        std::fs::write(store.join("sessions.sqlite3"), b"ignored intermediate").unwrap();
+        let mut setup = host_setup(
             &dir,
-            scripted(vec![], 0, Duration::ZERO),
+            snapshot(scripted(vec![], 0, Duration::ZERO)),
             HostHandles::new(&dir),
             None,
         );
+        setup.persistence = persistence.clone();
+        let host = aj_app::host::SessionHost::new(setup).unwrap();
         let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
             .await
             .unwrap();
@@ -1013,19 +1063,17 @@ mod preview_tests {
     async fn preview_adapters_read_archived_and_locked_cold_logs_without_materializing() {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
-        use aj_session::log::{ConversationEntryKind, ThreadKind};
-        use aj_session::{ConversationLog, ConversationPersistence, SessionLock};
+        use aj_session::log::LogEntryKind;
+        use aj_session::{ProjectSessions, SessionLock, SessionLog};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let persistence = ConversationPersistence::new(dir.path().join("sessions"));
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let text = format!("{} search-tail", "long prompt ".repeat(1000));
-        let mut log = ConversationLog::create(&persistence).expect("log");
+        let mut log = SessionLog::create(&persistence).expect("log");
         let id = log.session_id().to_string();
         log.append(
-            None,
-            ThreadKind::User,
-            None,
-            ConversationEntryKind::Message {
+            AgentId::Main,
+            LogEntryKind::Message {
                 message: AgentMessage::wire(Message::User(UserMessage::text(&text))),
             },
         )
@@ -1036,10 +1084,12 @@ mod preview_tests {
         let _lock = SessionLock::try_acquire(&persistence, &id, "other-writer")
             .expect("lock")
             .expect("not held");
-        let empty = ConversationLog::create(&persistence).expect("empty");
-        // Empty files can exist in the store even though creation alone is lazy.
-        std::fs::write(empty.path(), b"").expect("empty log file");
-        drop(empty);
+        // An empty JSONL file left in the store is a session too. It is
+        // not imported, so it is listed and has no preview.
+        let empty = persistence
+            .sessions_dir()
+            .join("2000-01-01-00-00-00-000.jsonl");
+        std::fs::write(empty, b"").expect("empty log file");
         let host = scripted_host(
             &dir,
             scripted(vec![], 0, Duration::ZERO),
@@ -1065,7 +1115,7 @@ mod preview_tests {
         let local = collect(&Control::local(host.clone()), &ids).await;
         let remote = collect(&Control::remote(client.clone()), &ids).await;
         assert_eq!(local, remote);
-        assert_eq!(remote.len(), 2);
+        assert_eq!(remote.len(), 1);
         let row = remote
             .iter()
             .find(|row| row.session_id == id)
@@ -1099,7 +1149,7 @@ mod preview_tests {
         serde_json::json!({
             "session_id": id, "modified": "2026-01-01T00:00:00Z",
             "created_at": "2026-01-01T00:00:00Z", "last_message_at": "2026-01-01T00:00:00Z",
-            "size_bytes": 0, "message_count": 0, "first_user_message": null,
+            "message_count": 0, "first_user_message": null,
             "tag": null, "archived": false
         })
     }

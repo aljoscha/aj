@@ -1,18 +1,14 @@
 //! Store commits are durable thread state, not transcript or model context.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aj_agent::bus::EventBus;
-use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
+use aj_agent::BoxError;
+use aj_agent::events::{AgentId, AgentSettings};
 use aj_agent::message::AgentMessage;
-use aj_app::chat::{ChatState, reduce};
-use aj_app::session::AgentLifecycle;
+use aj_agent::store::{SessionStore, SubAgentStart};
 use aj_models::types::{Message, UserMessage};
-use aj_session::{
-    AppendHandoff, ConversationLog, ConversationPersistence, PersistenceFence, ThreadFilter,
-    persistence_listener, persisting_forwarder, project_suffix,
-};
+use aj_session::{Journal, ProjectSessions, SessionLog};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -53,7 +49,7 @@ async fn native_error_completion_restores_store_through_session_core_after_compa
     use aj_app::session::{SessionCore, SessionEntry, SessionSpec};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
     let config = aj_conf::Config {
         code_mode: true,
         ..Default::default()
@@ -89,12 +85,15 @@ async fn native_error_completion_restores_store_through_session_core_after_compa
     let session_id = guard.session_id().to_owned();
     let tail = guard.head().unwrap().clone();
     assert_eq!(
-        guard.linearize(&tail, ThreadFilter::USER).code_mode_store(),
+        guard
+            .all()
+            .linearize(&tail, AgentId::Main)
+            .code_mode_store(),
         writes(json!({"saved": {"count": 42}}))
     );
     let checkpoint = guard
         .append_compaction(
-            ThreadFilter::USER,
+            AgentId::Main,
             "compacted context".into(),
             tail,
             vec![],
@@ -103,15 +102,15 @@ async fn native_error_completion_restores_store_through_session_core_after_compa
             Default::default(),
         )
         .unwrap();
-    let conversation = guard.linearize(&checkpoint.id, ThreadFilter::USER);
-    assert!(conversation.entries().len() > conversation.agent_messages().len());
+    let branch = guard.all().linearize(&checkpoint.id, AgentId::Main);
+    assert!(branch.entries().len() > branch.agent_messages().len());
     assert!(
-        !serde_json::to_string(&conversation.agent_messages())
+        !serde_json::to_string(&branch.agent_messages())
             .unwrap()
             .contains("original-script-error"),
         "the checkpoint must actually remove the storing script from model context"
     );
-    agent.reseed_transcript(conversation.agent_messages());
+    agent.reseed_transcript(branch.agent_messages());
     drop(guard);
     agent.reset_code_mode(Default::default()).await.unwrap();
     drop(agent);
@@ -155,7 +154,7 @@ async fn native_cancelled_cell_leaves_no_store_commit_on_reopen() {
     use aj_app::session::{SessionCore, SessionEntry, SessionSpec};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
     let config = aj_conf::Config {
         code_mode: true,
         ..Default::default()
@@ -190,17 +189,19 @@ async fn native_cancelled_cell_leaves_no_store_commit_on_reopen() {
     drop(agent);
     drop(subscription);
     drop(log);
-    let resumed = ConversationLog::resume(&persistence, &session_id).unwrap();
+    let resumed = SessionLog::resume(&persistence, &session_id).unwrap();
     assert!(
         resumed
-            .linearize(resumed.head().unwrap(), ThreadFilter::USER)
+            .all()
+            .linearize(resumed.head().unwrap(), AgentId::Main)
             .code_mode_store()
             .is_empty()
     );
-    assert!(
-        !project_suffix(&resumed.snapshot(), None, &BTreeSet::new())
-            .any(|tagged| matches!(tagged.event, AgentEvent::CodeModeStore { .. }))
-    );
+    let block = resumed.client_read().block(None).expect("read the block");
+    assert!(!block.entries.entries.iter().any(|placed| matches!(
+        placed.entry.entry,
+        aj_session::LogEntryKind::CodeModeStore { .. }
+    )));
 }
 
 #[tokio::test]
@@ -209,7 +210,7 @@ async fn completed_uncollected_cell_flushes_its_store_before_session_shutdown() 
     use aj_app::session::{SessionCore, SessionEntry, SessionSpec};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
     let (core, _) = SessionCore::build(
         &aj_conf::Config {
             code_mode: true,
@@ -225,17 +226,28 @@ async fn completed_uncollected_cell_flushes_its_store_before_session_shutdown() 
     )
     .unwrap();
     let tasks = core.task_registry.clone();
-    let (mut agent, log, _persistence) = core.into_test_agent();
-    let committed = CancellationToken::new();
-    let signal = committed.clone();
-    let _observer = agent.subscribe(Arc::new(move |event| {
-        if matches!(event, AgentEvent::CodeModeStore { .. }) {
-            signal.cancel();
-        }
-        Box::pin(async { Ok(()) })
-    }));
+    let (mut agent, log, journal) = core.into_test_agent();
+    let mut stream = journal.stream();
     prompt(&mut agent).await;
-    tokio::time::timeout(std::time::Duration::from_secs(20), committed.cancelled())
+    // The cell's write is stored, and published as its entry.
+    let committed = async {
+        loop {
+            let item = stream.recv().await.expect("the journal streams");
+            let aj_session::Committed::Entries(entries) = item else {
+                continue;
+            };
+            let mut entries = entries.entries.iter();
+            if entries.any(|placed| {
+                matches!(
+                    placed.entry.entry,
+                    aj_session::LogEntryKind::CodeModeStore { .. }
+                )
+            }) {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), committed)
         .await
         .expect("cell commits without wait");
     let open = tasks.snapshot();
@@ -247,10 +259,11 @@ async fn completed_uncollected_cell_flushes_its_store_before_session_shutdown() 
         "result is still uncollected"
     );
     let guard = log.lock().await;
-    let reopened = ConversationLog::resume(&persistence, guard.session_id()).unwrap();
+    let reopened = SessionLog::resume(&persistence, guard.session_id()).unwrap();
     assert_eq!(
         reopened
-            .linearize(reopened.head().unwrap(), ThreadFilter::USER)
+            .all()
+            .linearize(reopened.head().unwrap(), AgentId::Main)
             .code_mode_store(),
         writes(json!({"uncollected": 42}))
     );
@@ -269,11 +282,9 @@ fn writes(value: Value) -> BTreeMap<String, Value> {
     serde_json::from_value(value).unwrap()
 }
 
-fn commit(agent_id: AgentId, value: Value) -> AgentEvent {
-    AgentEvent::CodeModeStore {
-        agent_id,
-        writes: writes(value),
-    }
+/// Store one Code Mode execution's writes on `agent_id`'s thread.
+async fn commit(journal: &Journal, agent_id: AgentId, value: Value) -> Result<u64, BoxError> {
+    journal.code_mode_store(agent_id, &writes(value)).await
 }
 
 fn settings() -> AgentSettings {
@@ -291,97 +302,124 @@ fn settings() -> AgentSettings {
 #[tokio::test]
 async fn code_mode_store_flushes_without_messages_and_replays_without_chat_or_usage() {
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
-    let log = Arc::new(Mutex::new(ConversationLog::create(&persistence).unwrap()));
-    let bus = EventBus::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let _subscription = bus.subscribe(persisting_forwarder(
-        Arc::clone(&log),
-        AppendHandoff::default(),
-        tx,
-        PersistenceFence::default(),
-    ));
-    let event = commit(
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
+    let log = Arc::new(Mutex::new(SessionLog::create(&persistence).unwrap()));
+    let journal = Journal::new(Arc::clone(&log));
+    let mut rx = journal.stream();
+    let stored = writes(json!({"secret": {"nested": [1, null, true]}}));
+    commit(
+        &journal,
         AgentId::Main,
         json!({"secret": {"nested": [1, null, true]}}),
-    );
-    bus.emit(event.clone()).await.unwrap();
-    let forwarded = rx.try_recv().unwrap();
-    let identity = forwarded.entry.unwrap();
+    )
+    .await
+    .unwrap();
+    // The write is published as its entry. A client derives nothing to
+    // show from it.
+    let mut published = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        published.push(item);
+    }
+    let Some(aj_session::Committed::Entries(entries)) = published.last() else {
+        panic!("the store write is published as entries");
+    };
+    let forwarded = entries.entries.last().expect("the write's entry");
+    assert!(matches!(
+        &forwarded.entry.entry,
+        aj_session::LogEntryKind::CodeModeStore { writes } if *writes == stored
+    ));
+    let identity = forwarded.entry.id.clone();
+    let shown = aj_app::test_support::View::watching(published);
+    assert!(shown.rows(AgentId::Main).is_empty());
     let guard = log.lock().await;
     // No explicit flush or following tool result can make this test pass.
-    let resumed = ConversationLog::resume(&persistence, guard.session_id()).unwrap();
-    let conversation = resumed.linearize(resumed.head().unwrap(), ThreadFilter::USER);
-    assert!(conversation.agent_messages().is_empty());
-    assert!(conversation.messages().is_empty());
+    let resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
+    let branch = resumed
+        .all()
+        .linearize(resumed.head().unwrap(), AgentId::Main);
+    assert!(branch.agent_messages().is_empty());
+    assert!(branch.messages().is_empty());
     assert_eq!(
-        conversation.code_mode_store(),
+        branch.code_mode_store(),
         writes(json!({"secret": {"nested": [1, null, true]}}))
     );
-    let replayed: Vec<_> = project_suffix(&resumed.snapshot(), None, &BTreeSet::new()).collect();
-    assert_eq!(
-        replayed.len(),
-        1,
-        "state must not synthesize chat or usage events"
+    // A client that attaches is given the same entry, and it shows
+    // nothing: no chat row and no usage.
+    let block = resumed.client_read().block(None).expect("read the block");
+    let given: Vec<_> = block
+        .entries
+        .entries
+        .iter()
+        .filter(|placed| {
+            matches!(
+                placed.entry.entry,
+                aj_session::LogEntryKind::CodeModeStore { .. }
+            )
+        })
+        .map(|placed| placed.entry.id.clone())
+        .collect();
+    assert_eq!(given, [identity]);
+    let shown = aj_app::test_support::View::attaching(&resumed);
+    assert!(
+        shown.rows(AgentId::Main).is_empty(),
+        "state must show no chat or usage row"
     );
-    assert_eq!(replayed[0].entry, Some(identity));
-    assert_eq!(
-        serde_json::to_value(&replayed[0].event).unwrap(),
-        serde_json::to_value(&event).unwrap()
-    );
-    let mut chat = ChatState::new(settings());
-    let mut lifecycle = AgentLifecycle::default();
-    assert!(!reduce(&mut chat, &mut lifecycle, event, None).0);
-    assert!(chat.transcript(AgentId::Main).unwrap().entries().is_empty());
 }
 
 #[tokio::test]
 async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() {
     let dir = tempfile::TempDir::new().unwrap();
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
-    let log = Arc::new(Mutex::new(ConversationLog::create(&persistence).unwrap()));
-    let bus = EventBus::new();
-    let _subscription = bus.subscribe(persistence_listener(Arc::clone(&log)));
-    bus.emit(commit(AgentId::Main, json!({"common": 1, "value": "base"})))
-        .await
-        .unwrap();
-    let fork = log.lock().await.head().unwrap().clone();
-    bus.emit(commit(AgentId::Sub(1), json!({"orphan": true})))
-        .await
-        .expect_err("unspawned child cannot write");
-    bus.emit(AgentEvent::SubAgentStart {
-        parent: AgentId::Main,
-        child: AgentId::Sub(1),
-        task: "child".into(),
-        tool_name: "agent".into(),
-        background: false,
-        settings: settings(),
-    })
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
+    let log = Arc::new(Mutex::new(SessionLog::create(&persistence).unwrap()));
+    let journal = Journal::new(Arc::clone(&log));
+    commit(
+        &journal,
+        AgentId::Main,
+        json!({"common": 1, "value": "base"}),
+    )
     .await
     .unwrap();
-    bus.emit(commit(AgentId::Sub(1), json!({"value": "child"})))
+    let fork = log.lock().await.head().unwrap().clone();
+    commit(&journal, AgentId::Sub(1), json!({"orphan": true}))
+        .await
+        .expect_err("unspawned child cannot write");
+    journal
+        .sub_agent_start(&SubAgentStart {
+            parent: AgentId::Main,
+            child: 1,
+            task: "child".into(),
+            tool_name: "agent".into(),
+            call_id: None,
+            background: false,
+            settings: settings(),
+        })
+        .await
+        .unwrap();
+    commit(&journal, AgentId::Sub(1), json!({"value": "child"}))
         .await
         .unwrap();
     assert_eq!(log.lock().await.head(), Some(&fork));
-    bus.emit(commit(
+    commit(
+        &journal,
         AgentId::Main,
         json!({"value": "abandoned", "sibling_only": true}),
-    ))
+    )
     .await
     .unwrap();
     let sibling = log.lock().await.head().unwrap().clone();
     log.lock().await.set_head(fork.clone()).unwrap();
-    bus.emit(AgentEvent::MessageEnd {
-        agent_id: AgentId::Main,
-        message: AgentMessage::wire(Message::User(UserMessage::text("retained prompt"))),
-    })
-    .await
-    .unwrap();
+    journal
+        .message(
+            AgentId::Main,
+            &AgentMessage::wire(Message::User(UserMessage::text("retained prompt"))),
+        )
+        .await
+        .unwrap();
     let mut guard = log.lock().await;
     let tail = guard.head().unwrap().clone();
     guard
         .append_compaction(
-            ThreadFilter::USER,
+            AgentId::Main,
             "summary".into(),
             tail,
             vec![],
@@ -391,12 +429,15 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         )
         .unwrap();
     drop(guard);
-    bus.emit(commit(AgentId::Main, json!({"value": null})))
+    commit(&journal, AgentId::Main, json!({"value": null}))
         .await
         .unwrap();
     let guard = log.lock().await;
-    let resumed = ConversationLog::resume(&persistence, guard.session_id()).unwrap();
-    let current = resumed.linearize(resumed.head().unwrap(), ThreadFilter::USER);
+    // What a host reads from the store for the agents of a reopened
+    // session, and for a branch before it moves there.
+    let resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
+    let read = resumed.branch(AgentId::Main).unwrap();
+    let current = read.agent_branch(AgentId::Main).expect("a branch");
     assert_eq!(
         current.agent_messages().len(),
         2,
@@ -406,23 +447,23 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         current.code_mode_store(),
         writes(json!({"common": 1, "value": null}))
     );
+    let store_at = |entry: &String| {
+        let read = resumed.branch_read_at(entry).unwrap();
+        let read = read.expect("a stored entry").read().unwrap();
+        read.linearize(entry, AgentId::Main).code_mode_store()
+    };
     assert_eq!(
-        resumed
-            .linearize(&sibling, ThreadFilter::USER)
-            .code_mode_store(),
+        store_at(&sibling),
         writes(json!({"common": 1, "value": "abandoned", "sibling_only": true}))
     );
     assert_eq!(
-        resumed
-            .linearize(&fork, ThreadFilter::USER)
-            .code_mode_store(),
+        store_at(&fork),
         writes(json!({"common": 1, "value": "base"}))
     );
-    let child = ThreadFilter::subagent(1);
+    let child = AgentId::Sub(1);
+    let run = resumed.branch(child).unwrap().agent_branch(child);
     assert_eq!(
-        resumed
-            .linearize(&resumed.latest_leaf(child).unwrap(), child)
-            .code_mode_store(),
+        run.expect("a run").code_mode_store(),
         writes(json!({"value": "child"}))
     );
 }

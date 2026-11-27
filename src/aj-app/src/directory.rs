@@ -96,18 +96,15 @@ struct Attached {
     client: SessionClient,
     /// The session-bound model, shared with its view regardless of focus.
     chat: Rc<RefCell<ChatState>>,
-    /// The durable position the stream has carried this session to: the seq
-    /// of the last durable frame routed into its transcript, `None` until one
-    /// arrives.
+    /// The position the stream has carried this session to: that of the
+    /// last entry routed into its transcript, `None` until one arrives.
     ///
     /// This is what the user has had on screen while the session was focused,
     /// which is the position [`SessionDirectory::mark_viewed`] records.
     ///
-    /// NOTE: deliberately not [`SessionClient::cursor`], which lags by one
-    /// durable frame so a re-attach never claims an entry whose trailing
-    /// untagged events it may have missed. That conservatism is right for
-    /// resumption and wrong here: the last entry of every turn the user
-    /// watched would read back as unseen.
+    /// NOTE: deliberately not [`SessionClient::cursor`], which is what a
+    /// client offers a host and is let go with the entries it holds (a
+    /// reset, a refused attach). What the user has seen stays seen.
     delivered: Option<u64>,
 }
 
@@ -213,6 +210,20 @@ impl SessionDirectory {
             .iter()
             .find(|attached| attached.session == session)
             .map(|attached| &attached.client)
+    }
+
+    /// Put a fetched page of earlier history in front of `session`'s
+    /// transcript. Returns whether it was applied (see
+    /// [`SessionClient::apply_history`]).
+    pub fn apply_history(&mut self, session: &str, page: aj_wire::HistoryPage) -> bool {
+        self.attached
+            .iter_mut()
+            .find(|attached| attached.session == session)
+            .is_some_and(|attached| {
+                attached
+                    .client
+                    .apply_history(&mut attached.chat.borrow_mut(), page)
+            })
     }
 
     /// Whether this client folds frames for `session`.
@@ -669,15 +680,14 @@ impl SessionDirectory {
     }
 }
 
-/// The durable position a frame carries into a transcript, `None` for a frame
-/// that carries none.
+/// The position of the last entry a frame carries into a transcript, `None`
+/// for a frame that carries none.
 ///
-/// A `state` frame reports one too, but it names where the host stood when it
-/// was emitted, which is ahead of anything the client has folded: the block
-/// that frame opens is what delivers the entries up to it.
+/// A `caught_up` counts: it says the block before it carried every entry up
+/// to its position, also when the block carried none.
 fn delivered_seq(frame: &Frame) -> Option<u64> {
     match frame {
-        Frame::Event { durability, .. } => durability.as_ref().map(|durable| durable.seq),
+        Frame::Entries { entries, .. } => entries.last_seq(),
         Frame::CaughtUp { last_seq, .. } => Some(*last_seq),
         _ => None,
     }
@@ -740,6 +750,7 @@ mod tests {
     /// The `state` an attach block opens with.
     fn opening(session: &str) -> Frame {
         Frame::State {
+            turn_interrupted: false,
             session: session.to_string(),
             epoch: EPOCH.to_string(),
             opens_block: true,
@@ -749,6 +760,8 @@ mod tests {
             goal: None,
             turn_outcome: None,
             credential_warning: None,
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         }
     }
 
@@ -763,20 +776,7 @@ mod tests {
     }
 
     fn durable(session: &str, seq: u64, text: &str) -> Frame {
-        Frame::Event {
-            session: session.to_string(),
-            epoch: EPOCH.to_string(),
-            durability: Some(aj_wire::DurableEvent {
-                seq,
-                entry_id: format!("entry-{seq}"),
-                branch_settings: None,
-            }),
-            event: AgentEvent::Notice {
-                agent_id: AgentId::Main,
-                text: text.to_string(),
-            }
-            .into(),
-        }
+        crate::test_support::notice_entry(session, EPOCH, seq, &format!("entry-{seq}"), text)
     }
 
     /// A live row at durable position `last_seq`.
@@ -884,6 +884,7 @@ mod tests {
 
         for session in [FOCUSED, OTHER] {
             let _ = directory.apply(opening(session));
+            let _ = directory.apply(crate::test_support::fresh_block(session, EPOCH));
             let _ = directory.apply(caught_up(session, 0));
         }
         directory
@@ -1360,6 +1361,7 @@ mod tests {
             let mut directory = SessionDirectory::new(FOCUSED.into(), Rc::clone(&retained));
             assert!(Rc::ptr_eq(&directory.chat(), &retained));
             let _ = directory.apply(opening(FOCUSED));
+            let _ = directory.apply(crate::test_support::fresh_block(FOCUSED, EPOCH));
             let _ = directory.apply(caught_up(FOCUSED, 0));
             let _ = directory.apply(durable(FOCUSED, 1, "retained history"));
             for event in [
@@ -1383,7 +1385,6 @@ mod tests {
                 let _ = directory.apply(Frame::Event {
                     session: FOCUSED.into(),
                     epoch: EPOCH.into(),
-                    durability: None,
                     event: event.into(),
                 });
             }
@@ -1458,6 +1459,7 @@ mod tests {
                 "detached data needs a full backfill"
             );
             let _ = directory.apply(opening(FOCUSED));
+            let _ = directory.apply(crate::test_support::fresh_block(FOCUSED, EPOCH));
             let _ = directory.apply(durable(FOCUSED, 1, "reconstructed history"));
             let _ = directory.apply(caught_up(FOCUSED, 1));
             assert_eq!(notices(&retained.borrow()), vec!["reconstructed history"]);

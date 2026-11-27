@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use aj_agent::events::AgentId;
 use aj_agent::message::TaskOutcome;
-use aj_agent::tool::{
-    BashStreamTruncation, TaskStatus, TodoPriority, TodoStatus, ToolDetails, TruncationCause,
-};
+use aj_agent::tool::{BashStreamTruncation, TaskStatus, ToolDetails, TruncationCause};
 use aj_app::chat::{
     AssistantEntry, ChatState, CompactionEntry, Entry, EntryId, EntryKind, NoticeLevel,
     SubAgentEntry, SubAgentStatus, TaskNotificationEntry, ToolEntry, ToolStatus, UserEntry,
@@ -849,7 +847,7 @@ fn fingerprint_into(entry: &Entry, chat: &ChatState, hasher: &mut DefaultHasher)
         }
         // A usage row is rewritten in place when its source's usage is
         // re-applied, so the rendered line itself is hashed.
-        EntryKind::TurnUsage(u) => {
+        EntryKind::RoundUsage(u) => {
             6u8.hash(hasher);
             u.line().hash(hasher);
         }
@@ -982,15 +980,6 @@ fn details_fingerprint(details: &ToolDetails, hasher: &mut DefaultHasher) {
             task.len().hash(hasher);
             report.len().hash(hasher);
         }
-        ToolDetails::Todos { items } => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                item.content.len().hash(hasher);
-                todo_status_tag(item.status).hash(hasher);
-                todo_priority_tag(item.priority).hash(hasher);
-            }
-        }
         ToolDetails::Image {
             summary,
             mime_type,
@@ -1120,22 +1109,6 @@ fn task_status_fingerprint(status: Option<TaskStatus>, hasher: &mut DefaultHashe
     }
 }
 
-fn todo_status_tag(status: TodoStatus) -> u8 {
-    match status {
-        TodoStatus::Todo => 0,
-        TodoStatus::InProgress => 1,
-        TodoStatus::Completed => 2,
-    }
-}
-
-fn todo_priority_tag(priority: TodoPriority) -> u8 {
-    match priority {
-        TodoPriority::Low => 0,
-        TodoPriority::Medium => 1,
-        TodoPriority::High => 2,
-    }
-}
-
 /// A built per-entry widget. One enum instead of a boxed trait
 /// object so the `ListView` path can wrap each concrete type in its
 /// own `WidgetRef` (the unsize coercion needs the concrete type).
@@ -1247,7 +1220,7 @@ pub(crate) fn build_entry_widget(
         // an empty (zero-height) rich text rather than being dropped from the
         // list, so the entry index stays aligned with selection and focus,
         // which key on it.
-        EntryKind::TurnUsage(_) if !display.show_token_usage => {
+        EntryKind::RoundUsage(_) if !display.show_token_usage => {
             EntryWidget::Rich(RichText::new(Vec::new()))
         }
         _ => EntryWidget::Rich(RichText::new(entry_spans(entry, styles))),
@@ -1446,7 +1419,7 @@ fn entry_spans(entry: &Entry, styles: &TranscriptStyles) -> Vec<TextSpan> {
             // yields a single span, so this is safe for every notice.
             strikethrough_spans(&n.text, style)
         }
-        EntryKind::TurnUsage(u) => vec![span(u.line(), styles.dim)],
+        EntryKind::RoundUsage(u) => vec![span(u.line(), styles.dim)],
     };
     // Normalize away trailing newlines so the spacer below yields
     // exactly one blank row regardless of how the content ends.
@@ -1837,6 +1810,21 @@ pub struct TranscriptView {
     last_globals: GlobalRenderInputs,
     /// The model incarnation the reading state belongs to.
     generation: u64,
+    /// The shown agent and where its history started when this view last
+    /// looked. A lower start for the same agent means a page of its earlier
+    /// history was prepended.
+    history_seen: (AgentId, u64),
+    /// The shown view and the entry at the top of its viewport as last
+    /// reconciled, so a prepend can put the viewport back on that entry.
+    anchor: Option<(AgentId, EntryId)>,
+    /// Set by Home while earlier history is unfetched: fetch all of it and
+    /// keep the viewport at the top as it arrives.
+    load_all_history: bool,
+    /// Home just started loading the rest, and nobody has told the reader.
+    history_announce: bool,
+    /// A fetch failed. Nothing more is asked for until the user scrolls
+    /// again, so a broken host is not asked in a loop.
+    history_paused: bool,
     /// While true, every draw pins the viewport to the bottom so a
     /// streaming turn stays in view. Wheel-up and thumb drags
     /// disengage, a scroll that lands back at the bottom re-engages.
@@ -2131,6 +2119,11 @@ impl TranscriptView {
             width_method: gwidth::Method::Unicode,
             last_globals,
             generation,
+            history_seen: (AgentId::Main, 1),
+            anchor: None,
+            load_all_history: false,
+            history_announce: false,
+            history_paused: false,
             follow_tail: true,
             focused,
             branch_armed,
@@ -2207,9 +2200,113 @@ impl TranscriptView {
             *self.activity.borrow_mut() = FocusedTranscript::default();
             self.focused.set(false);
             self.generation = generation;
+            self.history_seen = self.history_now();
+            self.anchor = None;
+            self.load_all_history = false;
             return true;
         }
+        self.reconcile_history();
+        self.note_anchor();
         false
+    }
+
+    /// Remember which entry tops the viewport. Taken after every reconcile
+    /// and every draw, the two places the scroll position settles.
+    fn note_anchor(&mut self) {
+        let view = self.chat.borrow().active_view();
+        let top = usize::try_from(self.list.borrow().scroll_top()).ok();
+        let top = top.and_then(|index| self.entry_id_at(index));
+        self.anchor = top.map(|id| (view, id));
+    }
+
+    /// The shown agent and where its history starts in the model now.
+    fn history_now(&self) -> (AgentId, u64) {
+        let chat = self.chat.borrow();
+        let view = chat.active_view();
+        (view, chat.history_start(view))
+    }
+
+    /// Keep the viewport and cursor on their entries when a page of earlier
+    /// history lands in front of them.
+    fn reconcile_history(&mut self) {
+        let now = self.history_now();
+        if now == self.history_seen {
+            return;
+        }
+        let same_view = now.0 == self.history_seen.0;
+        let prepended = same_view && now.1 < self.history_seen.1;
+        let home = self.load_all_history;
+        self.history_seen = now;
+        // Home loads the agent it was pressed on, not the next one shown.
+        if now.1 <= 1 || !same_view {
+            self.load_all_history = false;
+        }
+        if !prepended {
+            return;
+        }
+        let moved = self.anchor.and_then(|(agent, top)| {
+            let chat = self.chat.borrow();
+            let entries = chat.transcript(agent)?.entries();
+            let index = entries.binary_search_by_key(&top, |e| e.id).ok()?;
+            let index = u32::try_from(index).ok()?;
+            // A view the page added nothing to moves by zero.
+            let moved = index.checked_sub(self.list.borrow().scroll_top())?;
+            (agent == chat.active_view() && moved > 0).then_some(moved)
+        });
+        if let Some(moved) = moved {
+            self.list.borrow_mut().items_prepended(moved);
+            // Rows moved under any selection, which addresses them by position.
+            self.cancel_selection_gesture();
+            self.selection = None;
+        }
+        if home {
+            self.list.borrow_mut().jump_to_item(0);
+        }
+    }
+
+    /// How many entries of the shown agent's earlier history this view wants
+    /// fetched now, `None` when it wants none: there is none, the viewport
+    /// is not near the top of what is loaded, or a fetch failed and the
+    /// reader has not scrolled since.
+    pub(crate) fn history_wanted(&self) -> Option<u64> {
+        /// Entries per fetch while scrolling, and while Home loads the rest.
+        const PAGE: u64 = 400;
+        const HOME_PAGE: u64 = 4000;
+        /// Fetch when fewer entries than this remain above the viewport.
+        const NEAR_TOP: u32 = 40;
+        let now = self.history_now();
+        // A page that landed but is not reconciled yet has not moved the
+        // viewport, which would read as still near the top.
+        if self.history_paused || now.1 <= 1 || now != self.history_seen {
+            return None;
+        }
+        if self.load_all_history {
+            return Some(HOME_PAGE);
+        }
+        // Near the top of what is loaded, whether the reader scrolled there
+        // or the loaded part is shorter than that. A view not laid out yet
+        // has no position to judge by.
+        let list = self.list.borrow();
+        (list.viewport_height().is_some() && list.scroll_top() < NEAR_TOP).then_some(PAGE)
+    }
+
+    /// The reader scrolled by a gesture other than Home: a paused fetch may
+    /// resume, and a Home load stops pulling the viewport to the top.
+    fn reader_moved(&mut self) {
+        self.history_paused = false;
+        self.load_all_history = false;
+    }
+
+    /// Whether Home started loading the rest of the history since the last
+    /// call, so the caller can say so once.
+    pub(crate) fn take_history_announce(&mut self) -> bool {
+        std::mem::take(&mut self.history_announce)
+    }
+
+    /// A history fetch failed: ask for nothing more until the reader scrolls.
+    pub(crate) fn pause_history(&mut self) {
+        self.history_paused = true;
+        self.load_all_history = false;
     }
 
     /// Install the callback invoked when Esc leaves transcript-focus mode.
@@ -2652,7 +2749,7 @@ impl TranscriptView {
     /// `Some` only when in focus mode, the cursor sits on an `EntryKind::User`
     /// entry, and the active view is Main. A sub-agent user message is not a
     /// branch point: its parent chain lives on a sub thread, so anchoring the
-    /// user-thread head there would splice the main conversation onto a
+    /// main-thread head there would splice the main thread onto a
     /// sub-agent thread. We gate the Main-view check here (rather than in the
     /// caller) because `chat.active_view()` is already in hand.
     pub(crate) fn focused_branch(&self) -> Option<(crate::branch::BranchDraft, String)> {
@@ -2789,6 +2886,7 @@ impl TranscriptView {
     /// (Paging up on a transcript that fits the viewport can't move it, so
     /// the draw re-engages follow-tail right away, leaving it pinned.)
     pub(crate) fn page_up(&mut self, ctx: &mut EventContext) {
+        self.reader_moved();
         self.follow_tail = false;
         // Read the viewport under a short immutable borrow that drops at the
         // end of the statement, before `start_line_scroll` borrows again.
@@ -2803,6 +2901,7 @@ impl TranscriptView {
     /// [`draw`](Widget::draw)), so paging down to the end resumes following
     /// streamed content.
     pub(crate) fn page_down(&mut self, ctx: &mut EventContext) {
+        self.reader_moved();
         self.activity_reading = false;
         let lines = crate::scroll::half_page_scroll_lines(self.list.borrow().viewport_height());
         self.start_line_scroll(ctx, lines);
@@ -2824,10 +2923,17 @@ impl TranscriptView {
         self.cancel_scroll_anim();
         self.follow_tail = false;
         self.list.borrow_mut().jump_to_item(0);
+        // The top of what is loaded is not the top of the session while
+        // earlier history is unfetched. Fetch it all and stay at the top.
+        self.history_paused = false;
+        let earlier = self.history_now().1 > 1;
+        self.history_announce = earlier && !self.load_all_history;
+        self.load_all_history = earlier;
     }
 
     /// Scroll the transcript to the bottom (End), mode-aware.
     pub(crate) fn scroll_to_bottom(&mut self, ctx: &mut EventContext) {
+        self.reader_moved();
         if self.in_focus_mode() {
             // Focus mode: move the item cursor onto the last user message,
             // matching the `G` jump.
@@ -3764,6 +3870,23 @@ impl Widget for TranscriptView {
             .borrow_mut()
             .rebuild(&self.chat.borrow(), *self.display.borrow());
         let count = self.entry_count();
+        // Unfetched earlier history has no rows here. The scroll bar still
+        // accounts for it, estimated from how many lines the fetched log
+        // entries took, so the thumb says how far back the session goes.
+        {
+            let chat = self.chat.borrow();
+            let (shown, earlier) = chat.history_extent();
+            let mut list = self.list.borrow_mut();
+            let lines = vaxis::vxfw::ScrollableView::content_extent(&*list)
+                .unwrap_or(0)
+                .saturating_sub(list.lines_above);
+            let lines = u64::from(lines);
+            list.lines_above = if chat.active_view() == AgentId::Main && shown > 0 {
+                u32::try_from(earlier.saturating_mul(lines) / shown).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+        }
         // Focus mode hands the viewport to the item cursor, so follow-tail
         // must neither pin the bottom nor re-engage while it is active, or the
         // auto-scroll fights the cursor navigation.
@@ -3801,6 +3924,7 @@ impl Widget for TranscriptView {
         // Mouse events dispatch against this frame until another draw replaces
         // it, even if live entry geometry changes in the meantime.
         self.last_view = ctx.max.size();
+        self.note_anchor();
         self.record_agent_hit_map();
         // Paint the selection highlight over the composed frame. A zero-width
         // selection (a plain click) shows nothing.
@@ -3817,6 +3941,9 @@ impl Widget for TranscriptView {
         // Content-area mouse events target the inner list, so they
         // pass through here on the way down.
         if let Event::Mouse(m) = event {
+            if m.button.is_wheel() || m.kind == mouse::Type::Drag {
+                self.reader_moved();
+            }
             if m.kind == mouse::Type::Drag {
                 self.agent_click = None;
                 self.activity_click = None;
@@ -3827,6 +3954,10 @@ impl Widget for TranscriptView {
 
     fn handle_event(&mut self, ctx: &mut EventContext, event: &Event) {
         self.reconcile_model();
+        // A key is the reader moving again.
+        if matches!(event, Event::KeyPress(_)) {
+            self.history_paused = false;
+        }
         match event {
             Event::Mouse(m) => {
                 if !matches!(m.button, mouse::Button::Left | mouse::Button::None)
@@ -3909,9 +4040,9 @@ mod tests {
     use aj_agent::message::AgentMessage;
     use aj_agent::tool::{DiffDetails, TaskKind};
     use aj_app::chat::{
-        AssistantEntry, CompactionEntry, EntryId, NoticeEntry, Transcript, UserEntry, reduce,
+        AssistantEntry, CompactionEntry, EntryId, NoticeEntry, Transcript, UserEntry,
     };
-    use aj_app::session::AgentLifecycle;
+    use aj_app::test_support::{Sent, SpawnOf, Watcher};
     use aj_models::streaming::AssistantMessageEvent;
     use aj_models::types::{
         AssistantContent, AssistantMessage, Message, StopReason, TextContent, ThinkingContent,
@@ -4474,7 +4605,7 @@ mod tests {
         let rows = indented_rich_rows(&t.entries()[0], &s, 40);
         assert_eq!(rows[0], " note", "text at column one: {rows:?}");
 
-        let t = transcript_with(EntryKind::TurnUsage(aj_app::chat::TurnUsageEntry {
+        let t = transcript_with(EntryKind::RoundUsage(aj_app::chat::RoundUsageEntry {
             agent_id: aj_agent::events::AgentId::Main,
             source_entry: None,
             usage: aj_agent::types::TokenUsage {
@@ -4691,7 +4822,6 @@ mod tests {
                     agent_id: aj_agent::events::AgentId::Main,
                     text: format!("row {i}"),
                 },
-                None,
             );
         }
         Rc::new(RefCell::new(chat))
@@ -4716,19 +4846,20 @@ mod tests {
     /// between them, so transcript-focus stepping must skip the assistant
     /// entries to move message to message.
     /// Where turn `i`'s prompt stands in a transcript of
-    /// [`chat_with_user_messages`]: a turn is its prompt and the response.
+    /// [`chat_with_user_messages`]: a turn is its prompt, the response and
+    /// the response's usage row.
     fn user_row(i: u32) -> u32 {
-        i * 2
+        i * 3
     }
 
     fn chat_with_user_messages(n: usize) -> Rc<RefCell<ChatState>> {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         for i in 0..n {
-            apply(&chat, &mut life, user_end(&format!("user {i}")));
+            apply(&chat, &mut host, user_end(&format!("user {i}")));
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 assistant_message_end(text_message(&format!("assistant {i}"))),
             );
         }
@@ -4857,6 +4988,49 @@ mod tests {
 
     /// PageUp disengages follow-tail and scrolls the transcript up; paging
     /// back down to the bottom re-engages it.
+    /// Earlier history is asked for only once the reader nears the top of
+    /// what is loaded. A page landing in front leaves the viewport on the
+    /// rows it showed, and Home keeps asking until the session's start.
+    #[test]
+    fn earlier_history_is_fetched_near_the_top_and_lands_without_moving_the_view() {
+        let page = |n| {
+            Rc::try_unwrap(chat_with_notices(n))
+                .ok()
+                .unwrap()
+                .into_inner()
+        };
+        let chat = chat_with_notices(50);
+        chat.borrow_mut().set_history_start(101);
+        chat.borrow_mut().note_log_end(150);
+        let mut view = transcript_view(&chat);
+        let ctx = draw_ctx(40, 10);
+        let _ = view.draw(&ctx);
+        let _ = view.draw(&ctx);
+        assert_eq!(view.history_wanted(), None, "nothing while at the tail");
+        assert!(view.list.borrow().lines_above > 0, "the bar counts it");
+
+        view.page_up(&mut EventContext::new());
+        let _ = view.draw(&ctx);
+        assert_eq!(view.history_wanted(), None, "still far from the top");
+        for _ in 0..3 {
+            view.page_up(&mut EventContext::new());
+        }
+        let before = crate::test_support::rows(&view.draw(&ctx));
+        assert_eq!(view.history_wanted(), Some(400));
+        chat.borrow_mut()
+            .prepend_history(page(30), AgentId::Main, 41);
+        assert_eq!(crate::test_support::rows(&view.draw(&ctx)), before);
+        assert_eq!(view.list.borrow().item_count, Some(80));
+
+        view.scroll_to_top(&mut EventContext::new());
+        assert_eq!(view.history_wanted(), Some(4000), "Home wants the rest");
+        chat.borrow_mut().prepend_history(page(7), AgentId::Main, 1);
+        let _ = view.draw(&ctx);
+        assert_eq!(view.list.borrow().scroll_top(), 0, "Home ends at the top");
+        assert_eq!(view.list.borrow().lines_above, 0);
+        assert_eq!(view.history_wanted(), None, "nothing is left");
+    }
+
     #[test]
     fn page_up_disengages_and_page_down_reengages_follow_tail() {
         // Fifty two-row entries over a 10-row viewport, so the transcript is
@@ -4988,7 +5162,7 @@ mod tests {
         assert!(view.in_focus_mode(), "focus mode is on");
         assert_eq!(
             view.list.borrow().cursor,
-            8,
+            user_row(4),
             "cursor on the last user message"
         );
 
@@ -4997,7 +5171,7 @@ mod tests {
         view.scroll_to_top(&mut EventContext::new());
         assert_eq!(
             view.list.borrow().cursor,
-            0,
+            user_row(0),
             "Home moves to the first user message"
         );
         assert!(!view.follow_tail, "focus mode keeps follow-tail disengaged");
@@ -5006,7 +5180,7 @@ mod tests {
         view.scroll_to_bottom(&mut EventContext::new());
         assert_eq!(
             view.list.borrow().cursor,
-            8,
+            user_row(4),
             "End moves to the last user message"
         );
         assert!(!view.follow_tail, "focus mode keeps follow-tail disengaged");
@@ -5020,12 +5194,12 @@ mod tests {
     #[test]
     fn switching_active_view_reengages_follow_tail() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         // A tall main transcript.
         for i in 0..50 {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 AgentEvent::Notice {
                     agent_id: AgentId::Main,
                     text: format!("main row {i}"),
@@ -5033,11 +5207,11 @@ mod tests {
             );
         }
         // A sub-agent with an equally tall transcript to switch to.
-        spawn_sub(&chat, &mut life);
+        spawn_sub(&chat, &mut host);
         for i in 0..50 {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 AgentEvent::Notice {
                     agent_id: AgentId::Sub(0),
                     text: format!("sub row {i}"),
@@ -5117,7 +5291,7 @@ mod tests {
         assert!(!view.follow_tail, "focus mode keeps follow-tail disengaged");
         assert_eq!(
             view.list.borrow().cursor,
-            8,
+            user_row(4),
             "cursor on the last user message"
         );
 
@@ -5128,34 +5302,34 @@ mod tests {
 
     /// `b` is inert in a sub-agent view: `focused_branch` returns `None`
     /// even with the cursor on a sub-agent user row, so no branch anchor can be
-    /// armed there. Anchoring the user-thread head at a sub-agent user message
-    /// would splice the main conversation onto a sub thread, the data-
+    /// armed there. Anchoring the main-thread head at a sub-agent user message
+    /// would splice the main thread onto a sub thread, the data-
     /// corruption path the Main-view gate guards. `focused_message_text` still
     /// resolves, proving the `None` comes from the view gate and not from an
     /// empty or non-user cursor.
     #[test]
     fn focused_branch_is_none_in_a_sub_agent_view() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         // A real Main branch point, so the None below is the sub-view gate, not
         // an empty session.
-        apply(&chat, &mut life, user_end("main message"));
+        apply(&chat, &mut host, user_end("main message"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("main reply")),
         );
         // A sub-agent whose task prompt lands as a user row.
-        spawn_sub(&chat, &mut life);
+        spawn_sub(&chat, &mut host);
         apply(
             &chat,
-            &mut life,
-            AgentEvent::MessageEnd {
-                agent_id: AgentId::Sub(0),
-                message: AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(
+            &mut host,
+            Sent::message(
+                AgentId::Sub(0),
+                AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(
                     "sub task prompt",
                 ))),
-            },
+            ),
         );
 
         let mut view = transcript_view(&chat);
@@ -5195,13 +5369,17 @@ mod tests {
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(Key::UP, Modifiers::empty()));
         assert!(!ec.consume_event, "unfocused: the key falls through");
-        assert_eq!(view.list.borrow().cursor, 0, "unfocused: cursor unmoved");
+        assert_eq!(
+            view.list.borrow().cursor,
+            user_row(0),
+            "unfocused: cursor unmoved"
+        );
 
         // Enter focus mode: the cursor lands on the last user message.
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &Event::FocusIn);
         let _ = view.draw(&ctx);
-        assert_eq!(view.list.borrow().cursor, 8);
+        assert_eq!(view.list.borrow().cursor, user_row(4));
 
         // Up / k / Ctrl+P step to the next-older user message, skipping the
         // assistant reply between (index 8 -> 6 -> 4 -> 2).
@@ -5209,21 +5387,21 @@ mod tests {
         view.handle_event(&mut ec, &key_press(Key::UP, Modifiers::empty()));
         assert_eq!(
             view.list.borrow().cursor,
-            6,
+            user_row(3),
             "Up steps to the previous user message"
         );
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(u32::from('k'), Modifiers::empty()));
         assert_eq!(
             view.list.borrow().cursor,
-            4,
+            user_row(2),
             "k steps to the previous user message"
         );
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(u32::from('p'), Modifiers::CTRL));
         assert_eq!(
             view.list.borrow().cursor,
-            2,
+            user_row(1),
             "Ctrl+P steps to the previous user message"
         );
 
@@ -5232,46 +5410,54 @@ mod tests {
         view.handle_event(&mut ec, &key_press(u32::from('j'), Modifiers::empty()));
         assert_eq!(
             view.list.borrow().cursor,
-            4,
+            user_row(2),
             "j steps to the next user message"
         );
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(Key::DOWN, Modifiers::empty()));
         assert_eq!(
             view.list.borrow().cursor,
-            6,
+            user_row(3),
             "Down steps to the next user message"
         );
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(Key::TAB, Modifiers::SHIFT));
         assert_eq!(
             view.list.borrow().cursor,
-            8,
+            user_row(4),
             "Shift+Tab steps to the next user message"
         );
         // At the last user message, stepping newer clamps.
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(Key::DOWN, Modifiers::empty()));
-        assert_eq!(view.list.borrow().cursor, 8, "Down clamps at the last");
+        assert_eq!(
+            view.list.borrow().cursor,
+            user_row(4),
+            "Down clamps at the last"
+        );
 
         // g / G jump to the first / last user message.
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(u32::from('g'), Modifiers::empty()));
         assert_eq!(
             view.list.borrow().cursor,
-            0,
+            user_row(0),
             "g jumps to the first user message"
         );
         // At the first user message, stepping older clamps.
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(Key::UP, Modifiers::empty()));
-        assert_eq!(view.list.borrow().cursor, 0, "Up clamps at the first");
+        assert_eq!(
+            view.list.borrow().cursor,
+            user_row(0),
+            "Up clamps at the first"
+        );
 
         let mut ec = EventContext::new();
         view.handle_event(&mut ec, &key_press(u32::from('g'), Modifiers::SHIFT));
         assert_eq!(
             view.list.borrow().cursor,
-            8,
+            user_row(4),
             "G jumps to the last user message"
         );
     }
@@ -5468,14 +5654,14 @@ mod tests {
     #[test]
     fn transcript_focus_skips_task_notifications() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, user_end("first prompt"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, user_end("first prompt"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             task_notification_end("sleep", TaskOutcome::Succeeded, "done"),
         );
-        apply(&chat, &mut life, user_end("second prompt"));
+        apply(&chat, &mut host, user_end("second prompt"));
         let view = transcript_view(&chat);
         // Entries: user(0), notification(1), user(2). Only the two user
         // prompts are focus stops; the notice at index 1 is skipped.
@@ -5498,14 +5684,22 @@ mod tests {
         let _ = view.draw(&ctx);
         assert_eq!(
             view.list.borrow().cursor,
-            0,
+            user_row(0),
             "lands on the only user message"
         );
 
         view.focus_prev_user_message(&mut EventContext::new());
-        assert_eq!(view.list.borrow().cursor, 0, "nothing older to step to");
+        assert_eq!(
+            view.list.borrow().cursor,
+            user_row(0),
+            "nothing older to step to"
+        );
         view.focus_next_user_message(&mut EventContext::new());
-        assert_eq!(view.list.borrow().cursor, 0, "nothing newer to step to");
+        assert_eq!(
+            view.list.borrow().cursor,
+            user_row(0),
+            "nothing newer to step to"
+        );
     }
 
     /// A focus step that must move the viewport more than a line glides there
@@ -5529,7 +5723,7 @@ mod tests {
         let oracle_off = oracle.list.borrow().scroll_offset();
         assert_eq!(
             oracle.list.borrow().cursor,
-            0,
+            user_row(0),
             "snapped onto the first message"
         );
 
@@ -5551,7 +5745,7 @@ mod tests {
         );
         assert_eq!(
             view.borrow().list.borrow().cursor,
-            0,
+            user_row(0),
             "the cursor lands on the target immediately"
         );
         assert_eq!(
@@ -6019,8 +6213,8 @@ mod tests {
     /// the top edge.
     #[test]
     fn focus_step_up_leaves_context_above_the_message() {
-        // Users at 0, 2, ..., 14 with replies between, over a viewport far
-        // shorter than the transcript so stepping must scroll.
+        // Eight turns, over a viewport far shorter than the transcript so
+        // stepping must scroll.
         let chat = chat_with_user_messages(8);
         let ctx = draw_ctx(40, 10);
         let view = Rc::new(RefCell::new(transcript_view(&chat)));
@@ -6031,13 +6225,14 @@ mod tests {
         let _ = view.borrow_mut().draw(&ctx);
         settle_scroll_anim(&view, &ctx);
 
-        // Step up to a middle message (index 8), with content on both sides.
-        while view.borrow().list.borrow().cursor > 8 {
+        // Step up to a middle message (the fifth turn's), with content on
+        // both sides.
+        while view.borrow().list.borrow().cursor > user_row(4) {
             view.borrow_mut()
                 .focus_prev_user_message(&mut EventContext::new());
             settle_scroll_anim(&view, &ctx);
         }
-        assert_eq!(view.borrow().list.borrow().cursor, 8);
+        assert_eq!(view.borrow().list.borrow().cursor, user_row(4));
 
         let (top, _) = focus_border_rows(&view, &ctx);
         assert_eq!(
@@ -6045,10 +6240,11 @@ mod tests {
             usize::from(FOCUS_SCROLL_MARGIN),
             "the message's top border rests FOCUS_SCROLL_MARGIN rows down",
         );
-        // The rows above the border show the preceding reply, not blank filler.
+        // The rows above the border show the end of the preceding turn, its
+        // response's usage row, not blank filler.
         let rows = crate::test_support::rows(&view.borrow_mut().draw(&ctx));
         assert!(
-            rows[..top].iter().any(|r| r.contains("assistant")),
+            rows[..top].iter().any(|r| r.contains("Token Usage")),
             "context above the focused message: {rows:?}",
         );
     }
@@ -6075,7 +6271,7 @@ mod tests {
         view.borrow_mut()
             .focus_next_user_message(&mut EventContext::new());
         settle_scroll_anim(&view, &ctx);
-        assert_eq!(view.borrow().list.borrow().cursor, 2);
+        assert_eq!(view.borrow().list.borrow().cursor, user_row(1));
 
         let vh = 10usize;
         let (_, bottom) = focus_border_rows(&view, &ctx);
@@ -6102,12 +6298,12 @@ mod tests {
     #[test]
     fn focus_jump_to_a_tall_message_keeps_it_fully_visible() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         // Two notices precede the first user message, so it is not entry 0 and
         // has content above it (a top margin is allowed).
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text: "note A".into(),
@@ -6115,7 +6311,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text: "note B".into(),
@@ -6127,17 +6323,17 @@ mod tests {
             .map(|i| format!("tall line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        apply(&chat, &mut life, user_end(&tall));
+        apply(&chat, &mut host, user_end(&tall));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("reply 0")),
         );
         for i in 1..9 {
-            apply(&chat, &mut life, user_end(&format!("short {i}")));
+            apply(&chat, &mut host, user_end(&format!("short {i}")));
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 assistant_message_end(text_message(&format!("reply {i}"))),
             );
         }
@@ -6176,16 +6372,16 @@ mod tests {
         // A transcript whose final entry is a user message (no trailing reply),
         // so there is nothing below it to fill a bottom margin.
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         for i in 0..8 {
-            apply(&chat, &mut life, user_end(&format!("user {i}")));
+            apply(&chat, &mut host, user_end(&format!("user {i}")));
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 assistant_message_end(text_message(&format!("assistant {i}"))),
             );
         }
-        apply(&chat, &mut life, user_end("last prompt"));
+        apply(&chat, &mut host, user_end("last prompt"));
 
         let ctx = draw_ctx(40, 10);
         let view = Rc::new(RefCell::new(transcript_view(&chat)));
@@ -6225,14 +6421,15 @@ mod tests {
     /// Clearing the anchor drops the box.
     #[test]
     fn armed_branch_border_marks_the_message_without_focus_mode() {
-        // Users at 0, 2, 4 ("user 0", "user 1", "user 2"); the middle one is
-        // the branch target.
+        // Three turns ("user 0", "user 1", "user 2"); the middle one's
+        // prompt is the branch target.
         let chat = chat_with_user_messages(3);
         let armed_id = {
             let chat = chat.borrow();
-            match &chat.transcript(AgentId::Main).unwrap().entries()[2].kind {
+            let rows = chat.transcript(AgentId::Main).unwrap().entries();
+            match &rows[usize::try_from(user_row(1)).unwrap()].kind {
                 EntryKind::User(u) => u.message_id.clone(),
-                _ => panic!("entry 2 is a user message"),
+                _ => panic!("the second turn starts with its user message"),
             }
         };
         let branch_armed = Rc::new(RefCell::new(
@@ -6295,18 +6492,18 @@ mod tests {
     #[test]
     fn focus_border_marks_one_message_and_never_reflows() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         for i in 0..3 {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 user_end(&format!(
                     "user {i} has enough words to wrap onto another row in this viewport"
                 )),
             );
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 assistant_message_end(text_message(&format!("assistant {i}"))),
             );
         }
@@ -6465,8 +6662,8 @@ mod tests {
         )))
     }
 
-    fn apply(chat: &Rc<RefCell<ChatState>>, life: &mut AgentLifecycle, event: AgentEvent) {
-        let _ = reduce(&mut chat.borrow_mut(), life, event, None);
+    fn apply(chat: &Rc<RefCell<ChatState>>, host: &mut Watcher, sent: impl Into<Sent>) {
+        let _ = host.give(&mut chat.borrow_mut(), sent);
     }
 
     /// A caching builder over `chat` with a fresh cache and a concrete styles
@@ -6524,15 +6721,16 @@ mod tests {
     /// A chat with a single tool-result image entry on Main.
     fn chat_with_image_entry() -> Rc<RefCell<ChatState>> {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "read_file"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_start(AgentId::Main, "c1", "read_file"),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c1",
@@ -6559,7 +6757,7 @@ mod tests {
         let ctx = crate::test_support::draw_ctx(60, None);
 
         let s1 = builder
-            .item_at_idx(0, 0)
+            .item_at_idx(CALLED, 0)
             .expect("entry")
             .borrow_mut()
             .draw(&ctx);
@@ -6576,7 +6774,7 @@ mod tests {
         let (agent, entry_id) = pending[0];
         store.borrow_mut().insert(agent, entry_id, 7);
         let s2 = builder
-            .item_at_idx(0, 0)
+            .item_at_idx(CALLED, 0)
             .expect("entry")
             .borrow_mut()
             .draw(&ctx);
@@ -6604,7 +6802,7 @@ mod tests {
         let ctx = crate::test_support::draw_ctx(60, None);
 
         let surface = builder
-            .item_at_idx(0, 0)
+            .item_at_idx(CALLED, 0)
             .expect("entry")
             .borrow_mut()
             .draw(&ctx);
@@ -6650,7 +6848,7 @@ mod tests {
         let ctx = crate::test_support::draw_ctx(60, None);
 
         let surface = builder
-            .item_at_idx(0, 0)
+            .item_at_idx(CALLED, 0)
             .expect("entry")
             .borrow_mut()
             .draw(&ctx);
@@ -6815,11 +7013,11 @@ mod tests {
         }
     }
 
-    fn assistant_message_end(message: AssistantMessage) -> AgentEvent {
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: AgentMessage::wire(Message::Assistant(message)),
-        }
+    fn assistant_message_end(message: AssistantMessage) -> Sent {
+        Sent::message(
+            AgentId::Main,
+            AgentMessage::wire(Message::Assistant(message)),
+        )
     }
 
     /// A notice row, the cheapest entry whose fingerprint is a length proxy.
@@ -6830,23 +7028,23 @@ mod tests {
         }
     }
 
-    fn user_end(text: &str) -> AgentEvent {
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(text))),
-        }
+    fn user_end(text: &str) -> Sent {
+        Sent::message(
+            AgentId::Main,
+            AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(text))),
+        )
     }
 
-    fn task_notification_end(label: &str, outcome: TaskOutcome, body: &str) -> AgentEvent {
-        AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
+    fn task_notification_end(label: &str, outcome: TaskOutcome, body: &str) -> Sent {
+        Sent::message(
+            AgentId::Main,
+            AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
                 label.into(),
                 aj_agent::message::TaskNotificationKind::Bash,
                 outcome,
                 body.into(),
             )),
-        }
+        )
     }
 
     fn tool_start(agent: AgentId, call_id: &str, tool: &str) -> AgentEvent {
@@ -6858,15 +7056,21 @@ mod tests {
         }
     }
 
-    fn tool_end(agent: AgentId, call_id: &str, tool: &str, result: ToolDetails) -> AgentEvent {
-        AgentEvent::ToolExecutionEnd {
-            agent_id: agent,
-            call_id: call_id.into(),
-            tool: tool.into(),
-            result,
-            content: Vec::new().into(),
-            is_error: false,
-        }
+    /// Where the cell or the box of a call stands in a transcript that
+    /// starts with the response that made it: after the response's usage
+    /// row. A response that only makes calls has no row of its own.
+    const CALLED: usize = 1;
+
+    /// The entry of a completed response of `agent` that makes the one
+    /// call `call_id` and says nothing. A call's start follows its
+    /// response's entry.
+    fn calling(agent: AgentId, call_id: &str, tool: &str) -> Sent {
+        Sent::calls(agent, &[(call_id, tool, serde_json::json!({}))])
+    }
+
+    /// The entry of the result of a call that succeeded.
+    fn tool_end(agent: AgentId, call_id: &str, tool: &str, result: ToolDetails) -> Sent {
+        Sent::tool_result(agent, call_id, tool, &result, Vec::new(), false)
     }
 
     fn bash(command: &str, stdout: &str, exit: Option<i32>, task_id: Option<usize>) -> ToolDetails {
@@ -6924,11 +7128,11 @@ mod tests {
     #[test]
     fn focused_groups_activity_without_hiding_prose_or_notices() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, user_end("Please investigate"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, user_end("Please investigate"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(assistant_message(vec![
                 thinking("private reasoning"),
                 AssistantContent::Text(TextContent {
@@ -6941,12 +7145,17 @@ mod tests {
         for call in ["first", "second"] {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
+                calling(AgentId::Main, call, "custom_search"),
+            );
+            apply(
+                &chat,
+                &mut host,
                 tool_start(AgentId::Main, call, "custom_search"),
             );
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 tool_end(
                     AgentId::Main,
                     call,
@@ -6958,15 +7167,20 @@ mod tests {
                 ),
             );
         }
-        apply(&chat, &mut life, notice("Important warning"));
+        apply(&chat, &mut host, notice("Important warning"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
+            calling(AgentId::Main, "third", "read_file"),
+        );
+        apply(
+            &chat,
+            &mut host,
             tool_start(AgentId::Main, "third", "read_file"),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("Here is the answer.")),
         );
         let mut view = focused_view(&chat);
@@ -7005,10 +7219,11 @@ mod tests {
     #[test]
     fn focused_task_results_fold_in_arrival_order_without_crossing_prose_or_notices() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "launch", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "launch",
@@ -7018,17 +7233,22 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("While tests run.")),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             task_notification_end("cargo test", TaskOutcome::Succeeded, "Tests passed."),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
+            calling(AgentId::Main, "read", "read_file"),
+        );
+        apply(
+            &chat,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "read",
@@ -7041,26 +7261,26 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
-            AgentEvent::MessageEnd {
-                agent_id: AgentId::Main,
-                message: AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
+            &mut host,
+            Sent::message(
+                AgentId::Main,
+                AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
                     "Review".into(),
                     aj_agent::message::TaskNotificationKind::Agent,
                     TaskOutcome::Succeeded,
                     "Agent report.".into(),
                 )),
-            },
+            ),
         );
-        apply(&chat, &mut life, notice("Important notice"));
+        apply(&chat, &mut host, notice("Important notice"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             task_notification_end("build", TaskOutcome::Succeeded, "Build finished."),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("Final answer.")),
         );
         let mut view = focused_view(&chat);
@@ -7120,7 +7340,7 @@ mod tests {
             let chat = empty_chat();
             apply(
                 &chat,
-                &mut AgentLifecycle::default(),
+                &mut Watcher::default(),
                 task_notification_end("cargo test", outcome, "Notification body"),
             );
             let mut view = focused_view(&chat);
@@ -7154,15 +7374,16 @@ mod tests {
     #[test]
     fn focused_mouse_folds_independently_and_body_selection_does_not_fold() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         for (call, tool, body) in [
             ("a", "read_file", "first body"),
             ("b", "edit_file", "second body"),
         ] {
-            apply(&chat, &mut life, tool_start(AgentId::Main, call, tool));
+            apply(&chat, &mut host, calling(AgentId::Main, call, tool));
+            apply(&chat, &mut host, tool_start(AgentId::Main, call, tool));
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 tool_end(
                     AgentId::Main,
                     call,
@@ -7175,7 +7396,7 @@ mod tests {
             );
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 assistant_message_end(text_message("Visible prose")),
             );
         }
@@ -7215,16 +7436,21 @@ mod tests {
     #[test]
     fn focused_selection_copies_visible_rows_without_hidden_entry_separators() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("Before")),
         );
         for i in 0..50 {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
+                calling(AgentId::Main, &format!("call-{i}"), "read_file"),
+            );
+            apply(
+                &chat,
+                &mut host,
                 tool_end(
                     AgentId::Main,
                     &format!("call-{i}"),
@@ -7238,7 +7464,7 @@ mod tests {
         }
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("After")),
         );
         let mut view = focused_view(&chat);
@@ -7263,10 +7489,15 @@ mod tests {
     #[test]
     fn focused_expansion_keeps_the_readers_position_when_activity_grows() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
+            calling(AgentId::Main, "first", "read_file"),
+        );
+        apply(
+            &chat,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "first",
@@ -7285,7 +7516,12 @@ mod tests {
         for i in 0..30 {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
+                calling(AgentId::Main, &format!("next-{i}"), "read_file"),
+            );
+            apply(
+                &chat,
+                &mut host,
                 tool_end(
                     AgentId::Main,
                     &format!("next-{i}"),
@@ -7313,13 +7549,14 @@ mod tests {
     #[test]
     fn focused_live_counts_failures_and_background_status_update_in_place() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "a", "bash"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "a", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "a", "bash"));
         let mut view = focused_view(&chat);
         assert!(transcript_text(&mut view, 100).contains("bash ×1 · running: bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "a",
@@ -7327,10 +7564,11 @@ mod tests {
                 bash("false", "bad output", Some(1), None),
             ),
         );
-        apply(&chat, &mut life, tool_start(AgentId::Main, "b", "bash"));
+        apply(&chat, &mut host, calling(AgentId::Main, "b", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "b", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "b",
@@ -7340,18 +7578,19 @@ mod tests {
         );
         // A call that did not work (here a timeout) is a failure. The
         // completed `false` above exited 1, which is its answer, not one.
-        apply(&chat, &mut life, tool_start(AgentId::Main, "t", "bash"));
+        apply(&chat, &mut host, calling(AgentId::Main, "t", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "t", "bash"));
         apply(
             &chat,
-            &mut life,
-            AgentEvent::ToolExecutionEnd {
-                agent_id: AgentId::Main,
-                call_id: "t".into(),
-                tool: "bash".into(),
-                result: bash("sleep 999", "", None, None),
-                content: Vec::new().into(),
-                is_error: true,
-            },
+            &mut host,
+            Sent::tool_result(
+                AgentId::Main,
+                "t",
+                "bash",
+                &bash("sleep 999", "", None, None),
+                Vec::new(),
+                true,
+            ),
         );
         let header = |text: &str| {
             text.lines()
@@ -7363,10 +7602,11 @@ mod tests {
         let text = transcript_text(&mut view, 100);
         assert_eq!(header(&text), "▸ bash ×3 · 1 failed", "{text}");
         click_activity(&mut view, &draw_ctx(100, 60), "bash ×3");
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c", "bash"));
+        apply(&chat, &mut host, calling(AgentId::Main, "c", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskStart {
                 agent_id: AgentId::Main,
                 task_id: 7,
@@ -7379,7 +7619,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c",
@@ -7389,7 +7629,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message("Tests are running.")),
         );
         let text = transcript_text(&mut view, 120);
@@ -7404,7 +7644,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskEnd {
                 agent_id: AgentId::Main,
                 task_id: 7,
@@ -7420,16 +7660,17 @@ mod tests {
     #[test]
     fn focused_keyboard_navigation_and_expand_all_reveal_activity() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, user_end("Question"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, user_end("Question"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(assistant_message(vec![thinking("Reasoning")])),
         );
+        apply(&chat, &mut host, calling(AgentId::Main, "a", "read_file"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "a",
@@ -7473,7 +7714,7 @@ mod tests {
     #[test]
     fn focused_streaming_thinking_counts_blocks_and_reveals_text_immediately() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let mut view = focused_view(&chat);
         let message = AgentMessage::wire(Message::Assistant(assistant_message(Vec::new())));
         for contents in [
@@ -7489,7 +7730,7 @@ mod tests {
         ] {
             apply(
                 &chat,
-                &mut life,
+                &mut host,
                 AgentEvent::MessageUpdate {
                     agent_id: AgentId::Main,
                     message: message.clone(),
@@ -7522,11 +7763,11 @@ mod tests {
     #[test]
     fn focused_keyboard_reaches_groups_inside_a_long_assistant_message() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, user_end("Question"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, user_end("Question"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(assistant_message(vec![
                 thinking("first"),
                 AssistantContent::Text(TextContent {
@@ -7572,7 +7813,7 @@ mod tests {
     #[test]
     fn focused_subagent_summary_folds_without_observing_and_body_still_observes() {
         let chat = empty_chat();
-        spawn_sub(&chat, &mut AgentLifecycle::default());
+        spawn_sub(&chat, &mut Watcher::default());
         let mut view = focused_view(&chat);
         let observed = Rc::new(std::cell::Cell::new(None));
         let record = Rc::clone(&observed);
@@ -7658,11 +7899,12 @@ mod tests {
     #[test]
     fn width_change_forces_a_per_slot_miss() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c1", "bash"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c1", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c1",
@@ -7671,11 +7913,11 @@ mod tests {
             ),
         );
         let builder = caching_builder(&chat);
-        draw_cached(&builder, 0, 80);
-        draw_cached(&builder, 0, 80);
+        draw_cached(&builder, CALLED, 80);
+        draw_cached(&builder, CALLED, 80);
         assert_eq!(misses(&builder), 1, "same width hits");
         assert_eq!(hits(&builder), 1);
-        let narrow = draw_and_assert_fresh(&builder, AgentId::Main, 0, 40);
+        let narrow = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 40);
         assert_eq!(misses(&builder), 2, "width change missed");
         assert_eq!(
             usize::from(narrow.size.width),
@@ -7689,8 +7931,9 @@ mod tests {
     #[test]
     fn same_length_diff_update_renders_the_new_content() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c1", "edit"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "edit"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c1", "edit"));
         let update = |before, after| AgentEvent::ToolExecutionUpdate {
             agent_id: AgentId::Main,
             call_id: "c1".into(),
@@ -7705,54 +7948,18 @@ mod tests {
         let second_diff = ("bad\n", "yay\n");
         assert_eq!(first_diff.0.len(), second_diff.0.len());
         assert_eq!(first_diff.1.len(), second_diff.1.len());
-        apply(&chat, &mut life, update(first_diff.0, first_diff.1));
+        apply(&chat, &mut host, update(first_diff.0, first_diff.1));
         let _ = view.draw(&ctx);
         let first = crate::test_support::rows(&view.draw(&ctx)).join("\n");
         assert!(first.contains("old") && first.contains("new"), "{first}");
         assert!(view.cache.borrow().hits > 0, "diff surface warmed");
-        let id = entry_id(&chat, 0);
+        let id = entry_id(&chat, CALLED);
 
-        apply(&chat, &mut life, update(second_diff.0, second_diff.1));
-        assert_eq!(entry_id(&chat, 0), id, "update the warmed entry");
+        apply(&chat, &mut host, update(second_diff.0, second_diff.1));
+        assert_eq!(entry_id(&chat, CALLED), id, "update the warmed entry");
         let after = crate::test_support::rows(&view.draw(&ctx)).join("\n");
         assert!(after.contains("bad") && after.contains("yay"), "{after}");
         assert!(!after.contains("old") && !after.contains("new"), "{after}");
-    }
-
-    /// A re-applied usage update rewrites its row in place, and the rewrite
-    /// can keep the line's length, so the cached render must still refresh.
-    #[test]
-    fn rewritten_usage_row_renders_the_new_numbers() {
-        let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        let assistant = assistant_message_end(text_message("answer"));
-        let usage = |input| AgentEvent::UsageUpdate {
-            agent_id: AgentId::Main,
-            usage: aj_agent::types::TokenUsage {
-                accumulated_input: 0,
-                turn_input: input,
-                accumulated_output: 0,
-                turn_output: 0,
-                accumulated_cache_write: 0,
-                turn_cache_write: 0,
-                accumulated_cache_read: 0,
-                turn_cache_read: 0,
-            },
-        };
-        apply(&chat, &mut life, assistant.clone());
-        apply(&chat, &mut life, usage(100));
-        let mut view = transcript_view(&chat);
-        let ctx = draw_ctx(80, 24);
-        let _ = view.draw(&ctx);
-        let first = crate::test_support::rows(&view.draw(&ctx)).join("\n");
-        assert!(first.contains("0+100"), "{first}");
-        assert!(view.cache.borrow().hits > 0, "usage row warmed");
-
-        apply(&chat, &mut life, assistant);
-        apply(&chat, &mut life, usage(200));
-        let after = crate::test_support::rows(&view.draw(&ctx)).join("\n");
-        assert!(after.contains("0+200"), "{after}");
-        assert!(!after.contains("0+100"), "one row, rewritten: {after}");
     }
 
     /// Assistant text growth changes the fingerprint, so the second render
@@ -7760,12 +7967,12 @@ mod tests {
     #[test]
     fn assistant_text_delta_growth_is_not_stale() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, assistant_text_delta("Hel"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, assistant_text_delta("Hel"));
         let builder = caching_builder(&chat);
         let first = draw_and_assert_fresh(&builder, AgentId::Main, 0, 80);
 
-        apply(&chat, &mut life, assistant_text_delta("Hello world"));
+        apply(&chat, &mut host, assistant_text_delta("Hello world"));
         let grown = draw_and_assert_fresh(&builder, AgentId::Main, 0, 80);
         assert_eq!(misses(&builder), 2, "growth forced a rebuild");
         assert_ne!(
@@ -7786,15 +7993,16 @@ mod tests {
     #[test]
     fn tool_pending_details_done_is_not_stale() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c1", "bash"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c1", "bash"));
         let builder = caching_builder(&chat);
         // Pending: header only, no body.
-        draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
         // Done with a result body.
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c1",
@@ -7802,7 +8010,7 @@ mod tests {
                 bash("echo hi", "hi\n", Some(0), None),
             ),
         );
-        let done = draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        let done = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
         assert_eq!(misses(&builder), 2, "details+status change rebuilt");
         assert!(
             crate::test_support::rows(&done)
@@ -7817,8 +8025,9 @@ mod tests {
     #[test]
     fn tool_streaming_output_growth_is_not_stale() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c1", "bash"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c1", "bash"));
         let update = |stdout: &str| AgentEvent::ToolExecutionUpdate {
             agent_id: AgentId::Main,
             call_id: "c1".into(),
@@ -7827,13 +8036,13 @@ mod tests {
             partial: bash("run", stdout, None, None),
             content: Vec::new().into(),
         };
-        apply(&chat, &mut life, update("line 1\n"));
+        apply(&chat, &mut host, update("line 1\n"));
         let builder = caching_builder(&chat);
-        let first = draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        let first = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
 
         // The snapshot grows while the call is still running.
-        apply(&chat, &mut life, update("line 1\nline 2\nline 3\n"));
-        let grown = draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        apply(&chat, &mut host, update("line 1\nline 2\nline 3\n"));
+        let grown = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
         assert_eq!(misses(&builder), 2, "output growth rebuilt");
         assert_ne!(
             crate::test_support::flatten(&first),
@@ -7847,11 +8056,12 @@ mod tests {
     #[test]
     fn tool_task_status_change_is_not_stale() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, tool_start(AgentId::Main, "c1", "bash"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Main, "c1", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c1",
@@ -7861,7 +8071,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskStart {
                 agent_id: AgentId::Main,
                 task_id: 1,
@@ -7873,7 +8083,7 @@ mod tests {
             },
         );
         let builder = caching_builder(&chat);
-        let running = draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        let running = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
         assert!(
             crate::test_support::rows(&running)
                 .join("\n")
@@ -7883,7 +8093,7 @@ mod tests {
 
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskEnd {
                 agent_id: AgentId::Main,
                 task_id: 1,
@@ -7892,7 +8102,7 @@ mod tests {
                 label: "sleep 1".into(),
             },
         );
-        let done = draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
+        let done = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
         assert_eq!(misses(&builder), 2, "task status change rebuilt");
         assert!(
             crate::test_support::rows(&done)
@@ -7907,16 +8117,16 @@ mod tests {
     #[test]
     fn user_entry_hits_when_unchanged() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
-            AgentEvent::MessageEnd {
-                agent_id: AgentId::Main,
-                message: AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(
+            &mut host,
+            Sent::message(
+                AgentId::Main,
+                AgentMessage::wire(Message::User(aj_models::types::UserMessage::text(
                     "hi there",
                 ))),
-            },
+            ),
         );
         let builder = caching_builder(&chat);
         draw_and_assert_fresh(&builder, AgentId::Main, 0, 60);
@@ -7930,61 +8140,58 @@ mod tests {
     /// into the fingerprint.
     #[test]
     fn moving_focus_rerenders_only_the_two_affected_user_entries() {
-        // Users at 0 and 2, assistant replies at 1 and 3.
+        // Two turns: a prompt, the response and its usage row each.
         let chat = chat_with_user_messages(2);
         let builder = caching_builder(&chat);
         builder.focus_mode.set(true);
         let width = 60;
+        let row = |turn| usize::try_from(user_row(turn)).expect("a row index");
+        let (first, last) = (row(0), row(1));
 
-        // First pass with the cursor on the last user message (index 2): every
-        // entry is a fresh build.
-        for idx in 0..4 {
-            draw_cached_cursor(&builder, idx, 2, width);
+        // First pass with the cursor on the last user message: every entry
+        // is a fresh build.
+        for idx in 0..6 {
+            draw_cached_cursor(&builder, idx, last, width);
         }
-        assert_eq!(misses(&builder), 4, "first pass builds every entry");
+        assert_eq!(misses(&builder), 6, "first pass builds every entry");
         assert_eq!(hits(&builder), 0);
 
-        // Move focus to the first user message (index 0): only the two user
-        // entries change border state. The assistant entries are unaffected.
-        for idx in 0..4 {
-            draw_cached_cursor(&builder, idx, 0, width);
+        // Move focus to the first user message: only the two user entries
+        // change border state. The responses and usage rows are unaffected.
+        for idx in 0..6 {
+            draw_cached_cursor(&builder, idx, first, width);
         }
-        assert_eq!(misses(&builder), 6, "only the two user entries rebuilt");
-        assert_eq!(hits(&builder), 2, "the two assistant entries hit");
+        assert_eq!(misses(&builder), 8, "only the two user entries rebuilt");
+        assert_eq!(hits(&builder), 4, "the responses and usage rows hit");
     }
 
     // ---- Render cache: sub-agent box -------------------------------------
 
     /// Spawn a sub-agent with one assistant line in its child transcript, and
     /// return the (Main) index of the box entry (always 0 here).
-    fn spawn_sub(chat: &Rc<RefCell<ChatState>>, life: &mut AgentLifecycle) {
-        spawn_sub_id(chat, life, 0);
+    fn spawn_sub(chat: &Rc<RefCell<ChatState>>, host: &mut Watcher) {
+        spawn_sub_id(chat, host, 0);
     }
 
-    fn spawn_sub_id(chat: &Rc<RefCell<ChatState>>, life: &mut AgentLifecycle, child: usize) {
+    fn spawn_sub_id(chat: &Rc<RefCell<ChatState>>, host: &mut Watcher, child: usize) {
+        let start = SpawnOf {
+            task: if child == 0 {
+                "scout the code".into()
+            } else {
+                format!("scout the code as agent {child}")
+            },
+            tool_name: "agent".into(),
+            background: false,
+            settings: cache_settings(),
+        };
+        host.delegate(&mut chat.borrow_mut(), AgentId::Sub(child), start);
         apply(
             chat,
-            life,
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child: AgentId::Sub(child),
-                task: if child == 0 {
-                    "scout the code".into()
-                } else {
-                    format!("scout the code as agent {child}")
-                },
-                tool_name: "agent".into(),
-                background: false,
-                settings: cache_settings(),
-            },
-        );
-        apply(
-            chat,
-            life,
-            AgentEvent::MessageEnd {
-                agent_id: AgentId::Sub(child),
-                message: AgentMessage::wire(Message::Assistant(text_message("starting"))),
-            },
+            host,
+            Sent::message(
+                AgentId::Sub(child),
+                AgentMessage::wire(Message::Assistant(text_message("starting"))),
+            ),
         );
     }
 
@@ -7995,21 +8202,22 @@ mod tests {
     #[test]
     fn running_box_bypasses_cache_and_reflects_activity() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        spawn_sub(&chat, &mut host);
         let builder = caching_builder(&chat);
         // Two unchanged draws: a cached entry would hit the second time, but a
         // Running box bypasses the cache and never populates it. We draw
         // through the cache path directly rather than compare against a fresh
         // render, because a bypass box has no cached surface to go stale (and
         // its wall-clock glyph would differ between two builds anyway).
-        let first = draw_cached(&builder, 0, 70);
-        let _ = draw_cached(&builder, 0, 70);
+        let first = draw_cached(&builder, CALLED, 70);
+        let _ = draw_cached(&builder, CALLED, 70);
         assert_eq!(hits(&builder), 0, "a running box never hits the cache");
         assert_eq!(misses(&builder), 0, "and never populates it");
 
-        apply(&chat, &mut life, tool_start(AgentId::Sub(0), "c1", "grep"));
-        let after = draw_cached(&builder, 0, 70);
+        apply(&chat, &mut host, calling(AgentId::Sub(0), "c1", "grep"));
+        apply(&chat, &mut host, tool_start(AgentId::Sub(0), "c1", "grep"));
+        let after = draw_cached(&builder, CALLED, 70);
         assert_ne!(
             crate::test_support::flatten(&first),
             crate::test_support::flatten(&after),
@@ -8030,22 +8238,22 @@ mod tests {
     #[test]
     fn running_box_reflects_a_conclusion_update() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        spawn_sub(&chat, &mut host);
         let builder = caching_builder(&chat);
-        let first = draw_cached(&builder, 0, 70);
+        let first = draw_cached(&builder, CALLED, 70);
 
         apply(
             &chat,
-            &mut life,
-            AgentEvent::MessageEnd {
-                agent_id: AgentId::Sub(0),
-                message: AgentMessage::wire(Message::Assistant(text_message(
+            &mut host,
+            Sent::message(
+                AgentId::Sub(0),
+                AgentMessage::wire(Message::Assistant(text_message(
                     "starting the investigation now",
                 ))),
-            },
+            ),
         );
-        let grown = draw_cached(&builder, 0, 70);
+        let grown = draw_cached(&builder, CALLED, 70);
         assert_ne!(
             crate::test_support::flatten(&first),
             crate::test_support::flatten(&grown),
@@ -8060,31 +8268,29 @@ mod tests {
     #[test]
     fn done_box_is_cached() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        spawn_sub(&chat, &mut host);
         apply(
             &chat,
-            &mut life,
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                report: "all done".into(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
+            &mut host,
+            Sent::run_end(
+                AgentId::Sub(0),
+                "all done",
+                aj_agent::events::SubAgentConclusion::Completed,
+            ),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::AgentEnd {
                 agent_id: AgentId::Sub(0),
                 assignment_pending: false,
-                messages: Vec::new(),
                 waiting: false,
             },
         );
         let builder = caching_builder(&chat);
-        let _ = draw_cached(&builder, 0, 60);
-        let _ = draw_cached(&builder, 0, 60);
+        let _ = draw_cached(&builder, CALLED, 60);
+        let _ = draw_cached(&builder, CALLED, 60);
         assert!(hits(&builder) > 0, "a Done box hits the cache on redraw");
     }
 
@@ -8096,25 +8302,21 @@ mod tests {
     #[test]
     fn running_box_ignores_child_only_changes() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(
-            &chat,
-            &mut life,
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                task: "scout".into(),
-                tool_name: "agent".into(),
-                background: false,
-                settings: cache_settings(),
-            },
-        );
+        let mut host = Watcher::default();
+        let start = SpawnOf {
+            task: "scout".into(),
+            tool_name: "agent".into(),
+            background: false,
+            settings: cache_settings(),
+        };
+        host.delegate(&mut chat.borrow_mut(), AgentId::Sub(0), start);
         // A bash tool cell backed by a background task, so a later `TaskEnd`
         // is a pure child-transcript change (a badge flip).
-        apply(&chat, &mut life, tool_start(AgentId::Sub(0), "c1", "bash"));
+        apply(&chat, &mut host, calling(AgentId::Sub(0), "c1", "bash"));
+        apply(&chat, &mut host, tool_start(AgentId::Sub(0), "c1", "bash"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Sub(0),
                 "c1",
@@ -8124,7 +8326,7 @@ mod tests {
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskStart {
                 agent_id: AgentId::Sub(0),
                 task_id: 1,
@@ -8136,22 +8338,22 @@ mod tests {
             },
         );
         let builder = caching_builder(&chat);
-        draw_cached(&builder, 0, 70);
+        draw_cached(&builder, CALLED, 70);
 
         // A notice appended to the child transcript touches no box metadata.
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Sub(0),
                 text: "sub-child-marker".into(),
             },
         );
-        let _ = draw_cached(&builder, 0, 70);
+        let _ = draw_cached(&builder, CALLED, 70);
         // A background task's terminal badge flip is likewise child-only.
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::TaskEnd {
                 agent_id: AgentId::Sub(0),
                 task_id: 1,
@@ -8160,7 +8362,7 @@ mod tests {
                 label: "sleep 1".into(),
             },
         );
-        let after = draw_cached(&builder, 0, 70);
+        let after = draw_cached(&builder, CALLED, 70);
 
         // A running box bypasses the cache, so it never serves a cached
         // surface: three draws record no hits. If it were cached, the
@@ -8187,17 +8389,18 @@ mod tests {
     /// full `TranscriptView` draw.
     fn chat_with_tool() -> Rc<RefCell<ChatState>> {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, assistant_text_delta("hi"));
-        apply(&chat, &mut life, assistant_message_end(text_message("hi")));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, assistant_text_delta("hi"));
+        apply(&chat, &mut host, assistant_message_end(text_message("hi")));
+        apply(&chat, &mut host, calling(AgentId::Main, "c1", "read_file"));
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_start(AgentId::Main, "c1", "read_file"),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             tool_end(
                 AgentId::Main,
                 "c1",
@@ -8239,10 +8442,10 @@ mod tests {
     #[test]
     fn toggling_hide_thinking_clears_the_cache() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::MessageUpdate {
                 agent_id: AgentId::Main,
                 message: AgentMessage::wire(Message::Assistant(assistant_message(Vec::new()))),
@@ -8284,24 +8487,11 @@ mod tests {
     #[test]
     fn toggling_show_token_usage_hides_the_rows_and_clears_the_cache() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(
-            &chat,
-            &mut life,
-            AgentEvent::UsageUpdate {
-                agent_id: AgentId::Main,
-                usage: aj_agent::types::TokenUsage {
-                    accumulated_input: 100,
-                    turn_input: 100,
-                    accumulated_output: 50,
-                    turn_output: 50,
-                    accumulated_cache_write: 0,
-                    turn_cache_write: 0,
-                    accumulated_cache_read: 0,
-                    turn_cache_read: 0,
-                },
-            },
-        );
+        let mut host = Watcher::default();
+        let mut answer = text_message("answer");
+        answer.usage.input = 100;
+        answer.usage.output = 50;
+        apply(&chat, &mut host, assistant_message_end(answer));
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         // Default on: the usage row renders.
@@ -8333,35 +8523,23 @@ mod tests {
     #[test]
     fn hidden_usage_row_keeps_the_row_walk_aligned() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text: "AAA".into(),
             },
         );
+        // A response that said nothing shows its usage row and no other.
+        let mut silent = assistant_message(Vec::new());
+        silent.usage.input = 1;
+        silent.usage.output = 1;
+        apply(&chat, &mut host, assistant_message_end(silent));
         apply(
             &chat,
-            &mut life,
-            AgentEvent::UsageUpdate {
-                agent_id: AgentId::Main,
-                usage: aj_agent::types::TokenUsage {
-                    accumulated_input: 1,
-                    turn_input: 1,
-                    accumulated_output: 1,
-                    turn_output: 1,
-                    accumulated_cache_write: 0,
-                    turn_cache_write: 0,
-                    accumulated_cache_read: 0,
-                    turn_cache_read: 0,
-                },
-            },
-        );
-        apply(
-            &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text: "BBB".into(),
@@ -8392,10 +8570,10 @@ mod tests {
     #[test]
     fn toggling_syntax_highlight_clears_the_cache() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_text_delta("```rust\nlet y = 2;\n```"),
         );
         let mut view = transcript_view(&chat);
@@ -8426,8 +8604,8 @@ mod tests {
     #[test]
     fn a_reset_retires_the_slots_of_the_incarnation_it_ended() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, notice("alpha"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, notice("alpha"));
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         let _ = view.draw(&ctx);
@@ -8446,8 +8624,9 @@ mod tests {
         // A different notice of the same length at the same id: same kind, same
         // length, same width, same agent, so the whole key and its validation
         // agree with the retired slot's.
-        chat.borrow_mut().reset(&mut life);
-        apply(&chat, &mut life, notice("omega"));
+        // A new host serves the session, so the client starts afresh.
+        host.attach_to_new_host(&mut chat.borrow_mut(), &Default::default());
+        apply(&chat, &mut host, notice("omega"));
         assert_eq!(
             entry_id(&chat, 0),
             retired_id,
@@ -8470,8 +8649,8 @@ mod tests {
     #[test]
     fn a_reset_retires_the_text_of_the_incarnation_it_ended() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, notice("alpha"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, notice("alpha"));
         let mut view = transcript_view(&chat);
 
         let text_of = |view: &mut TranscriptView, chat: &Rc<RefCell<ChatState>>| {
@@ -8493,8 +8672,9 @@ mod tests {
              cached to go stale: {before:?}",
         );
 
-        chat.borrow_mut().reset(&mut life);
-        apply(&chat, &mut life, notice("omega"));
+        // A new host serves the session, so the client starts afresh.
+        host.attach_to_new_host(&mut chat.borrow_mut(), &Default::default());
+        apply(&chat, &mut host, notice("omega"));
         let after = text_of(&mut view, &chat);
         assert!(
             after.contains("omega") && !after.contains("alpha"),
@@ -8527,9 +8707,9 @@ mod tests {
     #[test]
     fn switching_active_view_shows_each_agents_current_content() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, notice("main-marker"));
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, notice("main-marker"));
+        spawn_sub(&chat, &mut host);
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         let main = crate::test_support::rows(&view.draw(&ctx)).join("\n");
@@ -8553,7 +8733,7 @@ mod tests {
         assert!(main.contains("main-marker"), "{main}");
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::Notice {
                 agent_id: AgentId::Sub(0),
                 text: "child-marker".into(),
@@ -8571,11 +8751,7 @@ mod tests {
     #[test]
     fn set_styles_refreshes_the_rendered_style() {
         let chat = empty_chat();
-        apply(
-            &chat,
-            &mut AgentLifecycle::default(),
-            user_end("theme marker"),
-        );
+        apply(&chat, &mut Watcher::default(), user_end("theme marker"));
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         let body_tint = |surface: &Surface| {
@@ -8604,8 +8780,8 @@ mod tests {
     #[test]
     fn a_swapped_in_session_needs_no_clear_from_its_call_site() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        apply(&chat, &mut life, user_end("hello"));
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, user_end("hello"));
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         let _ = view.draw(&ctx);
@@ -8627,8 +8803,8 @@ mod tests {
                 context_window: 0,
                 ..cache_settings()
             });
-            let mut fresh_life = AgentLifecycle::default();
-            let _ = reduce(&mut fresh, &mut fresh_life, user_end("world"), None);
+            let mut fresh_host = Watcher::default();
+            let _ = fresh_host.give(&mut fresh, user_end("world"));
             *chat.borrow_mut() = fresh;
         }
         // And no `reset_to_tail`. Nothing between the swap and the draw tells
@@ -8663,15 +8839,15 @@ mod tests {
     #[test]
     fn entry_rows_match_the_visible_render() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         apply(
             &chat,
-            &mut life,
+            &mut host,
             user_end("the quick brown fox jumps over the lazy dog"),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             assistant_message_end(text_message(
                 "a reply long enough to wrap across several rows at this width",
             )),
@@ -8694,7 +8870,9 @@ mod tests {
         let rows0 = view.entry_rows(id0, content_w);
         let rows1 = view.entry_rows(id1, content_w);
         assert!(rows0.len() > 1 && rows1.len() > 1, "both entries wrapped");
-        let total = rows0.len() + rows1.len();
+        // The response's usage row follows it.
+        let usage = view.entry_rows(entry_id(&chat, 2), content_w);
+        let total = rows0.len() + rows1.len() + usage.len();
         assert!(
             total < usize::from(vh),
             "content fits, so the list bottom-anchors it below row 0",
@@ -8778,7 +8956,7 @@ mod tests {
     fn user_bubble_selection_joins_wraps_and_keeps_partial_endpoints() {
         let text = "alpha   beta abcdefghijklmnopqrstuvwxyz\nnext line";
         let chat = empty_chat();
-        apply(&chat, &mut AgentLifecycle::default(), user_end(text));
+        apply(&chat, &mut Watcher::default(), user_end(text));
         let mut view = transcript_view(&chat);
         let id = entry_id(&chat, 0);
         for width in [12, 24, 80] {
@@ -8836,7 +9014,7 @@ mod tests {
             let chat = empty_chat();
             apply(
                 &chat,
-                &mut AgentLifecycle::default(),
+                &mut Watcher::default(),
                 assistant_message_end(text_message(&source)),
             );
             let mut view = transcript_view(&chat);
@@ -8898,7 +9076,7 @@ mod tests {
             let chat = empty_chat();
             apply(
                 &chat,
-                &mut AgentLifecycle::default(),
+                &mut Watcher::default(),
                 assistant_message_end(text_message(source)),
             );
             let mut view = transcript_view(&chat);
@@ -8943,7 +9121,7 @@ mod tests {
         let chat = empty_chat();
         apply(
             &chat,
-            &mut AgentLifecycle::default(),
+            &mut Watcher::default(),
             assistant_message_end(text_message(
                 "> outer\n>\n> > \"inner\" │ literal\n>\n> - item",
             )),
@@ -9307,8 +9485,8 @@ mod tests {
     #[test]
     fn plain_click_on_subagent_box_observes_agent_but_edges_and_drags_do_not() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        spawn_sub(&chat, &mut host);
         let mut view = transcript_view(&chat);
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
@@ -9316,7 +9494,7 @@ mod tests {
         let ctx = draw_ctx(40, 20);
         let _ = view.draw(&ctx);
 
-        let id = entry_id(&chat, 0);
+        let id = entry_id(&chat, CALLED);
         let positions = view.visible_row_positions(20);
         let box_height = view.entry_height(id, view.content_width());
         let box_row = positions
@@ -9375,16 +9553,17 @@ mod tests {
     #[test]
     fn agent_hit_testing_uses_the_last_drawn_geometry() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub_id(&chat, &mut life, 0);
-        spawn_sub_id(&chat, &mut life, 1);
+        let mut host = Watcher::default();
+        spawn_sub_id(&chat, &mut host, 0);
+        spawn_sub_id(&chat, &mut host, 1);
         let mut view = transcript_view(&chat);
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
         view.set_on_observe_agent(Box::new(move |id| observed_c.set(Some(id))));
         view.follow_tail = false;
         view.list.borrow_mut().scroll_lines(-1000);
-        let ctx = draw_ctx(40, 10);
+        // Tall enough for both boxes, each under its response's usage row.
+        let ctx = draw_ctx(40, 16);
         let _ = view.draw(&ctx);
         let old_agent_1_row = view
             .agent_hit_rows
@@ -9398,21 +9577,19 @@ mod tests {
             .join("\n");
         apply(
             &chat,
-            &mut life,
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                report,
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
+            &mut host,
+            Sent::run_end(
+                AgentId::Sub(0),
+                &report,
+                aj_agent::events::SubAgentConclusion::Completed,
+            ),
         );
         apply(
             &chat,
-            &mut life,
+            &mut host,
             AgentEvent::AgentEnd {
                 agent_id: AgentId::Sub(0),
                 assignment_pending: false,
-                messages: Vec::new(),
                 waiting: false,
             },
         );
@@ -9440,8 +9617,8 @@ mod tests {
     #[test]
     fn mouse_leave_reset_and_capture_drag_cancel_agent_clicks() {
         let chat = empty_chat();
-        let mut life = AgentLifecycle::default();
-        spawn_sub(&chat, &mut life);
+        let mut host = Watcher::default();
+        spawn_sub(&chat, &mut host);
         let mut view = transcript_view(&chat);
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
@@ -9868,7 +10045,7 @@ mod tests {
         assert!(view.follow_tail);
         apply(
             &chat,
-            &mut AgentLifecycle::default(),
+            &mut Watcher::default(),
             user_end("arrived while hidden"),
         );
         let rows = crate::test_support::rows(&view.draw(&ctx));
@@ -9919,5 +10096,242 @@ mod tests {
         assert!(!ec.consume_event, "the thumb no longer owns this drag");
         view.draw(&ctx);
         assert!(view.list.borrow().is_at_bottom());
+    }
+
+    // ---- Tool cells, as a client folds them from entries and events ------
+
+    /// One client of a session and the chat it folds into, for rendering
+    /// what the real fold shows.
+    struct Seat {
+        client: aj_app::client::SessionClient,
+        chat: Rc<RefCell<ChatState>>,
+    }
+
+    const SEAT_SESSION: &str = "session";
+    const SEAT_EPOCH: &str = "epoch";
+
+    impl Seat {
+        fn apply(&mut self, frame: aj_wire::Frame) {
+            let _ = self.client.apply(&mut self.chat.borrow_mut(), frame);
+        }
+
+        /// Attach to a session that holds `entries`, on a host whose main
+        /// agent has a turn open or not.
+        fn attached(working: bool, entries: Vec<aj_wire::Frame>) -> Self {
+            let mut seat = Self {
+                client: aj_app::client::SessionClient::new(SEAT_SESSION.into()),
+                chat: empty_chat(),
+            };
+            seat.apply(aj_wire::Frame::State {
+                turn_interrupted: false,
+                session: SEAT_SESSION.into(),
+                epoch: SEAT_EPOCH.into(),
+                opens_block: true,
+                working,
+                settings: cache_settings(),
+                oracle_settings: None,
+                goal: None,
+                turn_outcome: None,
+                credential_warning: None,
+                sub_agents: Default::default(),
+                draft_context: None,
+            });
+            seat.apply(aj_app::test_support::fresh_block(SEAT_SESSION, SEAT_EPOCH));
+            let last = u64::try_from(entries.len()).expect("fits") + 1;
+            for frame in entries {
+                seat.apply(frame);
+            }
+            seat.apply(aj_wire::Frame::CaughtUp {
+                session: SEAT_SESSION.into(),
+                epoch: SEAT_EPOCH.into(),
+                last_seq: last,
+                tasks: Default::default(),
+                queues: Default::default(),
+            });
+            seat
+        }
+
+        fn live(&mut self, event: AgentEvent) {
+            self.apply(aj_wire::Frame::Event {
+                session: SEAT_SESSION.into(),
+                epoch: SEAT_EPOCH.into(),
+                event: event.into(),
+            });
+        }
+
+        /// The transcript as drawn, without the rows that are blank.
+        fn text(&self) -> String {
+            let mut view = transcript_view(&self.chat);
+            view.display.borrow_mut().show_token_usage = false;
+            let text = transcript_text(&mut view, 44);
+            let rows = text.lines().map(str::trim_end);
+            rows.filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    fn seat_entry(seq: u64, message: Message) -> aj_wire::Frame {
+        let message = AgentMessage::wire(message);
+        aj_app::test_support::message_entry(SEAT_SESSION, SEAT_EPOCH, seq, message)
+    }
+
+    /// The commit of a response that calls bash once per command, under
+    /// the command as the call's id.
+    fn seat_calling(seq: u64, commands: &[&str]) -> aj_wire::Frame {
+        let mut message = text_message("Running it.");
+        message.stop_reason = StopReason::ToolUse;
+        for command in commands {
+            let call = aj_models::types::ToolCall {
+                is_raw: false,
+                id: command.to_string(),
+                name: "bash".into(),
+                arguments: serde_json::json!({ "command": command }),
+            };
+            message.content.push(AssistantContent::ToolCall(call));
+        }
+        seat_entry(seq, Message::Assistant(message))
+    }
+
+    /// The commit of the result of the call that ran `command`.
+    fn seat_result(seq: u64, command: &str, stdout: &str, is_error: bool) -> aj_wire::Frame {
+        let details = bash(command, stdout, (!is_error).then_some(0), None);
+        let mut result =
+            aj_models::types::ToolResultMessage::text(command, "bash", stdout, is_error);
+        result.details = Some(serde_json::to_value(details).expect("details serialize"));
+        seat_entry(seq, Message::ToolResult(result))
+    }
+
+    fn seat_prompt() -> aj_wire::Frame {
+        let prompt = aj_models::types::UserMessage::text("Build it");
+        seat_entry(2, Message::User(prompt))
+    }
+
+    /// What a tool call's cell shows through its host, for a client that
+    /// attached while the call ran and for one that watched.
+    #[test]
+    fn a_tool_cell_reads_the_same_for_a_late_and_a_watching_client() {
+        let start = |command: &str| AgentEvent::ToolExecutionStart {
+            agent_id: AgentId::Main,
+            call_id: command.into(),
+            tool: "bash".into(),
+            args: serde_json::json!({ "command": command }),
+        };
+        let progress = |command: &str, stdout: &str| AgentEvent::ToolExecutionUpdate {
+            agent_id: AgentId::Main,
+            call_id: command.into(),
+            tool: "bash".into(),
+            args: serde_json::json!({ "command": command }),
+            partial: bash(command, stdout, None, None),
+            content: Vec::new().into(),
+        };
+
+        // What a host announces after the commit of a call's result.
+        let ended = |command: &str| AgentEvent::ToolExecutionEnd {
+            agent_id: AgentId::Main,
+            call_id: command.into(),
+            tool: "bash".into(),
+            is_error: false,
+        };
+
+        // A call that waits or runs, as a client sees it that attached
+        // after the response was committed.
+        let mut late = Seat::attached(true, vec![seat_prompt(), seat_calling(3, &["make"])]);
+        let waiting = [" Build it", " Running it.", " … bash(command=\"make\")"].join("\n");
+        assert_eq!(late.text(), waiting);
+
+        // The same call for a client that watched: it has the output so far.
+        let mut watching = Seat::attached(false, Vec::new());
+        watching.apply(seat_prompt());
+        watching.apply(seat_calling(3, &["make"]));
+        assert_eq!(watching.text(), waiting, "before the call starts");
+        watching.live(start("make"));
+        assert_eq!(watching.text(), waiting, "a start changes no look");
+        watching.live(progress("make", "cc -c main.c\n"));
+        let running = [
+            " Build it",
+            " Running it.",
+            " … bash(command=\"make\")",
+            " $ make",
+            " cc -c main.c",
+        ]
+        .join("\n");
+        assert_eq!(watching.text(), running);
+
+        // The result's entry finishes the cell for both. The end that is
+        // announced after it changes nothing.
+        for seat in [&mut late, &mut watching] {
+            seat.apply(seat_result(4, "make", "cc -c main.c\ncc -o app\n", false));
+        }
+        watching.live(ended("make"));
+        let done = [
+            " Build it",
+            " Running it.",
+            " ✓ bash(command=\"make\")",
+            " $ make",
+            " cc -c main.c",
+            " cc -o app",
+            " [exit 0]",
+        ]
+        .join("\n");
+        assert_eq!(late.text(), done);
+        assert_eq!(watching.text(), done);
+
+        // Two calls of one response. The result of the second is
+        // committed first.
+        let mut parallel = Seat::attached(false, Vec::new());
+        parallel.apply(seat_prompt());
+        parallel.apply(seat_calling(3, &["make test", "make lint"]));
+        parallel.live(start("make test"));
+        parallel.live(start("make lint"));
+        parallel.apply(seat_result(4, "make lint", "clean\n", false));
+        parallel.live(ended("make lint"));
+        let out_of_order = [
+            " Build it",
+            " Running it.",
+            " … bash(command=\"make test\")",
+            " ✓ bash(command=\"make lint\")",
+            " $ make lint",
+            " clean",
+            " [exit 0]",
+        ]
+        .join("\n");
+        assert_eq!(parallel.text(), out_of_order);
+        parallel.apply(seat_result(5, "make test", "3 passed\n", false));
+        parallel.live(ended("make test"));
+        let both = [
+            " Build it",
+            " Running it.",
+            " ✓ bash(command=\"make test\")",
+            " $ make test",
+            " 3 passed",
+            " [exit 0]",
+            " ✓ bash(command=\"make lint\")",
+            " $ make lint",
+            " clean",
+            " [exit 0]",
+        ]
+        .join("\n");
+        assert_eq!(parallel.text(), both);
+
+        // A call without a result on a session whose turn is not open
+        // reads as a call that got no answer: the cell a client that
+        // watched keeps when a turn ends under it.
+        let unanswered = Seat::attached(false, vec![seat_prompt(), seat_calling(3, &["make"])]);
+        assert_eq!(unanswered.text(), waiting);
+        // The host answers such a call when it settles the turn.
+        let mut settled = unanswered;
+        let interrupted = "Previous session was interrupted.";
+        let answer = aj_models::types::ToolResultMessage::text("make", "bash", interrupted, true);
+        settled.apply(seat_entry(4, Message::ToolResult(answer)));
+        let failed = [
+            " Build it",
+            " Running it.",
+            " ✗ bash(command=\"make\")",
+            " bash",
+            " Previous session was interrupted.",
+        ]
+        .join("\n");
+        assert_eq!(settled.text(), failed);
     }
 }

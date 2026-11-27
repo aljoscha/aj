@@ -14,7 +14,6 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_agent::tool::TaskId;
 use aj_wire::{DecodedFrame, Frame};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -280,7 +279,6 @@ impl<T> Queue<T> {
 enum LossyKey {
     Message(String, AgentId),
     Tool(String, String),
-    Task(String, TaskId),
     State(String),
     List,
 }
@@ -294,9 +292,6 @@ fn lossy_key(frame: &impl OutboundFrame) -> Option<LossyKey> {
             AgentEvent::ToolExecutionUpdate { call_id, .. } => {
                 Some(LossyKey::Tool(session.clone(), call_id.clone()))
             }
-            AgentEvent::TaskOutput { task_id, .. } => {
-                Some(LossyKey::Task(session.clone(), *task_id))
-            }
             _ => None,
         },
         // An opening `state` belongs to its block and is never superseded.
@@ -309,8 +304,10 @@ fn lossy_key(frame: &impl OutboundFrame) -> Option<LossyKey> {
             opens_block: true, ..
         } => None,
         Frame::List { .. } => Some(LossyKey::List),
-        Frame::CaughtUp { .. } | Frame::Error { .. } | Frame::Reset { .. } | Frame::Heartbeat => {
-            None
-        }
+        Frame::Entries { .. }
+        | Frame::CaughtUp { .. }
+        | Frame::Error { .. }
+        | Frame::Reset { .. }
+        | Frame::Heartbeat => None,
     }
 }

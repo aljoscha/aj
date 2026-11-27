@@ -1,10 +1,9 @@
 //! Concurrent shell processes through the real agent and Code Mode evaluator.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aj_agent::Agent;
-use aj_agent::events::AgentEvent;
 use aj_agent::tool::ToolDetails;
 use aj_models::registry::{InputModality, ModelCost, ModelInfo};
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
@@ -93,23 +92,22 @@ async fn concurrent_commands(code_mode: bool) {
         None,
     );
     agent.set_code_mode(code_mode);
-    let results = Arc::new(Mutex::new(vec![]));
-    let sink = Arc::clone(&results);
-    let _subscription = agent.subscribe(Arc::new(move |event| {
-        if let AgentEvent::ToolExecutionEnd { tool, result, .. } = event
-            && tool == "bash"
-        {
-            sink.lock().unwrap().push(result.clone());
-        }
-        Box::pin(async { Ok(()) })
-    }));
+    let store = aj_agent::store::MemoryStore::default();
+    agent.set_store(Arc::new(store.clone()));
     agent
         .prompt("run both commands".into(), CancellationToken::new())
         .await
         .unwrap();
     agent.reset_code_mode(Default::default()).await.unwrap();
 
-    let results = results.lock().unwrap();
+    let results = store.tool_results().into_iter();
+    let results: Vec<ToolDetails> = results
+        .filter(|(_, result)| result.tool_name == "bash")
+        .map(|(_, result)| {
+            let details = result.details.expect("a bash result has details");
+            serde_json::from_value(details).expect("bash details")
+        })
+        .collect();
     assert_eq!(results.len(), 2);
     for label in ["first", "second"] {
         assert!(
@@ -120,7 +118,7 @@ async fn concurrent_commands(code_mode: bool) {
             results.iter().any(|result| matches!(
                 result,
                 ToolDetails::Bash { stdout, stderr, exit_code: Some(0), .. }
-                    if stdout == &format!("{label} stdout") && stderr == &format!("{label} stderr")
+                    if stdout == &format!("{label} stdout{label} stderr") && stderr.is_empty()
             )),
             "{label} must finish with its own captured output: {results:?}"
         );

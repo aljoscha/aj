@@ -18,7 +18,6 @@ use aj_agent::tool::{DiffLineKind, TaskId, TaskKind, TaskStatus, ToolDetails};
 use aj_app::chat::{TaskInfo, ToolEntry, ToolStatus};
 use aj_tools::sanitize_terminal_output;
 use aj_tools::tools::bash::stream_marker;
-use aj_tools::tools::todo::format_todo_list;
 use serde_json::Value;
 use vaxis::cell::Style;
 use vaxis::vxfw::TextSpan;
@@ -189,7 +188,7 @@ fn task_badge(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<S
     Some(match tasks.get(&id).map(|info| info.status) {
         None | Some(TaskStatus::Running) => format!("[task #{id}]"),
         Some(TaskStatus::Exited(Some(code))) => format!("[task #{id} · exited {code}]"),
-        Some(TaskStatus::Exited(None)) => format!("[task #{id} · terminated by signal]"),
+        Some(TaskStatus::Exited(None)) => format!("[task #{id} · lost]"),
         Some(TaskStatus::CaptureFailed(Some(code))) => {
             format!("[task #{id} · capture failed, exited {code}]")
         }
@@ -243,7 +242,7 @@ fn quote_for_summary(s: &str) -> String {
     }
 }
 
-/// One rendered body line: a run of styled spans with no embedded
+/// One rendered body line: a sequence of styled spans with no embedded
 /// newlines. The widget flattens lines with `\n` separator spans,
 /// which [`RichText`] treats as hard breaks.
 type Line = Vec<TextSpan>;
@@ -478,20 +477,6 @@ fn details_body(details: &ToolDetails, expanded: bool, styles: &TranscriptStyles
             }
             lines
         }
-        ToolDetails::Todos { items } => {
-            // Reuse the canonical text rendering from `aj-tools` so
-            // the view matches the wire content the model sees.
-            // `format_todo_list` sanitizes each item's content and
-            // wraps completed items in SGR strikethrough markers,
-            // which are translated into span attributes below (the
-            // wrap engine renders raw escapes literally).
-            let formatted = format_todo_list(items);
-            formatted
-                .trim_end_matches('\n')
-                .split('\n')
-                .map(|l| strikethrough_spans(l, styles.text))
-                .collect()
-        }
         ToolDetails::Json(value) => {
             let formatted =
                 serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
@@ -549,8 +534,7 @@ fn push_stream_lines(out: &mut Vec<Line>, stream: &str, expanded: bool, styles: 
 /// Split `text` into spans, translating its SGR strikethrough markers
 /// (`ESC[9m` on, `ESC[29m` off) into the span style's `strikethrough`
 /// attribute. The caller contract is that the only intended escapes in `text`
-/// are those two markers, so any other escape renders literally. Todo lists
-/// meet this by sanitizing their content. The context notice adds only the
+/// are those two markers, so any other escape renders literally. The context notice adds only the
 /// strike markers but does not sanitize the paths and skill names it wraps, so
 /// a stray ESC in one of those would mis-parse.
 pub(crate) fn strikethrough_spans(text: &str, base: Style) -> Line {
@@ -812,8 +796,8 @@ mod tests {
     use std::time::Instant;
 
     use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
-    use aj_agent::tool::{DiffDetails, TodoItem, TodoPriority, TodoStatus};
-    use aj_app::chat::{ChatState, reduce};
+    use aj_agent::tool::DiffDetails;
+    use aj_app::chat::ChatState;
     use aj_app::theme::{ColorMode, Theme};
     use vaxis::cell::Color;
     use vaxis::vxfw::{DrawContext, MaxSize, Size, Surface, Widget};
@@ -1781,51 +1765,6 @@ mod tests {
         assert_eq!(style_of("--- a/src/lib.rs"), s.dim);
     }
 
-    // ---- Todos ---------------------------------------------------------------
-
-    #[test]
-    fn todos_translate_strikethrough_sgr_into_span_attributes() {
-        let details = ToolDetails::Todos {
-            items: vec![
-                TodoItem {
-                    id: "1".into(),
-                    content: "ship it".into(),
-                    priority: TodoPriority::High,
-                    status: TodoStatus::Completed,
-                },
-                TodoItem {
-                    id: "2".into(),
-                    content: "test it".into(),
-                    priority: TodoPriority::Low,
-                    status: TodoStatus::InProgress,
-                },
-            ],
-        };
-        let lines = details_body(&details, false, &styles());
-        // No raw escape bytes survive into any span.
-        for l in &lines {
-            for sp in l {
-                assert!(!sp.text.contains('\x1b'), "{:?}", sp.text);
-            }
-        }
-        let completed = &lines[0];
-        let struck: String = completed
-            .iter()
-            .filter(|sp| sp.style.strikethrough)
-            .map(|sp| sp.text.as_str())
-            .collect();
-        assert_eq!(struck, "ship it");
-        let plain: String = completed
-            .iter()
-            .filter(|sp| !sp.style.strikethrough)
-            .map(|sp| sp.text.as_str())
-            .collect();
-        assert_eq!(plain, "✓  (high)");
-        let in_progress: String = lines[1].iter().map(|sp| sp.text.as_str()).collect();
-        assert_eq!(in_progress, "› test it (low)");
-        assert!(lines[1].iter().all(|sp| !sp.style.strikethrough));
-    }
-
     // ---- Json and Image -----------------------------------------------------
 
     #[test]
@@ -2138,7 +2077,7 @@ mod tests {
             ),
             (
                 TaskStatus::Exited(None),
-                "[task #4 · terminated by signal]",
+                "[task #4 · lost]",
                 s.tool_error_bg,
                 " ✗",
             ),
@@ -2169,10 +2108,10 @@ mod tests {
         assert_eq!(flatten(&surface)[0][0].style.bg, s.tool_success_bg);
     }
 
-    // ---- End-to-end through the reducer and the transcript view ---------------
+    // ---- End-to-end through a client and the transcript view ------------------
 
     #[test]
-    fn tool_events_reduce_and_render_through_the_transcript_view() {
+    fn a_watched_tool_call_renders_through_the_transcript_view() {
         let mut chat = ChatState::new(AgentSettings {
             context_window: 0,
             provider: "scripted".into(),
@@ -2182,31 +2121,25 @@ mod tests {
             speed: "standard".into(),
             verbosity: "default".into(),
         });
-        let mut lifecycle = aj_app::session::AgentLifecycle::default();
-        let _ = reduce(
+        // What a host sends of one call: the response that makes it, the
+        // call's start, and its result.
+        use aj_app::test_support::Sent;
+        let mut host = aj_app::test_support::Watcher::default();
+        let args = serde_json::json!({"command": "echo hi"});
+        let calling = Sent::calls(AgentId::Main, &[("tu-1", "bash", args.clone())]);
+        let _ = host.give(&mut chat, calling);
+        let _ = host.announce(
             &mut chat,
-            &mut lifecycle,
             AgentEvent::ToolExecutionStart {
                 agent_id: AgentId::Main,
                 call_id: "tu-1".into(),
                 tool: "bash".into(),
-                args: serde_json::json!({"command": "echo hi"}),
+                args,
             },
-            None,
         );
-        let _ = reduce(
-            &mut chat,
-            &mut lifecycle,
-            AgentEvent::ToolExecutionEnd {
-                agent_id: AgentId::Main,
-                call_id: "tu-1".into(),
-                tool: "bash".into(),
-                result: bash_details("hi\n", Some(0), None),
-                content: Vec::new().into(),
-                is_error: false,
-            },
-            None,
-        );
+        let result = bash_details("hi\n", Some(0), None);
+        let result = Sent::tool_result(AgentId::Main, "tu-1", "bash", &result, Vec::new(), false);
+        let _ = host.give(&mut chat, result);
         let chat = Rc::new(RefCell::new(chat));
         let theme = Theme::bundled_dark_with_mode(ColorMode::Truecolor);
         let mut view = TranscriptView::new(

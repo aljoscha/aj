@@ -1,7 +1,6 @@
 //! `--scripted <NAME>` flag plumbing.
 //!
-//! Both the interactive and print modes share the same resolution path:
-//! given the user-supplied demo name, either look it up in
+//! Given the user-supplied demo name, either look it up in
 //! [`aj_models::scripted::demos`] and hand back a ready-to-
 //! plug-in [`Provider`](aj_models::provider::Provider) handle, or —
 //! when the name is unknown or the user passed the sentinel `help` /

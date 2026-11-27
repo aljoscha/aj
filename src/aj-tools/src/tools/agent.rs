@@ -9,14 +9,14 @@
 //! final assistant text is also surfaced as `content` so the parent
 //! model sees the report on the wire.
 //!
-//! The tool delegates to [`ToolContext::spawn_agent`], which mirrors
-//! `SubAgentStart` / `SubAgentEnd` correlation events on the parent
-//! bus and allocates a fresh [`crate::events::AgentId::Sub`] id. That
+//! The tool delegates to [`ToolContext::spawn_agent`], which stores the
+//! start and the end of the run with the session and allocates a fresh
+//! [`crate::events::AgentId::Sub`] id. That
 //! id is surfaced through [`SpawnedAgent`] so the listener can route
 //! nested transcripts under the parent's tool-execution component.
 //!
 //! Errors from the spawned agent (model failures, tool errors that
-//! bubble up to its turn loop, etc.) propagate as `Err`; the agent
+//! bubble up to its agent loop, etc.) propagate as `Err`; the agent
 //! runtime catches them and synthesizes a generic error tool_result
 //! with `is_error: true`.
 //!
@@ -56,7 +56,7 @@ or URLs you need.
 
 Set run_in_background: true to keep working while the sub-agent runs: the call
 returns immediately with a task id, and the sub-agent's report is delivered to
-you as a completion notice when it finishes. You do not need to wait for it,
+you as a task notification when it finishes. You do not need to wait for it,
 keep working and the notice reaches you. Never wait by sleeping in the
 foreground: no notice can arrive while a foreground command is running, so
 sleeping only delays the report by the length of the sleep.
@@ -83,7 +83,7 @@ pub struct AgentInput {
     pub description: Option<String>,
 
     /// Run the sub-agent in the background. The call returns immediately with
-    /// a task id, and the report arrives as a completion notice when the run
+    /// a task id, and the report arrives as a task notification when the run
     /// finishes.
     #[serde(default)]
     pub run_in_background: bool,
@@ -140,9 +140,9 @@ pub(super) fn spawn_outcome(task: String, result: SpawnResult) -> ToolOutcome {
             }
         }
         // A background spawn needs no rich details variant: the
-        // `SubAgentStart` event already created the transcript
+        // run's spawn entry already shows as the transcript
         // box, and the report reaches the transcript through the
-        // completion notice.
+        // task notification.
         SpawnResult::Started { agent_id, task_id } => {
             let summary = format!("agent {agent_id} started in background (task #{task_id})");
             let wire = format!(
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use aj_agent::TaskRegistry;
     use aj_agent::events::AgentId;
-    use aj_agent::tool::{SpawnedAgent, StartedTask, TaskKind, TaskOutputSource, TodoItem};
+    use aj_agent::tool::{SpawnedAgent, StartedTask, TaskKind, TaskOutputSource};
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -188,12 +188,6 @@ mod tests {
         fn working_directory(&self) -> PathBuf {
             PathBuf::from("/tmp")
         }
-
-        fn get_todo_list(&self) -> Vec<TodoItem> {
-            Vec::new()
-        }
-
-        fn set_todo_list(&mut self, _todos: Vec<TodoItem>) {}
 
         fn spawn_agent<'a>(
             &'a mut self,
@@ -252,12 +246,6 @@ mod tests {
         fn working_directory(&self) -> PathBuf {
             PathBuf::from("/tmp")
         }
-
-        fn get_todo_list(&self) -> Vec<TodoItem> {
-            Vec::new()
-        }
-
-        fn set_todo_list(&mut self, _todos: Vec<TodoItem>) {}
 
         fn spawn_agent<'a>(
             &'a mut self,

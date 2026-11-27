@@ -1,10 +1,17 @@
 //! Client-side fold of one session's frame stream: attach blocks, epoch
-//! adoption, cursor bookkeeping, and live application.
+//! adoption, the entries the client was given, and live application.
 //!
 //! [`SessionClient`] is the consumer contract a session host has to
-//! satisfy. It turns the frames of one session into reducer calls and
-//! keeps the state no transcript carries: the session's epoch, the two
-//! cursor positions, the lifecycle sets, and the settings. The queue and
+//! satisfy. A host sends committed state as entries, by position: in an
+//! attach block, in pages of earlier history, and one frame per commit.
+//! The client keeps them in a [`ClientView`], which puts what they show into
+//! the chat model, the same way whenever it was given them. What is in
+//! flight (stream deltas, tool progress, notices) arrives as
+//! events and is folded on top.
+//!
+//! The client also keeps the state no entry carries: the session's epoch,
+//! its position, which agents run as the latest `state` frame said, and
+//! the settings. The queue and
 //! background-task snapshots a remote frontend cannot read off live handles
 //! go into [`ChatState`], which is what every frontend renders from.
 //!
@@ -21,10 +28,12 @@
 //! Nothing in the fold can fail. A frame is either applied or dropped, so
 //! no operation here returns a `Result`.
 
+use std::collections::BTreeSet;
+
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_wire::{AgentQueue, Cursor, DecodedAgentEvent, Frame};
 
-use crate::chat::{ChatState, Redraw, reduce};
+use crate::chat::{ChatState, ClientView, Redraw, reduce};
 use crate::host::PERSISTENCE_FAILED_CODE;
 use crate::session::AgentLifecycle;
 
@@ -64,10 +73,23 @@ pub enum Attach {
     /// answered instead, and where a client starts. So this says nothing on its
     /// own about whether the client holds an attachment.
     Live,
-    /// Inside a block, from the `state` frame that opens it. Durable frames
-    /// apply without advancing the cursor, because the block is atomic: its
+    /// Inside a block, from the `state` frame that opens it. Its entries
+    /// are held and shown together, because the block is atomic: its
     /// `caught_up` commits it.
     Applying,
+}
+
+/// What the client knows of the attach block it is applying.
+#[derive(Debug, Default)]
+struct Block {
+    /// Whether the chat was emptied for this block: it builds the
+    /// transcript afresh and does not extend the one on screen.
+    fresh: bool,
+    /// Where the block's entries start to show, when it starts afresh.
+    shown_from: Option<u64>,
+    /// The notice of a session that is not stored yet, as the block's
+    /// opening `state` carried it.
+    draft_context: Option<String>,
 }
 
 /// Client-side bookkeeping for one attached session.
@@ -75,22 +97,25 @@ pub enum Attach {
 /// Frames are applied through [`SessionClient::apply`], which folds them
 /// into a caller-owned [`ChatState`]. Everything else here is the state a
 /// remote frontend needs and cannot derive from the transcript.
-#[derive(Debug)]
 pub struct SessionClient {
     session: String,
     lifecycle: AgentLifecycle,
+    /// The entries the client was given under its epoch, and how far it
+    /// has shown them. `None` until a block
+    /// that starts afresh arrives, and after the attachment is dropped.
+    view: Option<ClientView>,
+    /// The sub-agents the latest `state` frame said have a turn in flight
+    /// or an unfinished foreground assignment: the ones whose run goes on
+    /// (see [`ClientView::settle`]).
+    live_subs: BTreeSet<usize>,
+    block: Block,
     /// The epoch adopted from the last attach block, `None` until the
     /// first one arrives and again after a refusal that drops the attachment.
     /// Session-scoped frames from any other epoch are dropped.
     epoch: Option<String>,
-    /// The seq offered on re-attach. It lags `applied` by one durable
-    /// frame, because a log entry can project trailing untagged events (an
-    /// assistant `UsageUpdate` or a tool-result entry's bracket) and a drop
-    /// in between would otherwise make the client claim an entry it only half
-    /// applied. Compaction checkpoints carry usage in their durable event.
-    committed: Option<u64>,
-    /// The durable high-water mark the cursor invariant compares against.
-    applied: Option<u64>,
+    /// Position of the last entry the client was given: every entry of
+    /// its branch up to it is applied. It is what a re-attach offers.
+    position: Option<u64>,
     attach: Attach,
     settings: Option<AgentSettings>,
     oracle_settings: Option<AgentSettings>,
@@ -98,8 +123,10 @@ pub struct SessionClient {
     /// Live Main outcome. Completion and failure remain until acknowledged.
     /// Waiting survives acknowledgment so a yielded goal still reads as idle.
     turn_outcome: Option<aj_wire::TurnOutcome>,
-    /// A live start awaits its terminal state. Reliable AgentStart covers a
-    /// working=true snapshot that the outbound queue coalesced away.
+    /// Whether this client observed Main's turn start live, so that the
+    /// turn's outcome is one to announce. The `AgentStart` event is that
+    /// moment, and is reliable: a `state` that says `working` is lossy and
+    /// a short turn's may never arrive.
     awaiting_turn_outcome: bool,
     first_attach_settings: Option<AgentSettings>,
     /// The host-side credential warning carried by the first attach's opening
@@ -107,6 +134,8 @@ pub struct SessionClient {
     /// newer answer, but repeating startup warnings on every reconnect is more
     /// noise than help; explicit account actions report their own outcome.
     first_attach_credential_warning: Option<String>,
+    /// Whether the block being applied opened on an interrupted turn.
+    opening_turn_interrupted: bool,
     saw_first_attach: bool,
     needs_reattach: bool,
     /// A refusal cleared the epoch while leaving last-known chat visible. The
@@ -131,9 +160,11 @@ impl SessionClient {
         Self {
             session,
             lifecycle: AgentLifecycle::default(),
+            view: None,
+            live_subs: BTreeSet::new(),
+            block: Block::default(),
             epoch: None,
-            committed: None,
-            applied: None,
+            position: None,
             attach: Attach::Live,
             settings: None,
             oracle_settings: None,
@@ -142,6 +173,7 @@ impl SessionClient {
             awaiting_turn_outcome: false,
             first_attach_settings: None,
             first_attach_credential_warning: None,
+            opening_turn_interrupted: false,
             saw_first_attach: false,
             needs_reattach: false,
             refusal_error: None,
@@ -168,53 +200,24 @@ impl SessionClient {
     /// Fold one frame, updating `chat` and the client's own bookkeeping.
     ///
     /// The frame is consumed so its payloads move into the model instead
-    /// of being cloned, as [`reduce`] does. Frames for another session,
-    /// from another epoch, or below the cursor are dropped.
+    /// of being cloned, as [`reduce`] does. Frames for another session or
+    /// from another epoch are dropped.
     pub fn apply(&mut self, chat: &mut ChatState, frame: Frame) -> Redraw {
         match frame {
             Frame::Event {
                 session,
                 epoch,
-                durability,
                 event,
             } => {
                 if !self.is_ours(&session) || !self.epoch_matches(&epoch) {
                     return Redraw(false);
                 }
-                if let Some(durability) = &durability {
-                    // Cursor invariant: within an epoch a durable frame at
-                    // or below the high-water mark is a duplicate. This is
-                    // de-duplication, not the correctness mechanism, which
-                    // is idempotent application: the invariant cannot
-                    // protect an entry's trailing untagged events, since
-                    // those carry no seq to compare.
-                    if self
-                        .applied
-                        .is_some_and(|applied| durability.seq <= applied)
-                    {
-                        return Redraw(false);
-                    }
-                    // Inside an attach block the cursor does not move per
-                    // frame. The block is atomic and its
-                    // `caught_up` commits it once, which is what lets the
-                    // projection order its events by thread bracketing
-                    // rather than by seq. Today's projection happens to tag
-                    // entries in increasing seq order, so this guard changes
-                    // nothing, but the fold must not come to depend on that:
-                    // a projection free to interleave (a thread-scoped
-                    // backfill would) plus a per-frame advance would drop
-                    // every frame that came out below an earlier one.
-                    if self.attach != Attach::Applying {
-                        self.committed = self.applied;
-                        self.applied = Some(durability.seq);
-                    }
-                }
-                // An unknown event type is skipped before the reducer, but
-                // its envelope applied above: dropping it without
-                // advancing the cursor would make every reconnect refetch
-                // an event this client will never understand.
+                // What a block's entries show comes before anything else
+                // the block carries.
+                let shown = self.show_block(chat);
+                // An event type this build does not know is skipped.
                 let DecodedAgentEvent::Known(known) = event else {
-                    return Redraw(false);
+                    return shown;
                 };
                 let event = known.into_value();
                 if self.attach == Attach::Live
@@ -245,7 +248,71 @@ impl SessionClient {
                         follow_up: follow_up.clone(),
                     });
                 }
-                reduce(chat, &mut self.lifecycle, event, durability.as_ref())
+                let redraw = reduce(chat, &mut self.lifecycle, event);
+                Redraw(shown.0 || redraw.0)
+            }
+            Frame::Entries {
+                session,
+                epoch,
+                start,
+                entries,
+            } => {
+                if !self.is_ours(&session) || !self.epoch_matches(&epoch) {
+                    return Redraw(false);
+                }
+                let last = entries.last_seq();
+                let entries = match entries.read() {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        // An entry this build cannot read. Showing the
+                        // rest would show a session with a hole.
+                        tracing::warn!(%session, "an entry could not be read: {error}");
+                        self.lose_track();
+                        return Redraw(true);
+                    }
+                };
+                if self.attach == Attach::Applying {
+                    if let Some(start) = start {
+                        // The block starts afresh, whatever the client
+                        // offered, so nothing held or shown so far stays.
+                        if !self.block.fresh {
+                            chat.reset(&mut self.lifecycle);
+                            self.block.fresh = true;
+                        }
+                        self.position = None;
+                        self.block.shown_from = Some(start.shown_from);
+                        self.view = Some(ClientView::new(self.session.clone(), &start));
+                    }
+                    if !self.hold(entries) {
+                        return Redraw(true);
+                    }
+                    return Redraw(false);
+                }
+                // A commit. Its entries show at once.
+                let messaged: std::collections::HashSet<AgentId> = entries
+                    .entries
+                    .iter()
+                    .filter(|placed| {
+                        matches!(placed.entry.entry, aj_session::LogEntryKind::Message { .. })
+                    })
+                    .map(|placed| placed.entry.agent_id.map_or(AgentId::Main, AgentId::Sub))
+                    .collect();
+                if !self.hold(entries) {
+                    return Redraw(true);
+                }
+                let view = self.view.as_mut().expect("checked above");
+                let redraw = view.show(chat, &mut self.lifecycle, &self.live_subs);
+                if let Some(last) = last {
+                    self.position = Some(self.position.map_or(last, |at| at.max(last)));
+                    chat.note_log_end(last);
+                }
+                // A response's entry finalized its partial. What is still a
+                // partial of an agent whose message was committed was cut off
+                // mid-stream: it is no entry, and nothing is kept of it.
+                for agent in messaged {
+                    chat.drop_partials(agent);
+                }
+                redraw
             }
             Frame::State {
                 session,
@@ -253,10 +320,13 @@ impl SessionClient {
                 opens_block,
                 working,
                 turn_outcome,
+                turn_interrupted,
                 settings,
                 oracle_settings,
                 goal,
                 credential_warning,
+                sub_agents,
+                draft_context,
             } => {
                 if !self.is_ours(&session) {
                     return Redraw(false);
@@ -266,6 +336,7 @@ impl SessionClient {
                 // neither adopt an epoch nor quiesce.
                 if opens_block {
                     self.open_attach_block(chat, epoch);
+                    self.opening_turn_interrupted = turn_interrupted;
                 } else if !self.epoch_matches(&epoch) {
                     return Redraw(false);
                 }
@@ -274,12 +345,25 @@ impl SessionClient {
                     self.first_attach_credential_warning = credential_warning.clone();
                 }
                 // The host is authoritative for all of these, at every
-                // emission: neither is derivable from projected events.
+                // emission: none is derivable from entries. Which agents
+                // run is this frame's answer and nothing else's, so a
+                // frame that was lost or coalesced leaves nothing to
+                // repair: the next one says it whole.
                 chat.footers_mut()
                     .note_settings(AgentId::Main, settings.clone());
-                self.seed_lifecycle(working);
-                if !working {
-                    chat.end_assignments(AgentId::Main);
+                self.lifecycle.set_running(working, &sub_agents.running);
+                let aj_wire::LiveSubAgents { running, assigned } = sub_agents;
+                self.live_subs = running.into_iter().chain(assigned).collect();
+                // A block's entries show with its `caught_up`, and are
+                // settled then.
+                if self.attach == Attach::Live {
+                    if let Some(view) = self.view.as_mut() {
+                        let _ = view.settle(chat, &self.live_subs);
+                    }
+                    self.show_draft_context(chat, draft_context.as_deref());
+                } else {
+                    // A block's rows show with its entries.
+                    self.block.draft_context = draft_context;
                 }
                 self.settings = Some(settings);
                 self.oracle_settings = oracle_settings;
@@ -321,12 +405,18 @@ impl SessionClient {
                 {
                     return Redraw(false);
                 }
-                // The block was applied whole, so both positions rebase on
-                // its high-water mark. Leaving `applied` behind would let
-                // the next live durable frame commit a seq whose block tail
-                // this client has not seen.
-                self.applied = Some(last_seq);
-                self.committed = Some(last_seq);
+                if self.view.is_none() {
+                    // The block neither started afresh nor continued
+                    // something this client holds, so it says nothing of
+                    // where its entries belong. Its position is not taken.
+                    self.position = None;
+                    self.owe_reattach();
+                    return Redraw(true);
+                }
+                let _ = self.show_block(chat);
+                // The block was applied whole, so the client holds every
+                // entry of its branch up to the block's position.
+                self.position = Some(last_seq);
                 self.attach = Attach::Live;
                 // The first attach's presentation belongs to the first block
                 // that commits, not the first opening State observed. A block
@@ -339,6 +429,22 @@ impl SessionClient {
                 // idempotently.
                 chat.replace_tasks(tasks);
                 chat.replace_queue(queues);
+                // Only a block that started afresh says where it starts. One
+                // that continued from our position leaves the start we hold.
+                let fresh = self.block.shown_from.take();
+                if let Some(start) = fresh {
+                    chat.set_history_start(start);
+                }
+                chat.note_log_end(last_seq);
+                // The notice is not an entry, so a transcript built afresh
+                // lacks it. One continued from a position still shows it.
+                if fresh.is_some() && self.opening_turn_interrupted {
+                    let event = AgentEvent::Notice {
+                        agent_id: AgentId::Main,
+                        text: crate::session_setup::TURN_INTERRUPTED_NOTICE.to_string(),
+                    };
+                    let _ = reduce(chat, &mut self.lifecycle, event);
+                }
                 Redraw(true)
             }
             Frame::Error {
@@ -393,7 +499,6 @@ impl SessionClient {
                         agent_id: AgentId::Main,
                         text: message,
                     },
-                    None,
                 )
             }
             Frame::Reset { session } => {
@@ -417,53 +522,100 @@ impl SessionClient {
         }
     }
 
+    /// Hold `entries` in the view. Returns whether they were taken. They
+    /// are not when the client has no view to hold them in or was never
+    /// told of a thread they name. Either way it no longer follows its
+    /// session, so it lets go of what it holds and asks for a block that
+    /// starts afresh.
+    fn hold(&mut self, entries: aj_session::Entries) -> bool {
+        let held = self.view.as_mut().map(|view| view.hold(entries));
+        if matches!(held, Some(Ok(()))) {
+            return true;
+        }
+        self.lose_track();
+        false
+    }
+
+    /// Stop following the session's entries: let go of what is held and
+    /// ask for a block that starts afresh.
+    fn lose_track(&mut self) {
+        self.view = None;
+        self.position = None;
+        self.owe_reattach();
+    }
+
+    /// Turn the entries held of the block being applied into what the chat
+    /// shows. A host sends a block's entries before anything else of it,
+    /// so this runs when the block's first other frame arrives.
+    fn show_block(&mut self, chat: &mut ChatState) -> Redraw {
+        if self.attach != Attach::Applying {
+            return Redraw(false);
+        }
+        let Some(view) = self.view.as_mut() else {
+            return Redraw(false);
+        };
+        let redraw = view.show(chat, &mut self.lifecycle, &self.live_subs);
+        let draft_context = self.block.draft_context.take();
+        self.show_draft_context(chat, draft_context.as_deref());
+        redraw
+    }
+
+    /// Show the notice a session that is not stored yet opens with, as a
+    /// `state` carries it: one row, while the client holds no entry. The
+    /// first entries it is given store the session, and the `Context`
+    /// entry among them takes the row. A `state` that still says the
+    /// session is a draft can arrive after them, and shows nothing then.
+    /// So the notice shows once, in whichever order the two arrive.
+    fn show_draft_context(&self, chat: &mut ChatState, draft_context: Option<&str>) {
+        let draft = self.view.as_ref().is_some_and(ClientView::holds_nothing);
+        if let Some(text) = draft_context.filter(|_| draft) {
+            let _ = chat.show_draft_context(text);
+        }
+    }
+
     /// Fold an event the client raised itself, outside the stream.
     ///
     /// A frontend still has notices of its own: a config diagnostic, the
     /// outcome of a login, a refused gesture. They carry no envelope, so
     /// the epoch and cursor rules have nothing to say about them, and no
-    /// durable identity, so they are appended rather than reconciled. They
-    /// go through this instead of straight to [`reduce`] so they share the
-    /// client's lifecycle sets, which is what keeps the two from drifting
-    /// apart.
+    /// entry, so they are appended.
     ///
     /// Only for events with no host behind them. An event the host
     /// published belongs in [`Self::apply`], envelope and all.
     pub fn apply_local(&mut self, chat: &mut ChatState, event: AgentEvent) -> Redraw {
-        reduce(chat, &mut self.lifecycle, event, None)
+        reduce(chat, &mut self.lifecycle, event)
     }
 
-    /// The cursor to offer on re-attach, absent until a durable position
-    /// under a known epoch has been committed.
+    /// The cursor to offer on re-attach, absent until a block under a
+    /// known epoch has been applied.
     pub fn cursor(&self) -> Option<Cursor> {
         Some(Cursor {
             epoch: self.epoch.clone()?,
-            seq: self.committed?,
+            seq: self.position?,
         })
     }
 
-    /// Highest durable position folded by this client, for fixture settlement.
-    /// This is not a reconnect cursor: trailing transient events may still be
-    /// outstanding, so tests must also observe the relevant lifecycle endings.
+    /// Position of the last entry this client was given, for fixture
+    /// settlement. Tests must also observe the relevant lifecycle endings.
     #[cfg(feature = "test-support")]
     pub fn applied_seq_for_test(&self) -> Option<u64> {
-        self.applied
+        self.position
     }
 
     /// Whether the attach block arriving is rebuilding the projection from
     /// nothing rather than extending a committed one.
     ///
-    /// A block into the epoch already applied re-projects only the suffix past
+    /// A block into the epoch already applied carries only the entries past
     /// the cursor, so the transcript on screen stays and grows. A first attach,
     /// a new epoch (which an accepted Head mints), and the block after a refusal
-    /// all reset the chat at their opening `state` and replay the whole history, and until
-    /// their `caught_up` commits, the projection is partial. A view that paints
-    /// between frames reads this to keep a partial history off the screen.
+    /// all reset the chat at their opening `state` and build the transcript
+    /// afresh, and until their `caught_up` commits, it is partial. A view that
+    /// paints between frames reads this to keep a partial history off the screen.
     pub fn rebuilding(&self) -> bool {
         self.attach == Attach::Applying && self.cursor().is_none()
     }
 
-    /// The lifecycle sets the fold maintains: which agents are running,
+    /// Which agents are running, as the latest `state` frame said, and
     /// which are compacting.
     pub fn lifecycle(&self) -> &AgentLifecycle {
         &self.lifecycle
@@ -496,9 +648,8 @@ impl SessionClient {
         self.first_attach_credential_warning.take()
     }
 
-    /// Whether the host reported a turn in flight, as of the last `state`
-    /// frame. The lifecycle sets are the authority for spinners, this is
-    /// the host's own flag.
+    /// Whether the host reported a turn of the main agent in flight, as of
+    /// the last `state` frame.
     pub fn working(&self) -> bool {
         self.working
     }
@@ -572,24 +723,24 @@ impl SessionClient {
     /// directory-return evidence. Neither immediately retries the failed attach.
     fn drop_attachment(&mut self, refusal: Refusal, message: String) {
         self.epoch = None;
-        self.committed = None;
-        self.applied = None;
+        self.position = None;
+        self.view = None;
         self.refusal_error = Some(message);
         self.needs_reattach = false;
         self.withheld = Some(refusal);
     }
 
     /// Adopt the epoch of the attach block a `state` frame opens, and prepare
-    /// `chat` for the backfill that follows.
+    /// `chat` for the entries that follow.
     fn open_attach_block(&mut self, chat: &mut ChatState, epoch: String) {
+        let mut fresh = true;
         if let Some(error) = self.refusal_error.take() {
             // Refusal deliberately keeps the last-known transcript visible but
             // clears its epoch. The next full block can name another branch, so
             // first-attach append semantics would merge two authoritative
             // histories. Replace the cache before applying the new block.
             chat.reset(&mut self.lifecycle);
-            self.committed = None;
-            self.applied = None;
+            self.forget();
             let _ = reduce(
                 chat,
                 &mut self.lifecycle,
@@ -597,23 +748,30 @@ impl SessionClient {
                     agent_id: AgentId::Main,
                     text: error,
                 },
-                None,
             );
         } else {
             match &self.epoch {
+                // A block of this epoch began and never committed. What it
+                // left is a tail from a start this block may not repeat,
+                // so appending to it could show entries twice.
+                Some(current) if *current == epoch && self.position.is_none() => {
+                    chat.reset(&mut self.lifecycle);
+                    self.forget();
+                }
                 Some(current) if *current == epoch => {
-                    // A re-attach into the epoch we already applied under: the
-                    // suffix re-projects entries we saw only partly live, so
-                    // the transient detail painted around them goes first.
+                    // A re-attach into the epoch we already applied under:
+                    // the block carries the entries after our position, some
+                    // of which we saw in flight, so the transient detail
+                    // painted around them goes first.
                     chat.quiesce(&mut self.lifecycle);
+                    fresh = false;
                 }
                 Some(_) => {
-                    // A different epoch. Our seqs, and everything we derived
-                    // from them, describe a history this session no longer
-                    // has, so the fold restarts from the full backfill.
+                    // A different epoch. Our positions, and everything we
+                    // derived from them, describe a history this session no
+                    // longer has, so the fold restarts from a fresh block.
                     chat.reset(&mut self.lifecycle);
-                    self.committed = None;
-                    self.applied = None;
+                    self.forget();
                 }
                 // A first attach has nothing of its own to quiesce.
                 None => {}
@@ -621,26 +779,16 @@ impl SessionClient {
         }
         self.epoch = Some(epoch);
         self.attach = Attach::Applying;
+        self.block = Block {
+            fresh,
+            ..Block::default()
+        };
     }
 
-    /// Reconciles the main agent's running mark from a state frame.
-    ///
-    /// A client whose stream died before an `AgentEnd` would otherwise spin
-    /// forever: no projected event carries a lifecycle bracket. Between state
-    /// frames, live lifecycle events are authoritative.
-    ///
-    /// Scoped to `Main`, because `working` says nothing about sub-agents.
-    /// Clearing their marks here would undercount the running
-    /// agents in the footer and stop a background sub's spinner after every
-    /// re-attach, while its box still reads `Running`. A sub whose
-    /// `AgentEnd` this client missed is cleared by the host's
-    /// post-`caught_up` conclusion sweep, which is the designed mechanism.
-    fn seed_lifecycle(&mut self, working: bool) {
-        if working {
-            self.lifecycle.mark_running(AgentId::Main);
-        } else {
-            self.lifecycle.mark_idle(AgentId::Main);
-        }
+    /// Let go of the entries held and the position they reach.
+    fn forget(&mut self) {
+        self.view = None;
+        self.position = None;
     }
 
     fn is_ours(&self, session: &str) -> bool {
@@ -650,15 +798,67 @@ impl SessionClient {
     fn epoch_matches(&self, epoch: &str) -> bool {
         self.epoch.as_deref() == Some(epoch)
     }
+
+    /// Put a fetched page of earlier history in front of `chat`. Returns
+    /// whether it was applied. A page from another epoch, or one that does
+    /// not end where `chat` starts, answers a question this client no
+    /// longer asks and is dropped.
+    pub fn apply_history(&mut self, chat: &mut ChatState, page: aj_wire::HistoryPage) -> bool {
+        // An epoch comes with the settings of the block that set it.
+        let Some(settings) = self.settings.clone() else {
+            return false;
+        };
+        // A page with an entry this build cannot read is not applied.
+        let aj_wire::HistoryPage { epoch, page } = page;
+        let Ok(page) = page.read() else {
+            return false;
+        };
+        let (agent, start) = (page.agent, page.start);
+        if !self.epoch_matches(&epoch) || page.end != chat.history_start(agent) || start >= page.end
+        {
+            return false;
+        }
+        // The page shows in a model of its own first. It is history, so
+        // its footer and usage state describe the past and go with that
+        // model. Only its transcripts are kept.
+        let mut older = ChatState::new(settings);
+        // Entries show expanded or collapsed by the view they are read in.
+        older.set_active_view(chat.active_view());
+        let view = self.view.as_mut();
+        let Some(view) = view else {
+            return false;
+        };
+        if view.show_page(&mut older, page, &self.live_subs).is_err() {
+            return false;
+        }
+        chat.prepend_history(older, agent, start);
+        // A run whose box only the page shows reads as all its entries
+        // leave it, not only the page's.
+        let _ = view.settle(chat, &self.live_subs);
+        true
+    }
 }
 
+impl std::fmt::Debug for SessionClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The entries held are not worth rendering.
+        f.debug_struct("SessionClient")
+            .field("session", &self.session)
+            .field("epoch", &self.epoch)
+            .field("position", &self.position)
+            .field("attach", &self.attach)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The settings recorded on a prompt's parent path, as the chat keeps
+/// them. Only what was recorded, never the runtime's current selection.
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use aj_agent::events::CompactionReason;
     use aj_agent::message::AgentMessage;
-    use aj_agent::tool::{TaskKind, TaskStatus, ToolDetails};
+    use aj_agent::tool::{TaskKind, TaskStatus};
     use aj_models::streaming::AssistantMessageEvent;
     use aj_models::types::{
         AssistantContent, AssistantMessage as WireAssistantMessage, Message, StopReason,
@@ -692,12 +892,13 @@ mod tests {
     }
 
     /// A client that has attached an empty session: the opening `state`,
-    /// an empty backfill, and `caught_up` at seq 0. Every remote client
-    /// starts here, so the unit tests do too.
+    /// a block that starts afresh with no entry, and `caught_up` at seq 0.
+    /// Every remote client starts here, so the unit tests do too.
     fn attached() -> (SessionClient, ChatState) {
         let mut client = SessionClient::new(SESSION.to_string());
         let mut chat = chat();
         let _ = client.apply(&mut chat, opening(EPOCH, false));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         (client, chat)
     }
@@ -719,6 +920,7 @@ mod tests {
             frame
         };
         let _ = client.apply(&mut chat, completed(opening(EPOCH, false)));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert_eq!(client.turn_outcome(), None, "history is not a new result");
         let _ = client.apply(&mut chat, state(EPOCH, true));
@@ -806,6 +1008,7 @@ mod tests {
         credential_warning: Option<&str>,
     ) -> Frame {
         Frame::State {
+            turn_interrupted: false,
             session: SESSION.to_string(),
             epoch: epoch.to_string(),
             opens_block,
@@ -815,6 +1018,8 @@ mod tests {
             goal: None,
             turn_outcome: None,
             credential_warning: credential_warning.map(str::to_string),
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         }
     }
 
@@ -998,6 +1203,7 @@ mod tests {
         oracle.model_id = "oracle-model".into();
         oracle.thinking = "high".into();
         let frame = |session: &str, epoch: &str, opens_block, oracle_settings| Frame::State {
+            turn_interrupted: false,
             session: session.into(),
             epoch: epoch.into(),
             opens_block,
@@ -1007,6 +1213,8 @@ mod tests {
             goal: None,
             turn_outcome: None,
             credential_warning: None,
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         };
         let opening = |session, epoch, oracle| frame(session, epoch, true, oracle);
         let state = |session, epoch, oracle| frame(session, epoch, false, oracle);
@@ -1035,30 +1243,29 @@ mod tests {
         );
     }
 
+    /// A commit of one entry at `seq`, which shows `event`'s notice.
     fn durable(epoch: &str, seq: u64, entry_id: &str, event: AgentEvent) -> Frame {
-        Frame::Event {
-            session: SESSION.to_string(),
-            epoch: epoch.to_string(),
-            durability: Some(aj_wire::DurableEvent {
-                seq,
-                entry_id: entry_id.to_string(),
-                branch_settings: None,
-            }),
-            event: event.into(),
-        }
+        let AgentEvent::Notice { text, .. } = event else {
+            panic!("an entry that shows a notice");
+        };
+        crate::test_support::notice_entry(SESSION, epoch, seq, entry_id, &text)
+    }
+
+    /// The frame that says a block starts afresh, from the session's
+    /// first entry.
+    fn fresh(epoch: &str) -> Frame {
+        crate::test_support::fresh_block(SESSION, epoch)
     }
 
     fn live(epoch: &str, event: AgentEvent) -> Frame {
         Frame::Event {
             session: SESSION.to_string(),
             epoch: epoch.to_string(),
-            durability: None,
             event: event.into(),
         }
     }
 
-    /// A durable event with a body: a projected state notice, which
-    /// takes its whole identity from the frame's `entry_id`.
+    /// The text of an entry that shows a notice (see [`durable`]).
     fn notice(text: &str) -> AgentEvent {
         AgentEvent::Notice {
             agent_id: AgentId::Main,
@@ -1069,7 +1276,6 @@ mod tests {
     fn compaction_start() -> AgentEvent {
         AgentEvent::CompactionStart {
             agent_id: AgentId::Main,
-            reason: CompactionReason::Manual,
         }
     }
 
@@ -1098,18 +1304,6 @@ mod tests {
                 content_index: 0,
                 delta: text.to_string(),
                 partial,
-            },
-        }
-    }
-
-    fn task_output(task_id: usize) -> AgentEvent {
-        AgentEvent::TaskOutput {
-            agent_id: AgentId::Main,
-            task_id,
-            call_id: "call-1".into(),
-            partial: ToolDetails::Text {
-                summary: "running".into(),
-                body: String::new(),
             },
         }
     }
@@ -1311,7 +1505,7 @@ mod tests {
             client.cursor(),
             Some(Cursor {
                 epoch: EPOCH.into(),
-                seq: 2
+                seq: 3
             }),
             "live frames under the adopted epoch kept committing",
         );
@@ -1367,7 +1561,7 @@ mod tests {
     fn a_frame_for_another_session_is_ignored() {
         let (mut client, mut chat) = attached();
         let mut frame = durable(EPOCH, 4, "entry-4", notice("elsewhere"));
-        if let Frame::Event { session, .. } = &mut frame {
+        if let Frame::Entries { session, .. } = &mut frame {
             *session = "session-2".to_string();
         }
 
@@ -1407,6 +1601,7 @@ mod tests {
         // epoch. Entry 1 is below the old high-water mark and would be
         // dropped as a duplicate if adoption had not reset the cursor.
         let _ = client.apply(&mut chat, opening("epoch-2", false));
+        let _ = client.apply(&mut chat, fresh("epoch-2"));
         let _ = client.apply(
             &mut chat,
             durable("epoch-2", 1, "entry-1", notice("under the new epoch")),
@@ -1444,6 +1639,7 @@ mod tests {
 
         client.owe_reattach();
         let _ = client.apply(&mut chat, opening("new-branch", false));
+        let _ = client.apply(&mut chat, fresh("new-branch"));
         let _ = client.apply(
             &mut chat,
             durable("new-branch", 1, "new-branch", notice("new branch only")),
@@ -1475,11 +1671,7 @@ mod tests {
         let _ = client.apply(&mut chat, durable(EPOCH, 3, "entry-3", notice("one")));
         let _ = client.apply(&mut chat, durable(EPOCH, 4, "entry-4", notice("two")));
         let cursor = client.cursor();
-        assert_eq!(
-            cursor.as_ref().map(|cursor| cursor.seq),
-            Some(3),
-            "committed lags applied",
-        );
+        assert_eq!(cursor.as_ref().map(|cursor| cursor.seq), Some(4));
 
         // The host re-emits `state` whenever any of it changes. The client
         // asked for no attach, so nothing is adopted and nothing resets.
@@ -1538,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn a_durable_frame_at_or_below_applied_is_dropped() {
+    fn entries_at_or_below_the_position_held_show_nothing() {
         let (mut client, mut chat) = attached();
         let _ = client.apply(&mut chat, durable(EPOCH, 5, "entry-5", notice("first")));
 
@@ -1551,15 +1743,14 @@ mod tests {
         assert_eq!(notices(&chat), vec!["first"]);
     }
 
+    /// An entry is applied whole, so the client offers the position of the
+    /// last one it was given. A block moves it to the block's own position.
     #[test]
-    fn the_committed_cursor_lags_applied_by_one_durable_frame() {
+    fn the_cursor_is_the_position_of_the_last_entry_given() {
         let (mut client, mut chat) = attached();
         let _ = client.apply(&mut chat, durable(EPOCH, 5, "entry-5", notice("five")));
         let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
-
-        // Entry 9's trailing untagged events may still be in flight, so
-        // the client claims only entry 5.
-        assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(5));
+        assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(9));
 
         let _ = client.apply(&mut chat, opening(EPOCH, false));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 12));
@@ -1571,28 +1762,51 @@ mod tests {
         );
     }
 
-    /// Inside a block the cursor does not move per frame, so a durable
-    /// frame that came out below an earlier one still applies.
-    ///
-    /// The block is atomic and its `caught_up` commits it once, which is
-    /// what lets the projection order its events by thread bracketing
-    /// rather than by seq. Advancing per frame would make the cursor
-    /// invariant read everything after the first descent as a duplicate,
-    /// and a thread-scoped backfill would lose most of its rows to it.
+    /// A block for a client that holds nothing has to say where it starts.
+    /// One that does not is not followed: its entries are not shown, its
+    /// position is not taken as a cursor, and the client asks again. Taking
+    /// it for the whole branch would show a tail as the session's start.
     #[test]
-    fn a_block_keeps_a_frame_that_came_out_below_an_earlier_one() {
+    fn a_block_without_a_start_is_not_followed_by_a_client_that_holds_nothing() {
+        for with_entry in [false, true] {
+            let mut client = SessionClient::new(SESSION.into());
+            let mut chat = chat();
+            let _ = client.apply(&mut chat, opening(EPOCH, false));
+            if with_entry {
+                let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
+            }
+            let _ = client.apply(&mut chat, caught_up(EPOCH, 9));
+            assert!(notices(&chat).is_empty(), "nothing of the block is shown");
+            assert_eq!(client.cursor(), None, "the block's position is not taken");
+            assert!(client.needs_reattach(), "the client asks for a block again");
+
+            // The block that answers starts afresh and is followed.
+            let _ = client.apply(&mut chat, opening(EPOCH, false));
+            let _ = client.apply(&mut chat, fresh(EPOCH));
+            let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
+            let _ = client.apply(&mut chat, caught_up(EPOCH, 9));
+            assert_eq!(notices(&chat), ["nine"]);
+            assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(9));
+        }
+    }
+
+    /// A block's entries are held until the block ends and shown together,
+    /// by position. So one that arrives after a later one is neither lost
+    /// nor shown out of place.
+    #[test]
+    fn a_block_shows_its_entries_by_position_whatever_order_they_arrive_in() {
         let (mut client, mut chat) = attached();
 
         let _ = client.apply(&mut chat, opening(EPOCH, false));
         let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
         let _ = client.apply(&mut chat, durable(EPOCH, 5, "entry-5", notice("five")));
+        assert!(
+            notices(&chat).is_empty(),
+            "a block shows nothing before it ends"
+        );
         let _ = client.apply(&mut chat, caught_up(EPOCH, 9));
 
-        assert_eq!(
-            notices(&chat),
-            vec!["nine", "five"],
-            "a block frame below an earlier one was dropped as a duplicate",
-        );
+        assert_eq!(notices(&chat), vec!["five", "nine"]);
         assert_eq!(
             client.cursor().map(|cursor| cursor.seq),
             Some(9),
@@ -1603,33 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_durable_event_advances_the_cursor() {
-        let (mut client, mut chat) = attached();
-        let _ = client.apply(&mut chat, durable(EPOCH, 5, "entry-5", notice("five")));
-
-        // Decoded through the wire boundary, which is the only place an
-        // unknown event type comes from.
-        let frame: Frame = serde_json::from_str(&format!(
-            r#"{{"kind":"event","session":"{SESSION}","epoch":"{EPOCH}","seq":9,
-                 "entry_id":"entry-9","event":{{"type":"telepathy","thought":"hello"}}}}"#
-        ))
-        .expect("the frame decodes with an unknown event type");
-
-        assert!(
-            !client.apply(&mut chat, frame).0,
-            "an unknown event renders nothing",
-        );
-        assert_eq!(notices(&chat), vec!["five"], "it never reaches the reducer",);
-        assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(5));
-
-        // Its envelope applied, so entry 9 is the high-water mark now and
-        // a reconnect will not be served it again.
-        let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
-        assert_eq!(notices(&chat), vec!["five"]);
-    }
-
-    #[test]
-    fn a_re_attach_quiesces_once_before_the_backfill() {
+    fn a_re_attach_quiesces_once_before_its_block() {
         let (mut client, mut chat) = attached();
         let _ = client.apply(&mut chat, live(EPOCH, streaming_text("half a sen")));
         let _ = client.apply(&mut chat, live(EPOCH, compaction_start()));
@@ -1666,6 +1854,427 @@ mod tests {
         );
     }
 
+    /// The assistant rows of the Main transcript: text and whether final.
+    fn assistant_rows(chat: &ChatState) -> Vec<(String, bool)> {
+        let entries = chat.transcript(AgentId::Main).map(|t| t.entries());
+        let rows = entries.into_iter().flatten().filter_map(|entry| {
+            let EntryKind::Assistant(row) = &entry.kind else {
+                return None;
+            };
+            let text = row.message.content.iter().filter_map(|part| match part {
+                AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            });
+            Some((text.collect::<String>(), row.finalized))
+        });
+        rows.collect()
+    }
+
+    /// The commit of a response of the main agent at `seq`.
+    fn response(seq: u64, text: &str) -> Frame {
+        let AgentEvent::MessageUpdate { message, .. } = streaming_text(text) else {
+            unreachable!("a streaming update carries its message");
+        };
+        crate::test_support::message_entry(SESSION, EPOCH, seq, message)
+    }
+
+    /// A response that was cut off mid-stream is no entry. Once the turn's
+    /// entries arrive, a client that watched it stream shows what one that
+    /// attaches afterwards shows: nothing of the partial.
+    #[test]
+    fn a_response_cut_off_mid_stream_leaves_nothing_once_entries_arrive() {
+        let round = |agent_id| AgentEvent::RoundStart { agent_id };
+        let prompt = |seq, text: &str| {
+            let message = AgentMessage::wire(Message::User(UserMessage::text(text)));
+            crate::test_support::message_entry(SESSION, EPOCH, seq, message)
+        };
+
+        // The first attempt streams and is cut off. The retry streams and
+        // is committed, with what it ended as and not what was painted.
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, prompt(2, "question"));
+        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
+        let _ = client.apply(&mut chat, live(EPOCH, streaming_text("half an ans")));
+        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
+        let _ = client.apply(&mut chat, live(EPOCH, streaming_text("the ans")));
+        assert_eq!(
+            assistant_rows(&chat),
+            [("half an ans".into(), false), ("the ans".into(), false)],
+            "the fixture shows both attempts streaming",
+        );
+        let _ = client.apply(&mut chat, response(3, "the answer"));
+        assert_eq!(assistant_rows(&chat), [("the answer".into(), true)]);
+
+        // A response that is cut off with nothing committed for it: the
+        // turn's next entry is the next prompt.
+        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
+        let _ = client.apply(&mut chat, live(EPOCH, streaming_text("never fin")));
+        assert!(streaming(&chat));
+        let _ = client.apply(&mut chat, prompt(4, "again"));
+        assert!(!streaming(&chat), "the partial outlived the turn's entries");
+        assert_eq!(assistant_rows(&chat), [("the answer".into(), true)]);
+
+        // What a client shows that was given the same entries in a block.
+        let mut late = SessionClient::new(SESSION.to_string());
+        let mut attached_late = self::chat();
+        let _ = late.apply(&mut attached_late, opening(EPOCH, false));
+        let _ = late.apply(&mut attached_late, fresh(EPOCH));
+        for frame in [
+            prompt(2, "question"),
+            response(3, "the answer"),
+            prompt(4, "again"),
+        ] {
+            let _ = late.apply(&mut attached_late, frame);
+        }
+        let _ = late.apply(&mut attached_late, caught_up(EPOCH, 4));
+        assert_eq!(assistant_rows(&attached_late), assistant_rows(&chat));
+    }
+
+    /// The commit at `seq` of a response of the main agent that calls
+    /// `calls`, each `(call id, tool)`, in that order.
+    fn calling(seq: u64, calls: &[(&str, &str)]) -> Frame {
+        let AgentEvent::MessageUpdate { event, .. } = streaming_text("on it") else {
+            unreachable!("a streaming update carries its event");
+        };
+        let AssistantMessageEvent::TextDelta { mut partial, .. } = event else {
+            unreachable!("a text delta");
+        };
+        partial.stop_reason = StopReason::ToolUse;
+        for (id, tool) in calls {
+            let call = aj_models::types::ToolCall {
+                is_raw: false,
+                id: id.to_string(),
+                name: tool.to_string(),
+                arguments: serde_json::json!({ "command": id }),
+            };
+            partial.content.push(AssistantContent::ToolCall(call));
+        }
+        let message = AgentMessage::wire(Message::Assistant(partial));
+        crate::test_support::message_entry(SESSION, EPOCH, seq, message)
+    }
+
+    /// The commit at `seq` of the result of call `call`.
+    fn result(seq: u64, call: &str, tool: &str) -> Frame {
+        let result = aj_models::types::ToolResultMessage::text(call, tool, "done", false);
+        let message = AgentMessage::wire(Message::ToolResult(result));
+        crate::test_support::message_entry(SESSION, EPOCH, seq, message)
+    }
+
+    fn tool_start(call: &str, tool: &str) -> Frame {
+        let event = AgentEvent::ToolExecutionStart {
+            agent_id: AgentId::Main,
+            call_id: call.to_string(),
+            tool: tool.to_string(),
+            args: serde_json::json!({ "command": call }),
+        };
+        live(EPOCH, event)
+    }
+
+    /// The announcement that call `call` ended, which a host sends after
+    /// the commit of the call's result.
+    fn tool_end(call: &str, tool: &str) -> Frame {
+        let event = AgentEvent::ToolExecutionEnd {
+            agent_id: AgentId::Main,
+            call_id: call.to_string(),
+            tool: tool.to_string(),
+            is_error: false,
+        };
+        live(EPOCH, event)
+    }
+
+    /// The main transcript's rows that stand for a call: a cell as its
+    /// call id and whether it finished, a sub-agent's box as `sub N`.
+    fn call_rows(chat: &ChatState) -> Vec<(String, bool)> {
+        let entries = chat.transcript(AgentId::Main).map(|t| t.entries());
+        let rows = entries
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Tool(cell) => Some((
+                    cell.call_id.clone(),
+                    cell.status != crate::chat::ToolStatus::Running,
+                )),
+                EntryKind::SubAgent(sub) => Some((format!("sub {}", sub.child), false)),
+                _ => None,
+            });
+        rows.collect()
+    }
+
+    fn waiting(calls: &[&str]) -> Vec<(String, bool)> {
+        calls.iter().map(|call| (call.to_string(), false)).collect()
+    }
+
+    /// A call's cell opens with the entry of the message that makes it,
+    /// before the call starts, and stays in the order of the calls
+    /// whatever order the calls start and finish in.
+    #[test]
+    fn cells_open_with_their_message_and_keep_call_order() {
+        let (mut client, mut chat) = attached();
+        let calls = [("a", "bash"), ("b", "bash"), ("c", "bash")];
+        let _ = client.apply(&mut chat, calling(2, &calls));
+        assert_eq!(
+            call_rows(&chat),
+            waiting(&["a", "b", "c"]),
+            "every call shows, waiting, as soon as its message is committed",
+        );
+
+        // The calls start and finish backwards, so their results are
+        // committed backwards too.
+        for call in ["c", "b", "a"] {
+            let _ = client.apply(&mut chat, tool_start(call, "bash"));
+        }
+        let _ = client.apply(&mut chat, result(3, "c", "bash"));
+        let _ = client.apply(&mut chat, tool_end("c", "bash"));
+        let _ = client.apply(&mut chat, result(4, "b", "bash"));
+        assert_eq!(
+            call_rows(&chat),
+            [("a".into(), false), ("b".into(), true), ("c".into(), true)],
+        );
+        let _ = client.apply(&mut chat, tool_end("b", "bash"));
+        let _ = client.apply(&mut chat, result(5, "a", "bash"));
+        let _ = client.apply(&mut chat, tool_end("a", "bash"));
+        assert_eq!(
+            call_rows(&chat),
+            [("a".into(), true), ("b".into(), true), ("c".into(), true)],
+        );
+
+        // A client that was given the same entries in a block and saw
+        // none of the live events shows the same cells in the same places.
+        let mut late = SessionClient::new(SESSION.to_string());
+        let mut late_chat = self::chat();
+        let _ = late.apply(&mut late_chat, opening(EPOCH, true));
+        let _ = late.apply(&mut late_chat, fresh(EPOCH));
+        let _ = late.apply(&mut late_chat, calling(2, &calls));
+        let _ = late.apply(&mut late_chat, result(3, "b", "bash"));
+        let _ = late.apply(&mut late_chat, caught_up(EPOCH, 3));
+        assert_eq!(
+            call_rows(&late_chat),
+            [("a".into(), false), ("b".into(), true), ("c".into(), false)],
+            "a call without a result shows where its message asked for it",
+        );
+    }
+
+    /// One cell per call id, whichever of a call's inputs arrive, arrive
+    /// twice, or arrive ahead of the message that makes the call.
+    #[test]
+    fn a_call_has_one_cell_under_duplicated_and_missing_live_events() {
+        let calls = [("a", "bash"), ("b", "bash")];
+        let both_done = [("a".to_string(), true), ("b".to_string(), true)];
+
+        // Every live event twice, around the results' entries.
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, calling(2, &calls));
+        for (seq, call) in [(3, "a"), (4, "b")] {
+            for _ in 0..2 {
+                let _ = client.apply(&mut chat, tool_start(call, "bash"));
+            }
+            let _ = client.apply(&mut chat, result(seq, call, "bash"));
+            for _ in 0..2 {
+                let _ = client.apply(&mut chat, tool_end(call, "bash"));
+            }
+        }
+        assert_eq!(call_rows(&chat), both_done);
+        let _ = client.apply(&mut chat, tool_start("a", "bash"));
+        assert_eq!(call_rows(&chat), both_done, "a late start reopens nothing");
+
+        // No live event at all, then only an end, then only a start. An
+        // end is an announcement and finishes nothing: the result's entry
+        // does.
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, calling(2, &calls));
+        let _ = client.apply(&mut chat, tool_end("b", "bash"));
+        assert_eq!(call_rows(&chat), waiting(&["a", "b"]));
+        let _ = client.apply(&mut chat, result(3, "a", "bash"));
+        let _ = client.apply(&mut chat, result(4, "b", "bash"));
+        assert_eq!(call_rows(&chat), both_done);
+
+        // The live events of a call arrive before the message that makes
+        // it: the cell they opened is the call's cell from then on.
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, tool_start("b", "bash"));
+        let _ = client.apply(&mut chat, tool_end("b", "bash"));
+        let _ = client.apply(&mut chat, calling(2, &calls));
+        let _ = client.apply(&mut chat, tool_start("a", "bash"));
+        let _ = client.apply(&mut chat, result(3, "a", "bash"));
+        let _ = client.apply(&mut chat, result(4, "b", "bash"));
+        let mut rows = call_rows(&chat);
+        rows.sort();
+        assert_eq!(rows, both_done);
+    }
+
+    /// The calls of a response that failed are abandoned output: none of
+    /// them runs, so none shows a cell that would wait forever.
+    #[test]
+    fn the_calls_of_a_failed_response_show_no_cell() {
+        let (mut client, mut chat) = attached();
+        let Frame::Entries { entries, .. } = calling(2, &[("a", "bash")]) else {
+            unreachable!("a commit");
+        };
+        let mut read = entries.read().expect("entries this build reads");
+        let entry = std::sync::Arc::make_mut(&mut read.entries[0].entry);
+        let aj_session::LogEntryKind::Message { message } = &mut entry.entry else {
+            unreachable!("a message entry");
+        };
+        let aj_agent::message::AgentMessageKind::Wire(Message::Assistant(response)) =
+            &mut message.kind
+        else {
+            unreachable!("a response");
+        };
+        response.stop_reason = StopReason::Error;
+        let failed = Frame::Entries {
+            session: SESSION.to_string(),
+            epoch: EPOCH.to_string(),
+            start: None,
+            entries: read.sent(),
+        };
+        let _ = client.apply(&mut chat, failed);
+        assert_eq!(call_rows(&chat), []);
+    }
+
+    /// The commit at `seq` that starts sub-agent 1's run for call `call`.
+    fn spawn(seq: u64, call: &str) -> Frame {
+        let entry = aj_session::LogEntry {
+            id: format!("spawn-{seq}"),
+            parent_id: None,
+            timestamp: None,
+            thread: aj_session::ThreadKind::Sub,
+            agent_id: Some(1),
+            entry: aj_session::LogEntryKind::SubAgentSpawn {
+                task: "look into it".into(),
+                tool_name: "agent".into(),
+                call_id: Some(call.to_string()),
+                background: false,
+                settings: settings(),
+            },
+        };
+        let main = aj_session::ThreadInfo {
+            id: 1,
+            sub_agent: None,
+            parent: None,
+        };
+        let run = aj_session::ThreadInfo {
+            id: 2,
+            sub_agent: Some(1),
+            parent: Some((1, seq - 1)),
+        };
+        Frame::Entries {
+            session: SESSION.to_string(),
+            epoch: EPOCH.to_string(),
+            start: None,
+            entries: aj_session::Entries {
+                threads: vec![main, run],
+                entries: vec![aj_session::PlacedEntry {
+                    seq,
+                    thread: 2,
+                    entry: std::sync::Arc::new(entry),
+                }],
+            }
+            .sent(),
+        }
+    }
+
+    /// A delegation call shows no cell: its sub-agent's box stands for it,
+    /// in the call's place among the calls of its message.
+    #[test]
+    fn a_sub_agent_box_takes_the_place_of_its_call() {
+        let (mut client, mut chat) = attached();
+        let calls = [("first", "bash"), ("delegate", "agent"), ("last", "bash")];
+        let _ = client.apply(&mut chat, calling(2, &calls));
+        assert_eq!(call_rows(&chat), waiting(&["first", "last"]));
+        let _ = client.apply(&mut chat, tool_start("last", "bash"));
+        let _ = client.apply(&mut chat, tool_start("delegate", "agent"));
+        let _ = client.apply(&mut chat, spawn(3, "delegate"));
+        assert_eq!(call_rows(&chat), waiting(&["first", "sub 1", "last"]));
+    }
+
+    /// The entries of several commits as one frame, which says the block
+    /// it is in starts afresh and shows from `shown_from` when that is given.
+    fn block_of(frames: Vec<Frame>, shown_from: Option<u64>) -> Frame {
+        let mut all = aj_wire::Entries::default();
+        for frame in frames {
+            let Frame::Entries { entries, .. } = frame else {
+                unreachable!("a commit");
+            };
+            all.threads = entries.threads;
+            all.entries.extend(entries.entries);
+        }
+        Frame::Entries {
+            session: SESSION.to_string(),
+            epoch: EPOCH.to_string(),
+            start: shown_from.map(|shown_from| aj_wire::ViewStart {
+                from: 1,
+                usage: Default::default(),
+                shown_from,
+            }),
+            entries: all,
+        }
+    }
+
+    /// A call made before the position a client shows from and answered
+    /// after it has one cell: where its result is, until the page with
+    /// its message arrives, and from then on where the message asked for
+    /// it, with the result it had.
+    #[test]
+    fn a_page_boundary_between_a_call_and_its_result_leaves_one_cell() {
+        let calls = [("a", "bash"), ("b", "bash")];
+        let prompt = AgentMessage::wire(Message::User(UserMessage::text("go")));
+        let prompt = crate::test_support::message_entry(SESSION, EPOCH, 2, prompt);
+        let history = || vec![prompt.clone(), calling(3, &calls)];
+
+        let mut client = SessionClient::new(SESSION.to_string());
+        let mut chat = chat();
+        let _ = client.apply(&mut chat, opening(EPOCH, true));
+        let mut held = history();
+        held.push(result(4, "a", "bash"));
+        let _ = client.apply(&mut chat, block_of(held, Some(4)));
+        let _ = client.apply(&mut chat, caught_up(EPOCH, 4));
+        assert_eq!(call_rows(&chat), [("a".into(), true)]);
+        // The other call's start is announced while its message is not shown.
+        let _ = client.apply(&mut chat, tool_start("b", "bash"));
+        assert_eq!(call_rows(&chat), [("a".into(), true), ("b".into(), false)]);
+
+        let Frame::Entries { entries, .. } = block_of(history(), None) else {
+            unreachable!("entries");
+        };
+        let page = aj_wire::HistoryPage {
+            epoch: EPOCH.to_string(),
+            page: aj_wire::Page {
+                agent: AgentId::Main,
+                start: 1,
+                end: 4,
+                usage: Some(Usage::default()),
+                entries,
+            },
+        };
+        assert!(client.apply_history(&mut chat, page));
+        let kinds = |chat: &ChatState| -> Vec<&'static str> {
+            let entries = chat.transcript(AgentId::Main).expect("main").entries();
+            let kinds = entries.iter().map(|entry| match &entry.kind {
+                EntryKind::User(_) => "prompt",
+                EntryKind::Assistant(_) => "response",
+                EntryKind::RoundUsage(_) => "usage",
+                EntryKind::Tool(_) => "cell",
+                _ => "other",
+            });
+            kinds.collect()
+        };
+        assert_eq!(
+            kinds(&chat),
+            ["prompt", "response", "usage", "cell", "cell"]
+        );
+        assert_eq!(
+            call_rows(&chat),
+            [("a".into(), true), ("b".into(), false)],
+            "each call keeps the one cell it had, with what it showed",
+        );
+        let _ = client.apply(&mut chat, result(5, "b", "bash"));
+        assert_eq!(
+            kinds(&chat),
+            ["prompt", "response", "usage", "cell", "cell"]
+        );
+        assert_eq!(call_rows(&chat), [("a".into(), true), ("b".into(), true)]);
+    }
+
     #[test]
     fn a_first_attach_does_not_quiesce() {
         let mut client = SessionClient::new(SESSION.to_string());
@@ -1674,35 +2283,61 @@ mod tests {
         // epoch, a first attach has nothing of its own to quiesce and
         // leaves it alone.
         let mut local = AgentLifecycle::default();
-        let _ = reduce(&mut chat, &mut local, streaming_text("local"), None);
+        let _ = reduce(&mut chat, &mut local, streaming_text("local"));
 
         let _ = client.apply(&mut chat, opening(EPOCH, false));
 
         assert!(streaming(&chat));
     }
 
+    /// `frame`, a `state`, saying that the sub-agents `running` have a turn
+    /// in flight.
+    fn running(mut frame: Frame, running: &[usize]) -> Frame {
+        if let Frame::State { sub_agents, .. } = &mut frame {
+            sub_agents.running = running.to_vec();
+        }
+        frame
+    }
+
+    /// Which agents run is what the latest `state` frame says, for the
+    /// main agent and for sub-agents, and nothing else changes it: not a
+    /// lifecycle event, and not a frame that never arrived.
     #[test]
-    fn state_working_seeds_the_spinner() {
+    fn the_running_marks_are_what_the_latest_state_says() {
         let (mut client, mut chat) = attached();
-        let _ = client.apply(
-            &mut chat,
-            live(
-                EPOCH,
-                AgentEvent::AgentStart {
-                    agent_id: AgentId::Main,
-                    assignment_pending: false,
-                },
-            ),
-        );
-        assert!(client.lifecycle().is_running(AgentId::Main));
+        let marks = |client: &SessionClient| {
+            let life = client.lifecycle();
+            (
+                life.is_running(AgentId::Main),
+                life.is_running(AgentId::Sub(1)),
+            )
+        };
+        for agent in [AgentId::Main, AgentId::Sub(1)] {
+            let start = AgentEvent::AgentStart {
+                agent_id: agent,
+                assignment_pending: false,
+            };
+            let _ = client.apply(&mut chat, live(EPOCH, start));
+        }
+        assert_eq!(marks(&client), (false, false), "an event marks nothing");
 
-        // The stream died before the turn's `AgentEnd`, and no projected
-        // event carries a lifecycle bracket, so without the seed this
-        // spinner would run forever.
-        let _ = client.apply(&mut chat, opening(EPOCH, false));
-        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+        let both = running(state_with(EPOCH, true, settings()), &[1]);
+        let _ = client.apply(&mut chat, both);
+        assert_eq!(marks(&client), (true, true));
+        for agent in [AgentId::Main, AgentId::Sub(1)] {
+            let end = AgentEvent::AgentEnd {
+                agent_id: agent,
+                assignment_pending: false,
+                waiting: false,
+            };
+            let _ = client.apply(&mut chat, live(EPOCH, end));
+        }
+        assert_eq!(marks(&client), (true, true), "an event clears nothing");
 
-        assert!(!client.lifecycle().is_running(AgentId::Main));
+        // The frames that said the sub-agent ended and another turn of it
+        // started were coalesced away. The next one is the whole answer.
+        let _ = client.apply(&mut chat, state_with(EPOCH, false, settings()));
+        assert_eq!(marks(&client), (false, false));
         assert!(!client.working());
     }
 
@@ -1731,6 +2366,7 @@ mod tests {
                 Some("the host has no credentials"),
             ),
         );
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert_eq!(
             client
@@ -1879,95 +2515,102 @@ mod tests {
             ),
         );
         assert_eq!(chat.tasks()[&7].status, TaskStatus::Exited(Some(0)));
-        // Output for a task the table does not list is inert: the reducer
-        // freezes output for an untracked task.
-        assert!(!client.apply(&mut chat, live(EPOCH, task_output(9))).0);
-        assert_eq!(chat.tasks().len(), 1, "the unknown task was ignored");
+        assert_eq!(chat.tasks().len(), 1);
     }
 
-    /// A re-attach seeds the main agent's mark and leaves the sub-agents'
-    /// alone: `working` says nothing about them, and clearing a
-    /// running background sub's mark would stop its spinner and undercount
-    /// the footer's running agents until it ends.
+    /// A block's opening `state` says which agents run like any other
+    /// `state`: a client that was away holds what the host says now,
+    /// whatever it held before, and a first attach holds the same.
     #[test]
-    fn a_re_attach_seed_leaves_a_running_sub_agent_marked() {
+    fn a_block_s_opening_state_says_which_sub_agents_run() {
         let (mut client, mut chat) = attached();
-        for agent in [AgentId::Main, AgentId::Sub(1)] {
-            let _ = client.apply(
-                &mut chat,
-                live(
-                    EPOCH,
-                    AgentEvent::AgentStart {
-                        agent_id: agent,
-                        assignment_pending: false,
-                    },
-                ),
-            );
-        }
+        let _ = client.apply(
+            &mut chat,
+            running(state_with(EPOCH, true, settings()), &[1]),
+        );
         assert!(client.lifecycle().is_running(AgentId::Sub(1)));
 
-        // The main turn ended in the gap, so the block reports idle. The
-        // background sub is still going.
+        // The main turn ended in the gap. The background sub goes on.
+        let _ = client.apply(&mut chat, running(opening(EPOCH, false), &[1]));
+        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+        assert!(!client.lifecycle().is_running(AgentId::Main));
+        assert!(client.lifecycle().is_running(AgentId::Sub(1)));
+
+        // It ended in the next gap, and nothing but the block says so.
         let _ = client.apply(&mut chat, opening(EPOCH, false));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
-
-        assert!(!client.lifecycle().is_running(AgentId::Main));
-        assert!(
-            client.lifecycle().is_running(AgentId::Sub(1)),
-            "the sub keeps its mark until its own AgentEnd or the host's sweep",
-        );
-
-        // And the host's conclusion sweep is what clears it.
-        let _ = client.apply(
-            &mut chat,
-            live(
-                EPOCH,
-                AgentEvent::AgentEnd {
-                    agent_id: AgentId::Sub(1),
-                    assignment_pending: false,
-                    messages: Vec::new(),
-                    waiting: false,
-                },
-            ),
-        );
         assert!(!client.lifecycle().is_running(AgentId::Sub(1)));
+
+        let mut late = SessionClient::new(SESSION.to_string());
+        let _ = late.apply(&mut chat, running(opening(EPOCH, false), &[1]));
+        assert!(late.lifecycle().is_running(AgentId::Sub(1)));
     }
 
-    /// The first-attach twin of the seed test above: a client that was NOT
-    /// attached when a background sub started has no mark to keep, so the
-    /// block's synthesized opening bracket (an untagged `AgentStart(Sub n)`
-    /// the host emits before `caught_up`) is what creates it. After the
-    /// fold the inherited sub reads as running.
+    /// A draft's context notice shows once however the frames of the
+    /// session's creation arrive: the `state` that no longer says draft
+    /// before the commit with the `Context` entry, after it, or a late
+    /// `state` that still says draft.
     #[test]
-    fn a_first_attach_block_marks_an_inherited_sub_running() {
-        let (mut client, mut chat) = attached();
-        assert!(
-            !client.lifecycle().is_running(AgentId::Sub(1)),
-            "a fresh client holds no mark, the block has to create it, \
-             otherwise this test measures nothing",
-        );
+    fn a_draft_s_context_shows_once_whichever_of_state_and_commit_arrives_first() {
+        let context = aj_session::SessionContext {
+            system_prompt: None,
+            files: Vec::new(),
+            skills: Vec::new(),
+        };
+        let text = context.notice();
+        // A session as a host sets one up: its prompt and context join the
+        // draft, and the first message stores it in one commit.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let store = aj_session::ProjectSessions::new(dir.path().to_path_buf());
+        let mut log = aj_session::SessionLog::create(&store).expect("a session");
+        log.set_system_prompt("p".into()).expect("a prompt");
+        let context = aj_session::LogEntryKind::Context { context };
+        log.append(AgentId::Main, context).expect("the context");
+        assert_eq!(log.last_seq(), 0, "nothing is stored of a draft");
+        let prompt = AgentMessage::wire(Message::User(UserMessage::text("hello")));
+        let prompt = aj_session::LogEntryKind::Message { message: prompt };
+        log.append(AgentId::Main, prompt).expect("the prompt");
+        let commit = log.client_read().block(Some(0)).expect("read the commit");
+        let created = Frame::Entries {
+            session: SESSION.to_string(),
+            epoch: EPOCH.to_string(),
+            start: None,
+            entries: commit.entries.sent(),
+        };
+        let draft = |frame: Frame| match frame {
+            Frame::State { draft_context, .. } if draft_context.is_some() => unreachable!(),
+            mut frame => {
+                if let Frame::State { draft_context, .. } = &mut frame {
+                    *draft_context = Some(text.clone());
+                }
+                frame
+            }
+        };
+        for state_first in [true, false] {
+            let mut client = SessionClient::new(SESSION.to_string());
+            let mut chat = chat();
+            let _ = client.apply(&mut chat, draft(opening(EPOCH, false)));
+            let _ = client.apply(&mut chat, fresh(EPOCH));
+            let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+            assert_eq!(notices(&chat), vec![text.clone()]);
+            let _ = client.apply(&mut chat, draft(state_with(EPOCH, false, settings())));
+            let _ = client.apply_local(&mut chat, notice("raised locally"));
 
-        let _ = client.apply(
-            &mut chat,
-            live(
-                EPOCH,
-                AgentEvent::AgentStart {
-                    agent_id: AgentId::Sub(1),
-                    assignment_pending: false,
-                },
-            ),
-        );
-        let _ = client.apply(&mut chat, opening(EPOCH, false));
-        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+            let stored = state_with(EPOCH, true, settings());
+            let mut frames = vec![stored, created.clone()];
+            if !state_first {
+                frames.reverse();
+            }
+            for frame in frames {
+                let _ = client.apply(&mut chat, frame);
+            }
+            let expected = vec![text.clone(), "raised locally".to_string()];
+            assert_eq!(notices(&chat), expected, "state first: {state_first}");
 
-        assert!(
-            !client.lifecycle().is_running(AgentId::Main),
-            "the idle state seed still holds for the main agent",
-        );
-        assert!(
-            client.lifecycle().is_running(AgentId::Sub(1)),
-            "the synthesized bracket marks the inherited sub running",
-        );
+            // One that still says draft was in flight.
+            let _ = client.apply(&mut chat, draft(state_with(EPOCH, true, settings())));
+            assert_eq!(notices(&chat), expected);
+        }
     }
 
     #[test]
@@ -2033,7 +2676,7 @@ mod tests {
             client.cursor(),
             Some(Cursor {
                 epoch: EPOCH.to_string(),
-                seq: 2,
+                seq: 3,
             }),
             "the cursor stays valid to offer",
         );
@@ -2061,19 +2704,9 @@ mod tests {
         assert_eq!(notices(&chat), vec!["from the host", "raised locally"]);
         assert_eq!(
             client.cursor().map(|cursor| cursor.seq),
-            Some(0),
+            Some(2),
             "a local event moves no cursor",
         );
-
-        // And it shares the client's lifecycle rather than a second one.
-        let _ = client.apply_local(
-            &mut chat,
-            AgentEvent::AgentStart {
-                agent_id: AgentId::Main,
-                assignment_pending: false,
-            },
-        );
-        assert!(client.lifecycle().is_running(AgentId::Main));
     }
 
     #[test]
@@ -2101,7 +2734,7 @@ mod tests {
         }
 
         assert_eq!(notices(&chat), vec!["two", "three", "seven"]);
-        assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(3));
+        assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(7));
 
         // Entry 7 is the high-water mark despite the gap below it.
         let _ = client.apply(&mut chat, durable(EPOCH, 7, "entry-7", notice("again")));

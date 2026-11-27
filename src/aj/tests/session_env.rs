@@ -4,7 +4,7 @@ use std::io::Read;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use aj_session::{ConversationEntryKind, ConversationLog, ConversationPersistence};
+use aj_session::{LogEntryKind, ProjectSessions};
 use tempfile::TempDir;
 
 fn run_aj(home: &TempDir, cwd: &TempDir, args: &[&str]) -> Output {
@@ -87,6 +87,68 @@ fn deadline_helper_drains_output_while_the_child_runs() {
 }
 
 #[test]
+fn cli_migrates_jsonl_sessions_into_the_global_database() {
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, UserMessage};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new_in(home.path()).unwrap();
+    std::fs::create_dir(cwd.path().join(".git")).unwrap();
+    let database = home.path().join(".aj/sessions.sqlite3");
+    let legacy = |project: &str| {
+        let store = ProjectSessions::for_project(
+            database.clone(),
+            home.path().join(".aj/sessions").join(project),
+            project.to_owned(),
+        );
+        let message = AgentMessage::wire(Message::User(UserMessage::text(project)));
+        let (id, _) = aj_session::jsonl_session(&store, |log| {
+            log.append(
+                aj_agent::events::AgentId::Main,
+                LogEntryKind::Message { message },
+            )
+            .unwrap();
+        });
+        (store, id)
+    };
+    let (here, id) = legacy(cwd.path().file_name().unwrap().to_str().unwrap());
+    let (other, other_id) = legacy("other");
+    std::fs::write(other.sessions_dir().join("broken.jsonl"), "not json\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = run_aj(&home, &cwd, args);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        (output.status.success(), stdout)
+    };
+
+    let (ok, dry) = run(&["migrate-session", &id, "--dry-run"]);
+    assert!(ok && dry.contains("would import into SQLite"), "{dry}");
+    assert!(!database.exists());
+
+    // One damaged source fails the command without blocking the others.
+    let (ok, all) = run(&["migrate-session", "--all"]);
+    assert!(!ok, "{all}");
+    assert!(
+        all.contains("2 imported") && all.contains("1 failed"),
+        "{all}"
+    );
+    let (ok, again) = run(&["migrate-session", &id]);
+    assert!(
+        ok && again.contains("already imported into SQLite"),
+        "{again}"
+    );
+
+    assert!(here.in_database(&id).unwrap());
+    assert!(other.in_database(&other_id).unwrap());
+    let (ok, listed) = run(&["list-sessions"]);
+    assert!(ok && listed.lines().count() == 1, "{listed}");
+
+    // Exactly one of an ID or --all selects what to migrate.
+    for args in [&["migrate-session"][..], &["migrate-session", &id, "--all"]] {
+        assert_eq!(run_aj(&home, &cwd, args).status.code(), Some(2));
+    }
+}
+
+#[test]
 fn session_env_is_refused_before_utility_dispatch_side_effects() {
     let home = TempDir::new().expect("isolated home");
     let cwd = TempDir::new().expect("non-repository working directory");
@@ -149,77 +211,4 @@ fn parser_refuses_serve_and_gateway_env_before_any_state() {
             "{mode} opened AJ_LOG_FILE before refusing launch env"
         );
     }
-}
-
-#[test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: paced print-mode subprocesses"
-)]
-fn print_continue_reports_that_env_is_create_only_without_backfilling_the_log() {
-    let home = TempDir::new().expect("isolated home");
-    let cwd = TempDir::new().expect("non-repository working directory");
-    let first = run_aj(
-        &home,
-        &cwd,
-        &["--print", "--scripted", "streaming-text", "legacy"],
-    );
-    assert!(
-        first.status.success(),
-        "initial print failed: {}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let sessions = home.path().join(".aj/sessions/default");
-    let mut logs = std::fs::read_dir(&sessions)
-        .expect("sessions directory")
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            (path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")).then_some(path)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(logs.len(), 1, "initial print minted one session: {logs:?}");
-    let path = logs.pop().expect("one log");
-    let session_id = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .expect("session id")
-        .to_string();
-
-    let resumed = run_aj(
-        &home,
-        &cwd,
-        &[
-            "--print",
-            "--scripted",
-            "streaming-text",
-            "--env",
-            "AJ_SESSION_ENV_TEST_IDENTITY=other",
-            "continue",
-            &session_id,
-            "resume",
-        ],
-    );
-    assert!(
-        resumed.status.success(),
-        "continued print failed: {}",
-        String::from_utf8_lossy(&resumed.stderr)
-    );
-    let stderr = String::from_utf8(resumed.stderr).expect("stderr utf8");
-    assert!(
-        stderr.contains("--env applies only to sessions this run creates")
-            && stderr.contains("keeps the environment recorded in its own log"),
-        "create-only notice missing from stderr: {stderr:?}"
-    );
-
-    let persistence = ConversationPersistence::new(sessions);
-    let log = ConversationLog::resume(&persistence, &session_id).expect("resume result log");
-    assert_eq!(log.session_env(), None);
-    assert_eq!(
-        log.entries_in_order()
-            .iter()
-            .filter(|entry| matches!(entry.entry, ConversationEntryKind::EnvChange { .. }))
-            .count(),
-        0,
-        "print continue backfilled a creation record"
-    );
 }

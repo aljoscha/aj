@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Exposes synthetic task-entry construction to tests in downstream crates.
-# Production task creation always carries a tracked driver registration.
+# Exposes synthetic task-entry construction and an in-memory session store
+# to tests in downstream crates. Production task creation always carries a
+# tracked driver registration, and a production agent stores in its session.
 test-support = []
 
 [dependencies]
@@ -26,6 +27,8 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Self dev-dependency: enables `test-support` for our own integration tests.
+aj-agent = { path = ".", features = ["test-support"] }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

@@ -170,7 +170,6 @@ mod tests {
             panic!()
         };
         assert!(body.contains("interactive session host"));
-        assert!(body.contains("print mode"));
     }
 
     #[tokio::test]

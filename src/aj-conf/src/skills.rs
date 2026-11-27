@@ -67,7 +67,7 @@ impl Skill {
 }
 
 /// A non-fatal problem encountered while discovering or parsing skills.
-/// Surfaced to the user (TUI scrollback, stderr in print mode); except for
+/// Surfaced to the user (TUI scrollback). Except for
 /// a missing description the offending skill still loads.
 #[derive(Debug, Clone)]
 pub struct SkillDiagnostic {

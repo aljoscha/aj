@@ -15,7 +15,7 @@ use aj_models::streaming::AssistantMessageEvent;
 use aj_models::types::{ImageContent, Message, TextContent, UserContent};
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, Error as _, IgnoredAny, MapAccess, Visitor};
-use serde::ser::{Error as _, SerializeMap};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
@@ -37,13 +37,87 @@ pub use session_info::{SessionInfo, UsageBucket};
 mod prompt_history;
 pub use prompt_history::{HistoryPrompt, PROMPT_HISTORY_LIMIT, PromptHistory};
 
+// The envelope committed entries travel in has one definition, which the
+// session store shares. An entry is carried as the JSON its host's store
+// holds: this crate does not interpret it, and a gateway forwards it as it
+// came.
+pub use aj_session_format::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
+
 /// The current remote-control protocol version.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Host-rendered full-session HTML, saved by the requesting client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionExport {
     pub html: String,
+}
+
+/// One page of one agent's earlier history in a session, as entries.
+///
+/// `GET /v1/sessions/{id}/history?before=N&limit=M[&agent=K]` answers the
+/// main agent's entries before position `before`, or sub-agent `K`'s,
+/// starting at one of that agent's messages at least `limit` entries back.
+/// A client puts what the page shows in front of that
+/// agent's transcript and asks again with `before = start` until `start`
+/// is `1`.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryPage {
+    /// The session epoch the positions belong to. A client drops a page
+    /// whose epoch is not the one it is attached under.
+    pub epoch: String,
+    #[serde(flatten)]
+    pub page: Page<SentEntry>,
+}
+
+/// Read by its fields, because an entry keeps the text it came as and
+/// serde cannot hand that over through a flattened field.
+impl<'de> Deserialize<'de> for HistoryPage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Fields {
+            epoch: String,
+            agent: AgentId,
+            start: u64,
+            end: u64,
+            #[serde(default)]
+            usage: Option<aj_models::types::Usage>,
+            #[serde(default)]
+            threads: Vec<ThreadInfo>,
+            entries: Vec<PlacedEntry<SentEntry>>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Ok(Self {
+            epoch: fields.epoch,
+            page: Page {
+                agent: fields.agent,
+                start: fields.start,
+                end: fields.end,
+                usage: fields.usage,
+                entries: Entries {
+                    threads: fields.threads,
+                    entries: fields.entries,
+                },
+            },
+        })
+    }
+}
+
+/// The sub-agents a host runs, as every `state` frame says them. Neither
+/// set is in the entries. A client reads which sub-agents run from the
+/// latest frame, and needs both sets to tell a run that goes on from one
+/// that ended without a record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSubAgents {
+    /// Those with a turn in flight.
+    #[serde(default)]
+    pub running: Vec<usize>,
+    /// Those with a foreground assignment that is not finished, running
+    /// or between turns.
+    #[serde(default)]
+    pub assigned: Vec<usize>,
 }
 
 /// One host a fan-out read could not include, named for the user.
@@ -233,12 +307,20 @@ pub struct QueueOutcome {
     pub text: Option<String>,
 }
 
-/// An accepted mutation's optional partial-success diagnostic. An empty HTTP
-/// body also means complete acceptance. Effects still arrive on the event stream.
+/// What an accepted mutation says to the client that issued it. An empty
+/// HTTP body also means complete acceptance with nothing to say. Effects
+/// still arrive on the event stream.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CommandAcceptance {
+    /// A partial-success diagnostic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<String>,
+    /// The confirmation of a change that stored no entry: one made on a
+    /// draft, or one the session does not record. No client is given an
+    /// entry to show it from, so the issuing client shows this, as a
+    /// notice of its own. Absent when the change stored an entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
 }
 
 /// Starts a manual compaction with optional instructions.
@@ -1277,17 +1359,8 @@ pub struct ErrorResponse {
     pub message: String,
 }
 
-/// Log identity and recorded context carried by a durable event frame.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DurableEvent {
-    pub seq: u64,
-    pub entry_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_settings: Option<BranchSettings>,
-}
-
 /// Where a client's view of one session stands: the epoch it applied
-/// under, and the last durable seq it is willing to claim.
+/// under, and the position of the last entry it holds.
 ///
 /// A client offers this on re-attach and a server decides whether it can
 /// serve a suffix from it. It travels in a stream request as
@@ -1344,37 +1417,6 @@ impl fmt::Display for CursorParseError {
 }
 
 impl std::error::Error for CursorParseError {}
-
-/// A locally constructed frame violates a wire invariant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FrameValidationError {
-    EmptyEntryId,
-    MissingMessageEndDurability,
-    MessageIdMismatch {
-        message_id: String,
-        entry_id: String,
-    },
-}
-
-impl fmt::Display for FrameValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyEntryId => write!(f, "durable event frame entry_id must not be empty"),
-            Self::MissingMessageEndDurability => {
-                write!(f, "message_end event frame must carry seq and entry_id")
-            }
-            Self::MessageIdMismatch {
-                message_id,
-                entry_id,
-            } => write!(
-                f,
-                "message_end id {message_id:?} does not match frame entry_id {entry_id:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FrameValidationError {}
 
 /// A known domain event or an unknown event retained for forwarding.
 #[derive(Clone, Debug)]
@@ -1491,7 +1533,7 @@ impl<'de> Deserialize<'de> for DecodedAgentEvent {
             };
             Ok(Self::Known(DecodedKnown::from_wire(event, raw)))
         } else if is_known_event_type(&event_type) {
-            let event = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+            let event: AgentEvent = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
             Ok(Self::Known(DecodedKnown::from_wire(event, raw)))
         } else {
             Ok(Self::Unknown { event_type, raw })
@@ -1526,24 +1568,40 @@ pub enum TurnOutcome {
 /// One item on the unified event stream.
 #[derive(Clone, Debug)]
 pub enum Frame {
+    /// Something in flight: a stream delta, tool progress, a lifecycle
+    /// bracket, a notice. Nothing is rebuilt from it.
     Event {
         session: String,
         epoch: String,
-        durability: Option<DurableEvent>,
         event: DecodedAgentEvent,
+    },
+    /// Committed entries of the session, by position: what an attach
+    /// block is made of, and one frame per commit afterwards.
+    Entries {
+        session: String,
+        epoch: String,
+        /// Present on the first such frame of a block that starts afresh:
+        /// what a reader of the window needs and cannot derive from it.
+        start: Option<ViewStart>,
+        entries: Entries<SentEntry>,
     },
     State {
         session: String,
         epoch: String,
         /// Whether this frame opens an attach block, which is how a client tells
-        /// a block's opening from the `state` a host sends whenever `working` or
-        /// the settings change: the frame says so itself. An opening is part of
+        /// a block's opening from the `state` a host sends whenever what it
+        /// says changes: the frame says so itself. An opening is part of
         /// its block, so it is reliable rather than lossy.
         opens_block: bool,
         working: bool,
         /// Main's latest driven turn result. Null while working or unknown.
         /// Attach outcomes describe current state, not fresh completion.
         turn_outcome: Option<TurnOutcome>,
+        /// Whether the process that ran Main's last turn ended before the
+        /// turn did. It belongs to the thread the selected branch
+        /// ends in and holds until a turn starts there. A host without the
+        /// field decodes as false.
+        turn_interrupted: bool,
         settings: AgentSettings,
         /// Oracle settings staged for the next main turn. Absent when unresolved
         /// or when the host has no Oracle support.
@@ -1554,15 +1612,24 @@ pub enum Frame {
         /// A problem with the host-side credentials for `settings.provider`,
         /// when the host could not confirm that inference can authenticate.
         /// Present on an attach block's opening state only. Live state updates
-        /// omit it, and older hosts decode as `None`.
+        /// omit it.
         credential_warning: Option<String>,
+        /// The sub-agents the host runs. A host without the field decodes
+        /// as running none.
+        sub_agents: LiveSubAgents,
+        /// The notice a session that is not stored yet opens with: the
+        /// context it was assembled from. Present while the session is a
+        /// draft. A draft has no entry to show it, and once the session
+        /// is stored its `Context` entry does.
+        draft_context: Option<String>,
     },
     /// Ends an attach block. Carries the session's background tasks and
-    /// pending messages as of the block, because neither is in the log and a
-    /// backfill cannot regenerate them.
+    /// pending messages as of the block, because neither is an entry.
     CaughtUp {
         session: String,
         epoch: String,
+        /// Position of the session's last entry when the block was read.
+        /// The client holds every entry of its branch up to it.
         last_seq: u64,
         tasks: TaskTable,
         queues: QueueState,
@@ -1600,6 +1667,7 @@ impl Frame {
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::Event { session, .. }
+            | Self::Entries { session, .. }
             | Self::State { session, .. }
             | Self::CaughtUp { session, .. }
             | Self::Error { session, .. }
@@ -1608,14 +1676,11 @@ impl Frame {
         }
     }
 
-    /// The log position a durable event frame carries, `None`
-    /// for every other frame.
+    /// Position of the last entry an `entries` frame carries, `None` for
+    /// every other frame and for one without entries.
     pub fn durable_seq(&self) -> Option<u64> {
         match self {
-            Self::Event {
-                durability: Some(durability),
-                ..
-            } => Some(durability.seq),
+            Self::Entries { entries, .. } => entries.last_seq(),
             _ => None,
         }
     }
@@ -1633,76 +1698,22 @@ impl Frame {
         match self {
             Self::Event { event, .. } => matches!(
                 event.known(),
-                Some(
-                    AgentEvent::MessageUpdate { .. }
-                        | AgentEvent::ToolExecutionUpdate { .. }
-                        | AgentEvent::TaskOutput { .. }
-                )
+                Some(AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. })
             ),
             Self::State { opens_block, .. } => !opens_block,
             Self::List { .. } => true,
-            Self::CaughtUp { .. } | Self::Error { .. } | Self::Reset { .. } | Self::Heartbeat => {
-                false
-            }
+            Self::Entries { .. }
+            | Self::CaughtUp { .. }
+            | Self::Error { .. }
+            | Self::Reset { .. }
+            | Self::Heartbeat => false,
         }
-    }
-
-    fn prepare(&mut self) -> Result<(), FrameValidationError> {
-        let Self::Event {
-            durability, event, ..
-        } = self
-        else {
-            return Ok(());
-        };
-        if durability
-            .as_ref()
-            .is_some_and(|durability| durability.entry_id.is_empty())
-        {
-            return Err(FrameValidationError::EmptyEntryId);
-        }
-        if let DecodedAgentEvent::Known(event) = event
-            && let AgentEvent::MessageEnd { message, .. } = event.value_mut()
-        {
-            let durability = durability
-                .as_ref()
-                .ok_or(FrameValidationError::MissingMessageEndDurability)?;
-            message.set_id(durability.entry_id.clone());
-        }
-        Ok(())
-    }
-
-    fn validate(&self) -> Result<(), FrameValidationError> {
-        let Self::Event {
-            durability, event, ..
-        } = self
-        else {
-            return Ok(());
-        };
-        if durability
-            .as_ref()
-            .is_some_and(|durability| durability.entry_id.is_empty())
-        {
-            return Err(FrameValidationError::EmptyEntryId);
-        }
-        if let DecodedAgentEvent::Known(event) = event
-            && let AgentEvent::MessageEnd { message, .. } = event.value()
-        {
-            let durability = durability
-                .as_ref()
-                .ok_or(FrameValidationError::MissingMessageEndDurability)?;
-            if message.id() != durability.entry_id {
-                return Err(FrameValidationError::MessageIdMismatch {
-                    message_id: message.id().to_string(),
-                    entry_id: durability.entry_id.clone(),
-                });
-            }
-        }
-        Ok(())
     }
 
     fn rewrite_session(&mut self, replacement: &str) -> bool {
         let session = match self {
             Self::Event { session, .. }
+            | Self::Entries { session, .. }
             | Self::State { session, .. }
             | Self::CaughtUp { session, .. }
             | Self::Error { session, .. }
@@ -1720,9 +1731,15 @@ enum FrameRef<'a> {
     Event {
         session: &'a str,
         epoch: &'a str,
-        #[serde(flatten)]
-        durability: Option<&'a DurableEvent>,
         event: &'a DecodedAgentEvent,
+    },
+    Entries {
+        session: &'a str,
+        epoch: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start: Option<&'a ViewStart>,
+        #[serde(flatten)]
+        entries: &'a Entries<SentEntry>,
     },
     State {
         session: &'a str,
@@ -1732,12 +1749,17 @@ enum FrameRef<'a> {
         working: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_outcome: Option<TurnOutcome>,
+        #[serde(skip_serializing_if = "unset")]
+        turn_interrupted: bool,
         settings: &'a AgentSettings,
         #[serde(skip_serializing_if = "Option::is_none")]
         oracle_settings: Option<&'a AgentSettings>,
         goal: Option<&'a aj_agent::goal::Goal>,
         #[serde(skip_serializing_if = "Option::is_none")]
         credential_warning: Option<&'a str>,
+        sub_agents: &'a LiveSubAgents,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        draft_context: Option<&'a str>,
     },
     CaughtUp {
         session: &'a str,
@@ -1767,18 +1789,26 @@ impl Serialize for Frame {
     where
         S: Serializer,
     {
-        self.validate().map_err(S::Error::custom)?;
         let frame = match self {
             Self::Event {
                 session,
                 epoch,
-                durability,
                 event,
             } => FrameRef::Event {
                 session,
                 epoch,
-                durability: durability.as_ref(),
                 event,
+            },
+            Self::Entries {
+                session,
+                epoch,
+                start,
+                entries,
+            } => FrameRef::Entries {
+                session,
+                epoch,
+                start: start.as_ref(),
+                entries,
             },
             Self::State {
                 session,
@@ -1786,20 +1816,26 @@ impl Serialize for Frame {
                 opens_block,
                 working,
                 turn_outcome,
+                turn_interrupted,
                 settings,
                 oracle_settings,
                 goal,
                 credential_warning,
+                sub_agents,
+                draft_context,
             } => FrameRef::State {
                 session,
                 epoch,
                 opens_block: *opens_block,
                 working: *working,
                 turn_outcome: *turn_outcome,
+                turn_interrupted: *turn_interrupted,
                 settings,
                 oracle_settings: oracle_settings.as_ref(),
                 goal: goal.as_ref(),
                 credential_warning: credential_warning.as_deref(),
+                sub_agents,
+                draft_context: draft_context.as_deref(),
             },
             Self::CaughtUp {
                 session,
@@ -1843,51 +1879,27 @@ impl<'de> Deserialize<'de> for Frame {
                 let EventFrameFields {
                     session,
                     epoch,
-                    seq,
-                    entry_id,
-                    branch_settings,
-                    mut event,
+                    event,
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
-                let durability = match (seq, entry_id) {
-                    (MetadataField::Missing, MetadataField::Missing) => None,
-                    (MetadataField::Value(seq), MetadataField::Value(entry_id)) => {
-                        if entry_id.is_empty() {
-                            return Err(D::Error::custom(
-                                "durable event frame entry_id must not be empty",
-                            ));
-                        }
-                        Some(DurableEvent {
-                            seq,
-                            entry_id,
-                            branch_settings,
-                        })
-                    }
-                    (MetadataField::Null, _) | (_, MetadataField::Null) => {
-                        return Err(D::Error::custom(
-                            "event frame seq and entry_id must be omitted rather than null",
-                        ));
-                    }
-                    _ => {
-                        return Err(D::Error::custom(
-                            "event frame must carry both seq and entry_id, or neither",
-                        ));
-                    }
-                };
-                if let DecodedAgentEvent::Known(event) = &mut event
-                    && let AgentEvent::MessageEnd { message, .. } = event.value_mut()
-                {
-                    let Some(durability) = durability.as_ref() else {
-                        return Err(D::Error::custom(
-                            "message_end event frame must carry seq and entry_id",
-                        ));
-                    };
-                    message.set_id(durability.entry_id.clone());
-                }
                 Ok(Self::Event {
                     session,
                     epoch,
-                    durability,
                     event,
+                })
+            }
+            "entries" => {
+                let EntriesFrameFields {
+                    session,
+                    epoch,
+                    start,
+                    threads,
+                    entries,
+                } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+                Ok(Self::Entries {
+                    session,
+                    epoch,
+                    start,
+                    entries: Entries { threads, entries },
                 })
             }
             "state" => {
@@ -1897,10 +1909,13 @@ impl<'de> Deserialize<'de> for Frame {
                     opens_block,
                     working,
                     turn_outcome,
+                    turn_interrupted,
                     settings,
                     oracle_settings,
                     goal,
                     credential_warning,
+                    sub_agents,
+                    draft_context,
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::State {
                     session,
@@ -1908,10 +1923,13 @@ impl<'de> Deserialize<'de> for Frame {
                     opens_block,
                     working,
                     turn_outcome,
+                    turn_interrupted,
                     settings,
                     oracle_settings,
                     goal,
                     credential_warning,
+                    sub_agents,
+                    draft_context,
                 })
             }
             "caught_up" => {
@@ -1962,13 +1980,18 @@ impl<'de> Deserialize<'de> for Frame {
 struct EventFrameFields {
     session: String,
     epoch: String,
-    #[serde(default)]
-    seq: MetadataField<u64>,
-    #[serde(default)]
-    entry_id: MetadataField<String>,
-    #[serde(default)]
-    branch_settings: Option<BranchSettings>,
     event: DecodedAgentEvent,
+}
+
+#[derive(Deserialize)]
+struct EntriesFrameFields {
+    session: String,
+    epoch: String,
+    #[serde(default)]
+    start: Option<ViewStart>,
+    #[serde(default)]
+    threads: Vec<ThreadInfo>,
+    entries: Vec<PlacedEntry<SentEntry>>,
 }
 
 #[derive(Deserialize)]
@@ -1980,6 +2003,8 @@ struct StateFrameFields {
     working: bool,
     #[serde(default)]
     turn_outcome: Option<TurnOutcome>,
+    #[serde(default)]
+    turn_interrupted: bool,
     settings: AgentSettings,
     #[serde(default)]
     oracle_settings: Option<AgentSettings>,
@@ -1987,6 +2012,10 @@ struct StateFrameFields {
     goal: Option<aj_agent::goal::Goal>,
     #[serde(default)]
     credential_warning: Option<String>,
+    #[serde(default)]
+    sub_agents: LiveSubAgents,
+    #[serde(default)]
+    draft_context: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2015,29 +2044,6 @@ struct ErrorFrameFields {
 #[derive(Deserialize)]
 struct ResetFrameFields {
     session: String,
-}
-
-#[derive(Default)]
-enum MetadataField<T> {
-    #[default]
-    Missing,
-    Null,
-    Value(T),
-}
-
-impl<'de, T> Deserialize<'de> for MetadataField<T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Option::deserialize(deserializer).map(|value| match value {
-            Some(value) => Self::Value(value),
-            None => Self::Null,
-        })
-    }
 }
 
 /// A known protocol frame or an unknown frame retained for forwarding.
@@ -2171,13 +2177,9 @@ struct ListRows {
     sessions: Vec<RawObject>,
 }
 
-impl TryFrom<Frame> for DecodedFrame {
-    type Error = FrameValidationError;
-
-    fn try_from(mut frame: Frame) -> Result<Self, Self::Error> {
-        frame.prepare()?;
-        frame.validate()?;
-        Ok(Self::Known(DecodedKnown::local(frame)))
+impl From<Frame> for DecodedFrame {
+    fn from(frame: Frame) -> Self {
+        Self::Known(DecodedKnown::local(frame))
     }
 }
 
@@ -2443,31 +2445,25 @@ impl<'de> Deserialize<'de> for TopLevelKey {
     }
 }
 
+/// The event types an `event` frame carries: what is in flight. What is
+/// stored crosses the wire as its entry and has no event type.
 fn is_known_event_type(event_type: &str) -> bool {
     matches!(
         event_type,
         "agent_start"
-            | "code_mode_store"
             | "agent_end"
-            | "turn_start"
-            | "turn_end"
+            | "round_start"
             | "message_start"
             | "message_update"
-            | "message_end"
             | "tool_execution_start"
             | "tool_execution_update"
             | "tool_execution_end"
-            | "sub_agent_start"
-            | "sub_agent_settings"
-            | "sub_agent_end"
             | "task_start"
-            | "task_output"
             | "task_end"
             | "notice"
             | "warning"
             | "error"
             | "stream_retry"
-            | "usage_update"
             | "compaction_start"
             | "compaction_progress"
             | "compaction_end"
@@ -2478,6 +2474,6 @@ fn is_known_event_type(event_type: &str) -> bool {
 fn is_known_frame_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "event" | "state" | "caught_up" | "list" | "error" | "reset" | "heartbeat"
+        "event" | "entries" | "state" | "caught_up" | "list" | "error" | "reset" | "heartbeat"
     )
 }

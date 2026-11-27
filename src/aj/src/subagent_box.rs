@@ -22,7 +22,7 @@
 //! The box renders from box metadata alone: it never composites the
 //! child transcript or tail-windows it, so it needs no access to the
 //! sub's transcript. That is what lets a resumed sub-agent's transcript
-//! stay unmaterialized until observed. The full conversation is one
+//! stay unmaterialized until observed. The full run is one
 //! Observe away, which swaps the whole list over to that agent's
 //! transcript ([`set_active_view`](aj_app::chat::ChatState::set_active_view)).
 //!
@@ -425,8 +425,8 @@ mod tests {
     use aj_agent::events::{AgentEvent, AgentId, AgentSettings, SubAgentConclusion};
     use aj_agent::message::AgentMessage;
     use aj_agent::tool::ToolDetails;
-    use aj_app::chat::{ChatState, EntryKind, reduce};
-    use aj_app::session::AgentLifecycle;
+    use aj_app::chat::{ChatState, EntryKind};
+    use aj_app::test_support::{Sent, SpawnOf, Watcher};
     use aj_app::theme::{ColorMode, Theme};
     use aj_models::types::{
         AssistantContent, AssistantMessage, Message, StopReason, TextContent, UserMessage,
@@ -474,59 +474,73 @@ mod tests {
         }
     }
 
-    /// Reduce a lifelike sub-agent event sequence into `chat`: spawn,
-    /// task prompt, an assistant line, and one bash tool call. The box
-    /// stays `Running`, with `bash` as its latest activity (the tool
-    /// start is the last live event). The child transcript is built too,
-    /// which the metadata box ignores.
-    fn reduce_sub_run(chat: &mut ChatState, life: &mut AgentLifecycle) {
-        reduce_sub_run_from(chat, life, "agent");
+    fn scripted_settings() -> AgentSettings {
+        AgentSettings {
+            context_window: 0,
+            provider: "scripted".into(),
+            model_id: "scripted".into(),
+            thinking: "off".into(),
+            thinking_display: "default".into(),
+            speed: "standard".into(),
+            verbosity: "default".into(),
+        }
     }
 
-    fn reduce_sub_run_from(chat: &mut ChatState, life: &mut AgentLifecycle, tool_name: &str) {
+    /// Give a watching client a lifelike sub-agent run: the main agent's
+    /// call and the run's spawn entry, the task prompt, an assistant
+    /// line, and one bash tool call with its result. The box stays
+    /// `Running`, with `bash` as its latest activity (the tool start is
+    /// the last live event). The child transcript is built too, which the
+    /// metadata box ignores.
+    fn reduce_sub_run(chat: &mut ChatState, host: &mut Watcher) {
+        reduce_sub_run_from(chat, host, "agent");
+    }
+
+    fn reduce_sub_run_from(chat: &mut ChatState, host: &mut Watcher, tool_name: &str) {
         let sub = AgentId::Sub(0);
+        // A spawn entry that names no tool is of an `agent` call.
+        let called = if tool_name.is_empty() {
+            "agent"
+        } else {
+            tool_name
+        };
+        let start = SpawnOf {
+            task: "check the build setup".into(),
+            tool_name: tool_name.into(),
+            background: false,
+            settings: scripted_settings(),
+        };
+        let command = serde_json::json!({"command": "echo hi"});
         let events = vec![
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child: sub,
-                task: "check the build setup".into(),
-                tool_name: tool_name.into(),
-                background: false,
-                settings: AgentSettings {
-                    context_window: 0,
-                    provider: "scripted".into(),
-                    model_id: "scripted".into(),
-                    thinking: "off".into(),
-                    thinking_display: "default".into(),
-                    speed: "standard".into(),
-                    verbosity: "default".into(),
-                },
-            },
-            AgentEvent::AgentStart {
+            Sent::calls(
+                AgentId::Main,
+                &[("tu-agent", called, serde_json::json!({}))],
+            ),
+            Sent::spawn(sub, "tu-agent", start),
+            Sent::Event(AgentEvent::AgentStart {
                 agent_id: sub,
                 assignment_pending: false,
-            },
-            AgentEvent::MessageEnd {
-                agent_id: sub,
-                message: AgentMessage::wire(Message::User(UserMessage::text(
-                    "check the build setup",
-                ))),
-            },
-            AgentEvent::MessageEnd {
-                agent_id: sub,
-                message: AgentMessage::wire(Message::Assistant(assistant("On it."))),
-            },
-            AgentEvent::ToolExecutionStart {
-                agent_id: sub,
-                call_id: "tu-sub-1".into(),
-                tool: "bash".into(),
-                args: serde_json::json!({"command": "echo hi"}),
-            },
-            AgentEvent::ToolExecutionEnd {
+            }),
+            Sent::message(
+                sub,
+                AgentMessage::wire(Message::User(UserMessage::text("check the build setup"))),
+            ),
+            Sent::message(
+                sub,
+                AgentMessage::wire(Message::Assistant(assistant("On it."))),
+            ),
+            Sent::calls(sub, &[("tu-sub-1", "bash", command.clone())]),
+            Sent::Event(AgentEvent::ToolExecutionStart {
                 agent_id: sub,
                 call_id: "tu-sub-1".into(),
                 tool: "bash".into(),
-                result: ToolDetails::Bash {
+                args: command,
+            }),
+            Sent::tool_result(
+                sub,
+                "tu-sub-1",
+                "bash",
+                &ToolDetails::Bash {
                     command: "echo hi".into(),
                     stdout: "hi\n".into(),
                     stderr: String::new(),
@@ -537,57 +551,45 @@ mod tests {
                     stderr_truncation: None,
                     task_id: None,
                 },
-                content: Vec::new().into(),
-                is_error: false,
-            },
+                Vec::new(),
+                false,
+            ),
         ];
         for event in events {
-            let _ = reduce(chat, life, event, None);
+            let _ = host.give(chat, event);
         }
     }
 
-    /// Finish the sub run: report lands, run ends.
-    fn reduce_sub_end(chat: &mut ChatState, life: &mut AgentLifecycle) {
+    /// Finish the sub run: its end entry with the report, then its turn
+    /// ends.
+    fn reduce_sub_end(chat: &mut ChatState, host: &mut Watcher) {
+        end_run(chat, host, "all good", SubAgentConclusion::Completed);
+    }
+
+    /// The run ends with `report` and `conclusion`, and its turn after it.
+    fn end_run(
+        chat: &mut ChatState,
+        host: &mut Watcher,
+        report: &str,
+        conclusion: SubAgentConclusion,
+    ) {
         let sub = AgentId::Sub(0);
-        let events = vec![
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: sub,
-                report: "all good".into(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
+        let _ = host.give(chat, Sent::run_end(sub, report, conclusion));
+        let _ = host.announce(
+            chat,
             AgentEvent::AgentEnd {
                 agent_id: sub,
                 assignment_pending: false,
-                messages: Vec::new(),
                 waiting: false,
             },
-        ];
-        for event in events {
-            let _ = reduce(chat, life, event, None);
-        }
+        );
     }
 
     /// Run the sub to completion with `report` as its final report, leaving a
     /// `Done` box in Main's transcript.
-    fn finish_with_report(chat: &mut ChatState, life: &mut AgentLifecycle, report: &str) {
-        reduce_sub_run(chat, life);
-        for event in [
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                report: report.into(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
-            AgentEvent::AgentEnd {
-                agent_id: AgentId::Sub(0),
-                assignment_pending: false,
-                messages: Vec::new(),
-                waiting: false,
-            },
-        ] {
-            let _ = reduce(chat, life, event, None);
-        }
+    fn finish_with_report(chat: &mut ChatState, host: &mut Watcher, report: &str) {
+        reduce_sub_run(chat, host);
+        end_run(chat, host, report, SubAgentConclusion::Completed);
     }
 
     /// The `SubAgentEntry` of the box in Main's transcript.
@@ -622,11 +624,11 @@ mod tests {
             ("consult", "agent(consult) 0"),
         ] {
             let mut chat = chat();
-            let mut life = AgentLifecycle::default();
-            reduce_sub_run_from(&mut chat, &mut life, tool_name);
+            let mut host = Watcher::default();
+            reduce_sub_run_from(&mut chat, &mut host, tool_name);
             let title = format!("{label} · check the build setup");
             assert!(rows(&draw_box(&chat, 80))[1].ends_with(&title));
-            reduce_sub_end(&mut chat, &mut life);
+            reduce_sub_end(&mut chat, &mut host);
             assert_eq!(rows(&draw_box(&chat, 80))[1], format!(" ✓ {title}"));
         }
     }
@@ -656,9 +658,9 @@ mod tests {
     #[test]
     fn compact_box_renders_title_report_and_tint() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
-        reduce_sub_end(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
+        reduce_sub_end(&mut chat, &mut host);
         let s = styles();
         let surface = draw_box(&chat, 60);
         let r = rows(&surface);
@@ -694,9 +696,9 @@ mod tests {
         // and is never repainted, stranding stale gray when the box moves or
         // shrinks.
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
-        reduce_sub_end(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
+        reduce_sub_end(&mut chat, &mut host);
         let grid = flatten(&draw_box(&chat, 60));
         for (r, row) in grid.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
@@ -712,8 +714,8 @@ mod tests {
     #[test]
     fn running_box_shows_spinner_and_latest_activity() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
         let entry = box_entry(&chat);
         assert_eq!(entry.status, SubAgentStatus::Running);
         // The bash tool start is the sub's last live activity.
@@ -735,9 +737,9 @@ mod tests {
     #[test]
     fn done_box_shows_check_and_report() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
-        reduce_sub_end(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
+        reduce_sub_end(&mut chat, &mut host);
         assert_eq!(box_entry(&chat).status, SubAgentStatus::Done);
         let r = rows(&draw_box(&chat, 60));
         let body = r.join("\n");
@@ -751,35 +753,29 @@ mod tests {
     #[test]
     fn long_report_renders_in_full_softwrapped() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
         // A long report with distinctive markers at start, middle, and end.
         // The box wraps it in full: no tail-window hint, and the markers land
         // on different rows, so the whole report renders across rows.
         let report = "ALPHA lorem ipsum dolor sit amet consectetur adipiscing elit \
             sed do BETA eiusmod tempor incididunt ut labore et dolore magna aliqua \
             ut enim ad minim OMEGA";
-        let _ = reduce(
+        let _ = host.give(
             &mut chat,
-            &mut life,
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                report: report.into(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
-            None,
+            aj_app::test_support::Sent::run_end(
+                AgentId::Sub(0),
+                report,
+                aj_agent::events::SubAgentConclusion::Completed,
+            ),
         );
-        let _ = reduce(
+        let _ = host.announce(
             &mut chat,
-            &mut life,
             AgentEvent::AgentEnd {
                 agent_id: AgentId::Sub(0),
                 assignment_pending: false,
-                messages: Vec::new(),
                 waiting: false,
             },
-            None,
         );
         let r = rows(&draw_box(&chat, 40));
         let alpha = r.iter().position(|l| l.contains("ALPHA")).expect("ALPHA");
@@ -795,35 +791,29 @@ mod tests {
     #[test]
     fn long_report_folds_when_collapsed_and_expands_with_the_toggle() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
         // One short token per source line, so the fold counts source lines
         // and each token stays intact after markdown reflows the paragraph.
         let report = (1..=15)
             .map(|i| format!("row{i:02}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let _ = reduce(
+        let _ = host.give(
             &mut chat,
-            &mut life,
-            AgentEvent::SubAgentEnd {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
-                report,
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            },
-            None,
+            aj_app::test_support::Sent::run_end(
+                AgentId::Sub(0),
+                &report,
+                aj_agent::events::SubAgentConclusion::Completed,
+            ),
         );
-        let _ = reduce(
+        let _ = host.announce(
             &mut chat,
-            &mut life,
             AgentEvent::AgentEnd {
                 agent_id: AgentId::Sub(0),
                 assignment_pending: false,
-                messages: Vec::new(),
                 waiting: false,
             },
-            None,
         );
 
         // Collapsed: the first REPORT_COLLAPSED_LINES lines plus a fold hint,
@@ -848,12 +838,12 @@ mod tests {
     #[test]
     fn a_report_at_the_collapse_cap_does_not_fold() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let report = (1..=REPORT_COLLAPSED_LINES)
             .map(|i| format!("row{i:02}"))
             .collect::<Vec<_>>()
             .join("\n");
-        finish_with_report(&mut chat, &mut life, &report);
+        finish_with_report(&mut chat, &mut host, &report);
         let collapsed = rows(&draw_box(&chat, 60)).join("\n");
         assert!(
             collapsed.contains(&format!("row{REPORT_COLLAPSED_LINES:02}")),
@@ -870,13 +860,13 @@ mod tests {
         // Eleven content lines plus a trailing newline: the pop drops the
         // empty twelfth line, so the fold hides one line, not two.
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let mut report = (1..=11)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
         report.push('\n');
-        finish_with_report(&mut chat, &mut life, &report);
+        finish_with_report(&mut chat, &mut host, &report);
         let collapsed = rows(&draw_box(&chat, 60)).join("\n");
         assert!(
             collapsed.contains("1 more lines"),
@@ -890,10 +880,10 @@ mod tests {
         // this width. Six is under the cap, so nothing folds even though the
         // rendered height runs well past it.
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let wide = "word ".repeat(20);
         let report = vec![wide; 6].join("\n");
-        finish_with_report(&mut chat, &mut life, &report);
+        finish_with_report(&mut chat, &mut host, &report);
         let rendered = rows(&draw_box(&chat, 30));
         assert!(
             rendered.len() > REPORT_COLLAPSED_LINES,
@@ -911,8 +901,8 @@ mod tests {
         // A bare carriage return underflows the wrap engine unless the report
         // is sanitized first, the way tool cells sanitize their bodies.
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        finish_with_report(&mut chat, &mut life, "done\rok\x1b[0m tail");
+        let mut host = Watcher::default();
+        finish_with_report(&mut chat, &mut host, "done\rok\x1b[0m tail");
         let out = rows(&draw_box(&chat, 60)).join("\n");
         assert!(!out.contains('\u{1b}'), "the escape is stripped: {out:?}");
         assert!(out.contains("done"), "the content shows: {out:?}");
@@ -925,8 +915,8 @@ mod tests {
         // than shown literally. A plain-text render would keep the `**` and
         // backticks and never set the bold bit.
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        finish_with_report(&mut chat, &mut life, "**ZZZ** and `qqq`");
+        let mut host = Watcher::default();
+        finish_with_report(&mut chat, &mut host, "**ZZZ** and `qqq`");
         let surface = draw_box(&chat, 60);
         let out = rows(&surface).join("\n");
         assert!(!out.contains("**"), "bold markers consumed: {out:?}");
@@ -958,12 +948,12 @@ mod tests {
         use crate::transcript::{TranscriptDisplay, TranscriptView};
 
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let report = (1..=15)
             .map(|i| format!("row{i:02}"))
             .collect::<Vec<_>>()
             .join("\n");
-        finish_with_report(&mut chat, &mut life, &report);
+        finish_with_report(&mut chat, &mut host, &report);
         let chat = Rc::new(RefCell::new(chat));
         let theme = Theme::bundled_dark_with_mode(ColorMode::Truecolor);
         let display = Rc::new(RefCell::new(TranscriptDisplay::default()));
@@ -1023,18 +1013,11 @@ mod tests {
             (SubAgentConclusion::Failed, "✗"),
         ] {
             let mut chat = chat();
-            let mut life = AgentLifecycle::default();
-            reduce_sub_run(&mut chat, &mut life);
-            let _ = reduce(
+            let mut host = Watcher::default();
+            reduce_sub_run(&mut chat, &mut host);
+            let _ = host.give(
                 &mut chat,
-                &mut life,
-                AgentEvent::SubAgentEnd {
-                    parent: AgentId::Main,
-                    child: AgentId::Sub(0),
-                    report: "outcome text".into(),
-                    conclusion,
-                },
-                None,
+                aj_app::test_support::Sent::run_end(AgentId::Sub(0), "outcome text", conclusion),
             );
             let r = rows(&draw_box(&chat, 60));
             assert!(
@@ -1051,17 +1034,15 @@ mod tests {
     #[test]
     fn long_task_title_truncates_to_one_row_with_ellipsis() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
+        let mut host = Watcher::default();
         let long_task = "Search the codebase for patterns where we iterate over chat \
             messages and call setters to update rendering settings across every \
             transcript entry"
             .to_string();
-        let _ = reduce(
+        let _ = host.delegate(
             &mut chat,
-            &mut life,
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child: AgentId::Sub(0),
+            AgentId::Sub(0),
+            aj_app::test_support::SpawnOf {
                 task: long_task,
                 tool_name: "agent".into(),
                 background: false,
@@ -1075,7 +1056,6 @@ mod tests {
                     verbosity: "default".into(),
                 },
             },
-            None,
         );
         let width = 40;
         let surface = draw_box(&chat, width);
@@ -1092,8 +1072,8 @@ mod tests {
     #[test]
     fn degenerate_width_degrades_to_plain_rendering() {
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
         let surface = draw_box(&chat, 2);
         assert_eq!(surface.size.width, 2);
         // No tinted cells in the plain fallback.
@@ -1115,9 +1095,9 @@ mod tests {
         use crate::transcript::TranscriptView;
 
         let mut chat = chat();
-        let mut life = AgentLifecycle::default();
-        reduce_sub_run(&mut chat, &mut life);
-        reduce_sub_end(&mut chat, &mut life);
+        let mut host = Watcher::default();
+        reduce_sub_run(&mut chat, &mut host);
+        reduce_sub_end(&mut chat, &mut host);
         let chat = Rc::new(RefCell::new(chat));
         let theme = Theme::bundled_dark_with_mode(ColorMode::Truecolor);
         let mut view = TranscriptView::new(

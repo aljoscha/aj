@@ -30,7 +30,7 @@ use aj_models::types::{
     Speed, StopReason, StreamOptions, ThinkingLevel, ToolCall, ToolResultMessage, UserContent,
     Verbosity,
 };
-use aj_session::ConversationPersistence;
+use aj_session::ProjectSessions;
 use aj_wire::Frame;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -80,6 +80,59 @@ impl Provider for RecordingProvider {
             options: options.clone(),
         });
         self.script.stream_simple(model, context, options)
+    }
+}
+
+/// What a frame tells a client that watches a session: a sub-agent's run
+/// that started, a message that was stored, or an announcement.
+enum Told {
+    Spawn {
+        child: AgentId,
+        tool_name: String,
+        background: bool,
+        settings: aj_agent::events::AgentSettings,
+    },
+    Message {
+        agent_id: AgentId,
+        message: aj_agent::message::AgentMessage,
+    },
+    Event(AgentEvent),
+}
+
+fn told(frame: &Frame) -> Vec<Told> {
+    match frame {
+        Frame::Entries { entries, .. } => {
+            let entries = aj_app::test_support::entries_of(entries).entries;
+            let told = entries.into_iter().filter_map(|placed| {
+                let agent_id = placed.entry.agent()?;
+                match &placed.entry.entry {
+                    aj_session::LogEntryKind::SubAgentSpawn {
+                        tool_name,
+                        background,
+                        settings,
+                        ..
+                    } => Some(Told::Spawn {
+                        child: agent_id,
+                        tool_name: tool_name.clone(),
+                        background: *background,
+                        settings: settings.clone(),
+                    }),
+                    aj_session::LogEntryKind::Message { message } => Some(Told::Message {
+                        agent_id,
+                        message: message.clone(),
+                    }),
+                    _ => None,
+                }
+            });
+            told.collect()
+        }
+        Frame::Event { event, .. } => event
+            .known()
+            .cloned()
+            .map(Told::Event)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -204,7 +257,7 @@ async fn main_and_oracle_require_resolvable_model_defaults() {
                     writes: Default::default(),
                 },
                 &auth,
-                &ConversationPersistence::new(root.path().join("sessions")),
+                &ProjectSessions::new(root.path().join("sessions")),
                 None,
             );
             if valid {
@@ -257,7 +310,7 @@ async fn oracle_credentials_are_checked_before_work_and_login_clears_the_warning
             writes: Default::default(),
         },
         &auth,
-        &ConversationPersistence::new(root.path().join("sessions")),
+        &ProjectSessions::new(root.path().join("sessions")),
         None,
     )
     .unwrap();
@@ -383,7 +436,7 @@ fn assert_parent(request: &Request) {
             .unwrap()
             .contains("Oracle assignment")
     );
-    for name in ["oracle", "agent", "edit_file", "write_file", "todo_write"] {
+    for name in ["oracle", "agent", "edit_file", "write_file"] {
         assert!(
             request.context.tools.iter().any(|tool| tool.name == name),
             "parent lost {name}"
@@ -412,7 +465,7 @@ async fn independent_oracle_bundle_runs_an_advisory_isolated_child() {
         oracle_model_name: Some("unavailable-startup-oracle".into()),
         oracle_thinking: Some(ConfigThinkingLevel::Max),
         oracle_verbosity: Some(ConfigVerbosity::Low),
-        disabled_tools: vec!["todo_read".into()],
+        disabled_tools: vec!["task_output".into()],
         ..Config::default()
     };
     let mut agent = build(&config, &run);
@@ -478,8 +531,7 @@ async fn independent_oracle_bundle_runs_an_advisory_isolated_child() {
         "apply_patch",
         "edit_file",
         "write_file",
-        "todo_write",
-        "todo_read",
+        "task_output",
     ] {
         assert!(
             !child.context.tools.iter().any(|tool| tool.name == name),
@@ -555,7 +607,7 @@ async fn background_oracle_returns_before_completion_and_delivers_its_report_to_
             writes: Default::default(),
         },
         &AuthStorage::with_providers(root.path().join("auth.json"), HashMap::new()),
-        &ConversationPersistence::new(root.path().join("sessions")),
+        &ProjectSessions::new(root.path().join("sessions")),
         None,
     )
     .unwrap();
@@ -588,24 +640,24 @@ async fn background_oracle_returns_before_completion_and_delivers_its_report_to_
     tokio::time::timeout(Duration::from_secs(10), async {
         paused.called.notified().await;
         let mut child_started = false;
-        loop {
-            if let Frame::Event { event, .. } = attachment.recv().await.unwrap() {
-                match event.known() {
-                    Some(AgentEvent::SubAgentStart {
+        'turn: loop {
+            for event in told(&attachment.recv().await.unwrap()) {
+                match event {
+                    Told::Spawn {
                         tool_name,
                         background,
                         ..
-                    }) => {
+                    } => {
                         assert_eq!(tool_name, "oracle");
-                        assert!(*background);
+                        assert!(background);
                         child_started = true;
                     }
-                    Some(AgentEvent::AgentEnd {
+                    Told::Event(AgentEvent::AgentEnd {
                         agent_id: AgentId::Main,
                         ..
                     }) => {
                         assert!(child_started);
-                        break;
+                        break 'turn;
                     }
                     _ => {}
                 }
@@ -869,7 +921,8 @@ async fn explicit_other_provider_uses_its_endpoint_credentials_and_oracle_axes()
         apply_thinking_display(&mut model.stream_options, model.thinking_display);
     }
     let mut agent = build(&config, &run);
-    let (_subscription, mut events) = agent.subscribe_channel();
+    let store = aj_agent::store::MemoryStore::default();
+    agent.set_store(Arc::new(store.clone()));
     prompt(&mut agent, HISTORY).await;
     prompt(&mut agent, "ordinary unrelated work").await;
     let (headers, body) = tokio::time::timeout(Duration::from_secs(2), &mut server.request)
@@ -897,15 +950,10 @@ async fn explicit_other_provider_uses_its_endpoint_credentials_and_oracle_axes()
         "tierless compatible Oracle: {body}"
     );
     let mut starts = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let AgentEvent::SubAgentStart {
-            settings,
-            background,
-            ..
-        } = event
-        {
-            assert!(!background);
-            starts.push(settings);
+    for stored in store.stored() {
+        if let aj_agent::store::Stored::SubAgentStart(start) = stored {
+            assert!(!start.background);
+            starts.push(start.settings);
         }
     }
     assert_eq!(starts.len(), 1);
@@ -1055,7 +1103,7 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
             catalog: Arc::new(catalog),
             defaults: RunConfigDefaults::fixed(run),
             restore: Some(restore),
-            persistence: ConversationPersistence::new(root.path().join("sessions")),
+            persistence: ProjectSessions::new(root.path().join("sessions")),
             auth,
             working_directory: root.path().to_path_buf(),
             name: None,
@@ -1086,28 +1134,29 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
         let mut child = None;
         let mut parent_ended = false;
         loop {
-            match attachment.recv().await.unwrap() {
-                Frame::Event { event, .. } => match event.known() {
-                    Some(AgentEvent::SubAgentStart {
-                        parent,
+            let frame = attachment.recv().await.unwrap();
+            for event in told(&frame) {
+                match event {
+                    Told::Spawn {
                         child: id,
                         settings,
                         ..
-                    }) => {
-                        assert_eq!(*parent, AgentId::Main);
+                    } => {
                         assert!(matches!(id, AgentId::Sub(_)));
-                        assert!(child.replace(*id).is_none(), "exactly one Oracle child");
+                        assert!(child.replace(id).is_none(), "exactly one Oracle child");
                         assert_eq!(settings.provider, initial_oracle.provider);
                         assert_eq!(settings.model_id, initial_oracle.id);
                         assert_eq!(settings.thinking, "high");
                         assert_eq!(settings.speed, "fast");
                     }
-                    Some(AgentEvent::AgentEnd {
+                    Told::Event(AgentEvent::AgentEnd {
                         agent_id: AgentId::Main,
                         ..
                     }) => parent_ended = true,
                     _ => {}
-                },
+                }
+            }
+            match frame {
                 Frame::State { working: false, .. } if parent_ended => break,
                 Frame::List { sessions, .. }
                     if parent_ended
@@ -1198,14 +1247,7 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
         );
         assert!(!headers.to_lowercase().contains("fast-mode-"), "{headers}");
         let tools = body["tools"].as_array().expect("advisor tool definitions");
-        for name in [
-            "oracle",
-            "agent",
-            "apply_patch",
-            "edit_file",
-            "write_file",
-            "todo_write",
-        ] {
+        for name in ["oracle", "agent", "apply_patch", "edit_file", "write_file"] {
             assert!(
                 !tools.iter().any(|tool| tool["name"] == name),
                 "advisor exposed {name}"
@@ -1218,27 +1260,26 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
             );
         }
         let mut replied = false;
-        loop {
-            let Frame::Event { event, .. } = attachment.recv().await.unwrap() else {
-                continue;
-            };
-            match event.known() {
-                Some(AgentEvent::MessageEnd {
-                    agent_id, message, ..
-                }) if *agent_id == child => {
-                    if let Some(Message::Assistant(message)) = message.as_stored_wire() {
-                        assert!(message.error.is_none(), "{message:?}");
-                        assert_eq!(message.stop_reason, StopReason::Stop);
-                        assert_eq!(message.model, replacement_oracle.id);
-                        assert!(message.content.iter().any(|content| matches!(content,
+        'reply: loop {
+            for event in told(&attachment.recv().await.unwrap()) {
+                match &event {
+                    Told::Message { agent_id, message } if *agent_id == child => {
+                        if let Some(Message::Assistant(message)) = message.as_stored_wire() {
+                            assert!(message.error.is_none(), "{message:?}");
+                            assert_eq!(message.stop_reason, StopReason::Stop);
+                            assert_eq!(message.model, replacement_oracle.id);
+                            assert!(message.content.iter().any(|content| matches!(content,
                             AssistantContent::Text(text) if text.text == REPORT)));
-                        replied = true;
+                            replied = true;
+                        }
                     }
+                    Told::Event(AgentEvent::AgentEnd { agent_id, .. })
+                        if *agent_id == child && replied =>
+                    {
+                        break 'reply;
+                    }
+                    _ => {}
                 }
-                Some(AgentEvent::AgentEnd { agent_id, .. }) if *agent_id == child && replied => {
-                    break;
-                }
-                _ => {}
             }
         }
         assert_eq!(main.requests.lock().unwrap().len(), 2);
@@ -1341,7 +1382,7 @@ async fn shared_speed_survives_resume_and_resolves_independently_on_real_request
                 layers: Arc::new(Mutex::new(ConfigLayers { user: config, project: ConfigLayer::default(),
                     project_path: None, writes: Default::default() })),
                 catalog: Arc::new(catalog.clone()), defaults: RunConfigDefaults::fixed(defaults),
-                restore: Some(restore.clone()), persistence: ConversationPersistence::new(root.path().join("sessions")),
+                restore: Some(restore.clone()), persistence: ProjectSessions::new(root.path().join("sessions")),
                 auth: auth.clone(), working_directory: root.path().to_path_buf(), name: None,
                 idle_grace: None, live_capacity: None, list_coalesce: None,
             }).unwrap()
@@ -1370,17 +1411,17 @@ async fn shared_speed_survives_resume_and_resolves_independently_on_real_request
             }
             {
                 let log = handles.log.lock().await;
-                assert_eq!(log.settings_at(log.head().unwrap()).speed.as_deref(), Some(expected.as_str()));
+                assert_eq!(log.all().linearize(log.head().unwrap(), AgentId::Main).settings().speed.as_deref(), Some(expected.as_str()));
             }
             let mut attachment = host.attach(&[AttachRequest { session: session.clone(), cursor: None }]).await.unwrap();
             while !matches!(attachment.recv().await.unwrap(), Frame::CaughtUp { .. }) {}
-            host.command(&session, Command::Prompt { agent: AgentId::Main,
+                    host.command(&session, Command::Prompt { agent: AgentId::Main,
                 content: vec![UserContent::text("Consult Oracle about speed")] }).await.unwrap();
             let mut costs = Vec::new();
-            loop {
-                if let Frame::Event { event, .. } = attachment.recv().await.unwrap() {
-                    match event.known() {
-                        Some(AgentEvent::MessageEnd { agent_id, message, .. }) => {
+            'turn: loop {
+                for event in told(&attachment.recv().await.unwrap()) {
+                    match &event {
+                        Told::Message { agent_id, message } => {
                             if let Some(Message::Assistant(message)) = message.as_stored_wire() {
                                 assert!(message.error.is_none(), "{message:?}");
                                 assert_eq!((message.usage.input, message.usage.output), (100, 10));
@@ -1389,7 +1430,7 @@ async fn shared_speed_survives_resume_and_resolves_independently_on_real_request
                                 costs.push((*agent_id, message.usage.cost.total));
                             }
                         }
-                        Some(AgentEvent::AgentEnd { agent_id: AgentId::Main, .. }) => break,
+                        Told::Event(AgentEvent::AgentEnd { agent_id: AgentId::Main, .. }) => break 'turn,
                         _ => {}
                     }
                 }

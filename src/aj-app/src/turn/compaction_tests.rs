@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use aj_agent::bus::listener_from_sync;
 use aj_agent::events::{AgentEvent, AgentId, CompactionPhase};
-use aj_agent::queue::MessageQueues;
+use aj_agent::queue::{PendingKind, QueueEdit};
 use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
@@ -11,7 +11,7 @@ use aj_models::types::{
     AssistantContent, AssistantError, AssistantMessage, Context, ErrorCategory, Message,
     SimpleStreamOptions, StopReason, StreamOptions, ToolCall,
 };
-use aj_session::{AppendHandoff, ConversationEntryKind, ConversationPersistence, ThreadFilter};
+use aj_session::{LogEntryKind, ProjectSessions};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,8 @@ use super::{TurnPolicy, TurnStart, drive_turn, turn_policy};
 use crate::session::{SessionCore, SessionEntry, SessionSpec};
 use crate::session_setup::RunConfigSnapshot;
 use crate::test_support::{
-    build_test_agent, finalized_text_message, scripted_run_config_with_window,
+    build_test_agent, finalized_text_message, queue_follow_up, queue_input, queue_prompt,
+    queued_kind, queued_text, scripted_run_config_with_window,
 };
 
 const OLD_WORK: &str = "OLD_WORK_TO_SUMMARIZE ";
@@ -146,18 +147,18 @@ fn assert_batch(context: &Context) {
 
 async fn assert_replay(
     agent: &aj_agent::Agent,
-    log: &Arc<tokio::sync::Mutex<aj_session::ConversationLog>>,
-    store: &ConversationPersistence,
+    log: &Arc<tokio::sync::Mutex<aj_session::SessionLog>>,
+    store: &ProjectSessions,
     config: &Arc<Mutex<RunConfigSnapshot>>,
     checkpoints: usize,
 ) {
     let guard = log.lock().await;
-    let conversation = guard.linearize(guard.head().unwrap(), ThreadFilter::USER);
+    let branch = guard.all().linearize(guard.head().unwrap(), AgentId::Main);
     assert_eq!(
-        conversation
+        branch
             .entries()
             .iter()
-            .filter(|entry| matches!(entry.entry, ConversationEntryKind::Compaction { .. }))
+            .filter(|entry| matches!(entry.entry, LogEntryKind::Compaction { .. }))
             .count(),
         checkpoints
     );
@@ -169,7 +170,7 @@ async fn assert_replay(
     {
         persisted.push(Message::Assistant(last.clone()).into());
     }
-    assert_eq!(json(&conversation.agent_messages()), json(&persisted));
+    assert_eq!(json(&branch.agent_messages()), json(&persisted));
     let session_id = guard.session_id().to_string();
     drop(guard);
     let (core, _) = SessionCore::build(
@@ -196,44 +197,56 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
         finalized_text_message(SUMMARY),
         finalized_text_message("finished"),
     ]);
-    let store = ConversationPersistence::new(dir.path().join("sessions"));
-    let (mut agent, log, _persistence) = build_test_agent(&store, &config);
+    let store = ProjectSessions::new(dir.path().join("sessions"));
+    let (mut agent, log, journal) = build_test_agent(&store, &config);
     agent
         .prompt("old request".into(), CancellationToken::new())
         .await
         .unwrap();
-    let queues = MessageQueues::default();
-    agent.set_message_queues(queues.clone());
+    // The entries the turn stores and what it announces, in one order.
+    let mut stream = journal.stream();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let _listener = agent.subscribe(listener_from_sync({
+    let _listener = agent.subscribe(Arc::new({
         let events = Arc::clone(&events);
-        let queues = queues.clone();
+        let journal = journal.clone();
+        let steering_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         move |event| {
-            if matches!(
+            let summarizing = matches!(
                 event,
                 AgentEvent::CompactionProgress {
                     phase: CompactionPhase::Summarizing,
                     ..
                 }
-            ) {
-                queues.append_steering(AgentId::Main, "STEERING_DURING_SUMMARY");
+            );
+            if summarizing {
+                steering_queued.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // Queue follow-up after steering is taken, since the public queue API
-            // intentionally coalesces simultaneous pending input into one slot.
-            if let AgentEvent::MessageEnd { message, .. } = event
-                && json(message).contains("STEERING_DURING_SUMMARY")
-            {
-                queues.append_follow_up(AgentId::Main, "FOLLOW_UP_LATER");
-            }
+            // Queue follow-up after steering is taken, since a pending input
+            // coalesces what is queued with it into one message. The agent
+            // announces the queue it left once it took the steering.
+            let steered = matches!(event, AgentEvent::QueueUpdate { steering, .. } if steering.is_empty())
+                && steering_queued.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && !summarizing;
             events.lock().unwrap().push(event.clone());
+            let journal = journal.clone();
+            Box::pin(async move {
+                if summarizing {
+                    let edit = QueueEdit::Steer("STEERING_DURING_SUMMARY");
+                    queue_input(&journal, AgentId::Main, edit).await;
+                }
+                if steered {
+                    queue_follow_up(&journal, AgentId::Main, "FOLLOW_UP_LATER").await;
+                }
+                Ok(())
+            })
         }
     }));
+    queue_prompt(&journal, "read both files").await;
     drive_turn(
         &mut agent,
-        &log,
-        &AppendHandoff::default(),
+        &journal,
         policy,
-        TurnStart::Prompt("read both files".into()),
+        TurnStart::Wake,
         |_| {},
         CancellationToken::new(),
     )
@@ -252,7 +265,13 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
         assert!(text.contains("STEERING_DURING_SUMMARY"));
         assert!(!text.contains("FOLLOW_UP_LATER"));
         assert!(!json(&requests[2]).contains("STEERING_DURING_SUMMARY"));
-        assert_eq!(queues.drain_follow_up(AgentId::Main), ["FOLLOW_UP_LATER"]);
+        assert_eq!(
+            (
+                queued_kind(&journal, AgentId::Main),
+                queued_text(&journal, AgentId::Main)
+            ),
+            (Some(PendingKind::FollowUp), "FOLLOW_UP_LATER".to_string())
+        );
     }
 
     {
@@ -282,19 +301,28 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
                 .count(),
             2
         );
-        let end = events
+    }
+    {
+        // The checkpoint is stored before the steering message is.
+        let stored: Vec<aj_session::LogEntryKind> = std::iter::from_fn(|| stream.try_recv().ok())
+            .filter_map(|item| match item {
+                aj_session::Committed::Entries(entries) => Some(entries.entries),
+                aj_session::Committed::Event { .. } => None,
+            })
+            .flatten()
+            .map(|placed| placed.entry.entry.clone())
+            .collect();
+        let end = stored
             .iter()
-            .position(|e| {
-                matches!(
-                    e,
-                    AgentEvent::CompactionEnd {
-                        summary: Some(_),
-                        ..
-                    }
-                )
+            .position(|entry| matches!(entry, aj_session::LogEntryKind::Compaction { .. }))
+            .unwrap();
+        let steering = stored
+            .iter()
+            .position(|entry| {
+                matches!(entry, aj_session::LogEntryKind::Message { message }
+                    if json(message).contains("STEERING_DURING_SUMMARY"))
             })
             .unwrap();
-        let steering = events.iter().position(|e| matches!(e, AgentEvent::MessageEnd { message, .. } if json(message).contains("STEERING_DURING_SUMMARY"))).unwrap();
         assert!(end < steering);
     }
     assert_replay(&agent, &log, &store, &config, 1).await;
@@ -310,8 +338,8 @@ async fn opt_out_and_low_reported_usage_skip_even_with_large_tool_results() {
             read_batch(&dir, input, &"large evidence line\n".repeat(1800)),
             finalized_text_message("finished"),
         ]);
-        let store = ConversationPersistence::new(dir.path().join("sessions"));
-        let (mut agent, log, _persistence) = build_test_agent(&store, &config);
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let (mut agent, log, journal) = build_test_agent(&store, &config);
         agent
             .prompt("old request".into(), CancellationToken::new())
             .await
@@ -320,12 +348,12 @@ async fn opt_out_and_low_reported_usage_skip_even_with_large_tool_results() {
             during_turn_threshold: threshold,
             ..policy()
         };
+        queue_prompt(&journal, "read").await;
         drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             move || policy,
-            TurnStart::Prompt("read".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -366,7 +394,7 @@ async fn failed_summary_stops_mid_turn_and_overflow_recovery_without_changing_hi
         } else if silent_overflow {
             // Tool calls drive continuation even when a provider reports Stop.
             // Retained high usage must not misclassify a compaction failure as
-            // a conversational overflow and retry it.
+            // an overflow of a turn and retry it.
             let mut message = read_batch(&dir, 11_000, "evidence");
             message.stop_reason = StopReason::Stop;
             message
@@ -378,18 +406,18 @@ async fn failed_summary_stops_mid_turn_and_overflow_recovery_without_changing_hi
             next,
             finalized_text_message("   "),
         ]);
-        let store = ConversationPersistence::new(dir.path().join("sessions"));
-        let (mut agent, log, _persistence) = build_test_agent(&store, &config);
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let (mut agent, log, journal) = build_test_agent(&store, &config);
         agent
             .prompt("old request".into(), CancellationToken::new())
             .await
             .unwrap();
+        queue_prompt(&journal, "read").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             policy,
-            TurnStart::Prompt("read".into()),
+            TurnStart::Wake,
             |_| {},
             CancellationToken::new(),
         )
@@ -418,8 +446,8 @@ async fn cancellation_before_commit_stops_without_checkpoint_or_continuation() {
             read_batch(&dir, 9000, "evidence"),
             finalized_text_message("summary must be canceled"),
         ]);
-        let store = ConversationPersistence::new(dir.path().join("sessions"));
-        let (mut agent, log, _persistence) = build_test_agent(&store, &config);
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let (mut agent, log, journal) = build_test_agent(&store, &config);
         agent
             .prompt("old request".into(), CancellationToken::new())
             .await
@@ -442,12 +470,12 @@ async fn cancellation_before_commit_stops_without_checkpoint_or_continuation() {
                 }
             }
         }));
+        queue_prompt(&journal, "read").await;
         let result = drive_turn(
             &mut agent,
-            &log,
-            &AppendHandoff::default(),
+            &journal,
             policy,
-            TurnStart::Prompt("read".into()),
+            TurnStart::Wake,
             |_| {},
             cancel,
         )
@@ -477,19 +505,19 @@ async fn nothing_to_compact_continues_once_instead_of_looping() {
         read_batch(&dir, 9000, "evidence"),
         finalized_text_message("finished"),
     ]);
-    let store = ConversationPersistence::new(dir.path().join("sessions"));
-    let (mut agent, log, _persistence) = build_test_agent(&store, &config);
+    let store = ProjectSessions::new(dir.path().join("sessions"));
+    let (mut agent, log, journal) = build_test_agent(&store, &config);
     let events = Arc::new(Mutex::new(Vec::new()));
     let _listener = agent.subscribe(listener_from_sync({
         let events = Arc::clone(&events);
         move |event| events.lock().unwrap().push(event.clone())
     }));
+    queue_prompt(&journal, "read").await;
     drive_turn(
         &mut agent,
-        &log,
-        &AppendHandoff::default(),
+        &journal,
         policy,
-        TurnStart::Prompt("read".into()),
+        TurnStart::Wake,
         |_| {},
         CancellationToken::new(),
     )
@@ -503,6 +531,15 @@ async fn nothing_to_compact_continues_once_instead_of_looping() {
         assert!(!events.iter().any(|e| matches!(
             e,
             AgentEvent::CompactionStart { .. } | AgentEvent::CompactionEnd { .. }
+        )));
+    }
+    {
+        // Nor was the end of one stored.
+        let log = log.lock().await;
+        assert!(!log.all().entries_in_order().iter().any(|entry| matches!(
+            entry.entry,
+            aj_session::LogEntryKind::Compaction { .. }
+                | aj_session::LogEntryKind::CompactionFailed { .. }
         )));
     }
     assert_replay(&agent, &log, &store, &config, 0).await;

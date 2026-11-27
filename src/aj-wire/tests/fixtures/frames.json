@@ -1,18 +1,104 @@
 [
   {
+    "kind": "entries",
+    "session": "session-1",
+    "epoch": "epoch-1",
+    "start": {
+      "from": 5,
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "total_tokens": 0,
+        "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cache_read": 0.0,
+          "cache_write": 0.0,
+          "total": 0.0
+        }
+      },
+      "shown_from": 7
+    },
+    "threads": [
+      {
+        "id": 1
+      },
+      {
+        "id": 2,
+        "sub_agent": 1,
+        "parent": [
+          1,
+          7
+        ]
+      }
+    ],
+    "entries": [
+      {
+        "seq": 7,
+        "thread": 1,
+        "entry": {
+          "id": "entry-7",
+          "parent_id": "entry-6",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "thread": "user",
+          "type": "message",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              }
+            ],
+            "timestamp": 10
+          }
+        }
+      },
+      {
+        "seq": 8,
+        "thread": 2,
+        "entry": {
+          "id": "entry-8",
+          "parent_id": "entry-7",
+          "timestamp": "2026-01-02T03:04:06Z",
+          "thread": "subagent",
+          "agent_id": 1,
+          "type": "sub_agent_end",
+          "conclusion": "completed",
+          "report": "done"
+        }
+      }
+    ]
+  },
+  {
+    "kind": "entries",
+    "session": "session-1",
+    "epoch": "epoch-1",
+    "entries": [
+      {
+        "seq": 9,
+        "thread": 1,
+        "entry": {
+          "id": "entry-9",
+          "parent_id": "entry-7",
+          "timestamp": "2026-01-02T03:04:07Z",
+          "thread": "user",
+          "type": "thinking_change",
+          "level": "high"
+        }
+      }
+    ]
+  },
+  {
     "kind": "event",
     "session": "session-1",
     "epoch": "epoch-1",
-    "seq": 7,
-    "entry_id": "entry-7",
     "event": {
-      "type": "message_end",
+      "type": "notice",
       "agent_id": "main",
-      "message": {
-        "role": "user",
-        "content": [{ "type": "text", "text": "hello" }],
-        "timestamp": 10
-      }
+      "text": "Thinking effort set to high."
     }
   },
   {
@@ -40,6 +126,12 @@
       "thinking_display": "default",
       "speed": "standard",
       "verbosity": "default"
+    },
+    "sub_agents": {
+      "running": [
+        1
+      ],
+      "assigned": []
     }
   },
   {
@@ -56,6 +148,14 @@
       "thinking_display": "default",
       "speed": "standard",
       "verbosity": "default"
+    },
+    "sub_agents": {
+      "running": [
+        1
+      ],
+      "assigned": [
+        1
+      ]
     }
   },
   {
@@ -68,9 +168,15 @@
         "id": 1,
         "owner": "main",
         "call_id": "call-2",
-        "kind": { "bash": { "command": "printf hi" } },
+        "kind": {
+          "bash": {
+            "command": "printf hi"
+          }
+        },
         "label": "printf hi",
-        "status": { "exited": 0 },
+        "status": {
+          "exited": 0
+        },
         "started_at": "2026-01-02T03:04:05Z"
       }
     ],
@@ -80,7 +186,12 @@
         "steering": [
           {
             "role": "user",
-            "content": [{ "type": "text", "text": "steer" }],
+            "content": [
+              {
+                "type": "text",
+                "text": "steer"
+              }
+            ],
             "timestamp": 12
           }
         ],
@@ -129,8 +240,14 @@
         "working_directory": "/home/lewitt/work/aj",
         "unreachable": false
       },
-      { "id": "laptop", "unreachable": true },
-      { "address": "http://100.64.0.9:6161", "unreachable": true }
+      {
+        "id": "laptop",
+        "unreachable": true
+      },
+      {
+        "address": "http://100.64.0.9:6161",
+        "unreachable": true
+      }
     ]
   },
   {

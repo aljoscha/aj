@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use aj_agent::bus::SubscriptionHandle;
 use aj_agent::events::AgentEvent;
+use aj_agent::events::{AgentId, SubAgentConclusion};
 use aj_agent::hooks::BeforeToolCallOutcome;
-use aj_agent::message::AgentMessageKind;
+use aj_agent::message::{AgentMessage, AgentMessageKind};
+use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart};
 use aj_agent::tool::{
     ErasedToolDefinition, TaskKind, TaskStatus, ToolContext, ToolDefinition, ToolDetails,
     ToolOutcome,
@@ -127,6 +129,9 @@ struct Harness {
     provider: Arc<RecordingProvider>,
     events: Arc<Mutex<Vec<AgentEvent>>>,
     registry: TaskRegistry,
+    /// The agent's store and the registry's: it holds what waits for
+    /// the agent and what the agent stored.
+    waiting: aj_agent::store::MemoryStore,
     _subscription: SubscriptionHandle,
 }
 
@@ -148,7 +153,10 @@ impl Harness {
         );
         agent.set_code_mode(true);
         let registry = TaskRegistry::default();
+        let waiting = aj_agent::store::MemoryStore::default();
+        registry.set_store(Arc::new(waiting.clone()));
         agent.set_task_registry(registry.clone());
+        agent.set_store(Arc::new(waiting.clone()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = agent.subscribe(Arc::new(move |event| {
@@ -160,6 +168,7 @@ impl Harness {
             provider,
             events,
             registry,
+            waiting,
             _subscription: subscription,
         }
     }
@@ -492,14 +501,11 @@ text("hooks-and-errors-verified");
         h.result("exec")
     );
     assert_eq!(*echo.0.lock().unwrap(), ["private-intermediate", "throw"]);
-    let events = h.events.lock().unwrap();
-    let activity: Vec<_> = events
+    let stored = h.waiting.messages();
+    let activity: Vec<_> = stored
         .iter()
-        .filter_map(|event| match event {
-            AgentEvent::MessageEnd { message, .. } => match &message.kind {
-                AgentMessageKind::ToolActivity(activity) => Some(activity),
-                _ => None,
-            },
+        .filter_map(|(_, message)| match &message.kind {
+            AgentMessageKind::ToolActivity(activity) => Some(activity),
             _ => None,
         })
         .collect();
@@ -629,7 +635,7 @@ async fn registry_stop_cancels_pending_nested_tool_and_quiesces() {
         Some(TaskStatus::Killed)
     );
     bounded(h.registry.wait_for_quiescence()).await;
-    let notices = h.registry.drain_notices(aj_agent::events::AgentId::Main);
+    let notices = h.waiting.notifications(aj_agent::events::AgentId::Main);
     assert_eq!(notices.len(), 1);
     assert_eq!(
         notices[0].body,
@@ -772,10 +778,10 @@ async fn session_shutdown_owns_a_cell_even_if_the_foreground_prompt_is_dropped()
     assert!(gate.dropped.is_cancelled());
     assert!(!gate.finished.is_cancelled());
     assert!(
-        h.events.lock().unwrap().iter().any(|event| matches!(event,
-            AgentEvent::MessageEnd { message, .. }
-                if matches!(&message.kind, AgentMessageKind::ToolActivity(activity)
-                    if matches!(&activity.message, Message::ToolResult(result) if result.is_error))
+        h.waiting.messages().iter().any(|(_, message)| matches!(
+            &message.kind,
+            AgentMessageKind::ToolActivity(activity)
+                if matches!(&activity.message, Message::ToolResult(result) if result.is_error)
         )),
         "callback audit must finish before the session writer can be released"
     );
@@ -792,29 +798,82 @@ async fn committed_store_survives_disabling_and_reenabling_code_mode() {
     h.exec(r#"text(load("saved").answer);"#).await;
     assert!(h.result("exec").contains("42"));
     assert_eq!(
-        h.events
-            .lock()
-            .unwrap()
+        h.waiting
+            .stored()
             .iter()
-            .filter(|event| matches!(event, AgentEvent::CodeModeStore { .. }))
+            .filter(|stored| matches!(stored, aj_agent::store::Stored::CodeMode { .. }))
             .count(),
         1
     );
 }
 
+/// A session store that stores messages and answers each Code Mode write
+/// with what `code_mode_store` returns.
+struct CodeModeWrites<F>(F);
+
+impl<F, Fut> SessionStore for CodeModeWrites<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<u64, BoxError>> + Send + 'static,
+{
+    fn turn_started(&self, _: AgentId) -> StoreFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn message<'a>(&'a self, _: AgentId, _: &'a AgentMessage) -> StoreFuture<'a, u64> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn sub_agent_start<'a>(&'a self, _: &'a SubAgentStart) -> StoreFuture<'a, u64> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn sub_agent_end<'a>(
+        &'a self,
+        _: AgentId,
+        _: usize,
+        _: SubAgentConclusion,
+        _: &'a str,
+    ) -> StoreFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(Some(1)) })
+    }
+
+    fn code_mode_store<'a>(
+        &'a self,
+        _: AgentId,
+        _: &'a std::collections::BTreeMap<String, Value>,
+    ) -> StoreFuture<'a, u64> {
+        Box::pin((self.0)())
+    }
+
+    fn waiting(&self, _: AgentId) -> aj_agent::queue::WaitingList {
+        Default::default()
+    }
+
+    fn take_waiting(
+        &self,
+        _: AgentId,
+        _: aj_agent::queue::WaitingKind,
+    ) -> StoreFuture<'_, Option<AgentMessage>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 #[tokio::test]
-async fn store_acknowledgment_failure_is_fatal_even_after_the_listener_is_removed() {
+async fn store_failure_is_fatal_even_after_the_store_recovers() {
     let mut h = Harness::new(true, vec![]);
-    let failing = h.agent.subscribe(Arc::new(|event| {
-        let is_commit = matches!(event, AgentEvent::CodeModeStore { .. });
-        Box::pin(async move {
-            if is_commit {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fails = Arc::clone(&failing);
+    h.agent.set_store(Arc::new(CodeModeWrites(move || {
+        let fails = fails.load(std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if fails {
                 Err("injected store acknowledgment failure".into())
             } else {
-                Ok(())
+                Ok(1)
             }
-        })
-    }));
+        }
+    })));
     h.provider.enqueue("exec", json!(r#"store("saved", 42);"#));
     let error = bounded(h.agent.prompt("save".into(), CancellationToken::new()))
         .await
@@ -824,7 +883,7 @@ async fn store_acknowledgment_failure_is_fatal_even_after_the_listener_is_remove
         "{error}"
     );
     assert_eq!(h.provider.contexts.lock().unwrap().len(), 1);
-    drop(failing);
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
     h.agent.set_code_mode(false);
     assert!(
         bounded(h.agent.prompt("continue".into(), CancellationToken::new()))
@@ -843,20 +902,26 @@ async fn background_store_failure_during_admission_prevents_the_next_inference()
     let release = CancellationToken::new();
     let starts = std::sync::atomic::AtomicUsize::new(0);
     let registry = h.registry.clone();
+    h.agent.set_store(Arc::new(CodeModeWrites({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            async move {
+                entered.cancel();
+                release.cancelled().await;
+                Err("injected background acknowledgment failure".into())
+            }
+        }
+    })));
     let _listener = h.agent.subscribe(Arc::new(move |event| {
-        let store = matches!(event, AgentEvent::CodeModeStore { .. });
-        let next = matches!(event, AgentEvent::MessageStart { message, .. }
-            if matches!(message.as_stored_wire(), Some(Message::Assistant(_))))
+        let next = matches!(event, AgentEvent::MessageStart { .. })
             && starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
         let entered = entered.clone();
         let release = release.clone();
         let registry = registry.clone();
         Box::pin(async move {
-            if store {
-                entered.cancel();
-                release.cancelled().await;
-                return Err("injected background acknowledgment failure".into());
-            }
             if next {
                 entered.cancelled().await;
                 let task = registry

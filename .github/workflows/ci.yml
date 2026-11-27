@@ -81,7 +81,7 @@ jobs:
       - run: cargo test --manifest-path vendor/codex-code-mode/Cargo.toml --workspace --all-features --locked
 
   deps-guard:
-    name: aj-app dependency guards
+    name: dependency guards
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -89,6 +89,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/check-no-tui-dep.sh
       - run: ./scripts/check-no-http-dep.sh
+      - run: ./scripts/check-wire-deps.sh
 
   scratch-guard:
     name: test scratch-space guard

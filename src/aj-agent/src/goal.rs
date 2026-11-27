@@ -113,9 +113,7 @@ pub enum GoalError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
-    #[error(
-        "goal pursuit requires an interactive session host and is unavailable in print mode or subagents"
-    )]
+    #[error("goal pursuit requires an interactive session host and is unavailable to subagents")]
     Unsupported,
     #[error("goal operation failed: {0}")]
     Storage(String),

@@ -23,7 +23,7 @@ use aj_models::types::{
     AssistantContent, AssistantError, AssistantMessage, Context, ErrorCategory, Message,
     SimpleStreamOptions, StopReason, StreamOptions, ToolCall, UserContent,
 };
-use aj_session::ConversationPersistence;
+use aj_session::ProjectSessions;
 use aj_wire::{AccountSelection, Frame, SessionSettings};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -187,7 +187,7 @@ impl Store {
                 }
             }),
             restore: None,
-            persistence: ConversationPersistence::new(self.dir.path().join("sessions")),
+            persistence: ProjectSessions::new(self.dir.path().join("sessions")),
             auth: self.auth.clone(),
             working_directory: self.dir.path().to_path_buf(),
             name: None,
@@ -290,24 +290,29 @@ async fn turn(host: &SessionHost, session: &str, agent: AgentId) -> Vec<Frame> {
     finish_turn(&mut stream, agent).await
 }
 
-fn messages(frames: &[Frame], agent: AgentId) -> Vec<&AssistantMessage> {
+fn messages(frames: &[Frame], agent: AgentId) -> Vec<AssistantMessage> {
+    let of_agent = match agent {
+        AgentId::Main => None,
+        AgentId::Sub(n) => Some(n),
+    };
     frames
         .iter()
-        .filter_map(|frame| {
-            let Frame::Event { event, .. } = frame else {
+        .filter_map(|frame| match frame {
+            Frame::Entries { entries, .. } => {
+                Some(aj_app::test_support::entries_of(entries).entries)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|placed| {
+            let aj_session::LogEntryKind::Message { message } = &placed.entry.entry else {
                 return None;
             };
-            let AgentEvent::MessageEnd {
-                agent_id, message, ..
-            } = event.known()?
-            else {
-                return None;
-            };
-            if *agent_id != agent {
+            if placed.entry.agent_id != of_agent {
                 return None;
             }
             match message.as_stored_wire()? {
-                Message::Assistant(message) => Some(message),
+                Message::Assistant(message) => Some(message.clone()),
                 _ => None,
             }
         })
@@ -335,7 +340,7 @@ async fn assert_turn(host: &SessionHost, session: &str, label: &str, token: &str
     let frames = turn(host, session, AgentId::Main).await;
     let replies = messages(&frames, AgentId::Main);
     assert_eq!(replies.len(), 1, "one credential-resolving inference");
-    assert_credential(replies[0], label, token);
+    assert_credential(&replies[0], label, token);
 }
 
 #[tokio::test]
@@ -529,7 +534,7 @@ async fn creator_account_is_applied_before_the_optional_first_prompt() {
     let frames = finish_turn(&mut stream, AgentId::Main).await;
     let replies = messages(&frames, AgentId::Main);
     assert_eq!(replies.len(), 1);
-    assert_credential(replies[0], "", "synthetic-unnamed-token");
+    assert_credential(&replies[0], "", "synthetic-unnamed-token");
     assert_eq!(
         host.accounts(&session, None)
             .await
@@ -565,7 +570,7 @@ async fn retained_subagents_and_compaction_use_new_picks_without_rebilling_infli
         1,
         "the real agent tool ran a child inference"
     );
-    assert_credential(replies[0], "personal", "synthetic-personal-token");
+    assert_credential(&replies[0], "personal", "synthetic-personal-token");
     let handles = host.local_handles(&session).await.unwrap();
     let retained = handles
         .registry
@@ -581,7 +586,7 @@ async fn retained_subagents_and_compaction_use_new_picks_without_rebilling_infli
     let frames = finish_turn(&mut stream, child).await;
     let replies = messages(&frames, child);
     assert_eq!(replies.len(), 1, "held child continuation: {frames:#?}");
-    assert_credential(replies[0], "personal", "synthetic-personal-token");
+    assert_credential(&replies[0], "personal", "synthetic-personal-token");
     drop(stream);
 
     assert!(
@@ -591,7 +596,7 @@ async fn retained_subagents_and_compaction_use_new_picks_without_rebilling_infli
     let frames = turn(&host, &session, child).await;
     let replies = messages(&frames, child);
     assert_eq!(replies.len(), 1);
-    assert_credential(replies[0], "work", "synthetic-work-token");
+    assert_credential(&replies[0], "work", "synthetic-work-token");
 
     // Compaction needs completed history before the turn it retains.
     assert_turn(&host, &session, "work", "synthetic-work-token").await;
@@ -601,23 +606,31 @@ async fn retained_subagents_and_compaction_use_new_picks_without_rebilling_infli
         matches!(frame, Frame::State { working: false, .. })
     })
     .await;
-    let end = frames
+    // A compaction that inferred stored a checkpoint, and one that failed
+    // stored its failure.
+    let stored = frames
         .iter()
-        .find_map(|frame| match frame {
-            Frame::Event { event, .. } => match event.known()? {
-                AgentEvent::CompactionEnd { summary, error, .. } => Some((summary, error)),
-                _ => None,
-            },
+        .filter_map(|frame| match frame {
+            Frame::Entries { entries, .. } => {
+                Some(aj_app::test_support::entries_of(entries).entries)
+            }
             _ => None,
         })
+        .flatten()
+        .collect::<Vec<_>>();
+    let end = stored
+        .iter()
+        .filter_map(|placed| match &placed.entry.entry {
+            aj_session::LogEntryKind::Compaction { summary, .. } => Some(Ok(summary)),
+            aj_session::LogEntryKind::CompactionFailed { error, .. } => Some(Err(error)),
+            _ => None,
+        })
+        .next()
         .expect("compaction must infer, not report nothing to compact");
-    assert!(end.1.is_none(), "compaction failed: {:?}", end.1);
+    let summary = end.unwrap_or_else(|error| panic!("compaction failed: {error:?}"));
     assert!(
-        end.0
-            .as_deref()
-            .is_some_and(|summary| summary.contains("synthetic-work-token")),
-        "compaction must actually infer with the current session credential: {:?}",
-        end.0
+        summary.contains("synthetic-work-token"),
+        "compaction must actually infer with the current session credential: {summary:?}",
     );
     drop((stream, retained, handles));
     bounded(host.shutdown()).await;

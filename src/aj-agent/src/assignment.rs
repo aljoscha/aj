@@ -2,29 +2,40 @@
 //! waits for one terminal report while the host can drive ordinary turns on
 //! the retained child. Dropping the caller ends that ownership as well.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{BoxError, SubAgentOutcome};
+use crate::{AgentId, BoxError, SubAgentOutcome};
 
 type Report = Result<SubAgentOutcome, BoxError>;
 
 /// Live ownership of a foreground child by its parent's tool call.
 pub struct ForegroundAssignment {
+    /// The agent whose tool call waits for the child.
+    parent: AgentId,
+    /// Whether the caller was dropped before it stored the run's end. The
+    /// parent then stores it ([`ForegroundAssignment::take_abandoned`]).
+    abandoned: AtomicBool,
     lifetime: CancellationToken,
     initial_turn: CancellationToken,
     reply: Mutex<Option<oneshot::Sender<Report>>>,
 }
 
 impl ForegroundAssignment {
-    pub(crate) fn new(parent: &CancellationToken) -> (Arc<Self>, oneshot::Receiver<Report>) {
-        let lifetime = parent.child_token();
+    pub(crate) fn new(
+        parent: AgentId,
+        cancel: &CancellationToken,
+    ) -> (Arc<Self>, oneshot::Receiver<Report>) {
+        let lifetime = cancel.child_token();
         let initial_turn = lifetime.child_token();
         let (tx, rx) = oneshot::channel();
         (
             Arc::new(Self {
+                parent,
+                abandoned: AtomicBool::new(false),
                 lifetime,
                 initial_turn,
                 reply: Mutex::new(Some(tx)),
@@ -60,12 +71,18 @@ impl ForegroundAssignment {
         self.lifetime.child_token()
     }
 
+    /// Whether `parent`'s call was dropped with the run's end not stored.
+    /// True once: the one who is told stores the end.
+    pub(crate) fn take_abandoned(&self, parent: AgentId) -> bool {
+        self.parent == parent && self.abandoned.swap(false, Ordering::SeqCst)
+    }
+
     pub(crate) fn initial_token(&self) -> CancellationToken {
         self.initial_turn.clone()
     }
 
     // Reserve terminal delivery before publishing AgentEnd. The host can
-    // wake independent queued work as soon as it observes that event.
+    // wake independent pending work as soon as it observes that event.
     pub(crate) fn take_reply(&self) -> Option<oneshot::Sender<Report>> {
         self.reply.lock().expect("assignment mutex poisoned").take()
     }
@@ -81,13 +98,21 @@ impl ForegroundAssignment {
 }
 
 /// The parent tool future owns this guard. Its drop also reaches a child
-/// continuation that the host is driving outside that future.
-pub(crate) struct AssignmentGuard(pub Arc<ForegroundAssignment>);
+/// continuation that the host is driving outside that future. A drop
+/// before the run's end was stored leaves the assignment abandoned.
+pub(crate) struct AssignmentGuard {
+    pub assignment: Arc<ForegroundAssignment>,
+    pub end_stored: bool,
+}
 
 impl Drop for AssignmentGuard {
     fn drop(&mut self) {
-        self.0.cancel();
-        self.0
+        let assignment = &self.assignment;
+        if !self.end_stored {
+            assignment.abandoned.store(true, Ordering::SeqCst);
+        }
+        assignment.cancel();
+        assignment
             .reply
             .lock()
             .expect("assignment mutex poisoned")

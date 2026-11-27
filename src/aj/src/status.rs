@@ -59,12 +59,12 @@ pub(crate) enum Connection {
 /// the host-owned `AgentLifecycle` once per loop iteration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StatusState {
-    /// Whether the viewed agent has an open turn (`AgentStart`
-    /// without a matching `AgentEnd`).
+    /// Whether the viewed agent has a turn in flight, as the host's
+    /// latest `state` frame said.
     pub(crate) running: bool,
     /// Whether the viewed agent has an in-flight host-driven
-    /// compaction. Compaction doesn't bracket itself with
-    /// `AgentStart`/`AgentEnd`, so this is a separate bit.
+    /// compaction, which the compaction events say, so this is a
+    /// separate bit.
     pub(crate) compacting: bool,
     /// Count of running `Sub(_)` agents, for the footer's activity
     /// indicator.
@@ -288,9 +288,7 @@ impl Widget for StatusLine {
 mod tests {
     use std::time::Duration;
 
-    use aj_agent::events::{AgentEvent, AgentId, AgentSettings, CompactionReason};
-    use aj_app::chat::reduce;
-    use aj_app::session::AgentLifecycle;
+    use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
     use aj_app::theme::Theme;
     use vaxis::vxfw::Command;
 
@@ -332,25 +330,25 @@ mod tests {
     fn pending_assignment_has_no_busy_status_while_its_turn_is_idle() {
         let (line, status) = loader(StatusState::default());
         let chat = Rc::clone(&line.borrow().chat);
-        let mut life = AgentLifecycle::default();
+        let mut host = aj_app::test_support::Watcher::default();
         let child = AgentId::Sub(1);
-        for event in [
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child,
-                task: "work".into(),
-                tool_name: "agent".into(),
-                background: false,
-                settings: AgentSettings {
-                    context_window: 0,
-                    provider: "scripted".into(),
-                    model_id: "scripted".into(),
-                    thinking: "off".into(),
-                    thinking_display: "default".into(),
-                    speed: "standard".into(),
-                    verbosity: "default".into(),
-                },
+        // The start of the run is an entry, which a client shows itself.
+        let start = aj_app::test_support::SpawnOf {
+            task: "work".into(),
+            tool_name: "agent".into(),
+            background: false,
+            settings: AgentSettings {
+                context_window: 0,
+                provider: "scripted".into(),
+                model_id: "scripted".into(),
+                thinking: "off".into(),
+                thinking_display: "default".into(),
+                speed: "standard".into(),
+                verbosity: "default".into(),
             },
+        };
+        host.delegate(&mut chat.borrow_mut(), child, start);
+        for event in [
             AgentEvent::AgentStart {
                 agent_id: child,
                 assignment_pending: true,
@@ -358,27 +356,24 @@ mod tests {
             AgentEvent::AgentEnd {
                 agent_id: child,
                 assignment_pending: true,
-                messages: vec![],
                 waiting: false,
             },
         ] {
+            // What is announced crosses the wire.
             let encoded = serde_json::to_string(&event).unwrap();
             let decoded: aj_wire::DecodedAgentEvent = serde_json::from_str(&encoded).unwrap();
-            let _ = reduce(
-                &mut chat.borrow_mut(),
-                &mut life,
-                decoded.known().unwrap().clone(),
-                None,
-            );
+            let event = decoded.known().unwrap().clone();
+            let _ = host.announce(&mut chat.borrow_mut(), event);
         }
         chat.borrow_mut().set_active_view(child);
-        status.borrow_mut().running = life.is_running(child);
+        status.borrow_mut().running = host.lifecycle().is_running(child);
         assert!(!status.borrow().animating());
         assert!(
             rows(&line).is_empty(),
             "idle assignments have no waiting label"
         );
-        let snapshot = crate::agent_picker::PickerSnapshot::gather(&chat.borrow(), &life);
+        let snapshot =
+            crate::agent_picker::PickerSnapshot::gather(&chat.borrow(), host.lifecycle());
         assert_eq!(
             snapshot
                 .agents
@@ -486,7 +481,12 @@ mod tests {
         });
         assert!(rows(&line)[0].ends_with("Compacting context…"));
 
-        let mut life = AgentLifecycle::default();
+        // The session has something to compact, and a client watches it.
+        let mut host = aj_app::test_support::Watcher::default();
+        let prompt = aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+            aj_models::types::UserMessage::text("a long story"),
+        ));
+        let first = host.message(&mut line.borrow().chat.borrow_mut(), AgentId::Main, prompt);
         for (phase, label) in [
             (
                 CompactionPhase::Summarizing,
@@ -498,36 +498,34 @@ mod tests {
             ),
             (CompactionPhase::Saving, "Compacting: saving…"),
         ] {
-            let _ = reduce(
+            let _ = host.announce(
                 &mut line.borrow().chat.borrow_mut(),
-                &mut life,
                 AgentEvent::CompactionProgress {
                     agent_id: AgentId::Main,
-                    reason: CompactionReason::Manual,
                     phase,
                 },
-                None,
             );
             let r = rows(&line);
             assert!(r[0].ends_with(label), "{phase:?}: {r:?}");
         }
 
-        // `CompactionEnd` clears the phase (via the reducer) and the
-        // busy bit (via the host's status sync), so the label resets
-        // for the next turn.
-        let _ = reduce(
-            &mut line.borrow().chat.borrow_mut(),
-            &mut life,
-            AgentEvent::CompactionEnd {
-                agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-                tokens_before: 100,
-                tokens_after: 50,
-                usage: None,
-                summary: Some("s".into()),
-                error: None,
-            },
+        // The checkpoint's entry clears the phase and the host's status
+        // sync the busy bit, so the label resets for the next turn.
+        let summary = "s".to_string();
+        let checkpoint = host.log().append_compaction(
+            AgentId::Main,
+            summary,
+            first.id,
+            Vec::new(),
+            100,
             None,
+            Default::default(),
+        );
+        checkpoint.expect("store the checkpoint");
+        let _ = host.deliver(&mut line.borrow().chat.borrow_mut());
+        assert_eq!(
+            line.borrow().chat.borrow().compaction_phase(AgentId::Main),
+            None
         );
         line.borrow_mut().status.borrow_mut().compacting = false;
         line.borrow_mut().status.borrow_mut().running = true;

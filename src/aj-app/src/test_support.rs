@@ -13,19 +13,18 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use aj_agent::Agent;
-use aj_agent::bus::SubscriptionHandle;
-use aj_agent::events::{AgentId, AgentSettings, CompactionPhase};
+use aj_agent::events::{AgentEvent, AgentId, AgentSettings, CompactionPhase, SubAgentConclusion};
 use aj_agent::message::{TaskNotificationKind, TaskOutcome};
+use aj_agent::queue::{PendingKind, QueueEdit};
+use aj_agent::store::SessionStore;
 use aj_agent::tool::{TaskId, TaskKind, TaskStatus};
 use aj_conf::Config;
 use aj_models::registry::ModelInfo;
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
 use aj_models::types::{
-    AssistantContent, AssistantMessage, StopReason, StreamOptions, TextContent,
+    AssistantContent, AssistantMessage, StopReason, StreamOptions, TextContent, UserContent,
 };
-use aj_session::{
-    AppendHandoff, ConversationLog, ConversationPersistence, TaggedEvent, persisting_forwarder,
-};
+use aj_session::{Committed, EntryRef, Journal, LogEntryKind, ProjectSessions, SessionLog};
 use aj_wire::QueueState;
 use serde::Serialize;
 use serde_json::Value;
@@ -67,7 +66,7 @@ pub fn scripted_model_info() -> ModelInfo {
 }
 
 /// Finalized text-only assistant reply for scripting one-turn
-/// conversations (no tool calls, `EndTurn`).
+/// exchanges (no tool calls, `EndTurn`).
 pub fn finalized_text_message(text: &str) -> AssistantMessage {
     AssistantMessage {
         content: vec![AssistantContent::Text(TextContent {
@@ -147,20 +146,83 @@ pub fn scripted_run_config_with_window(
     }))
 }
 
+/// Give the main agent a prompt the way a host gives one to a busy agent:
+/// as pending input in the session's store, which a turn started with
+/// [`crate::turn::TurnStart::Wake`] takes.
+pub async fn queue_prompt(journal: &Journal, text: &str) {
+    queue_input(
+        journal,
+        AgentId::Main,
+        QueueEdit::FollowUp(&[UserContent::text(text)]),
+    )
+    .await;
+}
+
+/// Change `agent`'s pending input in the session's store, as a host does
+/// for a command, and publish nothing.
+pub async fn queue_input(journal: &Journal, agent: AgentId, edit: QueueEdit<'_>) -> Option<String> {
+    let edited = journal.edit_input(agent, edit).await;
+    edited.expect("the store takes the edit")
+}
+
+/// Queue `text` for `agent` as a follow-up, as [`queue_input`] does.
+pub async fn queue_follow_up(journal: &Journal, agent: AgentId, text: &str) {
+    queue_input(
+        journal,
+        agent,
+        QueueEdit::FollowUp(&[UserContent::text(text)]),
+    )
+    .await;
+}
+
+/// `agent`'s pending input as the user messages it becomes, steering and
+/// follow-up.
+pub fn queued_messages(
+    journal: &Journal,
+    agent: AgentId,
+) -> (
+    Vec<aj_agent::message::AgentMessage>,
+    Vec<aj_agent::message::AgentMessage>,
+) {
+    SessionStore::waiting(journal, agent).queued()
+}
+
+/// How many steering and follow-up messages wait in the session, for all
+/// its agents.
+pub fn queued_counts(journal: &Journal) -> (usize, usize) {
+    let waiting = journal.all_waiting().into_iter();
+    waiting.fold((0, 0), |(steering, follow_up), (_, waiting)| {
+        let (more_steering, more_follow_up) = waiting.queued();
+        (
+            steering + more_steering.len(),
+            follow_up + more_follow_up.len(),
+        )
+    })
+}
+
+/// The kind of `agent`'s pending input, as the session's store holds it.
+pub fn queued_kind(journal: &Journal, agent: AgentId) -> Option<PendingKind> {
+    let input = SessionStore::waiting(journal, agent).input();
+    input.map(|(kind, _)| kind)
+}
+
+/// The text of `agent`'s pending input, as the session's store holds it.
+/// Empty when nothing is pending.
+pub fn queued_text(journal: &Journal, agent: AgentId) -> String {
+    let input = SessionStore::waiting(journal, agent).input();
+    input.map(|(_, input)| input.text()).unwrap_or_default()
+}
+
 /// Build a headless agent over a fresh (`Create`) session by running
 /// the frontend-agnostic session setup through [`SessionCore::build`],
-/// then decomposing the core into the owned agent, its shared log, and
-/// the persistence subscription. This keeps the seeding sequence in one
-/// place: the same path a live interactive session takes.
-///
-/// The returned [`SubscriptionHandle`] must be kept alive for the life
-/// of the agent: dropping it detaches the persistence listener, so a
-/// caller that needs driven turns persisted (compaction reads the log)
-/// binds it rather than discarding it.
+/// then decomposing the core into the owned agent, its shared log and
+/// its journal. This keeps the seeding sequence in one place: the same
+/// path a live interactive session takes. The agent commits every turn it
+/// is driven through to the log.
 pub fn build_test_agent(
-    persistence: &ConversationPersistence,
+    persistence: &ProjectSessions,
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
-) -> (Agent, Arc<TokioMutex<ConversationLog>>, SubscriptionHandle) {
+) -> (Agent, Arc<TokioMutex<SessionLog>>, Journal) {
     let config = Config::default();
     let spec = SessionSpec::Create {
         entry: SessionEntry::Startup,
@@ -179,39 +241,833 @@ pub fn build_test_agent(
     core.into_test_agent()
 }
 
-/// [`build_test_agent`] with the durable tagger in place of the plain
-/// persistence listener: every event the agent emits arrives on the
-/// returned receiver paired with the log entry it appended, which is the
-/// shape a session host fans out to its clients.
-///
-/// The forwarder persists as well, so the plain listener is dropped here.
-/// Keeping both would append every message twice.
+/// [`build_test_agent`] with the journal's stream: every entry the agent
+/// stores and everything it announces beside arrives on the returned
+/// receiver, which is what a session host fans out to its clients.
 pub fn build_tagged_test_agent(
-    persistence: &ConversationPersistence,
+    persistence: &ProjectSessions,
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
 ) -> (
     Agent,
-    Arc<TokioMutex<ConversationLog>>,
-    SubscriptionHandle,
-    UnboundedReceiver<TaggedEvent>,
+    Arc<TokioMutex<SessionLog>>,
+    Journal,
+    UnboundedReceiver<Committed>,
 ) {
-    let (agent, log, persistence_handle) = build_test_agent(persistence, run_config);
-    drop(persistence_handle);
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let handle = agent.subscribe(persisting_forwarder(
-        Arc::clone(&log),
-        AppendHandoff::default(),
-        tx,
-        aj_session::PersistenceFence::default(),
-    ));
-    (agent, log, handle, rx)
+    let (agent, log, journal) = build_test_agent(persistence, run_config);
+    let rx = journal.stream();
+    (agent, log, journal, rx)
+}
+
+/// The session every frame of this fixture layer belongs to.
+pub const FIXTURE_SESSION: &str = "fixture-session";
+
+/// The epoch the fixture layer's host serves under.
+pub const FIXTURE_EPOCH: &str = "fixture-epoch";
+
+/// What a host says of a session besides its entries: the state no entry
+/// carries.
+#[derive(Clone, Debug, Default)]
+pub struct HostState {
+    /// Whether the main agent takes a turn.
+    pub working: bool,
+    pub turn_interrupted: bool,
+    /// The sub-agents the host runs.
+    pub sub_agents: aj_wire::LiveSubAgents,
+    /// The notice of a session that is not stored yet. A fixture that
+    /// holds the session's log says what the log's draft says.
+    pub draft_context: Option<String>,
+    pub tasks: aj_wire::TaskTable,
+    pub queues: QueueState,
+}
+
+/// The frames of the attach block a host serves a client of `session`
+/// that offers the position `after`: the opening `state`, the entries a
+/// read of the store returns for that position, and `caught_up`.
+pub fn attach_frames(
+    session: &str,
+    epoch: &str,
+    read: &aj_session::BranchRead,
+    after: Option<u64>,
+    settings: AgentSettings,
+    host: &HostState,
+) -> Vec<aj_wire::Frame> {
+    let block = read.block(after).expect("read the block");
+    block_frames(session, epoch, block, settings, host)
+}
+
+/// The frames of an attach block that gives a client `block` (see
+/// [`attach_frames`]).
+fn block_frames(
+    session: &str,
+    epoch: &str,
+    block: aj_session::ClientBlock,
+    settings: AgentSettings,
+    host: &HostState,
+) -> Vec<aj_wire::Frame> {
+    let mut frames = vec![state_frame(session, epoch, true, settings, host)];
+    if block.start.is_some() || !block.entries.entries.is_empty() {
+        frames.push(aj_wire::Frame::Entries {
+            session: session.to_string(),
+            epoch: epoch.to_string(),
+            start: block.start,
+            entries: block.entries.sent(),
+        });
+    }
+    frames.push(aj_wire::Frame::CaughtUp {
+        session: session.to_string(),
+        epoch: epoch.to_string(),
+        last_seq: block.last_seq,
+        tasks: host.tasks.clone(),
+        queues: host.queues.clone(),
+    });
+    frames
+}
+
+/// The `state` frame of a host that says `host`: the one that opens an
+/// attach block, or the one it publishes when what it says changed.
+pub fn state_frame(
+    session: &str,
+    epoch: &str,
+    opens_block: bool,
+    settings: AgentSettings,
+    host: &HostState,
+) -> aj_wire::Frame {
+    aj_wire::Frame::State {
+        turn_interrupted: host.turn_interrupted,
+        session: session.to_string(),
+        epoch: epoch.to_string(),
+        opens_block,
+        working: host.working,
+        settings,
+        oracle_settings: None,
+        goal: None,
+        turn_outcome: None,
+        credential_warning: None,
+        sub_agents: host.sub_agents.clone(),
+        draft_context: host.draft_context.clone(),
+    }
+}
+
+/// The frame a host publishes for one item of its journal's stream.
+pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Frame {
+    match item {
+        Committed::Entries(entries) => aj_wire::Frame::Entries {
+            session: session.to_string(),
+            epoch: epoch.to_string(),
+            start: None,
+            entries: entries.sent(),
+        },
+        Committed::Event { event } => aj_wire::Frame::Event {
+            session: session.to_string(),
+            epoch: epoch.to_string(),
+            event: event.into(),
+        },
+    }
+}
+
+/// One client of the fixture session and the model it shows the session
+/// in: a real [`SessionClient`] that is given what a host sends. It
+/// decides nothing of what is shown.
+pub struct View {
+    pub client: SessionClient,
+    pub chat: ChatState,
+}
+
+impl View {
+    /// A client that has attached nothing, with a model for `settings`.
+    pub fn new(settings: AgentSettings) -> Self {
+        Self {
+            client: SessionClient::new(FIXTURE_SESSION.to_string()),
+            chat: ChatState::new(settings),
+        }
+    }
+
+    /// A client that attached before the session held an entry and was
+    /// then given `items` of the journal's stream as they were published.
+    pub fn watching(items: impl IntoIterator<Item = Committed>) -> Self {
+        let mut view = Self::new(fixture_settings());
+        // What a read returns of a session the store does not hold yet:
+        // a block that starts afresh and carries no entry.
+        let empty = aj_session::ClientBlock {
+            start: Some(aj_session::ViewStart {
+                from: 1,
+                usage: Default::default(),
+                shown_from: 1,
+            }),
+            entries: Default::default(),
+            last_seq: 0,
+        };
+        let (settings, host) = (view.settings(), HostState::default());
+        for frame in block_frames(FIXTURE_SESSION, FIXTURE_EPOCH, empty, settings, &host) {
+            let _ = view.apply(frame);
+        }
+        for item in items {
+            view.stream(item);
+        }
+        view
+    }
+
+    /// A client that attaches to `log` now, to a host that runs nothing.
+    pub fn attaching(log: &SessionLog) -> Self {
+        let mut view = Self::new(fixture_settings());
+        let host = HostState {
+            draft_context: log.draft_context(),
+            ..HostState::default()
+        };
+        view.attach(&log.client_read(), FIXTURE_EPOCH, &host);
+        view
+    }
+
+    pub fn apply(&mut self, frame: aj_wire::Frame) -> crate::chat::Redraw {
+        self.client.apply(&mut self.chat, frame)
+    }
+
+    /// Apply the attach block a host serves under `epoch` for the cursor
+    /// this client offers. A cursor from another epoch says nothing about
+    /// this one, so the block then starts afresh.
+    pub fn attach(&mut self, read: &aj_session::BranchRead, epoch: &str, host: &HostState) {
+        let cursor = self.client.cursor().filter(|cursor| cursor.epoch == epoch);
+        let after = cursor.map(|cursor| cursor.seq);
+        let settings = self.settings();
+        for frame in attach_frames(FIXTURE_SESSION, epoch, read, after, settings, host) {
+            let _ = self.apply(frame);
+        }
+    }
+
+    /// Apply the `state` frame a host under `epoch` publishes when what
+    /// it says of the session changes to `host`. A journal's stream holds
+    /// no such frame: the host's driver publishes it beside the stream.
+    pub fn host_says(&mut self, epoch: &str, host: &HostState) {
+        let frame = state_frame(FIXTURE_SESSION, epoch, false, self.settings(), host);
+        let _ = self.apply(frame);
+    }
+
+    /// Apply one item of a journal's stream as the host publishes it.
+    pub fn stream(&mut self, item: Committed) {
+        let _ = self.apply(stream_frame(FIXTURE_SESSION, FIXTURE_EPOCH, item));
+    }
+
+    /// The main agent's settings as the model holds them, which is what
+    /// the host's `state` says of a session whose settings did not change.
+    fn settings(&self) -> AgentSettings {
+        let settings = self.chat.footers().settings(AgentId::Main);
+        settings.cloned().expect("a model has its main settings")
+    }
+
+    /// The rows of `agent`'s transcript.
+    pub fn rows(&self, agent: AgentId) -> &[Entry] {
+        let transcript = self.chat.transcript(agent);
+        transcript.map(|t| t.entries()).unwrap_or_default()
+    }
+
+    pub fn canonical(&self) -> CanonicalState {
+        CanonicalState::of(&self.chat, &self.client)
+    }
+}
+
+/// The settings of a model the fixture layer makes.
+fn fixture_settings() -> AgentSettings {
+    AgentSettings {
+        context_window: 0,
+        provider: "scripted".into(),
+        model_id: "scripted".into(),
+        thinking: "off".into(),
+        thinking_display: "default".into(),
+        speed: "standard".into(),
+        verbosity: "default".into(),
+    }
+}
+
+/// One thing a host sends a client that watches: an entry it stored for
+/// an agent, or an event it announces beside its entries.
+#[derive(Clone, Debug)]
+pub enum Sent {
+    Entry(AgentId, LogEntryKind),
+    Event(AgentEvent),
+}
+
+impl From<AgentEvent> for Sent {
+    fn from(event: AgentEvent) -> Self {
+        Sent::Event(event)
+    }
+}
+
+impl Sent {
+    /// The entry of `message`, stored for `agent`.
+    pub fn message(agent: AgentId, message: aj_agent::message::AgentMessage) -> Self {
+        Sent::Entry(agent, LogEntryKind::Message { message })
+    }
+
+    /// The entry of `agent`'s response `response`.
+    pub fn response(agent: AgentId, response: AssistantMessage) -> Self {
+        let message = aj_models::types::Message::Assistant(response);
+        Self::message(agent, aj_agent::message::AgentMessage::wire(message))
+    }
+
+    /// The entry of a completed response of `agent` that makes `calls`
+    /// and says nothing: each call's id, tool and arguments.
+    pub fn calls(agent: AgentId, calls: &[(&str, &str, Value)]) -> Self {
+        let calls = calls.iter().map(|(id, tool, arguments)| {
+            AssistantContent::ToolCall(aj_models::types::ToolCall {
+                is_raw: false,
+                id: id.to_string(),
+                name: tool.to_string(),
+                arguments: arguments.clone(),
+            })
+        });
+        let mut response = finalized_text_message("");
+        response.content = calls.collect();
+        response.stop_reason = StopReason::ToolUse;
+        Self::response(agent, response)
+    }
+
+    /// The entry of the result of `agent`'s tool call `call_id`, with its
+    /// details stored as an agent stores them.
+    pub fn tool_result(
+        agent: AgentId,
+        call_id: &str,
+        tool: &str,
+        details: &aj_agent::tool::ToolDetails,
+        content: Vec<UserContent>,
+        is_error: bool,
+    ) -> Self {
+        let result = aj_models::types::ToolResultMessage {
+            content,
+            details: Some(serde_json::to_value(details).expect("details serialize")),
+            ..aj_models::types::ToolResultMessage::text(call_id, tool, "", is_error)
+        };
+        let message = aj_models::types::Message::ToolResult(result);
+        Self::message(agent, aj_agent::message::AgentMessage::wire(message))
+    }
+
+    /// The entry that starts the run of the sub-agent `child` for the
+    /// tool call `call_id` of the main agent.
+    pub fn spawn(child: AgentId, call_id: &str, start: SpawnOf) -> Self {
+        let spawn = LogEntryKind::SubAgentSpawn {
+            task: start.task,
+            tool_name: start.tool_name,
+            call_id: Some(call_id.to_string()),
+            background: start.background,
+            settings: start.settings,
+        };
+        assert!(matches!(child, AgentId::Sub(_)), "a run is a sub-agent's");
+        Sent::Entry(child, spawn)
+    }
+
+    /// The entry that ends the run of the sub-agent `child`.
+    pub fn run_end(child: AgentId, report: &str, conclusion: SubAgentConclusion) -> Self {
+        assert!(matches!(child, AgentId::Sub(_)), "a run is a sub-agent's");
+        let report = report.to_string();
+        Sent::Entry(child, LogEntryKind::SubAgentEnd { conclusion, report })
+    }
+}
+
+/// What a spawn entry records of a run besides its call.
+#[derive(Clone, Debug)]
+pub struct SpawnOf {
+    pub task: String,
+    pub tool_name: String,
+    pub background: bool,
+    pub settings: AgentSettings,
+}
+
+/// What an agent stores when the main agent delegates to the sub-agent
+/// `child`: its response that makes the one call of `start`'s tool, and
+/// the spawn entry of the run for that call. Returns the call's id with
+/// the two entries, in order.
+///
+/// The response's id is the call's with `m-` before it, so that two
+/// sessions written alike show alike.
+pub fn delegation(child: AgentId, start: SpawnOf) -> (String, [Sent; 2]) {
+    let AgentId::Sub(n) = child else {
+        panic!("a run is a sub-agent's");
+    };
+    let call = format!("spawn-{n}");
+    let arguments = serde_json::json!({"task": start.task});
+    // A spawn entry that names no tool is of an `agent` call.
+    let called = match start.tool_name.as_str() {
+        "" => "agent",
+        named => named,
+    };
+    let delegating = Sent::calls(AgentId::Main, &[(&call, called, arguments)]);
+    let Sent::Entry(_, LogEntryKind::Message { mut message }) = delegating else {
+        unreachable!("a response is a message");
+    };
+    message.set_id(format!("m-{call}"));
+    let delegating = Sent::message(AgentId::Main, message);
+    let spawn = Sent::spawn(child, &call, start);
+    (call, [delegating, spawn])
+}
+
+/// Store `entry` for `agent` in `log` where an agent stores it: at the
+/// end of the agent's thread, or, for a sub-agent with no run on the
+/// branch, as the start of its run at the main agent's head.
+pub fn store_as_agent(
+    log: &mut SessionLog,
+    agent: AgentId,
+    entry: LogEntryKind,
+) -> Result<EntryRef, aj_session::SessionError> {
+    match agent {
+        AgentId::Sub(n) if log.latest_leaf(agent).is_none() => {
+            let head = log.head().cloned();
+            let at = head.expect("a run starts at an entry of the main agent");
+            log.start_run(n, at, entry)
+        }
+        _ => log.append(agent, entry),
+    }
+}
+
+/// A session a test writes as an agent does, with the commits a host
+/// sends of it.
+struct Written {
+    log: SessionLog,
+    /// Position of the last entry a commit carried.
+    sent: u64,
+    /// Where the session is stored. Dropped after the log that writes it.
+    _dir: ScratchDir,
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        let dir = ScratchDir::new();
+        let persistence = aj_session::ProjectSessions::new(dir.0.clone());
+        let log = SessionLog::create(&persistence).expect("create the session");
+        Self {
+            log,
+            sent: 0,
+            _dir: dir,
+        }
+    }
+}
+
+/// A directory of its own for one fixture's session, removed when the
+/// fixture drops. Made with `std` alone: this module is compiled into the
+/// crate under a feature, and the crate takes no dependency for it.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The process id and a counter name a directory no other fixture
+        // of this run or of a concurrent one has. `create_dir` refuses a
+        // name that exists, so a stale one from a crashed run is not
+        // shared either.
+        let name = format!("aj-fixture-session-{}-{n}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir(&path).expect("create the fixture's scratch directory");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Written {
+    fn write(&mut self, agent: AgentId, entry: LogEntryKind) -> EntryRef {
+        let stored = store_as_agent(&mut self.log, agent, entry);
+        stored.expect("the session takes the entry")
+    }
+
+    /// The commit of the entries after the last one sent, read from the
+    /// store as a host reads the entries after a position, for a client
+    /// of `session` under `epoch`. A draft's entries are not stored, so
+    /// they are in no commit until the write that creates the session.
+    fn commit(&mut self, session: &str, epoch: &str) -> Option<aj_wire::Frame> {
+        let block = self.log.client_read().block(Some(self.sent));
+        let block = block.expect("read the commit");
+        if block.start.is_some() || block.entries.entries.is_empty() {
+            return None;
+        }
+        self.sent = block.last_seq;
+        Some(aj_wire::Frame::Entries {
+            session: session.to_string(),
+            epoch: epoch.to_string(),
+            start: None,
+            entries: block.entries.sent(),
+        })
+    }
+}
+
+/// The commits a host of `session` under `epoch` sends a client that
+/// watches while an agent stores `entries`, in order, in a session that
+/// held nothing: for a test whose client is attached to a host the test
+/// plays itself, frame by frame.
+pub fn commit_frames(session: &str, epoch: &str, entries: Vec<Sent>) -> Vec<aj_wire::Frame> {
+    let mut written = Written::default();
+    let mut frames = Vec::new();
+    for sent in entries {
+        let Sent::Entry(agent, entry) = sent else {
+            panic!("an event is not stored");
+        };
+        written.write(agent, entry);
+        frames.extend(written.commit(session, epoch));
+    }
+    frames
+}
+
+/// A session a test writes as a host does, and one client that watches
+/// it: every entry the test stores goes to a real [`SessionLog`] and
+/// reaches a real [`SessionClient`] as the commit a read of the store
+/// returns, and every event as the frame a host publishes. The model the
+/// client shows the session in stays with the test, as it stays with a
+/// frontend.
+///
+/// The client attaches when it is first given something: to the session
+/// as the store holds it then. That is the empty session, so the client
+/// watches from the first entry on, unless the test stored entries
+/// before ([`Self::store_unseen`]), which makes it a client that attaches
+/// late.
+///
+/// This decides nothing a client decides: which runs go on, what an
+/// entry shows and when the model starts afresh are the client's. It
+/// decides two things a host does. A sub-agent with no run on the branch
+/// starts its run at the main agent's head, which is where an agent
+/// spawns one. And it says which agents run and whether the session is a
+/// draft as a host does, in a `state` frame whenever that changes (see
+/// [`Self::note`]).
+pub struct Watcher {
+    session: Written,
+    client: SessionClient,
+    /// The epoch the host serves under.
+    epoch: String,
+    /// What the host says of the session now.
+    host: HostState,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self {
+            session: Written::default(),
+            client: SessionClient::new(FIXTURE_SESSION.to_string()),
+            epoch: FIXTURE_EPOCH.to_string(),
+            host: HostState::default(),
+        }
+    }
+}
+
+impl Watcher {
+    /// Store `entry` for `agent` and send the client the commit.
+    pub fn store(&mut self, chat: &mut ChatState, agent: AgentId, entry: LogEntryKind) -> EntryRef {
+        self.attached(chat);
+        let sent = Sent::Entry(agent, entry.clone());
+        let stored = self.session.write(agent, entry);
+        // A host says what a commit changed before it sends the commit.
+        self.note(chat, &sent);
+        let _ = self.commit(chat);
+        stored
+    }
+
+    /// Say which agents run after `sent`, and what the session's draft
+    /// shows, as a host does: in a `state` frame, when it changed.
+    ///
+    /// A host reads this from the turns it drives and the turn state its
+    /// store holds. Here it follows what the test gives. The main agent
+    /// works between its `AgentStart` and its `AgentEnd`. A sub-agent runs
+    /// from its spawn entry or its `AgentStart` to its end entry or its
+    /// `AgentEnd`. It is assigned from a foreground spawn to its end
+    /// entry, and as its `AgentStart` and `AgentEnd` say.
+    fn note(&mut self, chat: &mut ChatState, sent: &Sent) {
+        let said = |host: &HostState| {
+            let subs = host.sub_agents.clone();
+            (host.working, subs, host.draft_context.clone())
+        };
+        let before = said(&self.host);
+        self.host.draft_context = self.session.log.draft_context();
+        let host = &mut self.host;
+        let set = |list: &mut Vec<usize>, n: usize, present: bool| {
+            list.retain(|held| *held != n);
+            if present {
+                list.push(n);
+                list.sort_unstable();
+            }
+        };
+        match sent {
+            Sent::Entry(AgentId::Sub(n), LogEntryKind::SubAgentSpawn { background, .. }) => {
+                set(&mut host.sub_agents.running, *n, true);
+                set(&mut host.sub_agents.assigned, *n, !background);
+            }
+            Sent::Entry(AgentId::Sub(n), LogEntryKind::SubAgentEnd { .. }) => {
+                set(&mut host.sub_agents.running, *n, false);
+                set(&mut host.sub_agents.assigned, *n, false);
+            }
+            Sent::Event(AgentEvent::AgentStart {
+                agent_id,
+                assignment_pending,
+            }) => match agent_id {
+                AgentId::Main => host.working = true,
+                AgentId::Sub(n) => {
+                    set(&mut host.sub_agents.running, *n, true);
+                    set(&mut host.sub_agents.assigned, *n, *assignment_pending);
+                }
+            },
+            Sent::Event(AgentEvent::AgentEnd {
+                agent_id,
+                assignment_pending,
+                ..
+            }) => match agent_id {
+                AgentId::Main => host.working = false,
+                AgentId::Sub(n) => {
+                    set(&mut host.sub_agents.running, *n, false);
+                    set(&mut host.sub_agents.assigned, *n, *assignment_pending);
+                }
+            },
+            _ => {}
+        }
+        if said(&self.host) != before {
+            self.say(chat);
+        }
+    }
+
+    /// Send the client the `state` frame of what the host says now.
+    fn say(&mut self, chat: &mut ChatState) {
+        let settings = chat.footers().settings(AgentId::Main);
+        let settings = settings.cloned().expect("a model has its main settings");
+        let frame = state_frame(FIXTURE_SESSION, &self.epoch, false, settings, &self.host);
+        let _ = self.client.apply(chat, frame);
+    }
+
+    /// The host says `host` from now on, and the client is sent the
+    /// `state` frame that says so.
+    pub fn host_says(&mut self, chat: &mut ChatState, host: HostState) {
+        self.attached(chat);
+        self.host = host;
+        self.host.draft_context = self.session.log.draft_context();
+        self.say(chat);
+    }
+
+    /// The client raises `event` itself, as a frontend does for what its
+    /// own gesture earned: the confirmation in a command's answer.
+    pub fn raise(&mut self, chat: &mut ChatState, event: AgentEvent) {
+        let _ = self.client.apply_local(chat, event);
+    }
+
+    /// Store `message` for `agent` (see [`Self::store`]).
+    pub fn message(
+        &mut self,
+        chat: &mut ChatState,
+        agent: AgentId,
+        message: aj_agent::message::AgentMessage,
+    ) -> EntryRef {
+        self.store(chat, agent, LogEntryKind::Message { message })
+    }
+
+    /// The main agent delegates to the sub-agent `child`: store the
+    /// entries of [`delegation`]. Returns the call's id.
+    pub fn delegate(&mut self, chat: &mut ChatState, child: AgentId, start: SpawnOf) -> String {
+        let (call, entries) = delegation(child, start);
+        for entry in entries {
+            let _ = self.give(chat, entry);
+        }
+        call
+    }
+
+    /// Send the client `event` as the host announces it.
+    pub fn announce(&mut self, chat: &mut ChatState, event: AgentEvent) -> crate::chat::Redraw {
+        self.attached(chat);
+        let sent = Sent::Event(event.clone());
+        let item = Committed::Event { event };
+        let frame = stream_frame(FIXTURE_SESSION, &self.epoch, item);
+        let redraw = self.client.apply(chat, frame);
+        self.note(chat, &sent);
+        redraw
+    }
+
+    /// [`Self::store`] or [`Self::announce`] what `sent` is.
+    pub fn give(&mut self, chat: &mut ChatState, sent: impl Into<Sent>) -> crate::chat::Redraw {
+        match sent.into() {
+            Sent::Event(event) => self.announce(chat, event),
+            Sent::Entry(agent, entry) => {
+                let _ = self.store(chat, agent, entry);
+                crate::chat::Redraw(true)
+            }
+        }
+    }
+
+    /// The client attaches, to a host that says `host`: it offers the
+    /// cursor it has and applies the block the host serves for it. A
+    /// client that attached before attaches again, as after a lost
+    /// connection.
+    pub fn attach_now(&mut self, chat: &mut ChatState, host: &HostState) {
+        self.attach(chat, host);
+    }
+
+    /// The session's host is replaced by one that serves under a new
+    /// epoch and says `host`, and the client attaches to it. Its cursor
+    /// says nothing of the new epoch, so the block starts it afresh.
+    pub fn attach_to_new_host(&mut self, chat: &mut ChatState, host: &HostState) {
+        self.epoch.push_str("-next");
+        self.attach(chat, host);
+    }
+
+    /// Store what `sent` is without sending it: what a host commits
+    /// while the client is not attached. [`Self::attach_now`] delivers it.
+    pub fn store_unseen(&mut self, sent: Sent) -> EntryRef {
+        let Sent::Entry(agent, entry) = sent else {
+            panic!("an event is not stored");
+        };
+        self.session.write(agent, entry)
+    }
+
+    pub fn lifecycle(&self) -> &AgentLifecycle {
+        self.client.lifecycle()
+    }
+
+    pub fn client(&self) -> &SessionClient {
+        &self.client
+    }
+
+    /// The session's log, for a write [`Self::store`] has no shape for.
+    /// [`Self::deliver`] sends the client what such a write committed.
+    pub fn log(&mut self) -> &mut SessionLog {
+        &mut self.session.log
+    }
+
+    /// Send the client what the log committed since the last commit it
+    /// was sent.
+    pub fn deliver(&mut self, chat: &mut ChatState) -> crate::chat::Redraw {
+        self.attached(chat);
+        self.commit(chat)
+    }
+
+    /// The first attach, to a host that runs nothing, unless the client
+    /// has attached.
+    fn attached(&mut self, chat: &mut ChatState) {
+        if !self.client.holds_attachment() {
+            self.attach(chat, &HostState::default());
+        }
+    }
+
+    fn attach(&mut self, chat: &mut ChatState, host: &HostState) {
+        let read = self.session.log.client_read();
+        let cursor = self.client.cursor();
+        let cursor = cursor.filter(|cursor| cursor.epoch == self.epoch);
+        let after = cursor.map(|cursor| cursor.seq);
+        let settings = chat.footers().settings(AgentId::Main);
+        let settings = settings.cloned().expect("a model has its main settings");
+        let host = HostState {
+            draft_context: self.session.log.draft_context(),
+            ..host.clone()
+        };
+        let frames = attach_frames(FIXTURE_SESSION, &self.epoch, &read, after, settings, &host);
+        for frame in frames {
+            let _ = self.client.apply(chat, frame);
+        }
+        self.host = host;
+        self.session.sent = read.last_seq();
+    }
+
+    /// Send the client the commit of what was stored since the last one.
+    fn commit(&mut self, chat: &mut ChatState) -> crate::chat::Redraw {
+        match self.session.commit(FIXTURE_SESSION, &self.epoch) {
+            Some(frame) => self.client.apply(chat, frame),
+            None => crate::chat::Redraw(false),
+        }
+    }
+}
+
+/// The entries a frame carries, as a client reads them.
+pub fn entries_of(entries: &aj_wire::Entries<aj_wire::SentEntry>) -> aj_session::Entries {
+    let entries = entries.clone();
+    entries.read().expect("entries this build reads")
+}
+
+/// The messages committed in `frames`, in order, each with its agent.
+pub fn stored_messages(
+    frames: &[aj_wire::Frame],
+) -> Vec<(AgentId, aj_agent::message::AgentMessage)> {
+    let mut messages = Vec::new();
+    for frame in frames {
+        let aj_wire::Frame::Entries { entries, .. } = frame else {
+            continue;
+        };
+        for placed in entries_of(entries).entries {
+            if let (Some(agent), aj_session::LogEntryKind::Message { message }) =
+                (placed.entry.agent(), &placed.entry.entry)
+            {
+                messages.push((agent, message.clone()));
+            }
+        }
+    }
+    messages
+}
+
+/// The frame that says an attach block starts afresh, at the session's
+/// first entry and with no entry of its own.
+pub fn fresh_block(session: &str, epoch: &str) -> aj_wire::Frame {
+    aj_wire::Frame::Entries {
+        session: session.to_string(),
+        epoch: epoch.to_string(),
+        start: Some(aj_wire::ViewStart {
+            from: 1,
+            usage: Default::default(),
+            shown_from: 1,
+        }),
+        entries: Default::default(),
+    }
+}
+
+/// The frame of one commit: `message` as the entry at position `seq` of
+/// the session's first thread, under the message's id.
+pub fn message_entry(
+    session: &str,
+    epoch: &str,
+    seq: u64,
+    message: aj_agent::message::AgentMessage,
+) -> aj_wire::Frame {
+    let entry = aj_session::LogEntry {
+        id: message.id().to_string(),
+        parent_id: None,
+        timestamp: None,
+        thread: aj_session::ThreadKind::Main,
+        agent_id: None,
+        entry: aj_session::LogEntryKind::Message { message },
+    };
+    let thread = aj_session::ThreadInfo {
+        id: 1,
+        sub_agent: None,
+        parent: None,
+    };
+    aj_wire::Frame::Entries {
+        session: session.to_string(),
+        epoch: epoch.to_string(),
+        start: None,
+        entries: aj_session::Entries {
+            threads: vec![thread],
+            entries: vec![aj_session::PlacedEntry {
+                seq,
+                thread: 1,
+                entry: Arc::new(entry),
+            }],
+        }
+        .sent(),
+    }
+}
+
+/// [`message_entry`] for an entry that shows a notice of `text`: host
+/// context with that notice, under the id `entry_id`.
+pub fn notice_entry(
+    session: &str,
+    epoch: &str,
+    seq: u64,
+    entry_id: &str,
+    text: &str,
+) -> aj_wire::Frame {
+    let notice = Some(text.to_string());
+    let mut message =
+        aj_agent::message::AgentMessage::internal_context_with_notice(String::new(), notice);
+    message.set_id(entry_id.to_string());
+    message_entry(session, epoch, seq, message)
 }
 
 /// Comparable projection of a [`ChatState`] and the client that folded
 /// into it: the equality oracle for reducer-equivalence tests, and the
 /// full form of the canonical form's two tiers.
 ///
-/// Two states that would render the same conversation project onto the
+/// Two states that would render the same session project onto the
 /// same value, so `assert_eq!` on this type answers "did these two folds
 /// arrive at the same place". `ChatState` itself is not comparable (no
 /// `PartialEq`, and the reducer stamps `Instant::now()` into entries), so
@@ -232,7 +1088,7 @@ pub fn build_tagged_test_agent(
 ///   stream.
 /// - Raw [`EntryId`](crate::chat::EntryId)s. Positional order carries the
 ///   same information without coupling the oracle to append counters,
-///   which two folds of the same conversation legitimately differ on.
+///   which two folds of the same session legitimately differ on.
 /// - A sub-agent box's `latest_activity`: transient detail a re-attach
 ///   quiesce drops, so two converged states may hold different values.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -248,7 +1104,7 @@ pub struct CanonicalState {
     /// The pending messages the client is tracking, in canonical agent
     /// order.
     pub queue: Vec<CanonicalQueue>,
-    /// Agents with an open `AgentStart`, in canonical agent order.
+    /// Agents the latest `state` said run, in canonical agent order.
     pub running: Vec<AgentId>,
     /// Agents with an in-flight compaction, in canonical agent order.
     pub compacting: Vec<AgentId>,
@@ -286,10 +1142,10 @@ pub struct CanonicalTask {
     pub kind: TaskKind,
     pub label: String,
     pub status: TaskStatus,
-    /// The launching call, which is how the task's output finds its cell.
+    /// The launching call, which is how the task's status finds its cell.
     pub call_id: String,
     /// Where that cell sits in the owner's transcript, so two states that
-    /// differ in whether a `TaskOutput` will paint read as different.
+    /// differ in whether the task has a cell to badge read as different.
     pub cell: Option<usize>,
 }
 
@@ -358,7 +1214,7 @@ pub enum CanonicalEntry {
         text: String,
         entry: Option<String>,
     },
-    TurnUsage {
+    RoundUsage {
         agent: AgentId,
         source_entry: Option<String>,
         usage: Value,
@@ -473,8 +1329,10 @@ impl CanonicalState {
                 status: info.status,
                 call_id: info.call_id.clone(),
                 cell: chat
-                    .task_cell(id)
-                    .and_then(|(owner, entry)| position_of(chat, owner, entry)),
+                    .render
+                    .get(&info.owner)
+                    .and_then(|render| render.tool_index.get(&info.call_id).copied())
+                    .and_then(|entry| position_of(chat, info.owner, entry)),
             })
             .collect();
 
@@ -620,11 +1478,6 @@ pub fn dangling_entry_ids(chat: &ChatState) -> Vec<String> {
                 problems.push(format!("tool_index[{call_id}] for {agent:?} dangles"));
             }
         }
-        for (message_id, &entry) in &render.message_index {
-            if !resolves(entry) {
-                problems.push(format!("message_index[{message_id}] for {agent:?} dangles"));
-            }
-        }
     }
     // The task table's launch cells resolve through `tool_index`, which
     // the loop above already covers, so it needs no check of its own.
@@ -725,7 +1578,7 @@ fn canonical_entry(entry: &Entry) -> CanonicalEntry {
             text: n.text.clone(),
             entry: n.entry.clone(),
         },
-        EntryKind::TurnUsage(u) => CanonicalEntry::TurnUsage {
+        EntryKind::RoundUsage(u) => CanonicalEntry::RoundUsage {
             agent: u.agent_id,
             source_entry: u.source_entry.clone(),
             usage: json(&u.usage),
@@ -744,10 +1597,9 @@ fn canonical_entry(entry: &Entry) -> CanonicalEntry {
 mod tests {
     use super::*;
 
-    use aj_agent::events::{AgentEvent, CompactionReason};
+    use aj_agent::events::AgentEvent;
     use aj_agent::message::AgentMessage;
     use aj_agent::tool::TaskKind;
-    use aj_agent::types::TokenUsage;
     use aj_models::streaming::AssistantMessageEvent;
     use aj_models::types::{Message, TextContent, UserContent, UserMessage};
     use aj_wire::Frame;
@@ -771,8 +1623,26 @@ mod tests {
         }
     }
 
-    /// A fold of one run, optionally with a locally raised `notice` at the
-    /// head of it.
+    /// The response with which the main agent delegates through `call`.
+    fn delegating(call: &str) -> AgentMessage {
+        let mut response = finalized_text_message("");
+        response.content = vec![aj_models::types::AssistantContent::ToolCall(
+            aj_models::types::ToolCall {
+                is_raw: false,
+                id: call.to_string(),
+                name: "agent".to_string(),
+                arguments: serde_json::json!({"task": "look into it"}),
+            },
+        )];
+        response.stop_reason = StopReason::ToolUse;
+        let mut message = AgentMessage::wire(Message::Assistant(response));
+        // Fixed, so that two sessions with this response show the same.
+        message.set_id(format!("m-{call}"));
+        message
+    }
+
+    /// What a client shows that watched one run, optionally with a locally
+    /// raised `notice` at the head of it.
     ///
     /// The rows behind the notice are the point: a sub-agent box and a
     /// task's launch cell both record where they sit, so a mask that drops
@@ -782,12 +1652,9 @@ mod tests {
             context_window: 200_000,
             ..agent_settings()
         });
-        let mut lifecycle = AgentLifecycle::default();
-        let mut apply = |chat: &mut ChatState, event| {
-            let _ = reduce(chat, &mut lifecycle, event, None);
-        };
+        let mut host = Watcher::default();
         if let Some(text) = notice {
-            apply(
+            let _ = host.announce(
                 &mut chat,
                 AgentEvent::Notice {
                     agent_id: AgentId::Main,
@@ -795,18 +1662,16 @@ mod tests {
                 },
             );
         }
-        apply(
-            &mut chat,
-            AgentEvent::SubAgentStart {
-                parent: AgentId::Main,
-                child: AgentId::Sub(1),
-                task: "look into it".to_string(),
-                tool_name: "agent".into(),
-                background: false,
-                settings: agent_settings(),
-            },
-        );
-        apply(
+        host.message(&mut chat, AgentId::Main, delegating("call-agent"));
+        let spawn = LogEntryKind::SubAgentSpawn {
+            task: "look into it".to_string(),
+            tool_name: "agent".into(),
+            call_id: Some("call-agent".into()),
+            background: false,
+            settings: agent_settings(),
+        };
+        host.store(&mut chat, AgentId::Sub(1), spawn);
+        let _ = host.announce(
             &mut chat,
             AgentEvent::ToolExecutionStart {
                 agent_id: AgentId::Main,
@@ -815,7 +1680,7 @@ mod tests {
                 args: serde_json::json!({"command": "sleep 30"}),
             },
         );
-        apply(
+        let _ = host.announce(
             &mut chat,
             AgentEvent::TaskStart {
                 agent_id: AgentId::Main,
@@ -827,7 +1692,7 @@ mod tests {
                 label: "sleep 30".to_string(),
             },
         );
-        CanonicalState::of_reduced(&chat, &lifecycle)
+        CanonicalState::of(&chat, host.client())
     }
 
     /// Relative equality cannot reveal a field removed from both sides of the
@@ -839,51 +1704,54 @@ mod tests {
             context_window: 200_000,
             ..agent_settings()
         });
-        let mut lifecycle = AgentLifecycle::default();
-        let mut assistant =
-            AgentMessage::wire(Message::Assistant(finalized_text_message("answer")));
-        assistant.set_id("message-assistant".to_string());
-        {
-            let mut apply = |event| {
-                let _ = reduce(&mut chat, &mut lifecycle, event, None);
-            };
-            apply(AgentEvent::AgentStart {
+        let mut host = Watcher::default();
+        let mut answer = finalized_text_message("answer");
+        answer.usage.input = 1_000;
+        answer.usage.output = 10;
+        answer.usage.cache_write = 50;
+        answer.usage.cache_read = 200;
+        let announce = |host: &mut Watcher, chat: &mut ChatState, event| {
+            let _ = host.announce(chat, event);
+        };
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::AgentStart {
                 agent_id: AgentId::Main,
                 assignment_pending: false,
-            });
-            apply(AgentEvent::CompactionStart {
+            },
+        );
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::CompactionStart {
                 agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-            });
-            apply(AgentEvent::CompactionProgress {
+            },
+        );
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::CompactionProgress {
                 agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
                 phase: CompactionPhase::Saving,
-            });
-            apply(AgentEvent::MessageEnd {
-                agent_id: AgentId::Main,
-                message: assistant,
-            });
-            apply(AgentEvent::UsageUpdate {
-                agent_id: AgentId::Main,
-                usage: TokenUsage {
-                    accumulated_input: 0,
-                    turn_input: 1_000,
-                    accumulated_output: 0,
-                    turn_output: 10,
-                    accumulated_cache_write: 0,
-                    turn_cache_write: 50,
-                    accumulated_cache_read: 0,
-                    turn_cache_read: 200,
-                },
-            });
-            apply(AgentEvent::ToolExecutionStart {
+            },
+        );
+        let answer = AgentMessage::wire(Message::Assistant(answer));
+        host.message(&mut chat, AgentId::Main, answer);
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::ToolExecutionStart {
                 agent_id: AgentId::Main,
                 call_id: "call-task".to_string(),
                 tool: "bash".to_string(),
                 args: serde_json::json!({"command": "sleep 30"}),
-            });
-            apply(AgentEvent::TaskStart {
+            },
+        );
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::TaskStart {
                 agent_id: AgentId::Main,
                 task_id: 1,
                 call_id: "call-task".to_string(),
@@ -891,10 +1759,14 @@ mod tests {
                     command: "sleep 30".to_string(),
                 },
                 label: "sleep 30".to_string(),
-            });
-            let mut partial = finalized_text_message("half");
-            partial.response_id = None;
-            apply(AgentEvent::MessageUpdate {
+            },
+        );
+        let mut partial = finalized_text_message("half");
+        partial.response_id = None;
+        announce(
+            &mut host,
+            &mut chat,
+            AgentEvent::MessageUpdate {
                 agent_id: AgentId::Main,
                 message: AgentMessage::wire(Message::Assistant(partial.clone())),
                 event: AssistantMessageEvent::TextDelta {
@@ -902,10 +1774,10 @@ mod tests {
                     delta: "half".to_string(),
                     partial,
                 },
-            });
-        }
+            },
+        );
 
-        let projected = CanonicalState::of_reduced(&chat, &lifecycle);
+        let projected = CanonicalState::of(&chat, host.client());
         let main = projected.agent(AgentId::Main).expect("main projection");
         assert_eq!(
             main.context_usage,
@@ -962,6 +1834,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::State {
+                turn_interrupted: false,
                 session: session.to_string(),
                 epoch: epoch.to_string(),
                 opens_block: true,
@@ -971,8 +1844,11 @@ mod tests {
                 goal: None,
                 turn_outcome: None,
                 credential_warning: None,
+                sub_agents: aj_wire::LiveSubAgents::default(),
+                draft_context: None,
             },
         );
+        let _ = client.apply(&mut chat, fresh_block(session, epoch));
         let _ = client.apply(
             &mut chat,
             Frame::CaughtUp {
@@ -988,7 +1864,6 @@ mod tests {
             Frame::Event {
                 session: session.to_string(),
                 epoch: epoch.to_string(),
-                durability: None,
                 event: AgentEvent::QueueUpdate {
                     agent_id: AgentId::Main,
                     steering: vec![AgentMessage::wire(Message::User(UserMessage {
@@ -1086,36 +1961,32 @@ mod tests {
     /// backfill, so a re-attached client has it and both tiers compare it.
     #[test]
     fn the_convergent_tier_keeps_a_notice_a_log_entry_backs() {
-        let mut chat = ChatState::new(aj_agent::events::AgentSettings {
+        let settings = || aj_agent::events::AgentSettings {
             context_window: 200_000,
             ..agent_settings()
-        });
-        let mut lifecycle = AgentLifecycle::default();
-        let _ = reduce(
-            &mut chat,
-            &mut lifecycle,
-            AgentEvent::Notice {
-                agent_id: AgentId::Main,
-                text: "Thinking level set to high.".to_string(),
-            },
-            Some(&aj_wire::DurableEvent {
-                seq: 7,
-                entry_id: "entry-7".to_string(),
-                branch_settings: None,
-            }),
-        );
-        let projected = CanonicalState::of_reduced(&chat, &lifecycle);
-        let empty = CanonicalState::of_reduced(
-            &ChatState::new(aj_agent::events::AgentSettings {
-                context_window: 200_000,
-                ..agent_settings()
-            }),
-            &AgentLifecycle::default(),
-        );
+        };
+        // A settings entry after a message shows a notice. The same
+        // session without it shows none.
+        let shown = |change: bool| {
+            let (mut chat, mut host) = (ChatState::new(settings()), Watcher::default());
+            let prompt = aj_models::types::UserMessage::text("hello");
+            let prompt = aj_models::types::Message::User(prompt);
+            host.message(
+                &mut chat,
+                AgentId::Main,
+                aj_agent::message::AgentMessage::wire(prompt),
+            );
+            if change {
+                let level = "high".to_string();
+                let change = LogEntryKind::ThinkingChange { level };
+                host.store(&mut chat, AgentId::Main, change);
+            }
+            CanonicalState::of(&chat, host.client())
+        };
 
         assert_ne!(
-            projected.convergent(),
-            empty.convergent(),
+            shown(true).convergent(),
+            shown(false).convergent(),
             "a projected state notice survives the mask",
         );
     }
@@ -1144,7 +2015,6 @@ mod tests {
                     partial,
                 },
             },
-            None,
         );
         let streaming = CanonicalState::of_reduced(&chat, &lifecycle);
         let quiet = CanonicalState::of_reduced(

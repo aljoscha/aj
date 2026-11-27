@@ -2,7 +2,7 @@
 //!
 //! Loads `~/.aj/.env`, parses the shared CLI surface
 //! ([`aj_app::cli::args::Args`]), and dispatches. The non-interactive
-//! subcommands and print mode reuse `aj-app` directly. The interactive branch
+//! subcommands reuse `aj-app` directly. The interactive branch
 //! is the vaxis frontend (see `interactive`).
 
 use aj_app::cli::args::{Args, Command};
@@ -43,17 +43,16 @@ fn select_log_destination<P, W, E>(
     }
 }
 
-/// Whether `args` starts the interactive TUI, as opposed to print mode or a
-/// one-shot subcommand.
+/// Whether `args` starts the interactive TUI, as opposed to a one-shot
+/// subcommand.
 ///
 /// `connect` is interactive too: it runs the same shell against a remote
 /// host, so it shares the rule that logs must never share the terminal.
 fn is_interactive(args: &Args) -> bool {
-    !args.print
-        && matches!(
-            args.command,
-            None | Some(Command::Continue { .. }) | Some(Command::Connect { .. })
-        )
+    matches!(
+        args.command,
+        None | Some(Command::Continue { .. }) | Some(Command::Connect { .. })
+    )
 }
 
 mod agent_picker;
@@ -128,8 +127,8 @@ async fn async_main() -> Result<()> {
     dotenv::dotenv().ok();
 
     // Logs never share the terminal with the interactive TUI: an interactive
-    // run writes them to `AJ_LOG_FILE`, or to `~/.aj/logs/aj.log`. Print mode
-    // and the one-shot subcommands keep stderr, which is the CLI convention.
+    // run writes them to `AJ_LOG_FILE`, or to `~/.aj/logs/aj.log`. The
+    // one-shot subcommands keep stderr, which is the CLI convention.
     // Nothing is emitted at all unless `RUST_LOG` is set, since an empty
     // `EnvFilter` enables no callsites.
     let args = Args::parse();
@@ -183,13 +182,24 @@ async fn async_main() -> Result<()> {
             println!("aj {}", aj_app::VERSION);
             Ok(())
         }
+        Some(Command::MigrateSession {
+            session_id,
+            dry_run,
+            ..
+        }) => aj_app::handle_migrate_session(session_id.as_deref(), dry_run),
+        Some(Command::ExportSession {
+            session_id,
+            directory,
+        }) => aj_app::handle_export_session(&session_id, &directory),
+        Some(Command::ImportSession { file }) => aj_app::handle_import_session(&file),
+        Some(Command::Doctor) => aj_app::handle_doctor(),
         Some(Command::Serve) => serve::run(args).await,
         Some(Command::Gateway { .. }) => gateway::run(args).await,
         Some(Command::Continue {
             session_id: _,
             prompt: _,
-        }) => dispatch_session_mode(args).await,
-        Some(Command::Connect { .. }) | None => dispatch_session_mode(args).await,
+        }) => interactive::run(args).await,
+        Some(Command::Connect { .. }) | None => interactive::run(args).await,
     }
 }
 
@@ -258,7 +268,6 @@ mod startup_tests {
             "connect",
             "http://host:6161"
         ])));
-        assert!(!is_interactive(&args_of(&["aj", "--print", "hello"])));
         assert!(!is_interactive(&args_of(&["aj", "list-sessions"])));
         assert!(!is_interactive(&args_of(&["aj", "update-models"])));
         assert!(
@@ -358,18 +367,5 @@ mod startup_tests {
             Some(Command::Connect { session_id: Some(ref id), ref prompt, .. })
                 if id == "do this" && prompt.is_empty()
         ));
-    }
-}
-
-/// Dispatch to the interactive or print mode based on `--print`.
-///
-/// Print mode reuses `aj-app`'s headless runner. The interactive branch is
-/// the vaxis alt-screen shell. Its futures are `!Send`, which is fine here:
-/// `#[tokio::main]` drives this future with a top-level `block_on`.
-async fn dispatch_session_mode(args: Args) -> Result<()> {
-    if args.print {
-        aj_app::print::run(args).await
-    } else {
-        interactive::run(args).await
     }
 }

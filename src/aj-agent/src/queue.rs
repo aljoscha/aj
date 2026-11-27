@@ -1,224 +1,270 @@
-//! Per-agent pending-message queues: steering and follow-up.
+//! What waits for an agent: the prompts a host accepted while the agent was
+//! busy, and the notifications of its ended background tasks.
 //!
-//! While an agent is mid-turn the user can line up another message.
-//! Two queues hold these, distinguished by *when* the agent delivers
-//! them:
+//! The session's store owns what waits (see
+//! [`crate::store::SessionStore`]). An agent holds no queue. At a drain
+//! point it asks the store to take what waits for it, and the store answers
+//! with the message each item became, already stored. This module holds the
+//! plain values the store and its callers pass around, and the rules for
+//! changing an agent's pending input.
 //!
-//! - **Steering** is injected mid-turn, right after the current tool
-//!   batch and before the next inference (the urgent path).
-//! - **Follow-up** is delivered once the turn would otherwise end, via
-//!   the binary's wake mechanism.
+//! A prompt to an idle agent does not wait: its turn stores it as its
+//! first message. Input for a busy agent is of one of two kinds, which
+//! differ in *when* the agent takes it:
 //!
-//! [`MessageQueues`] is the shared handle, modeled on
-//! [`crate::TaskRegistry`]: an `Arc<Mutex<..>>` keyed by [`AgentId`],
-//! mutated off the agent lock (the TUI input thread enqueues; the
-//! agent's turn driver drains while holding `&mut self`). Every method
-//! is `&self` and the lock is never held across an `.await`. The
-//! handle carries no event bus: the agent emits
-//! [`crate::events::AgentEvent::QueueUpdate`] after it drains, and the
-//! TUI re-syncs its own view directly when it enqueues, so a stale
-//! event can never clobber newer state.
+//! - **Steering** is taken mid-turn, right after the current tool batch
+//!   and before the next inference.
+//! - **Follow-up** is taken at the top of the agent's next turn, which
+//!   the host starts with a wake.
 //!
-//! The TUI keeps each agent to **one message in one slot** (the "one
-//! message, one kind" invariant): `append_follow_up` and
-//! `append_steering` coalesce by newline-joining into the single
-//! pending entry. The `Vec` shape is retained to match the
-//! `QueueUpdate` wire contract and to leave room for other producers;
-//! draining loops over it regardless.
+//! Each agent has **one pending input of one kind**: an edit coalesces
+//! into it, text joined by a newline (see [`QueueEdit::apply`]). This holds
+//! for an idle agent too. A prompt to an agent that already has a pending
+//! input, one a reopened session found for example, joins it and is
+//! delivered with it.
+//!
+//! Each waiting item has a stable id that becomes the id of the transcript
+//! message it is delivered as. A store retires its saved copy in the
+//! commit that appends the message, so the item is delivered once.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
-use aj_models::types::{Message, UserMessage};
+use aj_models::types::{Message, UserContent, UserMessage};
 
-use crate::events::AgentId;
 use crate::message::AgentMessage;
 
 /// Which queue a pending message lives in, and thus when the agent
 /// delivers it. See the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingKind {
-    /// Delivered when the turn would otherwise end (the wake path).
+    /// Delivered at the top of the agent's next turn.
     FollowUp,
     /// Injected mid-turn, right after the current tool batch.
     Steering,
 }
 
-/// One agent's pending context and user messages. The TUI keeps at most one
-/// user entry across steering and follow-up. Their `Vec` shape matches the
-/// `QueueUpdate` wire contract.
-#[derive(Default)]
-struct AgentQueues {
-    context: Option<String>,
-    steering: Vec<String>,
-    follow_up: Vec<String>,
+/// A pending user message and the id its transcript message will carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingInput {
+    pub id: String,
+    /// The content of the user message this becomes: its text and any
+    /// attachments, in the order they were sent.
+    pub content: Vec<UserContent>,
 }
 
-/// Display view of an agent's pending message for the TUI box: its
-/// kind and coalesced text. `kind` is `None` when nothing is queued.
+impl PendingInput {
+    /// A new input under a fresh id.
+    pub fn new(content: Vec<UserContent>) -> Self {
+        Self {
+            id: format!("{:032x}", rand::random::<u128>()),
+            content,
+        }
+    }
+
+    /// The message's text: its text blocks, joined by newlines.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for block in &self.content {
+            if let UserContent::Text(part) = block {
+                append_line(&mut text, &part.text);
+            }
+        }
+        text
+    }
+
+    /// Whether the message carries anything but text.
+    pub fn has_attachments(&self) -> bool {
+        let is_text = |block: &UserContent| matches!(block, UserContent::Text(_));
+        !self.content.iter().all(is_text)
+    }
+
+    /// Add `content` to the end of the message. Text that follows text
+    /// joins it on a new line, so text-only edits keep one text block.
+    fn append(&mut self, content: &[UserContent]) {
+        let mut more = content.iter();
+        if let (Some(UserContent::Text(last)), Some(UserContent::Text(first))) =
+            (self.content.last_mut(), content.first())
+        {
+            append_line(&mut last.text, &first.text);
+            more.next();
+        }
+        self.content.extend(more.cloned());
+    }
+
+    /// The user message this input is delivered as, carrying its id.
+    pub fn into_message(self) -> AgentMessage {
+        let mut message = AgentMessage::wire(Message::User(UserMessage::new(self.content)));
+        message.set_id(self.id);
+        message
+    }
+}
+
+/// One change to an agent's pending message (see [`QueueEdit::apply`]).
+#[derive(Clone, Copy, Debug)]
+pub enum QueueEdit<'a> {
+    /// Append content without changing the message's kind, creating a
+    /// follow-up if nothing is pending. This is a prompt: to a busy agent
+    /// it waits for the turn to end, to an idle one for the wake that
+    /// follows. Sending more never escalates an existing message to
+    /// steering.
+    FollowUp(&'a [UserContent]),
+    /// Append text and make the message steering.
+    Steer(&'a str),
+    /// Make a pending follow-up steering, with no new text.
+    Promote,
+    /// Remove the message.
+    Withdraw,
+}
+
+impl QueueEdit<'_> {
+    /// Apply this edit to an agent's pending input. Returns the input the
+    /// agent has afterwards and the text a withdrawal removed. The input
+    /// keeps its id through every edit.
+    pub fn apply(
+        self,
+        pending: Option<(PendingKind, PendingInput)>,
+    ) -> (Option<(PendingKind, PendingInput)>, Option<String>) {
+        match (self, pending) {
+            (QueueEdit::FollowUp(content), Some((kind, mut input))) => {
+                input.append(content);
+                (Some((kind, input)), None)
+            }
+            (QueueEdit::FollowUp(content), None) => {
+                let input = PendingInput::new(content.to_vec());
+                (Some((PendingKind::FollowUp, input)), None)
+            }
+            (QueueEdit::Steer(text), pending) => {
+                let mut input = match pending {
+                    Some((_, input)) => input,
+                    None => PendingInput::new(vec![]),
+                };
+                input.append(&[UserContent::text(text)]);
+                (Some((PendingKind::Steering, input)), None)
+            }
+            (QueueEdit::Promote, pending) => {
+                let promoted = pending.map(|(_, input)| (PendingKind::Steering, input));
+                (promoted, None)
+            }
+            (QueueEdit::Withdraw, pending) => (None, pending.map(|(_, input)| input.text())),
+        }
+    }
+}
+
+/// One thing that waits for an agent.
+#[derive(Clone, Debug)]
+pub enum Waiting {
+    /// Input a host accepted while the agent was busy.
+    Input(PendingKind, PendingInput),
+    /// The notification of an ended background task, as the message it is
+    /// delivered as.
+    TaskNotification(AgentMessage),
+}
+
+impl Waiting {
+    /// The id of the message this becomes.
+    pub fn id(&self) -> &str {
+        match self {
+            Waiting::Input(_, input) => &input.id,
+            Waiting::TaskNotification(message) => message.id(),
+        }
+    }
+
+    /// The message this is delivered as, under its id.
+    pub fn into_message(self) -> AgentMessage {
+        match self {
+            Waiting::Input(_, input) => input.into_message(),
+            Waiting::TaskNotification(message) => message,
+        }
+    }
+}
+
+/// Which waiting items a drain point takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitingKind {
+    TaskNotification,
+    Input(PendingKind),
+}
+
+/// Everything that waits for one agent, oldest first. A plain value: a
+/// store answers with a copy of what it holds.
 #[derive(Clone, Debug, Default)]
-pub struct QueueSnapshot {
-    pub kind: Option<PendingKind>,
-    pub text: String,
+pub struct WaitingList(Vec<Waiting>);
+
+impl WaitingList {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Waiting> {
+        self.0.iter()
+    }
+
+    /// The oldest item a drain of `kind` takes.
+    pub fn next(&self, kind: WaitingKind) -> Option<&Waiting> {
+        self.0.iter().find(|item| match item {
+            Waiting::TaskNotification(_) => kind == WaitingKind::TaskNotification,
+            Waiting::Input(of, _) => kind == WaitingKind::Input(*of),
+        })
+    }
+
+    /// The agent's pending input: the one an edit changes.
+    pub fn input(&self) -> Option<(PendingKind, PendingInput)> {
+        self.0.iter().find_map(|item| match item {
+            Waiting::Input(kind, input) => Some((*kind, input.clone())),
+            Waiting::TaskNotification(_) => None,
+        })
+    }
+
+    /// How many task notifications wait.
+    pub fn notifications(&self) -> usize {
+        let is_notification = |item: &&Waiting| matches!(item, Waiting::TaskNotification(_));
+        self.0.iter().filter(is_notification).count()
+    }
+
+    /// The waiting input as the user messages it becomes, steering and
+    /// follow-up, which is the payload of
+    /// [`crate::events::AgentEvent::QueueUpdate`].
+    pub fn queued(&self) -> (Vec<AgentMessage>, Vec<AgentMessage>) {
+        let of = |kind: PendingKind| {
+            let messages = self.0.iter().filter_map(move |item| match item {
+                Waiting::Input(of, input) if *of == kind => Some(input.clone().into_message()),
+                _ => None,
+            });
+            messages.collect()
+        };
+        (of(PendingKind::Steering), of(PendingKind::FollowUp))
+    }
+
+    /// Hold `item`. One held under the same id keeps its place and is
+    /// replaced. Any other goes to the end.
+    pub fn put(&mut self, item: Waiting) {
+        match self.0.iter_mut().find(|held| held.id() == item.id()) {
+            Some(held) => *held = item,
+            None => self.0.push(item),
+        }
+    }
+
+    /// Let go of the item with this id, if one is held.
+    pub fn remove(&mut self, id: &str) {
+        self.0.retain(|item| item.id() != id);
+    }
 }
 
-/// Shared, cheaply-cloneable handle to every agent's steering and
-/// follow-up queues, keyed by [`AgentId`]. See the module docs for the
-/// ownership and concurrency contract.
+/// Context the host wants an agent to read before its next inference, a
+/// goal's state for example. It is not input: it wakes nobody, is not
+/// stored while it waits, and only the latest is delivered. Clones share
+/// one slot.
 #[derive(Clone, Default)]
-pub struct MessageQueues {
-    inner: Arc<Mutex<HashMap<AgentId, AgentQueues>>>,
-}
+pub struct ContextHint(Arc<Mutex<Option<String>>>);
 
-impl MessageQueues {
-    /// Replace or clear the pending context snapshot without creating wakeable
-    /// or editable user work. Only the latest snapshot is delivered.
-    pub fn set_context(&self, agent: AgentId, text: Option<String>) {
-        self.lock().entry(agent).or_default().context = text;
+impl ContextHint {
+    /// Replace or clear the hint.
+    pub fn set(&self, text: Option<String>) {
+        *self.0.lock().expect("context hint mutex poisoned") = text;
     }
 
-    pub(crate) fn take_context(&self, agent: AgentId) -> Option<String> {
-        self.lock().get_mut(&agent).and_then(|q| q.context.take())
-    }
-
-    /// Append `text` to `agent`'s pending message without changing its
-    /// kind, creating a follow-up if nothing is pending. The plain
-    /// Enter path: queueing more never escalates an existing message
-    /// to steering.
-    pub fn append_follow_up(&self, agent: AgentId, text: &str) {
-        let mut map = self.lock();
-        let q = map.entry(agent).or_default();
-        if let Some(head) = q.steering.first_mut() {
-            append_line(head, text);
-        } else if let Some(head) = q.follow_up.first_mut() {
-            append_line(head, text);
-        } else {
-            q.follow_up.push(text.to_string());
-        }
-    }
-
-    /// Append `text` to `agent`'s pending message and make it steering,
-    /// folding any pending follow-up content into the steering slot
-    /// first. The Alt+Enter-with-text path.
-    pub fn append_steering(&self, agent: AgentId, text: &str) {
-        let mut map = self.lock();
-        let q = map.entry(agent).or_default();
-        let mut combined = take_pending_text(q);
-        append_line(&mut combined, text);
-        q.steering = vec![combined];
-    }
-
-    /// Promote a pending follow-up to steering with no new text (the
-    /// empty-editor Alt+Enter path). No-op when nothing is pending or
-    /// it is already steering.
-    pub fn promote(&self, agent: AgentId) {
-        let mut map = self.lock();
-        let Some(q) = map.get_mut(&agent) else {
-            return;
-        };
-        if q.steering.is_empty() && !q.follow_up.is_empty() {
-            q.steering = std::mem::take(&mut q.follow_up);
-        }
-    }
-
-    /// Remove and return `agent`'s pending message text regardless of
-    /// kind (the yank). `None` when nothing is pending.
-    pub fn take_pending(&self, agent: AgentId) -> Option<String> {
-        let mut map = self.lock();
-        let q = map.get_mut(&agent)?;
-        let text = take_pending_text(q);
-        if text.is_empty() { None } else { Some(text) }
-    }
-
-    /// Drop `agent`'s pending user input without discarding internal context.
-    pub fn clear(&self, agent: AgentId) {
-        let _ = self.take_pending(agent);
-    }
-
-    /// Take `agent`'s queued steering messages — the agent's mid-turn
-    /// drain point.
-    pub fn drain_steering(&self, agent: AgentId) -> Vec<String> {
-        let mut map = self.lock();
-        map.get_mut(&agent)
-            .map(|q| std::mem::take(&mut q.steering))
-            .unwrap_or_default()
-    }
-
-    /// Take `agent`'s queued follow-up messages — the agent's
-    /// would-stop (wake) drain point.
-    pub fn drain_follow_up(&self, agent: AgentId) -> Vec<String> {
-        let mut map = self.lock();
-        map.get_mut(&agent)
-            .map(|q| std::mem::take(&mut q.follow_up))
-            .unwrap_or_default()
-    }
-
-    /// Whether `agent` has anything queued in either slot. The binary's
-    /// wake triggers poll this alongside the task-notice queue.
-    pub fn has_pending(&self, agent: AgentId) -> bool {
-        self.lock()
-            .get(&agent)
-            .is_some_and(|q| !q.steering.is_empty() || !q.follow_up.is_empty())
-    }
-
-    /// Display view of `agent`'s pending message for the TUI box.
-    pub fn snapshot(&self, agent: AgentId) -> QueueSnapshot {
-        let map = self.lock();
-        let Some(q) = map.get(&agent) else {
-            return QueueSnapshot::default();
-        };
-        if !q.steering.is_empty() {
-            QueueSnapshot {
-                kind: Some(PendingKind::Steering),
-                text: q.steering.join("\n"),
-            }
-        } else if !q.follow_up.is_empty() {
-            QueueSnapshot {
-                kind: Some(PendingKind::FollowUp),
-                text: q.follow_up.join("\n"),
-            }
-        } else {
-            QueueSnapshot::default()
-        }
-    }
-
-    /// Current queues for `agent` as wire user messages, for the
-    /// `QueueUpdate` event payload the agent emits after draining.
-    pub fn event_messages(&self, agent: AgentId) -> (Vec<AgentMessage>, Vec<AgentMessage>) {
-        let map = self.lock();
-        let Some(q) = map.get(&agent) else {
-            return (Vec::new(), Vec::new());
-        };
-        (
-            to_user_messages(&q.steering),
-            to_user_messages(&q.follow_up),
-        )
-    }
-
-    /// Every agent that has something queued, in unspecified order.
-    ///
-    /// An agent whose queues were drained keeps its (now empty) map entry,
-    /// so this filters on content rather than on presence.
-    pub fn queued_agents(&self) -> Vec<AgentId> {
-        self.lock()
-            .iter()
-            .filter(|(_, q)| !q.steering.is_empty() || !q.follow_up.is_empty())
-            .map(|(agent, _)| *agent)
-            .collect()
-    }
-
-    /// Total pending messages across every agent, as
-    /// `(steering, follow_up)`.
-    pub fn pending_counts(&self) -> (usize, usize) {
-        self.lock()
-            .values()
-            .fold((0, 0), |(steering, follow_up), q| {
-                (steering + q.steering.len(), follow_up + q.follow_up.len())
-            })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<AgentId, AgentQueues>> {
-        self.inner.lock().expect("message queues mutex poisoned")
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0.lock().expect("context hint mutex poisoned").take()
     }
 }
 
@@ -231,147 +277,124 @@ fn append_line(buf: &mut String, text: &str) {
     buf.push_str(text);
 }
 
-/// Take whichever slot holds the pending message as a single joined
-/// string and clear both slots. Empty string when nothing is pending.
-fn take_pending_text(q: &mut AgentQueues) -> String {
-    let text = if !q.steering.is_empty() {
-        q.steering.join("\n")
-    } else {
-        q.follow_up.join("\n")
-    };
-    q.steering.clear();
-    q.follow_up.clear();
-    text
-}
-
-fn to_user_messages(texts: &[String]) -> Vec<AgentMessage> {
-    texts
-        .iter()
-        .map(|t| AgentMessage::wire(Message::User(UserMessage::text(t.clone()))))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::AgentMessageKind;
 
-    const MAIN: AgentId = AgentId::Main;
+    type Pending = Option<(PendingKind, PendingInput)>;
 
-    #[test]
-    fn context_is_neither_user_work_nor_editable_input() {
-        let q = MessageQueues::default();
-        q.set_context(MAIN, Some("hint".into()));
-        assert!(!q.has_pending(MAIN));
-        assert!(q.queued_agents().is_empty());
-        assert_eq!(q.pending_counts(), (0, 0));
-        assert!(q.snapshot(MAIN).kind.is_none());
-        assert_eq!(q.take_pending(MAIN), None);
-        q.append_follow_up(MAIN, "user");
-        assert_eq!(q.take_pending(MAIN).as_deref(), Some("user"));
-        assert_eq!(q.take_context(MAIN).as_deref(), Some("hint"));
-        q.set_context(MAIN, Some("stale".into()));
-        q.append_steering(MAIN, "keep");
-        q.set_context(MAIN, None);
-        assert_eq!(q.take_context(MAIN), None);
-        assert_eq!(q.drain_steering(MAIN), vec!["keep"]);
+    fn follow_up(pending: Pending, text: &str) -> Pending {
+        QueueEdit::FollowUp(&[UserContent::text(text)])
+            .apply(pending)
+            .0
+    }
+
+    fn steer(pending: Pending, text: &str) -> Pending {
+        QueueEdit::Steer(text).apply(pending).0
+    }
+
+    fn shown(pending: &Pending) -> (PendingKind, String) {
+        let (kind, input) = pending.as_ref().expect("an input is pending");
+        (*kind, input.text())
     }
 
     #[test]
-    fn append_follow_up_coalesces_and_keeps_kind() {
-        let q = MessageQueues::default();
-        q.append_follow_up(MAIN, "first");
-        q.append_follow_up(MAIN, "second");
-        let snap = q.snapshot(MAIN);
-        assert_eq!(snap.kind, Some(PendingKind::FollowUp));
-        assert_eq!(snap.text, "first\nsecond");
+    fn a_follow_up_coalesces_and_keeps_the_kind() {
+        let pending = follow_up(follow_up(None, "first"), "second");
+        assert_eq!(
+            shown(&pending),
+            (PendingKind::FollowUp, "first\nsecond".into())
+        );
+        let pending = follow_up(steer(None, "steer"), "more");
+        assert_eq!(
+            shown(&pending),
+            (PendingKind::Steering, "steer\nmore".into())
+        );
     }
 
     #[test]
-    fn append_steering_escalates_existing_follow_up() {
-        let q = MessageQueues::default();
-        q.append_follow_up(MAIN, "first");
-        q.append_steering(MAIN, "now urgent");
-        let snap = q.snapshot(MAIN);
-        assert_eq!(snap.kind, Some(PendingKind::Steering));
-        assert_eq!(snap.text, "first\nnow urgent");
-        // Follow-up content moved into the steering slot, leaving it empty.
-        assert!(q.drain_follow_up(MAIN).is_empty());
+    fn steering_escalates_a_follow_up() {
+        let pending = steer(follow_up(None, "first"), "now urgent");
+        assert_eq!(
+            shown(&pending),
+            (PendingKind::Steering, "first\nnow urgent".into())
+        );
     }
 
     #[test]
-    fn enter_after_steering_stays_steering() {
-        let q = MessageQueues::default();
-        q.append_steering(MAIN, "steer");
-        q.append_follow_up(MAIN, "more");
-        let snap = q.snapshot(MAIN);
-        assert_eq!(snap.kind, Some(PendingKind::Steering));
-        assert_eq!(snap.text, "steer\nmore");
+    fn promote_makes_a_follow_up_steering_and_nothing_out_of_nothing() {
+        let (pending, _) = QueueEdit::Promote.apply(follow_up(None, "later"));
+        assert_eq!(shown(&pending), (PendingKind::Steering, "later".into()));
+        assert_eq!(QueueEdit::Promote.apply(None), (None, None));
     }
 
     #[test]
-    fn promote_moves_follow_up_without_text() {
-        let q = MessageQueues::default();
-        q.append_follow_up(MAIN, "later");
-        q.promote(MAIN);
-        let snap = q.snapshot(MAIN);
-        assert_eq!(snap.kind, Some(PendingKind::Steering));
-        assert_eq!(snap.text, "later");
+    fn a_withdrawal_returns_the_text_and_leaves_nothing() {
+        let (pending, taken) = QueueEdit::Withdraw.apply(steer(None, "yank me"));
+        assert_eq!((pending, taken.as_deref()), (None, Some("yank me")));
+        assert_eq!(QueueEdit::Withdraw.apply(None), (None, None));
     }
 
+    /// A prompt keeps its blocks in order. One that joins a pending
+    /// input keeps that input's id and kind, and only text that follows
+    /// text is joined into one block.
     #[test]
-    fn promote_is_noop_without_pending() {
-        let q = MessageQueues::default();
-        q.promote(MAIN);
-        assert!(!q.has_pending(MAIN));
+    fn a_prompt_with_an_attachment_joins_the_pending_input() {
+        let image = UserContent::image("aGk=", "image/png");
+        let pending = steer(None, "restored");
+        let id = pending.as_ref().unwrap().1.id.clone();
+        let prompt = [UserContent::text("look"), image.clone()];
+        let (pending, _) = QueueEdit::FollowUp(&prompt).apply(pending);
+        let (kind, input) = follow_up(pending, "and this").unwrap();
+
+        assert_eq!((kind, input.id.as_str()), (PendingKind::Steering, &*id));
+        let expected = [
+            UserContent::text("restored\nlook"),
+            image,
+            UserContent::text("and this"),
+        ];
+        assert_eq!(input.content, expected);
+        assert!(input.has_attachments());
+        assert_eq!(input.text(), "restored\nlook\nand this");
+        let delivered = input.into_message();
+        assert_eq!(delivered.id(), id);
+        let AgentMessageKind::Wire(Message::User(user)) = &delivered.kind else {
+            panic!("a user message");
+        };
+        assert_eq!(user.content, expected);
     }
 
+    /// A list answers each drain with its oldest item of that kind, and a
+    /// replaced item keeps its place.
     #[test]
-    fn take_pending_returns_text_and_empties() {
-        let q = MessageQueues::default();
-        q.append_steering(MAIN, "yank me");
-        assert_eq!(q.take_pending(MAIN).as_deref(), Some("yank me"));
-        assert!(!q.has_pending(MAIN));
-        assert_eq!(q.take_pending(MAIN), None);
-    }
+    fn a_list_keeps_arrival_order_per_kind() {
+        let notice =
+            |text: &str| Waiting::TaskNotification(AgentMessage::internal_context(text.into()));
+        let (first, second) = (notice("one"), notice("two"));
+        let input = follow_up(None, "typed").unwrap().1;
+        let mut list = WaitingList::default();
+        list.put(first.clone());
+        list.put(Waiting::Input(PendingKind::FollowUp, input.clone()));
+        list.put(second.clone());
 
-    #[test]
-    fn drain_takes_only_its_slot() {
-        let q = MessageQueues::default();
-        q.append_follow_up(MAIN, "f");
-        assert!(q.drain_steering(MAIN).is_empty());
-        assert_eq!(q.drain_follow_up(MAIN), vec!["f".to_string()]);
-        assert!(!q.has_pending(MAIN));
-    }
+        let next = |list: &WaitingList, kind| list.next(kind).map(|item| item.id().to_owned());
+        assert_eq!(list.notifications(), 2);
+        assert_eq!(
+            next(&list, WaitingKind::TaskNotification).as_deref(),
+            Some(first.id())
+        );
+        assert_eq!(next(&list, WaitingKind::Input(PendingKind::Steering)), None);
+        list.put(Waiting::Input(PendingKind::Steering, input.clone()));
+        let (steering, follow_up) = list.queued();
+        assert_eq!((steering.len(), follow_up.len()), (1, 0));
+        assert_eq!(steering[0].id(), input.id);
 
-    #[test]
-    fn queues_are_isolated_per_agent() {
-        let q = MessageQueues::default();
-        q.append_follow_up(MAIN, "main msg");
-        q.append_steering(AgentId::Sub(1), "sub msg");
-        assert_eq!(q.snapshot(MAIN).text, "main msg");
-        assert_eq!(q.snapshot(AgentId::Sub(1)).text, "sub msg");
-        // Draining one leaves the other intact.
-        let _ = q.drain_follow_up(MAIN);
-        assert_eq!(q.snapshot(AgentId::Sub(1)).text, "sub msg");
-    }
-
-    /// The session-wide reads see every agent's queue, and a drained
-    /// agent (whose map entry survives the drain) counts as empty.
-    #[test]
-    fn session_wide_reads_span_agents_and_ignore_drained_entries() {
-        let q = MessageQueues::default();
-        assert_eq!(q.pending_counts(), (0, 0));
-        assert!(q.queued_agents().is_empty());
-
-        q.append_follow_up(MAIN, "later");
-        q.append_steering(AgentId::Sub(1), "now");
-        assert_eq!(q.pending_counts(), (1, 1));
-        let mut agents = q.queued_agents();
-        agents.sort_by_key(|agent| format!("{agent:?}"));
-        assert_eq!(agents, vec![MAIN, AgentId::Sub(1)]);
-
-        let _ = q.drain_follow_up(MAIN);
-        assert_eq!(q.pending_counts(), (1, 0));
-        assert_eq!(q.queued_agents(), vec![AgentId::Sub(1)]);
+        list.remove(first.id());
+        assert_eq!(
+            next(&list, WaitingKind::TaskNotification).as_deref(),
+            Some(second.id())
+        );
+        assert_eq!(list.input(), Some((PendingKind::Steering, input)));
     }
 }

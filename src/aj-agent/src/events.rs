@@ -1,12 +1,11 @@
 //! Agent event protocol.
 //!
-//! The agent emits a typed event for every state transition: lifecycle
-//! markers (turn start/end, agent start/end), message lifecycle (start,
-//! streaming update, end), tool execution lifecycle (start, update,
-//! end), sub-agent correlation, queue snapshots, and transient
-//! notices. Listeners subscribed via the agent's bus see every event
-//! in registration order; the same event stream powers the UI, the
-//! persistence layer, RPC bridges, and tests.
+//! The agent announces what is in flight as typed events: lifecycle
+//! markers (agent start/end, round start), a response's stream (start,
+//! update), tool execution (start, update, end), background tasks, queue
+//! snapshots, and transient notices. Listeners subscribed via the agent's
+//! bus see every event in registration order. What the agent stores is not
+//! announced: it reaches a reader as the entry.
 //!
 //! Every variant carries an [`AgentId`] so listeners can route
 //! sub-agent activity into nested transcripts.
@@ -15,17 +14,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aj_models::streaming::AssistantMessageEvent;
-use aj_models::types::{AssistantMessage, ToolResultMessage, UserContent};
+use aj_models::types::UserContent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::message::AgentMessage;
 use crate::tool::{TaskId, TaskKind, TaskStatus, ToolDetails};
-use crate::types::TokenUsage;
 
 /// Serialize an `Arc<[UserContent]>` as a JSON sequence so the
 /// event's wire shape matches a plain `Vec<UserContent>` for
-/// listeners that ship events out-of-process (`aj --format json`).
+/// listeners that ship events out-of-process (the remote-control wire).
 fn serialize_content_arc<S>(content: &Arc<[UserContent]>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -81,10 +79,9 @@ pub struct AgentSettings {
 }
 
 /// How a sub-agent run concluded, delivered to the parent alongside its
-/// report and used to set the parent box's status. Not persisted on its
-/// own. On resume it is reconstructed from the sub's final message stop
-/// reason (see `aj-session`'s replay), so no on-disk format change is
-/// needed to tell a failed or truncated run from a clean one.
+/// report and used to set the parent box's status. The session records
+/// it with the run's end. For a run without that record, a reader of the
+/// entries reconstructs it from the sub's final message stop reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubAgentConclusion {
@@ -108,7 +105,7 @@ pub enum SubAgentConclusion {
 /// assigned by the parent's session state and are stable for the
 /// lifetime of the parent.
 ///
-/// JSON shape (used by `aj --format json` and any other listener
+/// JSON shape (used by the remote-control wire and any other listener
 /// that serializes events): `"main"` for [`AgentId::Main`] and
 /// `{"sub": N}` for [`AgentId::Sub`]. Variant names are lowercased to
 /// match the rest of the event protocol's serde convention.
@@ -130,9 +127,8 @@ pub enum AgentId {
     Sub(usize),
 }
 
-/// Why a compaction ran. Carried on the compaction lifecycle events so
-/// renderers can distinguish manual compaction from an
-/// automatic threshold trigger or context-overflow recovery.
+/// Why a compaction ran: asked for, at the occupancy threshold, or to
+/// recover from a context overflow. Stored with a compaction that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionReason {
@@ -148,7 +144,7 @@ pub enum CompactionReason {
 #[serde(rename_all = "snake_case")]
 pub enum CompactionPhase {
     /// Summarizing the history before the cut point — the main
-    /// summarizer inference and the longest part of a run.
+    /// summarizer inference and the longest part of a compaction.
     Summarizing,
     /// Summarizing the prefix of a turn the cut split, so the retained
     /// suffix keeps its setup. Only emitted for a split-turn cut.
@@ -157,40 +153,37 @@ pub enum CompactionPhase {
     Saving,
 }
 
-/// Bus event emitted by the agent runtime.
+/// What an agent announces of work in flight: lifecycle, stream deltas,
+/// tool progress, tasks, notices. A renderer folds it on top of the
+/// committed entries it is given.
 ///
-/// Every variant carries an `agent_id` so a single listener (e.g. the
-/// persistence writer or the TUI's event pump) can serve both the
-/// main agent and any nested sub-agents.
+/// What is stored is never announced. A message, the start and the end
+/// of a sub-agent's run, what a response reported as usage and a
+/// compaction's checkpoint or failure are entries, and a reader is given
+/// the entry.
 ///
-/// Serialization shape (used by `aj --format json` and any other
-/// listener that ships events out-of-process): an internally tagged
+/// Every variant carries an `agent_id` so a single listener can serve
+/// both the main agent and any nested sub-agents.
+///
+/// Serialization shape (used by any listener that ships events
+/// out-of-process): an internally tagged
 /// JSON object with the variant discriminator under `"type"` and the
-/// payload fields lifted to the top level. Every variant that the
-/// agent actually emits is fully serializable; round-tripping
-/// through JSONL is part of the print-mode contract.
+/// payload fields lifted to the top level. Round-tripping through JSON is
+/// part of the contract.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    /// A completed JavaScript cell's committed writes. Persistence must finish
-    /// before this event is acknowledged. This is state, not model content.
-    CodeModeStore {
-        agent_id: AgentId,
-        writes: std::collections::BTreeMap<String, Value>,
-    },
     // --- Lifecycle ---------------------------------------------------------
-    /// Emitted once when [`Agent::prompt`](crate::Agent) starts a run.
+    /// Emitted once when [`Agent::prompt`](crate::Agent) starts a turn.
     AgentStart {
         agent_id: AgentId,
         /// Whether a foreground caller owns this agent's assignment.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         assignment_pending: bool,
     },
-    /// Emitted once when a run completes. Carries the full transcript
-    /// for listeners that want a final snapshot without replaying.
+    /// Emitted once when a turn completes.
     AgentEnd {
         agent_id: AgentId,
-        messages: Vec<AgentMessage>,
         /// A successful explicit yield. Resume on real input rather than
         /// manufacturing another turn. This is transient, not a goal status.
         #[serde(default)]
@@ -200,66 +193,33 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         assignment_pending: bool,
     },
-    /// Beginning of an assistant-message turn (one inference + any
-    /// tool calls it triggers). Paired with a closing [`TurnEnd`], but
-    /// only on a clean completion: a turn that aborts or errors emits
-    /// its `TurnStart` and then returns without a `TurnEnd`, so a
-    /// consumer pairing the two must tolerate an unclosed bracket.
-    TurnStart { agent_id: AgentId },
-    /// End of an assistant-message turn, after tools have finalized.
-    /// Emitted only when the turn completes cleanly (see [`TurnStart`]).
-    TurnEnd {
-        agent_id: AgentId,
-        message: AssistantMessage,
-        tool_results: Vec<ToolResultMessage>,
-    },
+    /// Beginning of a round (one inference + any tool calls it
+    /// triggers). A retry of the round's inference announces no second
+    /// one. Nothing announces a round's end: its response and tool
+    /// results are entries, and the next round or the turn's end follows.
+    RoundStart { agent_id: AgentId },
 
     // --- Message lifecycle -------------------------------------------------
-    /// A message has been added to the transcript. Fired for user,
-    /// assistant, and tool-result messages alike. The assistant case
-    /// fires once at the top of the streaming inference (with an
-    /// empty content vector); the user / tool-result cases fire
-    /// when the message is appended to the transcript.
-    ///
-    /// This event is also the persistence trigger: the persistence
-    /// listener subscribed on the bus writes one
-    /// [`aj_session::ConversationEntry`] per finalized message off
-    /// [`AgentEvent::MessageEnd`].
-    MessageStart {
-        agent_id: AgentId,
-        message: AgentMessage,
-    },
+    /// A response begins. The agent announces it once at the top of a
+    /// streaming inference, before any content. The response's entry
+    /// finalizes its row.
+    MessageStart { agent_id: AgentId },
     /// Streaming update for an assistant message in flight. Carries
     /// the underlying provider [`AssistantMessageEvent`] (with its
     /// own `partial: AssistantMessage` snapshot) so listeners can
-    /// drive incremental rendering. Only fires between
-    /// [`MessageStart`] and [`MessageEnd`] for assistant messages.
+    /// drive incremental rendering. Only fires after the response's
+    /// [`MessageStart`] and before its entry is committed.
     MessageUpdate {
         agent_id: AgentId,
         message: AgentMessage,
         event: AssistantMessageEvent,
     },
-    /// A message has been finalized. The `message` field is the
-    /// authoritative final form; renderers / persistence listeners
-    /// should treat any in-flight state from `MessageUpdate` as
-    /// stale once this fires.
-    ///
-    /// Persistence subscribes to this event directly: every
-    /// [`AgentEvent::MessageEnd`] becomes one
-    /// [`aj_session::ConversationEntry`] appended to the log. The
-    /// agent emits one [`AgentEvent::MessageEnd`] per finalized
-    /// message — assistant turns, the user prompt at the top of
-    /// every run, and one event per tool-result message in a tool
-    /// batch.
-    MessageEnd {
-        agent_id: AgentId,
-        message: AgentMessage,
-    },
 
     // --- Tool execution lifecycle -----------------------------------------
-    /// A tool call is about to execute. `args` carries the validated
-    /// input that will be passed to
-    /// [`crate::tool::ToolDefinition::execute`].
+    /// A tool call is about to execute. `args` is the input the model
+    /// gave, before a hook can rewrite it. A reader that holds the entry
+    /// of the response that makes the call has both already. One that
+    /// does not opens the call's cell from these.
     ToolExecutionStart {
         agent_id: AgentId,
         call_id: String,
@@ -286,67 +246,16 @@ pub enum AgentEvent {
         )]
         content: Arc<[UserContent]>,
     },
-    /// A tool call has finalized. `result` is the structured payload
-    /// that flows into the persistence log; `is_error` mirrors the
-    /// flag projected onto the wire `tool_result` message.
+    /// A tool call has ended, announced after its result was stored. It
+    /// carries no result: the result is the stored tool-result message,
+    /// and a reader is given that entry, which finishes the call's cell.
+    /// `is_error` is that message's flag. A host counts tool activity by
+    /// this.
     ToolExecutionEnd {
         agent_id: AgentId,
         call_id: String,
         tool: String,
-        result: ToolDetails,
-        /// The finalized tool-result wire content blocks. Mirrors
-        /// the `content` field on the corresponding
-        /// [`ToolResultMessage`] in the transcript; carried on the
-        /// event so live renderers (e.g. inline image display) can
-        /// reach the raw block payloads without rummaging through
-        /// the transcript. `Arc<[…]>` keeps cloning cheap for
-        /// image-bearing results.
-        #[serde(
-            serialize_with = "serialize_content_arc",
-            deserialize_with = "deserialize_content_arc"
-        )]
-        content: Arc<[UserContent]>,
         is_error: bool,
-    },
-
-    // --- Sub-agents --------------------------------------------------------
-    /// A sub-agent has been spawned. `parent` invoked the spawning tool,
-    /// and `child` is the freshly assigned sub-agent id.
-    SubAgentStart {
-        parent: AgentId,
-        child: AgentId,
-        task: String,
-        /// Originating tool name, for display identity only. Empty means
-        /// unspecified and renders as an ordinary agent.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        tool_name: String,
-        /// Whether the sub was spawned to run in the background,
-        /// concurrent with the parent's turn, rather than blocking it.
-        /// The persistence listener writes it to the log's `SubAgentSpawn`
-        /// entry so a picker can still show the run mode after a resume,
-        /// when the transient task registry that reveals it live is empty.
-        background: bool,
-        /// The child's bundle identity at spawn. Flattened so the JSON wire
-        /// shape keeps the settings fields at the top level of the event.
-        #[serde(flatten)]
-        settings: AgentSettings,
-    },
-    /// Host-resolved sub-agent settings after a recorded model or thinking change.
-    /// Carries the confirmation and snapshot as one replayable event.
-    SubAgentSettings {
-        child: AgentId,
-        text: String,
-        #[serde(flatten)]
-        settings: AgentSettings,
-    },
-    /// A sub-agent has finished and returned its report.
-    SubAgentEnd {
-        parent: AgentId,
-        child: AgentId,
-        report: String,
-        /// How the run concluded. Drives the parent box's status and the
-        /// `agent` tool result's error flag.
-        conclusion: SubAgentConclusion,
     },
 
     // --- Background tasks ----------------------------------------------------
@@ -355,7 +264,7 @@ pub enum AgentEvent {
     /// task with the originating tool call's transcript cell.
     ///
     /// Ordering: the driver emits this as its first act, so it always
-    /// precedes the same task's `TaskOutput` / `TaskEnd`. It is
+    /// precedes the same task's `TaskEnd`. It is
     /// unordered relative to the originating `ToolExecutionEnd` (the
     /// driver races the tool future's return) and may even trail the
     /// owner's `AgentEnd`.
@@ -366,18 +275,8 @@ pub enum AgentEvent {
         kind: TaskKind,
         label: String,
     },
-    /// Throttled output snapshot from a running background task.
-    /// `partial` is a cumulative snapshot (same [`ToolDetails`] shape
-    /// the tool's foreground updates use), not a delta. Transient —
-    /// not persisted.
-    TaskOutput {
-        agent_id: AgentId,
-        task_id: TaskId,
-        call_id: String,
-        partial: ToolDetails,
-    },
     /// A background task reached a terminal status. Transient — not
-    /// persisted; the completion notice drained into the owner's
+    /// persisted; the task notification drained into the owner's
     /// transcript is the persisted record.
     TaskEnd {
         agent_id: AgentId,
@@ -404,67 +303,22 @@ pub enum AgentEvent {
         error: String,
     },
 
-    /// Cumulative token-usage snapshot emitted for each accounted assistant
-    /// turn. The [`TokenUsage`] payload carries both this turn's delta (`turn_*`) and the running totals
-    /// (`accumulated_*`, which the agent maintains across operations), so a
-    /// renderer can show a usage indicator without re-aggregating from
-    /// [`AgentEvent::MessageEnd`] payloads. Distinct from
-    /// [`AgentEvent::TurnEnd`]: that closes a turn's lifecycle and
-    /// carries the turn's message + tool results, whereas this carries
-    /// the running usage figures.
-    UsageUpdate {
-        agent_id: AgentId,
-        usage: TokenUsage,
-    },
     // --- Compaction --------------------------------------------------------
     /// Compaction has started for this agent. Renderers show a
     /// "compacting…" indicator. Transient — not persisted.
-    CompactionStart {
-        agent_id: AgentId,
-        reason: CompactionReason,
-    },
+    CompactionStart { agent_id: AgentId },
     /// Compaction advanced to a new [`CompactionPhase`]. Renderers
     /// update the in-progress indicator's label; carries no occupancy
     /// figures. Transient — not persisted.
     CompactionProgress {
         agent_id: AgentId,
-        reason: CompactionReason,
         phase: CompactionPhase,
     },
-    /// Compaction finished. `tokens_before` / `tokens_after` are the
-    /// estimated context occupancy on either side (for a "freed ~N
-    /// tokens" notice).
-    ///
-    /// The `summary` / `error` pair encodes the terminal outcome, so a
-    /// renderer can always treat this event as the signal to stop the
-    /// in-progress indicator:
-    ///
-    /// - `error: Some` — compaction failed without replacing history. The
-    ///   session listener records the failure for transcript replay.
-    /// - `summary: Some` (and `error: None`) — success; the text is the
-    ///   generated summary so a live renderer can show a
-    ///   compaction-summary row.
-    /// - both `None` — the run ended without writing (cancelled before
-    ///   the persist step).
-    ///
-    /// `usage` carries the accounted summarizer spend on success. It is absent
-    /// for unsuccessful runs and checkpoints whose spend is unknown.
-    ///
-    /// The event is not stored verbatim. Successful ends carry the checkpoint's
-    /// durable tag during forwarding and replay. Failures carry their error
-    /// entry's durable tag. Cancelled ends are transient.
-    CompactionEnd {
-        agent_id: AgentId,
-        reason: CompactionReason,
-        tokens_before: u64,
-        tokens_after: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<TokenUsage>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
+    /// A compaction ended without writing: it was cancelled before the
+    /// persist step. A renderer stops the in-progress indicator. A
+    /// compaction that wrote a checkpoint or recorded a failure announces
+    /// no end: its entry is the end.
+    CompactionEnd { agent_id: AgentId },
 
     // --- Queue snapshots ---------------------------------------------------
     /// Full snapshot of both pending-message queues. Fired whenever
@@ -479,20 +333,13 @@ pub enum AgentEvent {
 
 impl AgentEvent {
     /// Borrow the [`AgentId`] this event was emitted from.
-    ///
-    /// For sub-agent correlation events ([`AgentEvent::SubAgentStart`],
-    /// [`AgentEvent::SubAgentEnd`]) this returns the parent's id —
-    /// the child's id is on the dedicated `child` field.
     pub fn agent_id(&self) -> AgentId {
         match self {
             Self::AgentStart { agent_id, .. }
-            | Self::CodeModeStore { agent_id, .. }
             | Self::AgentEnd { agent_id, .. }
-            | Self::TurnStart { agent_id }
-            | Self::TurnEnd { agent_id, .. }
-            | Self::MessageStart { agent_id, .. }
+            | Self::RoundStart { agent_id }
+            | Self::MessageStart { agent_id }
             | Self::MessageUpdate { agent_id, .. }
-            | Self::MessageEnd { agent_id, .. }
             | Self::ToolExecutionStart { agent_id, .. }
             | Self::ToolExecutionUpdate { agent_id, .. }
             | Self::ToolExecutionEnd { agent_id, .. }
@@ -500,16 +347,12 @@ impl AgentEvent {
             | Self::Warning { agent_id, .. }
             | Self::Error { agent_id, .. }
             | Self::StreamRetry { agent_id, .. }
-            | Self::UsageUpdate { agent_id, .. }
-            | Self::CompactionStart { agent_id, .. }
+            | Self::CompactionStart { agent_id }
             | Self::CompactionProgress { agent_id, .. }
-            | Self::CompactionEnd { agent_id, .. }
+            | Self::CompactionEnd { agent_id }
             | Self::TaskStart { agent_id, .. }
-            | Self::TaskOutput { agent_id, .. }
             | Self::TaskEnd { agent_id, .. }
             | Self::QueueUpdate { agent_id, .. } => *agent_id,
-            Self::SubAgentStart { parent, .. } | Self::SubAgentEnd { parent, .. } => *parent,
-            Self::SubAgentSettings { child, .. } => *child,
         }
     }
 }
@@ -519,32 +362,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_id_dispatches_to_parent_for_sub_events() {
-        // Every regular event reports its own agent_id; sub-agent
-        // correlation events report the parent so listeners that
-        // group by source see the spawn alongside its own activity.
-        let main_evt = AgentEvent::TurnStart {
+    fn agent_id_names_the_agent_an_event_is_about() {
+        let main_evt = AgentEvent::RoundStart {
             agent_id: AgentId::Main,
         };
         assert_eq!(main_evt.agent_id(), AgentId::Main);
-
-        let sub_spawn = AgentEvent::SubAgentStart {
-            parent: AgentId::Main,
-            child: AgentId::Sub(0),
-            task: "test".into(),
-            tool_name: "agent".into(),
-            background: false,
-            settings: AgentSettings {
-                context_window: 0,
-                provider: "scripted".into(),
-                model_id: "scripted-model".into(),
-                thinking: "off".into(),
-                thinking_display: String::new(),
-                speed: "standard".into(),
-                verbosity: "default".into(),
-            },
-        };
-        assert_eq!(sub_spawn.agent_id(), AgentId::Main);
 
         let sub_evt = AgentEvent::Notice {
             agent_id: AgentId::Sub(3),
@@ -553,10 +375,9 @@ mod tests {
         assert_eq!(sub_evt.agent_id(), AgentId::Sub(3));
     }
 
-    /// Pin the JSON-on-the-wire shape used by `aj --format json`.
+    /// Pin the JSON shape of an event.
     ///
-    /// Listeners that ship events out-of-process (today the print-mode
-    /// JSONL writer; tomorrow any RPC bridge) rely on this contract,
+    /// Listeners that ship events out-of-process rely on this contract,
     /// so we lock the discriminator key (`"type"`), the `snake_case`
     /// renaming of variant names, and the in-tagged shape of nested
     /// enums (`AgentId`, `AssistantMessageEvent`). Adding a new event
@@ -619,118 +440,33 @@ mod tests {
         // Only the remote-control wire omits it as a duplicate.
         assert_eq!(json["message"]["role"], "assistant");
         assert_eq!(json["message"]["model"], json["event"]["partial"]["model"]);
-
-        // The flattened `AgentSettings` keeps the four settings
-        // fields at the top level of the SubAgentStart object, not
-        // nested under a `settings` key.
-        let spawn = AgentEvent::SubAgentStart {
-            parent: AgentId::Main,
-            child: AgentId::Sub(2),
-            task: "explore".into(),
-            tool_name: "oracle".into(),
-            background: true,
-            settings: AgentSettings {
-                context_window: 0,
-                provider: "anthropic".into(),
-                model_id: "claude-x".into(),
-                thinking: "medium".into(),
-                thinking_display: String::new(),
-                speed: "fast".into(),
-                verbosity: "high".into(),
-            },
-        };
-        let mut json = serde_json::to_value(&spawn).expect("SubAgentStart serializes");
-        assert_eq!(json["type"], "sub_agent_start");
-        assert_eq!(json["task"], "explore");
-        assert_eq!(json["tool_name"], "oracle");
-        assert_eq!(json["background"], true);
-        assert_eq!(json["provider"], "anthropic");
-        assert_eq!(json["model_id"], "claude-x");
-        assert_eq!(json["thinking"], "medium");
-        assert_eq!(json["speed"], "fast");
-        assert_eq!(json["verbosity"], "high");
-        assert!(json.get("settings").is_none());
-        let decoded: AgentEvent = serde_json::from_value(json.clone()).expect("spawn decodes");
-        assert_eq!(serde_json::to_value(decoded).unwrap(), json);
-        json.as_object_mut().unwrap().remove("tool_name");
-        let legacy: AgentEvent = serde_json::from_value(json).expect("legacy spawn decodes");
-        assert!(
-            matches!(legacy, AgentEvent::SubAgentStart { tool_name, .. } if tool_name.is_empty())
-        );
     }
 
-    /// Lock the JSON-on-the-wire shape for the compaction lifecycle
-    /// events so `--format json` consumers see a stable discriminator,
-    /// the `snake_case` reason, and the numeric occupancy fields.
+    /// Lock the JSON shape of the compaction lifecycle events: a stable
+    /// discriminator and the `snake_case` phase.
     #[test]
-    fn compaction_events_serialize_with_snake_case_reason() {
+    fn compaction_events_serialize_with_snake_case_phase() {
         let start = AgentEvent::CompactionStart {
             agent_id: AgentId::Main,
-            reason: CompactionReason::Manual,
         };
         let json = serde_json::to_value(&start).expect("CompactionStart serializes");
         assert_eq!(json["type"], "compaction_start");
         assert_eq!(json["agent_id"], "main");
-        assert_eq!(json["reason"], "manual");
 
         let progress = AgentEvent::CompactionProgress {
             agent_id: AgentId::Main,
-            reason: CompactionReason::Threshold,
             phase: CompactionPhase::SummarizingTurnPrefix,
         };
         let json = serde_json::to_value(&progress).expect("CompactionProgress serializes");
         assert_eq!(json["type"], "compaction_progress");
-        assert_eq!(json["reason"], "threshold");
         assert_eq!(json["phase"], "summarizing_turn_prefix");
 
         let end = AgentEvent::CompactionEnd {
             agent_id: AgentId::Main,
-            reason: CompactionReason::Overflow,
-            tokens_before: 1200,
-            tokens_after: 300,
-            usage: Some(TokenUsage {
-                accumulated_input: 10,
-                turn_input: 20,
-                accumulated_output: 1,
-                turn_output: 2,
-                accumulated_cache_write: 3,
-                turn_cache_write: 4,
-                accumulated_cache_read: 5,
-                turn_cache_read: 6,
-            }),
-            summary: Some("did stuff".into()),
-            error: None,
         };
         let json = serde_json::to_value(&end).expect("CompactionEnd serializes");
         assert_eq!(json["type"], "compaction_end");
-        assert_eq!(json["reason"], "overflow");
-        assert_eq!(json["tokens_before"], 1200);
-        assert_eq!(json["tokens_after"], 300);
-        assert_eq!(json["usage"]["turn_input"], 20);
-        let decoded: AgentEvent = serde_json::from_value(json.clone()).expect("usage decodes");
+        let decoded: AgentEvent = serde_json::from_value(json.clone()).expect("the end decodes");
         assert_eq!(serde_json::to_value(decoded).unwrap(), json);
-        assert_eq!(json["summary"], "did stuff");
-        // `error` is `None`, so it is skipped on the wire.
-        assert!(json.get("error").is_none());
-
-        let legacy: AgentEvent = serde_json::from_value(serde_json::json!({
-            "type": "compaction_end",
-            "agent_id": "main",
-            "reason": "manual",
-            "tokens_before": 100,
-            "tokens_after": 10,
-            "summary": "legacy"
-        }))
-        .expect("an older event without usage still decodes");
-        assert!(
-            serde_json::to_value(&legacy)
-                .unwrap()
-                .get("usage")
-                .is_none()
-        );
-        assert!(matches!(
-            legacy,
-            AgentEvent::CompactionEnd { usage: None, .. }
-        ));
     }
 }

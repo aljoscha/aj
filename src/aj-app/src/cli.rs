@@ -37,7 +37,7 @@ pub struct InitialInput {
 
 impl InitialInput {
     /// Whether nothing was supplied on the command line (no files, no
-    /// messages). Print mode treats this as a hard error.
+    /// messages).
     pub fn is_empty(&self) -> bool {
         self.message.is_none() && self.images.is_empty()
     }

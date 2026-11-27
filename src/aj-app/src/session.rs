@@ -1,8 +1,8 @@
 //! Frontend-agnostic per-session state.
 //!
-//! A [`SessionCore`] owns everything whose lifetime is one conversation
+//! A [`SessionCore`] owns everything whose lifetime is one session
 //! session and that does not depend on a rendering backend: the agent,
-//! its sub-agent registry, the conversation log, the bus
+//! its sub-agent registry, the session log, the bus
 //! subscriptions, the staged settings, and the agent-lifecycle sets. A
 //! frontend wraps a `SessionCore` in its own view type (the `aj` binary
 //! adds an event pump plus the install/reconcile view work). Session
@@ -14,27 +14,32 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use aj_agent::bus::{EventSubscriptions, SubscriptionHandle};
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::queue::MessageQueues;
-use aj_agent::{Agent, SharedAgent, SubAgentRegistry, TaskRegistry};
+use aj_agent::message::AgentMessage;
+use aj_agent::queue::ContextHint;
+use aj_agent::tool::TaskId;
+use aj_agent::{
+    Agent, BoxError, RecordedTask, SharedAgent, SubAgentBuilder, SubAgentConfig, SubAgentRegistry,
+    TaskRegistry, TaskStore,
+};
 use aj_conf::{AgentEnv, Config};
 use aj_models::ThinkingConfig;
 use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::types::{Speed, StreamOptions};
 use aj_session::{
-    AppendHandoff, ConversationLog, ConversationPersistence, EntryId, PersistenceFailure,
-    PersistenceFence, TaggedEvent, persistence_listener, persisting_forwarder,
+    Committed, EntryId, Journal, PersistenceFailure, ProjectSessions, SessionLog, TaskRecord,
 };
+use aj_tools::tools::bash::{DetachedProcess, watch_background_bash};
 use anyhow::Result;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::host::HeadTarget;
+use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
     BuiltAgent, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, build_agent,
-    freeze_and_seed, prepare_log,
+    freeze_and_seed, prepare_log, restore_model_settings,
 };
 
 /// Terminal window title: `"<app title> - <session id> - <cwd basename>"`,
@@ -56,11 +61,11 @@ pub fn window_title(app_title: &str, session_id: &str, cwd: &std::path::Path) ->
 /// How a session comes into being and what the user sees announced
 /// when it is installed.
 pub enum SessionSpec {
-    /// Mint a fresh conversation log.
+    /// Mint a fresh session log.
     Create {
         entry: SessionEntry,
         /// Complete environment stated by this creation. `None` differs from
-        /// an explicitly stated empty map in the on-disk creation record.
+        /// an explicitly stated empty map in the on-disk creation entry.
         session_env: Option<BTreeMap<String, String>>,
     },
     /// Resume the identified log from disk.
@@ -77,7 +82,7 @@ pub enum SessionEntry {
     Switch,
 }
 
-/// Why a session's run loop returned.
+/// Why a session's driver loop returned.
 pub enum SessionExit {
     /// The user quit (Ctrl+C / the quit command, or the terminal
     /// stream ended); the process shuts down.
@@ -98,7 +103,7 @@ pub enum SessionExit {
 }
 
 /// A session change requested by a command or selector. The session's
-/// run loop maps it onto a [`SessionExit`] so the host can tear down
+/// driver loop maps it onto a [`SessionExit`] so the host can tear down
 /// the current session and build the next one. Only emitted with no
 /// turn in flight.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,20 +161,17 @@ pub struct SubAgentOverrides {
     pub speed: Option<Option<Speed>>,
 }
 
-/// The agent-lifecycle truth an event source keeps as it processes
-/// `AgentStart`/`AgentEnd` and compaction events.
+/// What a client holds of which agents work.
 ///
-/// `running_agents` is the single source of truth for what is running:
-/// `AgentStart` inserts and `AgentEnd` removes. The host's join-time
-/// reap ([`crate::turn::Turns::reap`]) is the second writer: it marks
-/// the joined agent idle without an `AgentEnd`, and on a Main
-/// completion also clears other agents' leaked entries. The per-view
-/// spinner, the footer's running-agent count, and per-box status all
-/// derive from it.
+/// `running_agents` is what the latest `state` frame said: the main
+/// agent when it has a turn in flight, and the sub-agents that have one.
+/// Nothing else writes it, so a client that watched and one that attached
+/// later hold the same set. The per-view spinner, the footer's
+/// running-agent count and the agent picker read it. A host does not keep
+/// one: it reads the session's turn state and its own turn set.
 ///
-/// `compacting` is kept separately because compaction is
-/// host-orchestrated and does not bracket itself with
-/// `AgentStart`/`AgentEnd`. An agent can be compacting without being in
+/// `compacting` is folded from the compaction events, which are in
+/// flight only. An agent can be compacting without being in
 /// `running_agents`, and the spinner treats an agent as busy when it is
 /// in either set, which is how it animates during the summarizer call.
 #[derive(Debug, Default)]
@@ -179,27 +181,26 @@ pub struct AgentLifecycle {
 }
 
 impl AgentLifecycle {
-    /// Whether `id` has an open `AgentStart` with no matching
-    /// `AgentEnd`.
+    /// Whether the latest `state` frame said `id` has a turn in flight.
     pub fn is_running(&self, id: AgentId) -> bool {
         self.running_agents.contains(&id)
     }
 
     /// Owned snapshot of every agent currently in the running set.
-    /// Order is unspecified. `AgentId` is `Copy`, so this hands back a
-    /// plain `Vec` the caller can iterate while mutating the set.
+    /// Order is unspecified.
     pub fn running_agents(&self) -> Vec<AgentId> {
         self.running_agents.iter().copied().collect()
     }
 
-    /// Record `id` as running.
-    pub fn mark_running(&mut self, id: AgentId) {
-        self.running_agents.insert(id);
-    }
-
-    /// Remove `id` from the running set. Idempotent.
-    pub fn mark_idle(&mut self, id: AgentId) {
-        self.running_agents.remove(&id);
+    /// Replace the running set with what a `state` frame says: whether
+    /// the main agent works, and the sub-agents that do.
+    pub fn set_running(&mut self, main: bool, subs: &[usize]) {
+        self.running_agents.clear();
+        if main {
+            self.running_agents.insert(AgentId::Main);
+        }
+        let subs = subs.iter().map(|n| AgentId::Sub(*n));
+        self.running_agents.extend(subs);
     }
 
     /// Whether `id` has an in-flight host-driven compaction.
@@ -247,29 +248,25 @@ pub struct SessionCore {
     /// Shared because a submit handler spawns a task that holds it
     /// across `agent.prompt(...).await`.
     pub agent: Arc<TokioMutex<Agent>>,
-    /// Subscription-only handle for the agent's event bus, captured before the
-    /// agent was shared. Subscribing through it needs no agent lock, which
-    /// matters because a turn holds that lock for its whole duration.
-    subscriptions: EventSubscriptions,
     /// The environment the agent was built against: base prompt,
     /// AGENTS.md/CLAUDE.md context files, discovered skills, working
     /// directory. The runtime takes only the assembled prompt, so the
     /// core keeps this for the startup context notice, the footer cwd,
     /// and the editor's autocomplete root.
     pub env: AgentEnv,
-    /// Sub-agent registry injected into `agent`; starts empty, so only
-    /// sub-agents spawned in this session are promptable.
+    /// The sub-agents this process holds a live agent for: the ones it
+    /// spawned and the ones it built from their stored runs (see
+    /// [`Self::rebuild_sub_agent`]). Injected into `agent`.
     pub registry: SubAgentRegistry,
+    /// What a sub-agent built outside a tool call shares with `agent`.
+    sub_agents: SubAgentBuilder,
     /// Background-task registry injected into `agent`; shared with the
-    /// driver so wake triggers can poll notices and session teardown can
-    /// close the task tree. Frontend session switches do not end this
+    /// driver so session teardown can close the task tree. Frontend session switches do not end this
     /// lifetime: the host retains the core until idle release or shutdown.
     pub task_registry: TaskRegistry,
-    /// Shared steering / follow-up queues injected into `agent` (and
-    /// its sub-agents). The frontend's input handlers enqueue onto them
-    /// and the wake triggers poll [`MessageQueues::has_pending`].
-    /// Per-session, like the agent itself.
-    pub message_queues: MessageQueues,
+    /// Where the driver puts context the main agent reads before its next
+    /// inference.
+    pub context: ContextHint,
     /// Loop-side staged settings overrides, keyed by sub-agent id. The
     /// model and thinking-effort selectors write entries when the user
     /// changes a sub-agent's settings; the turn primitive re-applies
@@ -281,9 +278,9 @@ pub struct SessionCore {
     /// model change or a resumed session's restored bundle cannot leak
     /// into another live session (see [`RunConfigSnapshot`]).
     pub run_config: Arc<StdMutex<RunConfigSnapshot>>,
-    /// The session's on-disk conversation log, shared with the
-    /// persistence listener.
-    pub log: Arc<TokioMutex<ConversationLog>>,
+    /// The session's on-disk session log, shared with the
+    /// journal.
+    pub log: Arc<TokioMutex<SessionLog>>,
     /// Convenience copy of the log's session id, readable without
     /// locking `log`.
     pub session_id: String,
@@ -291,25 +288,90 @@ pub struct SessionCore {
     /// restored, or why a recorded value was kept out). Pumped onto the
     /// chat scrollback by the caller after install.
     pub restore_notices: Vec<String>,
-    /// The one ephemeral recovery notice for an open whose resume repaired
-    /// an interrupted final write. Taken exactly once by the first attach
-    /// served from this materialization, so the opening client sees it and
-    /// nothing can duplicate it on later attaches or reopens.
-    recovery_notice: StdMutex<Option<String>>,
-    /// Keeps the log-writing listener subscribed; dropped with the core,
-    /// and replaced wholesale by
-    /// [`SessionCore::install_persisting_forwarder`].
-    persistence_handle: SubscriptionHandle,
-    /// Rejects and drains snapshotted persistence-listener calls before a host
-    /// releases this session's advisory lock.
-    pub(crate) persistence_fence: PersistenceFence,
+    /// The branch's goal as the open found it, already paused if it was
+    /// being pursued.
+    pub goal: Option<aj_agent::goal::Goal>,
+    /// Whether the session ever recorded a goal.
+    pub goal_history: bool,
+    /// The agents whose turn the last host left unfinished (see
+    /// [`crate::recovery::Recovered::interrupted`]).
+    pub interrupted: Vec<AgentId>,
+    /// What this open owes the first client it serves, each once: that
+    /// its resume repaired an interrupted final write, and one notice for
+    /// each sub-agent it could not restore.
+    open_notices: StdMutex<Vec<String>>,
+    /// The task records the open found running, until
+    /// [`Self::event_stream`] starts watching them.
+    watch: StdMutex<Vec<(AgentId, TaskRecord)>>,
+    /// The one writer of `log` while the session is hosted (see [`Journal`]). A host closes
+    /// it before it releases the session lock. It also holds what waits
+    /// for each agent: pending input and undelivered task notifications.
+    pub(crate) journal: Journal,
+}
+
+/// A sub-agent's stored run, as an agent is built from it.
+struct SubAgentRun {
+    spawned_by_oracle: bool,
+    settings: aj_session::SessionSettings,
+    transcript: Vec<AgentMessage>,
+    code_mode_store: BTreeMap<String, serde_json::Value>,
+    usage: aj_models::types::Usage,
+}
+
+/// Records a session's background tasks through its journal, which is
+/// what waits out a busy database (see [`Journal::start_task`]). A task's
+/// end is tried once there: its driver makes that write again itself,
+/// without holding a thread (see
+/// [`aj_agent::tool::TaskEventSink::save_end`]).
+struct SessionTaskStore(Journal);
+
+impl TaskStore for SessionTaskStore {
+    fn minted(&self, id: TaskId) -> Result<(), BoxError> {
+        Ok(self.0.reserve_task(id)?)
+    }
+
+    fn record(&self, task: &RecordedTask) -> Result<(), BoxError> {
+        // Bash is the one tool whose work is recorded.
+        let process: DetachedProcess = serde_json::from_value(task.state.clone())?;
+        let record = TaskRecord {
+            id: task.id,
+            owner: task.owner,
+            call_id: task.call_id.clone(),
+            command: task.label.clone(),
+            pid: process.pid,
+            process_start: process.start_time,
+            output_path: process.output_path,
+            exit_path: process.exit_path,
+            started_at: chrono::Utc::now(),
+        };
+        Ok(self.0.start_task(&record)?)
+    }
+
+    fn announce_loss(
+        &self,
+        _: TaskId,
+        owner: AgentId,
+        lost: &AgentMessage,
+    ) -> Result<(), BoxError> {
+        Ok(self.0.announce_task_loss(owner, lost)?)
+    }
+
+    fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError> {
+        Ok(self.0.finish_task(id, owner, notice)?)
+    }
+
+    fn undelivered(&self, owner: AgentId) -> usize {
+        self.0.undelivered_tasks(owner)
+    }
 }
 
 impl SessionCore {
     /// Build the frontend-agnostic half of a session bound to `spec`.
     ///
     /// Performs the setup that doesn't touch a rendering backend: log
-    /// resolve (create/resume), interrupted-tool-use repair, resume-time
+    /// resolve (create/resume), the recovery of what a resumed session's
+    /// last host left ([`crate::recovery::recover`]) and its installation
+    /// ([`Self::install`]), resume-time
     /// settings restoration (when `restore` is supplied, the log's
     /// recorded model/thinking/speed are written back into the shared
     /// run-config snapshot before the agent is built), agent
@@ -328,7 +390,7 @@ impl SessionCore {
     pub fn build(
         config: &Config,
         run_config: RunConfigSnapshot,
-        persistence: &ConversationPersistence,
+        persistence: &ProjectSessions,
         spec: &SessionSpec,
         restore: Option<&RestoreContext>,
     ) -> Result<(SessionCore, MainAgentSeed)> {
@@ -345,14 +407,13 @@ impl SessionCore {
         // driver reads it at every turn start.
         let run_config = Arc::new(StdMutex::new(run_config));
 
-        // Resolve + repair the log and, on a resume with restoration
+        // Resolve and settle the log and, on a resume with restoration
         // enabled, write its recorded settings back into the shared run
         // config before the agent is built off it.
         let PreparedLog {
             mut log,
-            transcript,
+            mut recovered,
             restore_notices,
-            recovery_notice,
             session_env,
         } = prepare_log(persistence, &source, &run_config, restore)?;
 
@@ -379,7 +440,7 @@ impl SessionCore {
         freeze_and_seed(
             &mut log,
             &mut agent,
-            transcript,
+            &mut recovered.main,
             &env,
             include_skills,
             source.creation_env(),
@@ -392,12 +453,18 @@ impl SessionCore {
                 .accounts
                 .snapshot();
             for (provider, account) in accounts {
-                log.append_account_change(&provider, Some(&account))?;
+                log.append(
+                    AgentId::Main,
+                    aj_session::LogEntryKind::AccountChange {
+                        provider: provider.to_string(),
+                        account: Some(account.to_string()),
+                    },
+                )?;
             }
         }
 
-        // Fresh, empty registry: only sub-agents spawned in this session
-        // become promptable.
+        // Fresh, empty registry. A sub-agent of an earlier process enters
+        // it when its stored run is picked up.
         let registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(registry.clone());
 
@@ -407,19 +474,10 @@ impl SessionCore {
         let task_registry = TaskRegistry::default();
         agent.set_task_registry(task_registry.clone());
 
-        // Fresh, shared steering / follow-up queues: the frontend's
-        // input handlers enqueue onto them while a turn runs, the agent
-        // drains them, and the frontend reads them to paint the
-        // pending-message box.
-        let message_queues = MessageQueues::default();
-        agent.set_message_queues(message_queues.clone());
+        let context = agent.context_hint();
 
-        // Bus subscriptions: the persistence listener writes events into
-        // the log. Seeding never emits bus events, so subscription order
-        // relative to it is immaterial. A session host swaps the
-        // listener for the tagging forwarder (see
-        // [`Self::install_persisting_forwarder`]).
         let session_id = log.session_id().to_string();
+        let system_prompt = log.system_prompt()?.unwrap_or_default();
 
         // Read the Main agent's footer seed off the owned agent before
         // it is shared: a synchronous caller can't read `model_info`
@@ -430,72 +488,213 @@ impl SessionCore {
         };
 
         let log = Arc::new(TokioMutex::new(log));
-        let persistence_handle = agent.subscribe(persistence_listener(Arc::clone(&log)));
-        let subscriptions = agent.event_subscriptions();
+        // The agent, and each sub-agent built from the builder below,
+        // stores through the journal. What they announce without storing
+        // reaches the journal's stream from their bus. Seeding announced
+        // nothing.
+        let journal = Journal::new(Arc::clone(&log));
+        task_registry.set_store(Arc::new(SessionTaskStore(journal.clone())));
+        agent.set_store(journal.store());
+        journal.forward(&agent.event_subscriptions());
+        let sub_agents = agent.sub_agent_builder();
 
         let core = SessionCore {
             agent: Arc::new(TokioMutex::new(agent)),
-            subscriptions,
             env,
             registry,
+            sub_agents,
             task_registry,
-            message_queues,
+            context,
             sub_overrides: Arc::new(StdMutex::new(HashMap::new())),
             run_config,
             log,
             session_id,
             restore_notices,
-            recovery_notice: StdMutex::new(recovery_notice),
-            persistence_handle,
-            persistence_fence: PersistenceFence::default(),
+            goal: recovered.goal.take(),
+            goal_history: recovered.goal_history,
+            interrupted: std::mem::take(&mut recovered.interrupted),
+            open_notices: StdMutex::new(std::mem::take(&mut recovered.notices)),
+            watch: StdMutex::new(Vec::new()),
+            journal,
         };
+        core.install(recovered, &system_prompt, config, restore);
         Ok((core, seed))
     }
 
-    /// Take the one-shot recovery notice, if this open's resume repaired an
-    /// interrupted final write and nothing has consumed the notice yet.
-    pub fn take_recovery_notice(&self) -> Option<String> {
-        self.recovery_notice
-            .lock()
-            .expect("recovery notice mutex poisoned")
-            .take()
+    /// Install a settled session in this live one: build the sub-agents
+    /// the last host left work for, and keep the task id counter above the
+    /// ids already minted. Nothing here writes or can fail, and no turn
+    /// starts. What waits for an agent is not installed: the agent asks
+    /// the session's store for it at its next ordinary drain point.
+    ///
+    /// The commands found running are watched from [`Self::event_stream`]
+    /// on, so that their `TaskStart` reaches the stream.
+    fn install(
+        &self,
+        recovered: Recovered,
+        system_prompt: &str,
+        config: &Config,
+        restore: Option<&RestoreContext>,
+    ) {
+        self.task_registry.seed_last_id(recovered.last_task_id);
+        let mut watch = Vec::new();
+        let running = |agent: AgentId, tasks: Vec<TaskRecord>| {
+            tasks.into_iter().map(move |task| (agent, task))
+        };
+        watch.extend(running(AgentId::Main, recovered.main.tasks));
+        for (n, sub) in recovered.sub_agents {
+            let RecoveredSubAgent {
+                mut agent,
+                spawned_by_oracle,
+            } = sub;
+            let run = SubAgentRun {
+                spawned_by_oracle,
+                settings: std::mem::take(&mut agent.settings),
+                transcript: std::mem::take(&mut agent.transcript),
+                code_mode_store: std::mem::take(&mut agent.code_mode_store),
+                usage: std::mem::take(&mut agent.usage),
+            };
+            self.build_sub_agent(n, run, system_prompt, config, restore);
+            watch.extend(running(AgentId::Sub(n), agent.tasks));
+        }
+        *self.watch.lock().expect("watch mutex poisoned") = watch;
     }
 
-    /// Replace the plain persistence listener with the tagging forwarder and
-    /// return its tagged event stream plus the one-shot storage-failure signal
-    /// the owning driver ends the materialization on.
+    /// Take the notices this open owes the first client it serves, each
+    /// once: that its resume repaired an interrupted final write, and one
+    /// for each sub-agent it could not restore.
+    pub fn take_open_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.open_notices.lock().expect("notices mutex poisoned"))
+    }
+
+    /// What the session's journal commits from now on, as a stream in
+    /// commit order, plus the one-shot storage-failure signal the owning
+    /// driver ends the materialization on.
     ///
-    /// This is how a session host takes ownership of the session's
-    /// durability: the forwarder both writes the log and hands every
-    /// event to the returned stream paired with the entry it appended, so
-    /// the host never has to infer an append position at delivery time.
-    /// Keeping both listeners would append every message twice, hence the
-    /// replacement rather than an addition.
-    ///
-    /// Call this before the first turn. Between [`Self::build`] and here
-    /// nothing emits (seeding is silent), so no event is lost.
-    pub async fn install_persisting_forwarder(
+    /// Call this once, before the first turn: a write committed earlier is
+    /// not in the stream. It also starts watching the task records
+    /// the open found running, so the stream carries their `TaskStart`.
+    /// Their drivers are spawned on the current Tokio runtime and hold the
+    /// session's store, so a caller that then gives the session up shuts
+    /// the task registry down and waits for it before it releases the
+    /// session's lock.
+    pub async fn event_stream(
         &mut self,
-        handoff: &AppendHandoff,
     ) -> (
-        UnboundedReceiver<TaggedEvent>,
+        UnboundedReceiver<Committed>,
         tokio::sync::oneshot::Receiver<PersistenceFailure>,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (failure_signal, failures) = tokio::sync::oneshot::channel();
         self.log.lock().await.install_failure_signal(failure_signal);
-        self.persistence_handle = self.subscriptions.subscribe(persisting_forwarder(
-            Arc::clone(&self.log),
-            handoff.clone(),
-            tx,
-            self.persistence_fence.clone(),
-        ));
-        (rx, failures)
+        let stream = self.journal.stream();
+        let watch = std::mem::take(&mut *self.watch.lock().expect("watch mutex poisoned"));
+        for (owner, task) in watch {
+            // Nothing else holds an agent before the first turn.
+            if let Some(agent) = self.resolve_agent(owner) {
+                let agent = agent.lock().await;
+                watch_background_bash(&agent, crate::recovery::saved_bash_task(&task));
+            }
+        }
+        (stream, failures)
+    }
+
+    /// Build sub-agent `n` from its stored run on the selected branch and
+    /// retain it, so it is prompted like one this process spawned. `runs`
+    /// is a read of its runs there (see
+    /// [`aj_session::SessionLog::branch_read`]) and `system_prompt` the
+    /// session's. `None` when the branch shows no run of that sub-agent.
+    ///
+    /// See [`Self::build_sub_agent`] for what is and is not rebuilt.
+    pub fn rebuild_sub_agent(
+        &self,
+        runs: &aj_session::LogSnapshot,
+        system_prompt: &str,
+        n: usize,
+        config: &Config,
+        restore: Option<&RestoreContext>,
+    ) -> Option<SharedAgent> {
+        let sub = crate::recovery::read_sub_agent_run(runs, n)?;
+        let run = SubAgentRun {
+            spawned_by_oracle: sub.spawned_by_oracle,
+            settings: sub.agent.settings,
+            transcript: sub.agent.transcript,
+            code_mode_store: sub.agent.code_mode_store,
+            usage: sub.agent.usage,
+        };
+        Some(self.build_sub_agent(n, run, system_prompt, config, restore))
+    }
+
+    /// Build sub-agent `n` from `run`, its stored run, and retain it.
+    /// Reads nothing from the store and cannot fail.
+    ///
+    /// The agent continues the run: its transcript is the run's model
+    /// context, its settings are the spawn record's with the changes
+    /// recorded since, and it shares the session's environment, tasks and
+    /// store. Its tools and prompt suffix are those the tool that spawned
+    /// it gives a new sub-agent under `config` now, derived once here. A
+    /// recorded model this host cannot resolve falls back to that tool's
+    /// current one.
+    ///
+    /// Not rebuilt: what the spawning agent held in
+    /// memory only when it spawned (the `image_block` setting comes from
+    /// `config` instead). The parent's tool call no longer waits for the
+    /// sub-agent, so it has no foreground assignment.
+    fn build_sub_agent(
+        &self,
+        n: usize,
+        run: SubAgentRun,
+        system_prompt: &str,
+        config: &Config,
+        restore: Option<&RestoreContext>,
+    ) -> SharedAgent {
+        let oracle = run.spawned_by_oracle;
+        let (mut model, session_id) = {
+            let run_config = self.run_config.lock().expect("run config mutex poisoned");
+            let model = if oracle {
+                run_config.oracle.clone()
+            } else {
+                run_config.main.clone()
+            };
+            (model, run_config.session_id.clone())
+        };
+        // A scripted host resolves no models, as for the main agent.
+        if let Some(restore) = restore {
+            for notice in restore_model_settings(&mut model, &run.settings, restore) {
+                tracing::info!("sub-agent {n}: {notice}");
+            }
+            let accounts = {
+                let run_config = self.run_config.lock().expect("run config mutex poisoned");
+                run_config.accounts.clone()
+            };
+            let provider = model.model_info.provider.clone();
+            accounts.install(&mut model.stream_options, &restore.auth, &provider);
+        }
+        let bundle = if oracle {
+            crate::oracle::child_config(config, &model, session_id)
+        } else {
+            crate::turn::sub_agent_config(config, &model, session_id)
+        };
+        let usage = run.usage;
+        let mut agent = self.sub_agents.build(SubAgentConfig {
+            agent_id: n,
+            bundle,
+            restrict_tools: oracle,
+            system_prompt: system_prompt.to_string(),
+            disabled_tools: config.disabled_tools.clone(),
+            block_images: config.image_block,
+            code_mode: config.code_mode,
+            transcript: run.transcript,
+            code_mode_store: run.code_mode_store,
+        });
+        agent.seed_usage(usage);
+        let agent: SharedAgent = Arc::new(TokioMutex::new(agent));
+        self.registry.insert(n, Arc::clone(&agent));
+        agent
     }
 
     /// Resolve an `AgentId` to its live handle: the main agent for
-    /// `Main`, a retained sub-agent for `Sub(n)` (`None` if no live
-    /// handle, e.g. a resumed sub-agent).
+    /// `Main`, a retained sub-agent for `Sub(n)`. `None` for a sub-agent
+    /// this process does not hold (see [`Self::rebuild_sub_agent`]).
     pub fn resolve_agent(&self, id: AgentId) -> Option<SharedAgent> {
         match id {
             AgentId::Main => Some(Arc::clone(&self.agent)),
@@ -503,20 +702,19 @@ impl SessionCore {
         }
     }
 
-    /// Decompose the core into an owned agent plus its shared log and
-    /// the persistence subscription, for headless turn tests that drive
-    /// the agent directly.
+    /// Decompose the core into an owned agent, its shared log and its
+    /// journal, for headless turn tests that drive the agent directly.
     ///
     /// The agent is uniquely held after [`Self::build`] (the bus
     /// subscriptions keep handles, not agent clones), so unwrapping it
-    /// out of the `Arc<TokioMutex>` cannot fail. The persistence handle
-    /// is returned so driven turns keep writing to the log.
+    /// out of the `Arc<TokioMutex>` cannot fail. The agent keeps
+    /// committing to the log through its bus.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn into_test_agent(self) -> (Agent, Arc<TokioMutex<ConversationLog>>, SubscriptionHandle) {
+    pub fn into_test_agent(self) -> (Agent, Arc<TokioMutex<SessionLog>>, Journal) {
         let agent = Arc::try_unwrap(self.agent)
             .unwrap_or_else(|_| unreachable!("core.agent is uniquely held after build"))
             .into_inner();
-        (agent, self.log, self.persistence_handle)
+        (agent, self.log, self.journal)
     }
 }
 

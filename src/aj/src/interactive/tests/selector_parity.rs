@@ -113,16 +113,23 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
             .insert(sub, Arc::new(tokio::sync::Mutex::new(agent)));
         {
             let mut log = opening.log.lock().await;
+            // A sub-agent runs in a stored session, which a prompt makes.
+            let prompt = aj_models::types::UserMessage::text("delegate");
+            let prompt = aj_models::types::Message::User(prompt);
+            let prompt = aj_agent::message::AgentMessage::wire(prompt);
             let parent = log
-                .snapshot()
-                .system_prompt_id()
-                .cloned()
-                .expect("session root");
+                .append(
+                    aj_agent::events::AgentId::Main,
+                    aj_session::LogEntryKind::Message { message: prompt },
+                )
+                .expect("the prompt that stores the session")
+                .id;
             log.append_subagent_spawn(
                 sub,
                 parent,
                 "existing child",
                 "agent",
+                None,
                 false,
                 &model.settings(),
             )

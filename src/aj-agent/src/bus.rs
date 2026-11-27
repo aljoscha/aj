@@ -1,16 +1,19 @@
 //! Internal event bus for the [`crate::Agent`] runtime.
 //!
-//! The agent owns a single bus and emits every state transition
-//! through it as an [`crate::events::AgentEvent`]. Subscribers
-//! register an async listener via [`EventBus::subscribe`]; the bus
-//! awaits each listener inline in registration order, so any
-//! durability guarantee a listener requires (e.g. "the persisted log
-//! is never more than one event behind reality") falls out for free
-//! — when a listener is awaited inline, the agent cannot move on
-//! until the listener has handled the event. A listener that returns
-//! `Err` propagates the error back to the caller of [`EventBus::emit`], which
-//! the agent surfaces as [`crate::TurnError::Fatal`] so disk failures abort
-//! the run instead of silently continuing.
+//! The agent owns a single bus and announces what it is doing through it
+//! as [`crate::events::AgentEvent`]s.
+//!
+//! An announcement stores nothing, and nothing that is stored is
+//! announced. What is durable the agent stores through
+//! [`crate::store::SessionStore`], and whoever reads the session is given
+//! the entry. The bus carries what is in flight: lifecycle, stream deltas,
+//! tool progress, tasks, notices. Which listeners are subscribed, and in
+//! what order, therefore has no bearing on what is stored.
+//!
+//! Subscribers register an async listener via [`EventBus::subscribe`]. The
+//! bus awaits each listener inline in registration order, and a listener
+//! that returns `Err` makes [`EventBus::emit`] return that error, which
+//! the agent surfaces as [`crate::TurnError::Fatal`].
 //!
 //! Channel-style subscribers (where the listener forwards events into
 //! a `tokio::sync::mpsc` queue) compose on top of [`EventBus::subscribe`]
@@ -109,7 +112,7 @@ impl EventBus {
         }
     }
 
-    /// Emit an event to every subscriber in registration order.
+    /// Deliver the event to every subscriber in registration order.
     ///
     /// Listeners are awaited inline: the future returned by this
     /// method only resolves once every subscribed listener has
@@ -174,16 +177,6 @@ fn subscribe(inner: &Arc<BusInner>, listener: Listener) -> SubscriptionHandle {
 pub struct SubscriptionHandle {
     inner: Weak<BusInner>,
     id: u64,
-}
-
-impl SubscriptionHandle {
-    /// Detach the listener immediately rather than waiting for drop.
-    /// Equivalent to dropping the handle but reads more naturally at
-    /// some call sites.
-    pub fn detach(self) {
-        // Drop runs the removal logic.
-        drop(self);
-    }
 }
 
 impl Drop for SubscriptionHandle {

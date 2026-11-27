@@ -224,13 +224,8 @@ async fn code_mode_accepts_patch_strings_and_preserves_hook_rewrites_and_audit_k
         json!(PATCH)
     );
     let (directory, mut agent, provider) = setup("openai-responses", true, json!(source));
-    let audit = Arc::new(Mutex::new(Vec::new()));
-    let capture = Arc::clone(&audit);
-    let _subscription = agent.subscribe(aj_agent::bus::listener_from_sync(move |event| {
-        if let aj_agent::events::AgentEvent::MessageEnd { message, .. } = event {
-            capture.lock().unwrap().push(message.clone());
-        }
-    }));
+    let audit = aj_agent::store::MemoryStore::default();
+    agent.set_store(Arc::new(audit.clone()));
     agent.set_before_tool_call(Some(Arc::new(|context, args| {
         Box::pin(async move {
             let args = if context.tool_name == "apply_patch" {
@@ -267,7 +262,7 @@ async fn code_mode_accepts_patch_strings_and_preserves_hook_rewrites_and_audit_k
             .iter()
             .any(|tool| tool.name == "apply_patch")
     );
-    let has_raw_patch_call = audit.lock().unwrap().iter().any(|message| {
+    let has_raw_patch_call = audit.messages().iter().any(|(_, message)| {
         let AgentMessageKind::ToolActivity(activity) = &message.kind else {
             return false;
         };

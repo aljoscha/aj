@@ -8,14 +8,16 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-struct Inference {
-    context: Context,
+pub(super) struct Inference {
+    pub(super) context: Context,
+    /// The prompt-cache key the request carries.
+    pub(super) cache_key: Option<String>,
     stream: AssistantMessageEventStream,
     cancel: CancellationToken,
 }
 
 impl Inference {
-    fn answer(&self, message: AssistantMessage) {
+    pub(super) fn answer(&self, message: AssistantMessage) {
         assert!(
             !self.cancel.is_cancelled(),
             "answering a cancelled inference"
@@ -56,6 +58,7 @@ impl Provider for HeldProvider {
             self.requests
                 .send(Inference {
                     context: context.clone(),
+                    cache_key: options.base.session_id.clone(),
                     stream: stream.clone(),
                     cancel: options.base.cancel.clone().expect("turn cancellation"),
                 })
@@ -65,13 +68,26 @@ impl Provider for HeldProvider {
     }
 }
 
-fn held() -> (Harness, mpsc::UnboundedReceiver<Inference>) {
+pub(super) fn held() -> (Harness, mpsc::UnboundedReceiver<Inference>) {
     let (h, requests, _) = held_with_panic();
     (h, requests)
 }
 
 fn held_with_panic() -> (
     Harness,
+    mpsc::UnboundedReceiver<Inference>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (run, receiver, panic_next) = held_run_config();
+    (
+        Harness::with_run_config(run, Vec::new(), None, None),
+        receiver,
+        panic_next,
+    )
+}
+
+fn held_run_config() -> (
+    RunConfigSnapshot,
     mpsc::UnboundedReceiver<Inference>,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -82,26 +98,31 @@ fn held_with_panic() -> (
         requests: sender,
         panic_next: Arc::clone(&panic_next),
     });
+    (run, receiver, panic_next)
+}
+
+/// A second host over `harness`'s store whose inferences the test answers.
+pub(super) fn held_over(harness: &Harness) -> (Harness, mpsc::UnboundedReceiver<Inference>) {
+    let (run, requests, _) = held_run_config();
     (
-        Harness::with_run_config(run, Vec::new(), None, None),
-        receiver,
-        panic_next,
+        harness.revive_with_run_config(run, None, LIST_WINDOW),
+        requests,
     )
 }
 
-async fn next(receiver: &mut mpsc::UnboundedReceiver<Inference>) -> Inference {
+pub(super) async fn next(receiver: &mut mpsc::UnboundedReceiver<Inference>) -> Inference {
     let inference = bounded("provider request", receiver.recv()).await.unwrap();
     assert!(!inference.cancel.is_cancelled());
     inference
 }
 
-async fn command(h: &Harness, session: &str, command: Command) {
+pub(super) async fn command(h: &Harness, session: &str, command: Command) {
     bounded("host command", h.host.command(session, command))
         .await
         .unwrap();
 }
 
-async fn resume(h: &Harness, session: &str, child: usize, text: &str) {
+pub(super) async fn resume(h: &Harness, session: &str, child: usize, text: &str) {
     command(
         h,
         session,
@@ -119,7 +140,11 @@ fn apply(client: &mut Client, frames: &[Frame]) {
     }
 }
 
-async fn interrupt(h: &Harness, session: &str, client: &mut Client, child: usize) -> Vec<Frame> {
+/// Cancel `child`'s turn and apply the frames up to its `AgentEnd`, the
+/// moment the turn ended. The host may say the child runs on: its turn's
+/// task is still winding down, or a waiting input started its next turn at
+/// once.
+async fn cancel_turn(h: &Harness, session: &str, client: &mut Client, child: usize) -> Vec<Frame> {
     command(
         h,
         session,
@@ -136,6 +161,22 @@ async fn interrupt(h: &Harness, session: &str, client: &mut Client, child: usize
     })
     .await;
     apply(client, &frames);
+    frames
+}
+
+/// [`cancel_turn`] for a child nothing starts again: apply the frames up
+/// to the `state` that says its turn ended and its assignment stands.
+async fn interrupt(h: &Harness, session: &str, client: &mut Client, child: usize) -> Vec<Frame> {
+    let mut frames = cancel_turn(h, session, client, child).await;
+    let idle = frames_until(&mut client.stream, "child idle", |frame| {
+        matches!(frame,
+            Frame::State { sub_agents, .. }
+                if !sub_agents.running.contains(&child) && sub_agents.assigned.contains(&child)
+        )
+    })
+    .await;
+    apply(client, &idle);
+    frames.extend(idle);
     assert_assigned_idle(client, child);
     frames
 }
@@ -149,10 +190,18 @@ fn assert_assigned_idle(client: &Client, child: usize) {
     assert!(client.client.working(), "parent must remain pending");
 }
 
+/// How many results of the parent's original call `frames` carry as
+/// committed entries.
 fn result_count(frames: &[Frame]) -> usize {
-    events(frames).iter().filter(|event| matches!(event,
-        AgentEvent::ToolExecutionEnd { agent_id: AgentId::Main, call_id, .. } if call_id == "original"
-    )).count()
+    let results = placed(frames).into_iter().filter(|placed| {
+        let aj_session::LogEntryKind::Message { message } = &placed.entry.entry else {
+            return false;
+        };
+        placed.entry.agent_id.is_none()
+            && matches!(message.as_stored_wire(),
+                Some(Message::ToolResult(result)) if result.tool_call_id == "original")
+    });
+    results.count()
 }
 
 fn parent_result(inference: &Inference) -> &aj_models::types::ToolResultMessage {
@@ -224,7 +273,7 @@ async fn prompt_at_interrupted_continuation_end_runs_after_teardown() {
     });
     resume(&h, &session, 1, "first continuation").await;
     let continuation = next(&mut requests).await;
-    frames.extend(interrupt(&h, &session, &mut client, 1).await);
+    frames.extend(cancel_turn(&h, &session, &mut client, 1).await);
     bounded("held turn-end delivery", entered.notified()).await;
     assert!(continuation.cancel.is_cancelled());
     // The client sees an idle turn while its task is still winding down.
@@ -343,7 +392,7 @@ async fn queued_follow_up_wakes_interrupted_initial_and_continued_assignments() 
         };
         resume(&h, &session, 1, "queued follow-up evidence").await;
         assert!(!running.cancel.is_cancelled());
-        frames.extend(interrupt(&h, &session, &mut client, 1).await);
+        frames.extend(cancel_turn(&h, &session, &mut client, 1).await);
         assert!(running.cancel.is_cancelled());
         assert_eq!(result_count(&frames), 0);
         let awakened = next(&mut requests).await;
@@ -417,7 +466,7 @@ async fn background_task_notice_wakes_idle_assignment_and_fulfills_original_call
             .unwrap()
             .contains("background evidence report")
     );
-    parent.answer(finalized_text_message("completed after task notice"));
+    parent.answer(finalized_text_message("completed after task notification"));
     frames.extend(client.pump_until_idle().await);
     assert_eq!(result_count(&frames), 1);
     assert_no_dangling(&client.chat);
@@ -535,7 +584,7 @@ async fn repeated_interruptions_reattach_and_resume_fulfill_the_original_call_on
         "check the second clue",
         "finish with both clues",
     ] {
-        assert!(context.contains(text), "lost conversation context: {text}");
+        assert!(context.contains(text), "lost context: {text}");
     }
     final_child.answer(finalized_text_message("both clues verified"));
     let parent = next(&mut requests).await;
@@ -721,4 +770,192 @@ async fn parent_cancel_stops_paused_and_resumed_assignments_but_preserves_detach
         );
         h.host.shutdown().await;
     }
+}
+
+/// A cancel of the main agent drops the foreground run its call waited
+/// for. The run's end is stored, so a client that attaches afterwards
+/// shows the run as the client that watched does: failed, with the same
+/// report. Both whether the sub-agent was mid-inference or already
+/// interrupted when the cancel came.
+#[tokio::test]
+async fn parent_cancel_stores_the_end_of_the_run_it_drops() {
+    for interrupted_first in [false, true] {
+        let (h, mut requests) = held();
+        let session = h.create().await;
+        let mut watcher = Client::attach(&h.host, &session).await;
+        let child = delegate(&h, &session, &mut requests).await;
+        if interrupted_first {
+            interrupt(&h, &session, &mut watcher, 1).await;
+        }
+        command(
+            &h,
+            &session,
+            Command::Cancel {
+                agent: AgentId::Main,
+            },
+        )
+        .await;
+        let frames = watcher.pump_until_idle().await;
+        assert!(child.cancel.is_cancelled());
+        assert!(notice(&frames, CANCELLED));
+
+        let late = Client::attach(&h.host, &session).await;
+        let watched = sub_box(&watcher.canonical(), 1);
+        assert_eq!(watched, (SubAgentStatus::Failed, true));
+        assert_eq!(sub_box(&late.canonical(), 1), watched);
+        // The convergent tier masks only rows no entry stands for, here
+        // the cancel's notice. A sub-agent's box, its status and its
+        // report are compared in full.
+        aj_app::test_support::assert_convergent_eq(
+            &late.canonical().convergent(),
+            &watcher.canonical().convergent(),
+            "a client attached after the cancel against one that watched",
+        );
+
+        // The store holds the run's one end record, before the cancelled
+        // result of the call that waited for it.
+        let stored = h.persistence.read_entries(&session).expect("read");
+        let stored = serde_json::to_value(stored).expect("entries serialize");
+        let stored = stored.as_array().expect("an array of entries");
+        let kind = |entry: &serde_json::Value| entry["type"].as_str().map(str::to_owned);
+        let ends: Vec<_> = stored
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| kind(entry).as_deref() == Some("sub_agent_end"))
+            .collect();
+        assert_eq!(ends.len(), 1, "one end record: {stored:#?}");
+        let (end_at, end) = ends[0];
+        assert_eq!(end["conclusion"], "failed", "{end:#}");
+        let result_at = stored
+            .iter()
+            .position(|entry| entry.to_string().contains("agent: cancelled by user"))
+            .expect("the call's cancelled result");
+        assert!(end_at < result_at, "the end precedes the result");
+
+        assert_no_dangling(&watcher.chat);
+        assert_no_dangling(&late.chat);
+        assert!(requests.try_recv().is_err());
+        h.host.shutdown().await;
+    }
+}
+
+/// The frames up to the `state` that says whether `child` runs, applied.
+async fn until_running(client: &mut Client, child: usize, running: bool) {
+    let frames = frames_until(&mut client.stream, "the host to say who runs", |frame| {
+        matches!(frame,
+            Frame::State { sub_agents, .. } if sub_agents.running.contains(&child) == running)
+    })
+    .await;
+    apply(client, &frames);
+}
+
+/// What a client shows of who runs and of each sub-agent's box.
+fn shown_of_sub_agents(
+    client: &Client,
+) -> (Vec<bool>, Vec<(SubAgentStatus, bool)>, Vec<Option<String>>) {
+    let state = client.canonical();
+    let life = client.client.lifecycle();
+    let agents = [AgentId::Main, AgentId::Sub(1), AgentId::Sub(2)];
+    (
+        agents.map(|agent| life.is_running(agent)).to_vec(),
+        [1, 2].map(|child| sub_box(&state, child)).to_vec(),
+        [1, 2].map(|child| sub_report(&state, child)).to_vec(),
+    )
+}
+
+/// Which agents run is what the host's `state` says, and a sub-agent's box
+/// follows its entries and that. So a client that was away while one
+/// sub-agent's turn ended, another's started and ended, and a third turn
+/// started agrees with one that attaches afresh and with one that watched:
+/// on every box and on every running mark, then and once the turn in flight
+/// ends.
+#[tokio::test]
+async fn a_client_that_was_away_agrees_with_a_fresh_one_on_boxes_and_running_marks() {
+    let (h, mut requests) = held();
+    let session = h.create().await;
+    let mut watching = Client::attach(&h.host, &session).await;
+    let mut away = Client::attach(&h.host, &session).await;
+    let first = delegate(&h, &session, &mut requests).await;
+    // It watches the first run start: the host says so, and the run's
+    // spawn entry arrives.
+    let (mut said, mut spawned) = (false, false);
+    let frames = frames_until(&mut away.stream, "the first run to start", |frame| {
+        match frame {
+            Frame::State { sub_agents, .. } => said = sub_agents.running.contains(&1),
+            Frame::Entries { .. } => {
+                let spawn = |placed: &aj_session::PlacedEntry| {
+                    matches!(
+                        placed.entry.entry,
+                        aj_session::LogEntryKind::SubAgentSpawn { .. }
+                    )
+                };
+                spawned |= placed(std::slice::from_ref(frame)).iter().any(spawn);
+            }
+            _ => {}
+        }
+        said && spawned
+    })
+    .await;
+    apply(&mut away, &frames);
+    assert!(away.client.lifecycle().is_running(AgentId::Sub(1)));
+    assert_eq!(sub_box(&away.canonical(), 1).0, SubAgentStatus::Running);
+    let cursor = away.client.cursor().expect("a position to come back with");
+
+    // While it is away: the first sub-agent's turn and run end, a second
+    // sub-agent's run starts and ends, the main turn ends, and the first
+    // sub-agent is prompted again.
+    first.answer(finalized_text_message("first report"));
+    next(&mut requests).await.answer(calling(
+        "delegating again",
+        "second",
+        "agent",
+        json!({"task": "investigate more"}),
+    ));
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("second report"));
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("both reported"));
+    watching.pump_until_idle().await;
+    resume(&h, &session, 1, "keep going").await;
+    let side = next(&mut requests).await;
+    until_running(&mut watching, 1, true).await;
+
+    away.reattach(&h.host, cursor).await;
+    let mut fresh = Client::attach(&h.host, &session).await;
+    let done = (SubAgentStatus::Done, true);
+    let expected = (
+        vec![false, true, false],
+        vec![done, done],
+        vec![
+            Some("first report".to_string()),
+            Some("second report".to_string()),
+        ],
+    );
+    for client in [&away, &fresh, &watching] {
+        assert_eq!(shown_of_sub_agents(client), expected);
+    }
+    aj_app::test_support::assert_convergent_eq(
+        &away.canonical().convergent(),
+        &fresh.canonical().convergent(),
+        "back with a cursor against attached afresh",
+    );
+
+    // The turn in flight ends with all three attached.
+    side.answer(finalized_text_message("a side remark"));
+    let expected = (vec![false, false, false], expected.1, expected.2);
+    for client in [&mut away, &mut fresh, &mut watching] {
+        until_running(client, 1, false).await;
+        assert_eq!(shown_of_sub_agents(client), expected);
+        assert_no_dangling(&client.chat);
+    }
+    for client in [&away, &fresh] {
+        aj_app::test_support::assert_convergent_eq(
+            &client.canonical().convergent(),
+            &watching.canonical().convergent(),
+            "against the client that watched",
+        );
+    }
+    h.host.shutdown().await;
 }

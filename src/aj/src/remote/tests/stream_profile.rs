@@ -189,38 +189,44 @@ async fn profile(
         while ended.len() < sessions {
             let event = events.next().await.expect("open stream").expect("SSE");
             frames += 1;
-            if let Frame::Event { session, event, .. } =
-                serde_json::from_str::<Frame>(&event.data).expect("wire frame")
-            {
-                let index = wire_ids
-                    .iter()
-                    .position(|id| *id == session)
-                    .expect("attached id");
-                match event.known() {
-                    Some(AgentEvent::MessageUpdate { .. }) => snapshots += 1,
-                    Some(AgentEvent::MessageEnd { message, .. }) => {
-                        if let Some(Message::Assistant(message)) = message.as_stored_wire() {
-                            let text: String = message
-                                .content
-                                .iter()
-                                .filter_map(|part| match part {
-                                    AssistantContent::Text(text) => Some(text.text.as_str()),
-                                    _ => None,
-                                })
-                                .collect();
-                            assert_eq!(text, reply, "the complete generated reply arrives");
-                            assert!(final_replies.insert(index));
-                        }
+            let frame = serde_json::from_str::<Frame>(&event.data).expect("wire frame");
+            let index = |session: &String| {
+                let at = wire_ids.iter().position(|id| id == session);
+                at.expect("attached id")
+            };
+            match &frame {
+                Frame::Entries { session, .. } => {
+                    let stored =
+                        aj_app::test_support::stored_messages(std::slice::from_ref(&frame));
+                    for (_, message) in stored {
+                        let Some(Message::Assistant(message)) = message.as_stored_wire() else {
+                            continue;
+                        };
+                        let text: String = message
+                            .content
+                            .iter()
+                            .filter_map(|part| match part {
+                                AssistantContent::Text(text) => Some(text.text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(text, reply, "the complete generated reply arrives");
+                        assert!(final_replies.insert(index(session)));
                     }
+                }
+                Frame::Event { session, event, .. } => match event.known() {
+                    Some(AgentEvent::MessageUpdate { .. }) => snapshots += 1,
                     Some(AgentEvent::AgentEnd {
                         agent_id: AgentId::Main,
                         ..
                     }) => {
+                        let index = index(session);
                         assert!(final_replies.contains(&index), "reply precedes completion");
                         assert!(ended.insert(ids[index].clone(), Instant::now()).is_none());
                     }
                     _ => {}
-                }
+                },
+                _ => {}
             }
         }
         (ended, snapshots)

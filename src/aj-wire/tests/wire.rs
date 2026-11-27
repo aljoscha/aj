@@ -20,28 +20,20 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 const EVENT_TYPES: &[&str] = &[
-    "code_mode_store",
     "agent_start",
     "agent_end",
-    "turn_start",
-    "turn_end",
+    "round_start",
     "message_start",
     "message_update",
-    "message_end",
     "tool_execution_start",
     "tool_execution_update",
     "tool_execution_end",
-    "sub_agent_start",
-    "sub_agent_settings",
-    "sub_agent_end",
     "task_start",
-    "task_output",
     "task_end",
     "notice",
     "warning",
     "error",
     "stream_retry",
-    "usage_update",
     "compaction_start",
     "compaction_progress",
     "compaction_end",
@@ -50,6 +42,7 @@ const EVENT_TYPES: &[&str] = &[
 
 const FRAME_KINDS: &[&str] = &[
     "event",
+    "entries",
     "state",
     "caught_up",
     "list",
@@ -59,8 +52,8 @@ const FRAME_KINDS: &[&str] = &[
 ];
 
 #[test]
-fn the_current_hello_is_protocol_generation_four() {
-    assert_eq!(PROTOCOL_VERSION, 4);
+fn the_current_hello_is_protocol_generation_five() {
+    assert_eq!(PROTOCOL_VERSION, 5);
 }
 
 /// Frames in the shapes that make the session reader's and the rewrite's rules
@@ -715,14 +708,14 @@ fn settings_use_the_cli_selection_triple_and_create_round_trips() {
     // not land rides along beside it.
     let partial = SessionCreated {
         id: "session-1".into(),
-        incomplete: Some("session session-1 created, tag not applied: nope".into()),
+        incomplete: Some("session session-1 created, first prompt not applied: nope".into()),
     };
     let encoded = serde_json::to_value(&partial).unwrap();
     assert_eq!(
         encoded,
         json!({
             "id":"session-1",
-            "incomplete":"session session-1 created, tag not applied: nope"
+            "incomplete":"session session-1 created, first prompt not applied: nope"
         })
     );
     assert_eq!(
@@ -809,6 +802,7 @@ fn state_frame_carries_display_settings_and_credential_warning() {
         verbosity: "medium".into(),
     };
     let frame = Frame::State {
+        turn_interrupted: false,
         session: "session-1".into(),
         epoch: "epoch-1".into(),
         opens_block: true,
@@ -818,10 +812,115 @@ fn state_frame_carries_display_settings_and_credential_warning() {
         goal: None,
         turn_outcome: None,
         credential_warning: Some("host credentials are missing".into()),
+        sub_agents: aj_wire::LiveSubAgents::default(),
+        draft_context: None,
     };
     let frame = serde_json::to_value(frame).unwrap();
     assert_eq!(frame["settings"]["thinking_display"], "detailed");
     assert_eq!(frame["credential_warning"], "host credentials are missing");
+}
+
+/// Every `state` frame says which sub-agents run, not only a block's
+/// opening one. A frame without the field reads as running none.
+#[test]
+fn every_state_frame_says_which_sub_agents_run() {
+    let wire = json!({
+        "kind": "state", "session": "s", "epoch": "e", "working": true,
+        "settings": {
+            "provider": "p", "model_id": "m", "thinking": "off",
+            "thinking_display": "default", "speed": "standard", "verbosity": "default",
+        },
+        "goal": null,
+        "sub_agents": {"running": [2], "assigned": [1, 2]},
+    });
+    let frame: Frame = serde_json::from_value(wire.clone()).unwrap();
+    let Frame::State {
+        opens_block,
+        sub_agents,
+        ..
+    } = &frame
+    else {
+        panic!("a state frame");
+    };
+    assert!(!opens_block);
+    assert_eq!(
+        (&sub_agents.running, &sub_agents.assigned),
+        (&vec![2], &vec![1, 2])
+    );
+    let sent = serde_json::to_value(&frame).unwrap();
+    assert_eq!(sent["sub_agents"], wire["sub_agents"]);
+
+    let mut without = wire;
+    without.as_object_mut().unwrap().remove("sub_agents");
+    let Frame::State { sub_agents, .. } = serde_json::from_value(without).unwrap() else {
+        panic!("a state frame");
+    };
+    assert_eq!(sub_agents, aj_wire::LiveSubAgents::default());
+    let idle = serde_json::to_value(Frame::State {
+        turn_interrupted: false,
+        session: "s".into(),
+        epoch: "e".into(),
+        opens_block: false,
+        working: false,
+        settings: serde_json::from_value(sent["settings"].clone()).unwrap(),
+        oracle_settings: None,
+        goal: None,
+        turn_outcome: None,
+        credential_warning: None,
+        sub_agents: aj_wire::LiveSubAgents::default(),
+        draft_context: None,
+    });
+    assert_eq!(
+        idle.unwrap()["sub_agents"],
+        json!({"running": [], "assigned": []})
+    );
+}
+
+/// An accepted command's answer can confirm a change that stored no
+/// entry, to the client that issued it. A `state` frame of a session that
+/// is not stored carries the notice it opens with.
+#[test]
+fn a_command_answer_carries_a_confirmation_and_a_draft_s_state_its_context() {
+    let answer = json!({"confirmation": "Thinking effort set to high."});
+    let read: aj_wire::CommandAcceptance = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(
+        read.confirmation.as_deref(),
+        Some("Thinking effort set to high.")
+    );
+    assert!(read.incomplete.is_none());
+    assert_eq!(serde_json::to_value(&read).unwrap(), answer);
+    let empty: aj_wire::CommandAcceptance = serde_json::from_value(json!({})).unwrap();
+    assert!(empty.confirmation.is_none());
+    assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+    let mut wire = json!({
+        "kind": "state", "session": "s", "epoch": "e", "working": false,
+        "settings": {
+            "provider": "p", "model_id": "m", "thinking": "off",
+            "thinking_display": "default", "speed": "standard", "verbosity": "default",
+        },
+        "goal": null,
+        "sub_agents": {"running": [], "assigned": []},
+        "draft_context": "Context:\n  - builtin",
+    });
+    let frame: Frame = serde_json::from_value(wire.clone()).unwrap();
+    let Frame::State { draft_context, .. } = &frame else {
+        panic!("a state frame");
+    };
+    assert_eq!(draft_context.as_deref(), Some("Context:\n  - builtin"));
+    assert_eq!(
+        serde_json::to_value(&frame).unwrap()["draft_context"],
+        wire["draft_context"]
+    );
+    // A stored session's `state` has none, and does not write the key.
+    wire.as_object_mut().unwrap().remove("draft_context");
+    let frame: Frame = serde_json::from_value(wire).unwrap();
+    assert!(
+        serde_json::to_value(&frame)
+            .unwrap()
+            .get("draft_context")
+            .is_none()
+    );
 }
 
 #[test]
@@ -846,6 +945,7 @@ fn state_round_trips_independent_oracle_settings() {
     };
     for oracle_settings in [Some(oracle), None] {
         let frame = Frame::State {
+            turn_interrupted: false,
             session: "session-1".into(),
             epoch: "epoch-1".into(),
             opens_block: false,
@@ -855,6 +955,8 @@ fn state_round_trips_independent_oracle_settings() {
             goal: None,
             turn_outcome: None,
             credential_warning: None,
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         };
         let encoded = serde_json::to_value(frame).unwrap();
         assert_eq!(
@@ -904,7 +1006,7 @@ fn agent_settings_without_thinking_display_remain_readable() {
 fn lifecycle_events_without_assignment_ownership_keep_their_wire_shape() {
     for value in [
         json!({"type": "agent_start", "agent_id": "main"}),
-        json!({"type": "agent_end", "agent_id": "main", "messages": [], "waiting": false}),
+        json!({"type": "agent_end", "agent_id": "main", "waiting": false}),
     ] {
         let decoded: DecodedAgentEvent = serde_json::from_value(value.clone()).unwrap();
         assert!(matches!(
@@ -955,7 +1057,7 @@ fn every_agent_event_has_a_pinned_round_trip_fixture() {
         let typed = DecodedAgentEvent::from(event.clone());
         assert_eq!(serde_json::to_value(typed).unwrap(), expected);
 
-        // The in-process form, which print mode writes, is the wire form
+        // The in-process form is the wire form
         // except that a `MessageUpdate` also carries its partial as `message`.
         let mut in_process = serde_json::to_value(&event).expect("event serializes");
         if let AgentEvent::MessageUpdate { .. } = event {
@@ -972,12 +1074,46 @@ fn every_agent_event_has_a_pinned_round_trip_fixture() {
     }
 }
 
+/// What is stored crosses the wire as its entry. An `event` frame that
+/// carries an event standing for one is not folded: it decodes as an
+/// event this build does not know, and is forwarded as it came.
+#[test]
+fn an_event_that_stands_for_an_entry_is_not_a_known_event() {
+    let stored = [
+        json!({"type": "message_end", "agent_id": "main", "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "hello"}],
+            "timestamp": 10
+        }}),
+        json!({"type": "sub_agent_end", "parent": "main", "child": {"sub": 1},
+            "report": "done", "conclusion": "completed"}),
+        json!({"type": "code_mode_store", "agent_id": "main", "writes": {}}),
+        json!({"type": "usage_update", "agent_id": "main", "usage": {
+            "accumulated_input": 0, "turn_input": 1,
+            "accumulated_output": 0, "turn_output": 1,
+            "accumulated_cache_write": 0, "turn_cache_write": 0,
+            "accumulated_cache_read": 0, "turn_cache_read": 0
+        }}),
+    ];
+    for event in stored {
+        let decoded: DecodedAgentEvent = serde_json::from_value(event.clone()).unwrap();
+        assert!(decoded.known().is_none(), "{event} was decoded as known");
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), event);
+    }
+    // The end of a compaction that wrote nothing is announced.
+    let canceled = json!({"type": "compaction_end", "agent_id": "main"});
+    let decoded: DecodedAgentEvent = serde_json::from_value(canceled).unwrap();
+    assert!(matches!(
+        decoded.known(),
+        Some(AgentEvent::CompactionEnd { .. })
+    ));
+}
+
 #[test]
 fn agent_end_defaults_to_not_waiting_and_round_trips_waiting() {
     let legacy = json!({
         "type": "agent_end",
-        "agent_id": "main",
-        "messages": []
+        "agent_id": "main"
     });
     let decoded: DecodedAgentEvent = serde_json::from_value(legacy.clone()).unwrap();
     assert!(matches!(
@@ -1017,7 +1153,6 @@ fn message_update_omits_its_duplicate_message_on_the_wire() {
     let frame = Frame::Event {
         session: "session-1".into(),
         epoch: "e".into(),
-        durability: None,
         event: original.clone().into(),
     };
 
@@ -1045,25 +1180,6 @@ fn message_update_omits_its_duplicate_message_on_the_wire() {
         AgentMessageKind::Wire(Message::Assistant(_))
     ));
     assert!(!message.id().is_empty(), "a rebuilt message has an id");
-}
-
-#[test]
-fn compaction_end_without_usage_preserves_unknown_spend() {
-    let expected = json!({
-        "type": "compaction_end",
-        "agent_id": "main",
-        "reason": "manual",
-        "tokens_before": 1000,
-        "tokens_after": 250,
-        "summary": "summary"
-    });
-    let event: AgentEvent = serde_json::from_value(expected.clone()).unwrap();
-    assert!(matches!(
-        event,
-        AgentEvent::CompactionEnd { usage: None, .. }
-    ));
-    assert_eq!(serde_json::to_value(event).unwrap(), expected);
-    assert_round_trip::<DecodedAgentEvent>(&expected);
 }
 
 #[test]
@@ -1151,7 +1267,7 @@ fn locally_constructed_known_values_serialize_from_typed_data() {
     assert!(event.raw_json().is_none());
     assert_eq!(serde_json::to_value(decoded_event).unwrap(), event_json);
 
-    let decoded_frame = DecodedFrame::try_from(Frame::Heartbeat).unwrap();
+    let decoded_frame = DecodedFrame::from(Frame::Heartbeat);
     let DecodedFrame::Known(frame) = &decoded_frame else {
         panic!("expected known frame");
     };
@@ -1186,8 +1302,7 @@ fn every_frame_kind_has_a_pinned_round_trip_fixture() {
         };
         actual_kinds.insert(frame_kind(known.value()));
 
-        let local = DecodedFrame::try_from(known.value().clone())
-            .unwrap_or_else(|error| panic!("failed to rebuild {expected}: {error}"));
+        let local = DecodedFrame::from(known.value().clone());
         let DecodedFrame::Known(rebuilt) = &local else {
             panic!("expected known frame");
         };
@@ -1216,28 +1331,64 @@ fn every_frame_kind_has_a_pinned_round_trip_fixture() {
     );
 }
 
+/// An entries frame carries each entry as the JSON its host's store holds.
+/// This crate reads the envelope and leaves the entry alone, so it comes
+/// out of a decode and an encode as it went in, whatever is in it.
 #[test]
-fn event_frame_decode_backfills_the_log_entry_id() {
-    let value = fixture("frames")[0].clone();
-    let frame: DecodedFrame = serde_json::from_value(value).expect("event frame decodes");
+fn an_entries_frame_carries_its_entries_uninterpreted() {
+    let mut value = fixture("frames")[0].clone();
+    // A kind and a field no build knows.
+    value["entries"][0]["entry"]["type"] = json!("kind_from_the_future");
+    value["entries"][0]["entry"]["added"] = json!({"n": 1.50});
+    let frame: DecodedFrame = serde_json::from_value(value.clone()).expect("entries frame decodes");
+    assert_eq!(serde_json::to_value(&frame).unwrap(), value);
     let DecodedFrame::Known(frame) = frame else {
         panic!("expected known frame");
     };
-    let Frame::Event {
-        durability: Some(durability),
-        event,
-        ..
-    } = frame.value()
-    else {
-        panic!("expected durable MessageEnd event frame");
+    let Frame::Entries { start, entries, .. } = frame.value() else {
+        panic!("expected an entries frame");
     };
-    let DecodedAgentEvent::Known(event) = event else {
-        panic!("expected known event");
-    };
-    let AgentEvent::MessageEnd { message, .. } = event.value() else {
-        panic!("expected MessageEnd event");
-    };
-    assert_eq!(message.id(), durability.entry_id);
+    assert_eq!(start.as_ref().map(|start| start.shown_from), Some(7));
+    assert_eq!(frame.value().durable_seq(), Some(8));
+    let placed = &entries.entries[0];
+    assert_eq!((placed.seq, placed.thread), (7, 1));
+    // This build cannot read the entry, and holds it all the same.
+    assert!(placed.entry.read().is_err());
+    let carried = serde_json::to_value(&placed.entry).unwrap();
+    assert_eq!(carried, value["entries"][0]["entry"]);
+    assert_eq!(entries.threads[1].parent, Some((1, 7)));
+    // Built again from the typed value, the entry is still what it was.
+    let rebuilt = serde_json::to_value(frame.value()).unwrap();
+    assert_eq!(rebuilt["entries"][0]["entry"], value["entries"][0]["entry"]);
+}
+
+/// A page of history is one flat object: its epoch, the page's range and
+/// the entries with their threads. Its entries are carried as they came.
+#[test]
+fn a_history_page_is_one_flat_object_and_carries_its_entries_as_they_came() {
+    let frame = &fixture("frames")[0];
+    let mut value = json!({
+        "epoch": "epoch-1",
+        "agent": "main",
+        "start": 7,
+        "end": 9,
+        "usage": frame["start"]["usage"],
+        "threads": frame["threads"],
+        "entries": frame["entries"],
+    });
+    value["entries"][0]["entry"]["type"] = json!("kind_from_the_future");
+    let text = value.to_string();
+    let page: aj_wire::HistoryPage = serde_json::from_str(&text).expect("a page decodes");
+    assert_eq!(page.epoch, "epoch-1");
+    assert_eq!((page.page.start, page.page.end), (7, 9));
+    assert_eq!(page.page.entries.threads[1].parent, Some((1, 7)));
+    assert!(page.page.entries.entries[1].entry.read().is_ok());
+    assert_eq!(serde_json::to_value(&page).unwrap(), value);
+
+    // A sub-agent's page has no usage and may name no thread.
+    let bare = json!({"epoch": "e", "agent": {"sub": 1}, "start": 1, "end": 1, "entries": []});
+    let page: aj_wire::HistoryPage = serde_json::from_value(bare.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&page).unwrap(), bare);
 }
 
 #[test]
@@ -1410,7 +1561,7 @@ fn a_locally_built_frame_rewrites_through_its_typed_value() {
     let mut covered = BTreeSet::new();
 
     for frame in local_frames() {
-        let before = DecodedFrame::try_from(frame).expect("a local frame is valid");
+        let before = DecodedFrame::from(frame);
         let DecodedFrame::Known(known) = &before else {
             panic!("a local frame is known");
         };
@@ -1571,10 +1722,9 @@ fn a_rewritten_frame_can_be_rewritten_again() {
     assert_eq!(known_session(&frame), Some("second:old"));
     assert_eq!(top_level_fields(&frame)["added_later"], "true");
 
-    let mut local = DecodedFrame::try_from(Frame::Reset {
+    let mut local = DecodedFrame::from(Frame::Reset {
         session: "old".to_string(),
-    })
-    .unwrap();
+    });
     assert!(local.rewrite_session("first:old").unwrap());
     assert!(local.rewrite_session("second:old").unwrap());
     assert_eq!(known_session(&local), Some("second:old"));
@@ -1642,7 +1792,7 @@ fn a_locally_built_frame_reads_its_session_from_its_typed_value() {
     let mut covered = BTreeSet::new();
 
     for frame in local_frames() {
-        let frame = DecodedFrame::try_from(frame).expect("a local frame is valid");
+        let frame = DecodedFrame::from(frame);
         let DecodedFrame::Known(known) = &frame else {
             panic!("a local frame is known");
         };
@@ -1833,7 +1983,7 @@ fn the_session_reader_and_the_rewrite_agree_on_every_frame() {
     }
 
     for frame in local_frames() {
-        let frame = DecodedFrame::try_from(frame).expect("a local frame is valid");
+        let frame = DecodedFrame::from(frame);
         assert_reads_what_the_rewrite_writes(&frame);
     }
 
@@ -1904,11 +2054,10 @@ fn a_row_takes_the_fields_a_gateway_owns_and_keeps_the_rest() {
 /// forwards those whole rather than merging them.
 #[test]
 fn only_a_list_frame_has_rows() {
-    let local = DecodedFrame::try_from(Frame::List {
+    let local = DecodedFrame::from(Frame::List {
         sessions: vec![pinned_row()],
         hosts: Vec::new(),
-    })
-    .expect("a local list frame is valid");
+    });
     let rows = local.rows().expect("readable").expect("a list frame");
     assert_eq!(
         rows[0].get::<String>("id").expect("an id"),
@@ -1925,7 +2074,7 @@ fn only_a_list_frame_has_rows() {
 
     for frame in local_frames() {
         let carries_rows = matches!(frame, Frame::List { .. });
-        let frame = DecodedFrame::try_from(frame).expect("a local frame is valid");
+        let frame = DecodedFrame::from(frame);
         assert_eq!(
             frame.rows().expect("readable").is_some(),
             carries_rows,
@@ -2042,7 +2191,7 @@ fn raw_objects_compare_on_the_text_they_would_emit() {
 /// either, for the host that reported one.
 #[test]
 fn a_list_frame_names_the_hosts_a_gateway_enrolled() {
-    let frame: DecodedFrame = serde_json::from_value(fixture("frames")[6].clone())
+    let frame: DecodedFrame = serde_json::from_value(fixture("frames")[8].clone())
         .expect("the pinned gateway list frame decodes");
     let DecodedFrame::Known(known) = &frame else {
         panic!("a list frame is a known kind");
@@ -2083,27 +2232,21 @@ fn a_list_frame_names_the_hosts_a_gateway_enrolled() {
 
     // The encoder, not the retained JSON: a frame built here has none, so this
     // is what pins the shape a gateway writes.
-    let written = serde_json::to_value(
-        DecodedFrame::try_from(Frame::List {
-            sessions: sessions.clone(),
-            hosts: named,
-        })
-        .expect("a local list frame is valid"),
-    )
+    let written = serde_json::to_value(DecodedFrame::from(Frame::List {
+        sessions: sessions.clone(),
+        hosts: named,
+    }))
     .expect("it serializes");
     assert_eq!(
         written["hosts"],
-        fixture("frames")[6]["hosts"],
+        fixture("frames")[8]["hosts"],
         "an absent id is an absent key and never a null or an address: {written}",
     );
 
-    let plain = serde_json::to_value(
-        DecodedFrame::try_from(Frame::List {
-            sessions: Vec::new(),
-            hosts: Vec::new(),
-        })
-        .expect("a local list frame is valid"),
-    )
+    let plain = serde_json::to_value(DecodedFrame::from(Frame::List {
+        sessions: Vec::new(),
+        hosts: Vec::new(),
+    }))
     .expect("it serializes");
     assert_eq!(
         plain,
@@ -2209,159 +2352,11 @@ fn pinned_row() -> SessionSummary {
 }
 
 #[test]
-fn durable_event_metadata_is_all_or_nothing() {
-    let missing_entry_id = json!({
-        "kind": "event",
-        "session": "session-1",
-        "epoch": "epoch-1",
-        "seq": 1,
-        "event": {"type": "notice", "agent_id": "main", "text": "hi"}
-    });
-    assert!(serde_json::from_value::<Frame>(missing_entry_id).is_err());
-
-    let missing_seq = json!({
-        "kind": "event",
-        "session": "session-1",
-        "epoch": "epoch-1",
-        "entry_id": "entry-1",
-        "event": {"type": "notice", "agent_id": "main", "text": "hi"}
-    });
-    assert!(serde_json::from_value::<Frame>(missing_seq).is_err());
-
-    let empty_entry_id = json!({
-        "kind": "event",
-        "session": "session-1",
-        "epoch": "epoch-1",
-        "seq": 1,
-        "entry_id": "",
-        "event": {"type": "notice", "agent_id": "main", "text": "hi"}
-    });
-    assert!(serde_json::from_value::<Frame>(empty_entry_id).is_err());
-}
-
-#[test]
-fn message_end_requires_non_null_durable_metadata() {
-    let event = r#"{"type":"message_end","agent_id":"main","message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":10}}"#;
-    let absent =
-        format!(r#"{{"kind":"event","session":"session-1","epoch":"epoch-1","event":{event}}}"#);
-    let null = format!(
-        r#"{{"kind":"event","session":"session-1","epoch":"epoch-1","seq":null,"entry_id":null,"event":{event}}}"#
-    );
-
-    assert!(serde_json::from_str::<DecodedFrame>(&absent).is_err());
-    assert!(serde_json::from_str::<DecodedFrame>(&null).is_err());
-}
-
-#[test]
-fn message_end_decodes_the_account_and_old_frames_without_it() {
-    let decode = |json: &str| {
-        let decoded: DecodedFrame = serde_json::from_str(json).expect("message_end decodes");
-        assert_eq!(
-            serde_json::from_str::<Value>(&serde_json::to_string(&decoded).unwrap()).unwrap(),
-            serde_json::from_str::<Value>(json).unwrap(),
-            "a decoded known frame forwards its additive fields"
-        );
-        let DecodedFrame::Known(frame) = decoded else {
-            panic!("expected known frame");
-        };
-        let Frame::Event { event, .. } = frame.value() else {
-            panic!("expected event frame");
-        };
-        let DecodedAgentEvent::Known(event) = event else {
-            panic!("expected known event");
-        };
-        let AgentEvent::MessageEnd { message, .. } = event.value() else {
-            panic!("expected message_end");
-        };
-        let Some(aj_models::types::Message::Assistant(message)) = message.as_stored_wire() else {
-            panic!("expected assistant message");
-        };
-        (
-            message.account.clone(),
-            message.usage.input,
-            message.usage.total_tokens,
-        )
-    };
-
-    let labeled = r#"{"kind":"event","session":"session-1","epoch":"epoch-1","seq":1,"entry_id":"entry-1","event":{"type":"message_end","agent_id":"main","message":{"role":"assistant","content":[],"api":"scripted","provider":"anthropic","model":"claude-test","account":"work","usage":{"input":12,"output":3,"cache_read":0,"cache_write":0,"total_tokens":15,"cost":{"input":0.0,"output":0.0,"cache_read":0.0,"cache_write":0.0,"total":0.0}},"stop_reason":"Stop","timestamp":10}}}"#;
-    assert_eq!(decode(labeled), (Some("work".to_string()), 12, 15));
-    let mut gateway_frame: DecodedFrame = serde_json::from_str(labeled).unwrap();
-    assert!(gateway_frame.rewrite_session("gateway/session-1").unwrap());
-    let gateway_json = serde_json::to_value(gateway_frame).unwrap();
-    assert_eq!(gateway_json["session"], "gateway/session-1");
-    assert_eq!(
-        gateway_json["event"]["message"]["account"], "work",
-        "gateway rewriting retains nested event fields"
-    );
-
-    // A literal old frame, not a value built by today's serializer.
-    // Only this direction proves a pre-account peer still decodes.
-    let old = r#"{"kind":"event","session":"session-1","epoch":"epoch-1","seq":1,"entry_id":"entry-1","event":{"type":"message_end","agent_id":"main","message":{"role":"assistant","content":[],"api":"scripted","provider":"anthropic","model":"claude-test","usage":{"input":12,"output":3,"cache_read":0,"cache_write":0,"total_tokens":15,"cost":{"input":0.0,"output":0.0,"cache_read":0.0,"cache_write":0.0,"total":0.0}},"stop_reason":"Stop","timestamp":10}}}"#;
-    assert_eq!(decode(old), (None, 12, 15));
-}
-
-#[test]
-fn locally_constructed_message_end_requires_and_backfills_durability() {
-    let event: AgentEvent = serde_json::from_str(
-        r#"{"type":"message_end","agent_id":"main","message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":10}}"#,
-    )
-    .unwrap();
-    let frame = Frame::Event {
-        session: "session-1".into(),
-        epoch: "epoch-1".into(),
-        durability: None,
-        event: DecodedAgentEvent::from(event),
-    };
-    assert!(serde_json::to_string(&frame).is_err());
-    assert!(DecodedFrame::try_from(frame).is_err());
-
-    let event: AgentEvent = serde_json::from_str(
-        r#"{"type":"message_end","agent_id":"main","message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":10}}"#,
-    )
-    .unwrap();
-    let frame = Frame::Event {
-        session: "session-1".into(),
-        epoch: "epoch-1".into(),
-        durability: Some(aj_wire::DurableEvent {
-            seq: 1,
-            entry_id: "entry-1".into(),
-            branch_settings: None,
-        }),
-        event: DecodedAgentEvent::from(event),
-    };
-    assert!(serde_json::to_string(&frame).is_err());
-
-    let decoded = DecodedFrame::try_from(frame).expect("local frame is prepared");
-    let DecodedFrame::Known(frame) = &decoded else {
-        panic!("expected known frame");
-    };
-    let Frame::Event { event, .. } = frame.value() else {
-        panic!("expected event frame");
-    };
-    let DecodedAgentEvent::Known(event) = event else {
-        panic!("expected known event");
-    };
-    let AgentEvent::MessageEnd { message, .. } = event.value() else {
-        panic!("expected message end");
-    };
-    assert_eq!(message.id(), "entry-1");
-    assert!(serde_json::to_string(&decoded).is_ok());
-}
-
-#[test]
-fn explicit_null_event_metadata_is_rejected() {
-    let frame = r#"{"kind":"event","session":"session-1","epoch":"epoch-1","seq":null,"entry_id":null,"event":{"type":"notice","agent_id":"main","text":"hello"}}"#;
-    assert!(serde_json::from_str::<DecodedFrame>(frame).is_err());
-}
-
-#[test]
-fn durable_unknown_event_keeps_its_envelope() {
+fn an_unknown_event_keeps_its_envelope() {
     let expected = json!({
         "kind": "event",
         "session": "session-1",
         "epoch": "epoch-1",
-        "seq": 9,
-        "entry_id": "entry-9",
         "event": {
             "type": "future_event",
             "payload": "retained"
@@ -2372,19 +2367,12 @@ fn durable_unknown_event_keeps_its_envelope() {
     let DecodedFrame::Known(frame) = &decoded else {
         panic!("expected known event frame");
     };
-    let Frame::Event {
-        durability: Some(durability),
-        event,
-        ..
-    } = frame.value()
-    else {
-        panic!("expected durable event with unknown nested event");
+    let Frame::Event { event, .. } = frame.value() else {
+        panic!("expected an event frame with unknown nested event");
     };
     let DecodedAgentEvent::Unknown { event_type, raw } = event else {
         panic!("expected unknown nested event");
     };
-    assert_eq!(durability.seq, 9);
-    assert_eq!(durability.entry_id, "entry-9");
     assert_eq!(event_type, "future_event");
     assert_eq!(
         serde_json::from_str::<Value>(raw.get()).unwrap(),
@@ -2931,28 +2919,20 @@ where
 
 fn agent_event_type(event: &AgentEvent) -> &'static str {
     match event {
-        AgentEvent::CodeModeStore { .. } => "code_mode_store",
         AgentEvent::AgentStart { .. } => "agent_start",
         AgentEvent::AgentEnd { .. } => "agent_end",
-        AgentEvent::TurnStart { .. } => "turn_start",
-        AgentEvent::TurnEnd { .. } => "turn_end",
+        AgentEvent::RoundStart { .. } => "round_start",
         AgentEvent::MessageStart { .. } => "message_start",
         AgentEvent::MessageUpdate { .. } => "message_update",
-        AgentEvent::MessageEnd { .. } => "message_end",
         AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",
         AgentEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
         AgentEvent::ToolExecutionEnd { .. } => "tool_execution_end",
-        AgentEvent::SubAgentStart { .. } => "sub_agent_start",
-        AgentEvent::SubAgentSettings { .. } => "sub_agent_settings",
-        AgentEvent::SubAgentEnd { .. } => "sub_agent_end",
         AgentEvent::TaskStart { .. } => "task_start",
-        AgentEvent::TaskOutput { .. } => "task_output",
         AgentEvent::TaskEnd { .. } => "task_end",
         AgentEvent::Notice { .. } => "notice",
         AgentEvent::Warning { .. } => "warning",
         AgentEvent::Error { .. } => "error",
         AgentEvent::StreamRetry { .. } => "stream_retry",
-        AgentEvent::UsageUpdate { .. } => "usage_update",
         AgentEvent::CompactionStart { .. } => "compaction_start",
         AgentEvent::CompactionProgress { .. } => "compaction_progress",
         AgentEvent::CompactionEnd { .. } => "compaction_end",
@@ -2963,6 +2943,7 @@ fn agent_event_type(event: &AgentEvent) -> &'static str {
 fn frame_kind(frame: &Frame) -> &'static str {
     match frame {
         Frame::Event { .. } => "event",
+        Frame::Entries { .. } => "entries",
         Frame::State { .. } => "state",
         Frame::CaughtUp { .. } => "caught_up",
         Frame::List { .. } => "list",
@@ -2981,6 +2962,7 @@ fn frame_kind(frame: &Frame) -> &'static str {
 fn frame_carries_session(frame: &Frame) -> bool {
     match frame {
         Frame::Event { .. }
+        | Frame::Entries { .. }
         | Frame::State { .. }
         | Frame::CaughtUp { .. }
         | Frame::Error { .. }
@@ -3001,10 +2983,16 @@ fn local_frames() -> Vec<Frame> {
         Frame::Event {
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
-            durability: None,
             event: DecodedAgentEvent::from(notice),
         },
+        Frame::Entries {
+            session: "old".to_string(),
+            epoch: "epoch-1".to_string(),
+            start: None,
+            entries: Default::default(),
+        },
         Frame::State {
+            turn_interrupted: false,
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
             opens_block: false,
@@ -3022,6 +3010,8 @@ fn local_frames() -> Vec<Frame> {
             goal: None,
             turn_outcome: None,
             credential_warning: None,
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         },
         Frame::CaughtUp {
             session: "old".to_string(),
@@ -3184,91 +3174,6 @@ fn head_changes_schema_is_closed_at_each_settings_boundary() {
         );
         assert!(serde_json::from_value::<HeadRequest>(body).is_err());
     }
-}
-
-#[test]
-fn durable_branch_settings_are_optional_additive_and_losslessly_forwarded() {
-    let old = r#"{"kind":"event","session":"s","epoch":"e","seq":1,"entry_id":"m","event":{"type":"message_end","agent_id":"main","message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":10}}}"#;
-    let Frame::Event {
-        durability: Some(old_metadata),
-        ..
-    } = serde_json::from_str::<Frame>(old).unwrap()
-    else {
-        panic!("durable message")
-    };
-    assert_eq!(old_metadata.branch_settings, None);
-    assert_eq!(
-        serde_json::to_value(old_metadata).unwrap(),
-        serde_json::json!({"seq":1,"entry_id":"m"})
-    );
-
-    let mut frame: Frame = serde_json::from_str(old).unwrap();
-    let settings = aj_wire::BranchSettings {
-        model: Some(aj_wire::RecordedModel {
-            api: "missing-provider".into(),
-            name: "missing-model".into(),
-        }),
-        oracle_model: Some(aj_wire::RecordedModel {
-            api: "oracle-provider".into(),
-            name: "oracle-model".into(),
-        }),
-        oracle_thinking: Some("high".into()),
-        oracle_speed: Some("fast".into()),
-        oracle_verbosity: Some("low".into()),
-        thinking: Some("off".into()),
-        accounts: BTreeMap::from([("openai".into(), String::new())]),
-        ..Default::default()
-    };
-    if let Frame::Event {
-        durability: Some(metadata),
-        ..
-    } = &mut frame
-    {
-        metadata.branch_settings = Some(settings.clone());
-    }
-    let encoded = serde_json::to_value(&frame).unwrap();
-    assert_eq!(
-        encoded["branch_settings"],
-        serde_json::to_value(&settings).unwrap()
-    );
-    assert!(encoded["event"].get("branch_settings").is_none());
-    let Frame::Event {
-        durability: Some(metadata),
-        ..
-    } = serde_json::from_value(encoded).unwrap()
-    else {
-        panic!("durable message")
-    };
-    assert_eq!(metadata.branch_settings, Some(settings));
-
-    let added = old.replace("\"seq\":1", r#""branch_settings":{"model":{"api":"p","name":"m","future":1e400},"future":18446744073709551616},"seq":1"#);
-    let mut decoded: DecodedFrame = serde_json::from_str(&added).unwrap();
-    let DecodedFrame::Known(known) = &decoded else {
-        panic!("known frame")
-    };
-    let Frame::Event {
-        durability: Some(metadata),
-        ..
-    } = known.value()
-    else {
-        panic!("durable message")
-    };
-    let settings = metadata.branch_settings.as_ref().unwrap();
-    assert_eq!(settings.model.as_ref().unwrap().name, "m");
-    assert_eq!(settings.thinking, None);
-    assert_eq!(settings.speed, None);
-    assert_eq!(settings.verbosity, None);
-    assert!(settings.accounts.is_empty());
-    assert_eq!(serde_json::to_string(&decoded).unwrap(), added);
-    decoded.rewrite_session("gateway:s").unwrap();
-    let forwarded = serde_json::to_string(&decoded).unwrap();
-    assert!(forwarded.contains("1e400"));
-    assert!(forwarded.contains("18446744073709551616"));
-    assert!(forwarded.contains("gateway:s"));
-    assert_eq!(
-        serde_json::from_str::<aj_wire::BranchSettings>("{}").unwrap(),
-        aj_wire::BranchSettings::default()
-    );
 }
 
 #[test]

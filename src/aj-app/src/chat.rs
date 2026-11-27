@@ -1,30 +1,38 @@
-//! Backend-neutral chat model plus the [`AgentEvent`] reducer.
+//! Backend-neutral chat model and its two inputs.
 //!
 //! [`ChatState`] is the data model behind an interactive chat view:
 //! per-agent transcripts of typed entries, streaming bookkeeping, the
-//! background-task table, and footer accounting. The [`reduce`] function
-//! folds one [`AgentEvent`] into the model, updating the shared
-//! [`AgentLifecycle`] sets alongside it. It answers "what is there to
-//! render". Turning entries into widgets, display toggles, layout, styling,
-//! and scroll position stay with the consuming view.
+//! background-task table, and footer accounting. It answers "what is there
+//! to render". Turning entries into widgets, display toggles, layout,
+//! styling, and scroll position stay with the consuming view.
 //!
-//! The reducer preserves the domain rules of `aj`'s imperative event
-//! pump, but it mutates data instead of a live component tree, so it is
-//! unit-testable with no terminal. Replay emits the same events as a
-//! live run (`MessageStart` + `MessageEnd` with no updates for
-//! finalized messages, `ToolExecutionEnd` with no `Start`), and the
-//! reducer handles both paths, so a resumed session feeds history
-//! through the same `reduce` call as live events.
+//! The model is built from two inputs with separate vocabularies:
+//!
+//! - **Committed entries.** A client is given a session's entries by
+//!   position. [`ClientView`] holds them and puts what they show into the
+//!   model: [`ClientView::show`] for an attach block and for a commit,
+//!   [`ClientView::show_page`] for a page of earlier history.
+//! - **What is in flight.** [`reduce`] folds one [`AgentEvent`] an agent
+//!   announces (stream deltas, tool progress, notices), and which
+//!   agents compact in [`AgentLifecycle`]. Which agents run is not folded:
+//!   a client reads it from the latest `state` frame.
+//!
+//! An entry finishes what events painted of it: a response's entry
+//! finalizes the row its stream opened, and a result's entry finishes the
+//! cell its call opened. Nothing is rebuilt from an event, so a client
+//! that attaches late shows what one that watched shows.
 //!
 //! [`AgentEvent`]: aj_agent::events::AgentEvent
 //! [`AgentLifecycle`]: crate::session::AgentLifecycle
 
+mod entries;
 mod model;
 mod reducer;
 
+pub use entries::ClientView;
 pub use model::{
     AgentEntry, AssistantEntry, ChatState, CompactionEntry, Entry, EntryId, EntryKind, NoticeEntry,
-    NoticeLevel, NoticeRow, SubAgentEntry, SubAgentStatus, TaskInfo, TaskNotificationEntry,
-    ToolEntry, ToolStatus, Transcript, TurnUsageEntry, UserEntry,
+    NoticeLevel, NoticeRow, RoundUsageEntry, SubAgentEntry, SubAgentStatus, TaskInfo,
+    TaskNotificationEntry, ToolEntry, ToolStatus, Transcript, UserEntry,
 };
 pub use reducer::{Redraw, reduce};

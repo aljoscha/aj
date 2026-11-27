@@ -1,0 +1,14 @@
+[package]
+name = "aj-session-format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aj-agent = { path = "../aj-agent" }
+aj-models = { path = "../aj-models" }
+chrono = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

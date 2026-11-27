@@ -173,8 +173,8 @@ impl Fanout {
     /// Register a subscriber that is about to be served attach blocks for
     /// `sessions`.
     ///
-    /// Registration happens before the blocks are projected, which is what
-    /// makes an attach atomic with respect to the session's event flow:
+    /// Registration happens before the blocks are read, which is what
+    /// makes an attach atomic with respect to the session's commits:
     /// every frame published from here on is either queued behind the block or
     /// filtered against its boundary, so none can be missed.
     ///
@@ -428,10 +428,10 @@ impl Attachment {
     ///
     /// The channel is made here, with capacity one, because that capacity is
     /// part of what an attachment is rather than a choice its caller makes:
-    /// the projection that fills the block gets to run exactly one frame
-    /// ahead of the client reading it, so a slow client paces the projection
-    /// instead of letting it build the whole backfill in memory. A caller
-    /// that passed its own channel could pick any depth and lose that.
+    /// the read that fills the block gets to run exactly one frame ahead of
+    /// the client reading it, so a slow client paces the read instead of
+    /// letting it build the whole block in memory. A caller that passed its
+    /// own channel could pick any depth and lose that.
     pub(crate) fn new(
         id: SubscriberId,
         live: LiveReceiver,
@@ -466,6 +466,14 @@ impl Attachment {
     /// queued reliable frames. False during attach blocks and after closure.
     pub fn can_coalesce(&self) -> bool {
         self.block_done && self.live.frames.can_coalesce()
+    }
+
+    /// Whether a frame of an attach block waits to be received. Its
+    /// producer is then one frame ahead of this client, which is as far
+    /// as it gets. For a test that needs the producer held there.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn block_frame_waiting(&self) -> bool {
+        !self.block.is_empty()
     }
 
     /// The next frame, or `None` once the host closed the stream.
@@ -544,21 +552,10 @@ mod tests {
     const OTHER: &str = "session-2";
     const EPOCH: &str = "epoch-1";
 
+    /// The frame of one commit, at position `seq`.
     fn durable(seq: u64) -> Frame {
-        Frame::Event {
-            session: SESSION.to_string(),
-            epoch: EPOCH.to_string(),
-            durability: Some(aj_wire::DurableEvent {
-                seq,
-                entry_id: format!("entry-{seq}"),
-                branch_settings: None,
-            }),
-            event: AgentEvent::Notice {
-                agent_id: AgentId::Main,
-                text: format!("entry {seq}"),
-            }
-            .into(),
-        }
+        let text = format!("entry {seq}");
+        crate::test_support::notice_entry(SESSION, EPOCH, seq, &format!("entry-{seq}"), &text)
     }
 
     /// A reliable-transient frame: one-shot, never droppable.
@@ -566,7 +563,6 @@ mod tests {
         Frame::Event {
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
-            durability: None,
             event: AgentEvent::Warning {
                 agent_id: AgentId::Main,
                 text: text.to_string(),
@@ -579,6 +575,7 @@ mod tests {
     /// apart from its neighbours by `revision`, carried as the context window.
     fn lossy(revision: u64) -> Frame {
         Frame::State {
+            turn_interrupted: false,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             opens_block: false,
@@ -596,6 +593,8 @@ mod tests {
             goal: None,
             turn_outcome: None,
             credential_warning: None,
+            sub_agents: aj_wire::LiveSubAgents::default(),
+            draft_context: None,
         }
     }
 
@@ -623,16 +622,14 @@ mod tests {
         let mut out = Vec::new();
         while let Some(frame) = rx.try_recv() {
             out.push(match &frame {
-                Frame::Event {
-                    durability: Some(durability),
-                    ..
-                } => format!("durable {}", durability.seq),
+                Frame::Entries { .. } => {
+                    format!("durable {}", frame.durable_seq().expect("one entry"))
+                }
                 Frame::Event { event, .. } => match event.known() {
                     Some(AgentEvent::Warning { text, .. }) => format!("warning {text}"),
                     Some(AgentEvent::MessageUpdate { agent_id, .. }) => {
                         format!("update {agent_id:?}")
                     }
-                    Some(AgentEvent::TaskOutput { task_id, .. }) => format!("task {task_id}"),
                     Some(AgentEvent::ToolExecutionUpdate { call_id, .. }) => {
                         format!("tool {call_id}")
                     }
@@ -901,6 +898,7 @@ mod tests {
     fn other(mut frame: Frame) -> Frame {
         match &mut frame {
             Frame::Event { session, .. }
+            | Frame::Entries { session, .. }
             | Frame::State { session, .. }
             | Frame::CaughtUp { session, .. }
             | Frame::Error { session, .. }

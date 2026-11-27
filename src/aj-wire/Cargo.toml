@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 aj-agent = { path = "../aj-agent" }
+aj-session-format = { path = "../aj-session-format" }
 aj-models = { path = "../aj-models" }
 chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true }

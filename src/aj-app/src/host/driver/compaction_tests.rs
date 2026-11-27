@@ -18,7 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::host::{Command, HostSetup, SessionHost};
 use crate::session_setup::RunConfigDefaults;
 use crate::settings::ConfigLayers;
-use crate::test_support::{finalized_text_message, scripted_run_config_with_window};
+use crate::test_support::{
+    finalized_text_message, queued_kind, queued_text, scripted_run_config_with_window,
+};
 
 struct RecordingProvider {
     inner: Arc<dyn Provider>,
@@ -71,7 +73,7 @@ fn test_host(
         catalog: Arc::new(Vec::new()),
         defaults: RunConfigDefaults::fixed(run),
         restore: None,
-        persistence: aj_session::ConversationPersistence::new(dir.path().join("sessions")),
+        persistence: aj_session::ProjectSessions::new(dir.path().join("sessions")),
         auth: aj_models::auth::AuthStorage::new(dir.path().join("auth.json")),
         working_directory: dir.path().to_path_buf(),
         name: None,
@@ -173,7 +175,7 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             assert_eq!(requests.lock().unwrap().len(), 1);
 
             // Hold the completed real tool before the compaction check, so the
-            // edit is acknowledged while the same run is still active.
+            // edit is acknowledged while the same turn is still active.
             let (completed, tool_completed) = oneshot::channel();
             let (release, proceed) = oneshot::channel();
             let barrier = Mutex::new(Some((completed, proceed)));
@@ -252,7 +254,8 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
 }
 
 #[tokio::test]
-async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_prompt() {
+async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_work_until_user_prompt()
+ {
     let scenario = async {
         let dir = task_lifetime_dir();
         let gate = dir.path().join("task-gate");
@@ -310,7 +313,22 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
         let (summarizing, summary_started) = oneshot::channel();
         let (release_summary, proceed) = oneshot::channel();
         let barrier = Mutex::new(Some((summarizing, proceed)));
-        let (events, mut observed) = mpsc::unbounded_channel();
+        // What a client is sent from here on, drained as it comes.
+        let mut watching = host
+            .attach(&[crate::host::AttachRequest {
+                session: id.clone(),
+                cursor: None,
+            }])
+            .await
+            .unwrap();
+        let (frames, mut observed) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(frame) = watching.recv().await {
+                if frames.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
         let _listener = session
             .core
             .agent
@@ -328,12 +346,6 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
                 } else {
                     None
                 };
-                if matches!(
-                    event,
-                    AgentEvent::CompactionEnd { .. } | AgentEvent::TaskEnd { .. }
-                ) {
-                    events.send(event.clone()).unwrap();
-                }
                 Box::pin(async move {
                     if let Some((started, proceed)) = barrier {
                         started.send(()).unwrap();
@@ -352,18 +364,40 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
         let tasks = session.core.task_registry.snapshot();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, TaskStatus::Running);
-        assert!(!session.core.task_registry.has_notices(AgentId::Main));
+        assert_eq!(session.core.task_registry.pending_notices(AgentId::Main), 0);
         prompt(&host, &id, "QUEUED_FOLLOW_UP").await;
         assert_eq!(
-            session.core.message_queues.snapshot(AgentId::Main).kind,
+            queued_kind(&session.core.journal, AgentId::Main),
             Some(PendingKind::FollowUp)
         );
         release_summary.send(()).unwrap();
-        let AgentEvent::CompactionEnd {
-            error: Some(error), ..
-        } = observed.recv().await.unwrap()
-        else {
-            panic!("expected failed summary before background completion")
+        // The failure is stored, and so sent, before the task's end is
+        // announced.
+        let error = loop {
+            match observed.recv().await.expect("the session streams") {
+                aj_wire::Frame::Entries { entries, .. } => {
+                    let entries = crate::test_support::entries_of(&entries);
+                    let failed =
+                        entries
+                            .entries
+                            .iter()
+                            .find_map(|placed| match &placed.entry.entry {
+                                aj_session::LogEntryKind::CompactionFailed { error, .. } => {
+                                    Some(error.clone())
+                                }
+                                _ => None,
+                            });
+                    if let Some(error) = failed {
+                        break error;
+                    }
+                }
+                aj_wire::Frame::Event { event, .. }
+                    if matches!(event.known(), Some(AgentEvent::TaskEnd { .. })) =>
+                {
+                    panic!("expected failed summary before background completion")
+                }
+                _ => {}
+            }
         };
         assert!(error.contains("empty summary"), "{error}");
         idle(&host, &id, &session).await;
@@ -373,7 +407,7 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
             "join must not restart inference"
         );
         assert_eq!(
-            session.core.message_queues.snapshot(AgentId::Main).text,
+            queued_text(&session.core.journal, AgentId::Main),
             "QUEUED_FOLLOW_UP"
         );
         {
@@ -401,8 +435,30 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
                 .unwrap()
                 .success()
         );
+        // The next end a client is told of is the task's. No compaction
+        // ends before it.
+        let ended = loop {
+            match observed.recv().await.expect("the session streams") {
+                aj_wire::Frame::Event { event, .. } => match event.known() {
+                    Some(event @ AgentEvent::TaskEnd { .. }) => break event.clone(),
+                    Some(event @ AgentEvent::CompactionEnd { .. }) => {
+                        panic!("a compaction ended before the task: {event:?}")
+                    }
+                    _ => {}
+                },
+                aj_wire::Frame::Entries { entries, .. } => {
+                    let entries = crate::test_support::entries_of(&entries);
+                    assert!(!entries.entries.iter().any(|placed| matches!(
+                        placed.entry.entry,
+                        aj_session::LogEntryKind::Compaction { .. }
+                            | aj_session::LogEntryKind::CompactionFailed { .. }
+                    )));
+                }
+                _ => {}
+            }
+        };
         assert!(matches!(
-            observed.recv().await.unwrap(),
+            ended,
             AgentEvent::TaskEnd {
                 agent_id: AgentId::Main,
                 status: TaskStatus::Exited(Some(0)),
@@ -412,68 +468,50 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
         fence(&host, &id).await;
         assert!(!session.status().working, "late TaskEnd must not wake Main");
         assert_eq!(requests.lock().unwrap().len(), 3);
-        assert!(session.core.task_registry.has_notices(AgentId::Main));
+        assert!(session.core.task_registry.pending_notices(AgentId::Main) > 0);
         assert_eq!(
-            session.core.message_queues.snapshot(AgentId::Main).text,
+            queued_text(&session.core.journal, AgentId::Main),
             "QUEUED_FOLLOW_UP"
         );
 
-        // A client that missed the failure must learn why continuation stopped.
-        // Re-serving that same entry must update its warning, not duplicate it.
+        // A client that missed the failure must learn why continuation
+        // stopped: one that attaches now shows it, from its entry.
         let mut chat = crate::chat::ChatState::new(session.status().settings.clone());
         let mut lifecycle = crate::session::AgentLifecycle::default();
-        let mut failure_id = None;
-        for _ in 0..2 {
-            let mut attachment = host
-                .attach(&[crate::host::AttachRequest {
-                    session: id.clone(),
-                    cursor: None,
-                }])
-                .await
-                .unwrap();
-            let mut failures = 0;
-            while let Some(frame) = attachment.recv().await {
-                match frame {
-                    aj_wire::Frame::CaughtUp { .. } => break,
-                    aj_wire::Frame::Event {
-                        event, durability, ..
-                    } => {
-                        if let Some(
-                            event @ AgentEvent::CompactionEnd {
-                                error: Some(replayed),
-                                ..
-                            },
-                        ) = event.known()
-                        {
-                            assert_eq!(replayed, &error);
-                            let durability = durability.expect("failure must be durable");
-                            if let Some(first) = &failure_id {
-                                assert_eq!(&durability.entry_id, first);
-                            } else {
-                                failure_id = Some(durability.entry_id.clone());
-                            }
-                            let _ = crate::chat::reduce(
-                                &mut chat,
-                                &mut lifecycle,
-                                event.clone(),
-                                Some(&durability),
-                            );
-                            failures += 1;
-                        }
+        let mut attachment = host
+            .attach(&[crate::host::AttachRequest {
+                session: id.clone(),
+                cursor: None,
+            }])
+            .await
+            .unwrap();
+        // What a client shows of the block's entries.
+        let mut view = None;
+        while let Some(frame) = attachment.recv().await {
+            match frame {
+                aj_wire::Frame::CaughtUp { .. } => break,
+                aj_wire::Frame::Entries { start, entries, .. } => {
+                    if let Some(start) = start {
+                        view = Some(crate::chat::ClientView::new(id.clone(), &start));
                     }
-                    _ => {}
+                    let view = view.as_mut().expect("the block starts afresh");
+                    let entries = crate::test_support::entries_of(&entries);
+                    view.hold(entries).unwrap();
                 }
+                _ => {}
             }
-            assert_eq!(
-                failures, 1,
-                "attachment must replay the failure exactly once"
-            );
         }
+        let mut view = view.expect("the block starts afresh");
+        let _ = view.show(&mut chat, &mut lifecycle, &Default::default());
         let rows = chat.transcript(AgentId::Main).unwrap().entries();
-        assert_eq!(rows.len(), 1, "replayed failure must not duplicate its row");
-        assert!(
-            matches!(&rows[0].kind, crate::chat::EntryKind::Notice(notice)
-            if notice.text == format!("Compaction failed: {error}"))
+        let failures = rows.iter().filter(|row| {
+            matches!(&row.kind, crate::chat::EntryKind::Notice(notice)
+                if notice.text == format!("Compaction failed: {error}") && notice.entry.is_some())
+        });
+        assert_eq!(
+            failures.count(),
+            1,
+            "a late client shows the failure once, keyed by its entry"
         );
         assert!(
             !session.status().working,
@@ -482,8 +520,8 @@ async fn failed_compaction_replays_its_notice_and_holds_pending_work_until_user_
 
         prompt(&host, &id, "EXPLICIT_RESTART").await;
         idle(&host, &id, &session).await;
-        assert!(!session.core.message_queues.has_pending(AgentId::Main));
-        assert!(!session.core.task_registry.has_notices(AgentId::Main));
+        assert!(!queued_kind(&session.core.journal, AgentId::Main).is_some());
+        assert_eq!(session.core.task_registry.pending_notices(AgentId::Main), 0);
         {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 4);

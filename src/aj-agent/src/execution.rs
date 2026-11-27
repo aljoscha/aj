@@ -115,6 +115,18 @@ impl ToolRunner {
         };
 
         let aborted = outcome_or_cancel.is_none();
+        if aborted {
+            // The dropped call can store nothing more. The end of a
+            // sub-agent run it waited for is stored here, before the
+            // call's result, where the call would have stored it.
+            let context = &self.context;
+            let ended = end_abandoned_runs(
+                &context.sub_agent_registry,
+                &context.store,
+                context.agent_id,
+            );
+            ended.await.map_err(TurnError::Fatal)?;
+        }
         let mut outcome = outcome_or_cancel.unwrap_or_else(|| cancelled_tool_outcome(&tool_name));
 
         // The after-tool-call hook can rewrite the outcome before it

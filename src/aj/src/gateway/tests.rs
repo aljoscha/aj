@@ -779,22 +779,17 @@ async fn refused_session(events: &mut RemoteEvents) -> (String, String, String) 
     (session, code, message)
 }
 
-/// The concatenated text of every finalized assistant message among `frames`.
+/// The concatenated text of every stored response among `frames`: of
+/// the entries they carry.
 fn assistant_text(frames: &[Frame]) -> Vec<String> {
-    frames
+    let messages = aj_app::test_support::stored_messages(frames);
+    let responses = messages
         .iter()
-        .filter_map(|frame| match frame {
-            Frame::Event { event, .. } => event.known(),
+        .filter_map(|(_, message)| match message.as_stored_wire() {
+            Some(aj_models::types::Message::Assistant(assistant)) => Some(assistant),
             _ => None,
-        })
-        .filter_map(|event| match event {
-            AgentEvent::MessageEnd { message, .. } => message.as_stored_wire(),
-            _ => None,
-        })
-        .filter_map(|message| match message {
-            aj_models::types::Message::Assistant(assistant) => Some(assistant),
-            _ => None,
-        })
+        });
+    responses
         .map(|assistant| {
             assistant
                 .content
@@ -809,18 +804,9 @@ fn assistant_text(frames: &[Frame]) -> Vec<String> {
         .collect()
 }
 
-/// The durable positions among `frames`, in delivery order.
+/// The positions of the commits among `frames`, in delivery order.
 fn durable_seqs(frames: &[Frame]) -> Vec<u64> {
-    frames
-        .iter()
-        .filter_map(|frame| match frame {
-            Frame::Event {
-                durability: Some(durability),
-                ..
-            } => Some(durability.seq),
-            _ => None,
-        })
-        .collect()
+    frames.iter().filter_map(Frame::durable_seq).collect()
 }
 
 /// The epoch of the `state` frame that opens an attach block.
@@ -4338,7 +4324,7 @@ async fn a_control_create_environment_reaches_the_owning_host_log() {
     assert_eq!(local.len(), 1);
     assert_eq!(id, host.namespaced(&local[0]));
     let handles = host.host.local_handles(&local[0]).await.unwrap();
-    assert_eq!(handles.log.lock().await.session_env(), Some(&env));
+    assert_eq!(handles.log.lock().await.all().session_env(), Some(&env));
     fixture.shutdown().await;
     host.stop().await;
 }
@@ -7117,6 +7103,7 @@ fn deep_block(session: &str, epoch: &str, backfilled: u64) -> Vec<String> {
 /// The `state` frame an attach block opens with.
 fn state_frame(session: &str, epoch: &str) -> String {
     serde_json::to_string(&Frame::State {
+        turn_interrupted: false,
         session: session.to_string(),
         epoch: epoch.to_string(),
         opens_block: true,
@@ -7126,6 +7113,8 @@ fn state_frame(session: &str, epoch: &str) -> String {
         goal: None,
         turn_outcome: None,
         credential_warning: None,
+        sub_agents: aj_wire::LiveSubAgents::default(),
+        draft_context: None,
     })
     .expect("a state frame")
 }
@@ -7148,7 +7137,6 @@ fn warning_frame(session: &str, epoch: &str, text: &str) -> String {
     serde_json::to_string(&Frame::Event {
         session: session.to_string(),
         epoch: epoch.to_string(),
-        durability: None,
         event: AgentEvent::Warning {
             agent_id: AgentId::Main,
             text: text.to_string(),
@@ -8396,15 +8384,17 @@ async fn environment_reads_and_edits_cross_the_gateway() {
     let handles = host.host.local_handles(&session).await.unwrap();
     let message = {
         let mut log = handles.log.lock().await;
-        log.append_env_change(BTreeMap::from([("TOKEN".into(), "historical".into())]))
-            .unwrap();
-        let parent = log.head().cloned();
+        log.append(
+            AgentId::Main,
+            aj_session::LogEntryKind::EnvChange {
+                env: BTreeMap::from([("TOKEN".into(), "historical".into())]),
+            },
+        )
+        .unwrap();
         let message = log
             .append(
-                parent,
-                aj_session::ThreadKind::User,
-                None,
-                aj_session::ConversationEntryKind::Message {
+                AgentId::Main,
+                aj_session::LogEntryKind::Message {
                     message: aj_agent::message::AgentMessage::wire(
                         aj_models::types::Message::User(aj_models::types::UserMessage::text(
                             "branch point",
@@ -8413,9 +8403,13 @@ async fn environment_reads_and_edits_cross_the_gateway() {
                 },
             )
             .unwrap();
-        log.append_env_change(BTreeMap::from([("TOKEN".into(), "current".into())]))
-            .unwrap();
-        log.flush_pending().unwrap();
+        log.append(
+            AgentId::Main,
+            aj_session::LogEntryKind::EnvChange {
+                env: BTreeMap::from([("TOKEN".into(), "current".into())]),
+            },
+        )
+        .unwrap();
         message.id
     };
     assert_eq!(

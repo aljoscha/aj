@@ -7,10 +7,10 @@
 //! entry it was minted for or nothing at all ([`ChatState::quiesce`]
 //! drops the unfinalized streaming entries).
 //!
-//! Durable identity is spelled `Option<String>` throughout: the log
-//! entry an entry derives from, or `None` for a row with no durable
-//! origin. Nothing here uses an empty string for "no identity", because
-//! several rows can carry one and keying on it would alias them.
+//! The entry a row is of is spelled `Option<String>` throughout: the id
+//! of the log entry, or `None` for a row no entry stands behind. Nothing
+//! here uses an empty string for "no entry", because several rows can
+//! carry one and a key on it would alias them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use crate::session::AgentLifecycle;
 /// Opaque, per-transcript entry id, stable for the session.
 ///
 /// Minted from a monotonically increasing counter, so ids within one
-/// transcript are ordered by append position. Cheap and future-proof
+/// transcript are ordered by position. Cheap and future-proof
 /// against any later reordering, and it reads clearly in the
 /// bookkeeping maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,14 +56,14 @@ pub enum EntryKind {
     SubAgent(SubAgentEntry),
     Compaction(CompactionEntry),
     Notice(NoticeEntry),
-    TurnUsage(TurnUsageEntry),
-    /// A background task's completion notice (see
+    RoundUsage(RoundUsageEntry),
+    /// A background task's task notification (see
     /// [`TaskNotificationEntry`]). Distinct from [`EntryKind::Notice`],
     /// which is an unrelated transient UI notice (level + text).
     TaskNotification(TaskNotificationEntry),
 }
 
-/// A user message appended from `MessageEnd { User }`.
+/// A user message, from its entry.
 #[derive(Debug)]
 pub struct UserEntry {
     /// Id of the originating user `AgentMessage`, which is also its log
@@ -85,8 +85,7 @@ impl UserEntry {
     }
 }
 
-/// A background task's completion notice, appended from
-/// `MessageEnd { TaskNotification }`.
+/// A background task's task notification, from its entry.
 ///
 /// Carries the structured fields for rich rendering (an outcome-tinted
 /// bubble). The [`Self::body`] is the pre-rendered notice text, the
@@ -119,18 +118,17 @@ pub(crate) fn joined_user_text(content: &[UserContent]) -> String {
         .join("\n")
 }
 
-/// An assistant message, streamed or replayed.
+/// An assistant message, streamed or from its entry.
 #[derive(Debug)]
 pub struct AssistantEntry {
     /// Id of the originating assistant `AgentMessage`, which is also its
-    /// log entry id: the durable identity a re-applied `MessageEnd`
-    /// updates in place. `None` while the entry is still streaming, since
-    /// only `MessageEnd` carries the id the log adopts.
+    /// log entry id. `None` while the response is still streaming: only
+    /// its entry has the id.
     pub message_id: Option<String>,
     /// The latest `AssistantMessage` snapshot. `MessageUpdate` carries
     /// a cumulative `partial: AssistantMessage`, so the reducer stores
-    /// the snapshot rather than replaying deltas. On `MessageEnd` this
-    /// is the finalized message.
+    /// the snapshot rather than replaying deltas. Once the response's
+    /// entry is shown this is the stored message.
     ///
     /// Redacted thinking needs no reducer-side transformation: the
     /// snapshot carries each `ThinkingContent` with its `redacted`
@@ -142,28 +140,33 @@ pub struct AssistantEntry {
 /// Execution status of a tool cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ToolStatus {
+    /// The call has no result: it runs, waits to run, or its turn ended
+    /// without one. A client cannot tell these apart from entries, and
+    /// the host answers a call that was left open when it settles the
+    /// turn.
     Running,
-    Done { is_error: bool },
+    Done {
+        is_error: bool,
+    },
 }
 
-/// One tool call's transcript cell, from start (or a replay's
-/// build-on-miss) through its finalized result.
+/// One tool call's transcript cell, from the message that makes the call
+/// through its finalized result. A call has one cell, found by call id.
 #[derive(Debug)]
 pub struct ToolEntry {
     /// `tool_use_id` correlating the streaming tool events.
     pub call_id: String,
     pub tool: String,
-    /// Validated call arguments. An empty object on the
-    /// replay/build-on-miss path, where the `End` event carries none.
+    /// The call's arguments. An empty object for a cell that was made
+    /// for the call's result, which carries none.
     pub args: Value,
     pub status: ToolStatus,
     /// Structured payload: a cumulative partial while running, the
     /// final result once done. `None` until the first update or the
     /// result lands (a freshly started call has only `tool` + `args`).
     pub details: Option<ToolDetails>,
-    /// Wire content blocks (for inline images). Shared with the event
-    /// payload, so storing it is a refcount bump, not a deep copy of
-    /// image bytes.
+    /// Wire content blocks (for inline images). Shared, so a view that
+    /// holds it bumps a refcount and copies no image bytes.
     pub content: Arc<[UserContent]>,
     /// Set when a background task attaches to this cell. The badge's
     /// terminal status comes from [`ChatState::tasks`] when tracked,
@@ -205,27 +208,21 @@ pub struct SubAgentEntry {
     /// Originating tool name for display identity. Empty is unspecified.
     pub tool_name: String,
     pub status: SubAgentStatus,
-    /// A foreground caller still owns this assignment, even between turns.
-    pub assignment_pending: bool,
-    /// Final report, set on `SubAgentEnd`.
+    /// Final report, set at the run's end.
     pub report: Option<String>,
-    /// Start of the current run: set on `SubAgentStart` and reset on a
-    /// continuation re-run, so the runtime measures the active run rather than
-    /// the wall-clock since first spawn.
+    /// When the box was opened.
     pub started_at: Instant,
-    /// When the assignment or independent continuation finished, freezing the
-    /// displayed runtime. `None` while it is outstanding. A continuation
-    /// re-run clears it (and resets `started_at`) so timing starts fresh.
+    /// When the run finished, freezing the displayed runtime. `None` while
+    /// it is outstanding.
     pub finished_at: Option<Instant>,
     /// Whether the sub was spawned to run in the background, concurrent with
-    /// the parent's turn, rather than blocking it. Set from `SubAgentStart`,
-    /// which carries the persisted run mode, so it stays accurate after a
-    /// resume.
+    /// the parent's turn, rather than blocking it. From the run's spawn
+    /// entry, so it stays accurate after a resume.
     pub background: bool,
     /// One-line summary of the sub-agent's most recent live activity: its
     /// last assistant line, or the tool it just started. Shown under a
-    /// `Running` box. It stays `None` on a resumed box, which replays no
-    /// sub-agent content and shows its report instead, and a `Done` box
+    /// `Running` box. It stays `None` on a box built from entries alone,
+    /// which shows its report instead, and a `Done` box
     /// ignores it. Never read from the sub's transcript.
     pub latest_activity: Option<String>,
 }
@@ -236,11 +233,7 @@ pub struct CompactionEntry {
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub summary: String,
-    /// The compaction checkpoint log entry this row reports on:
-    /// `CompactionEnd` carries no identity of its own, so the entry the
-    /// event derives from is what makes a re-served checkpoint update
-    /// this row instead of adding a second one. `None` for a locally
-    /// emitted end (nothing re-serves it), which appends.
+    /// The compaction checkpoint log entry this row reports on.
     pub entry: Option<String>,
 }
 
@@ -257,12 +250,10 @@ pub enum NoticeLevel {
 pub struct NoticeEntry {
     pub level: NoticeLevel,
     pub text: String,
-    /// What this notice derives from, when that has durable identity:
-    /// the state log entry behind a projected notice, or the assistant
-    /// message behind an in-band error line. Keyed on so a re-served
-    /// suffix updates the row it already produced. `None` for every
-    /// locally raised notice (warnings, retry cadence, a compaction
-    /// failure), which appends.
+    /// The entry this notice is of: the log entry whose notice this is,
+    /// or the response behind an in-band error line. `None` for a notice
+    /// no entry stands for: an announced one, and every locally raised
+    /// one.
     pub entry: Option<String>,
 }
 
@@ -279,32 +270,29 @@ pub struct NoticeRow {
 }
 
 /// One accounted usage delta, stored structured so views format it without
-/// reparsing. Most rows follow assistant turns; compaction rows follow their
+/// reparsing. Most rows follow assistant messages; compaction rows follow their
 /// checkpoint.
 #[derive(Debug)]
-pub struct TurnUsageEntry {
+pub struct RoundUsageEntry {
     /// The emitting agent, for the sub-agent line prefix.
     pub agent_id: AgentId,
     pub usage: TokenUsage,
-    /// The durable assistant message or compaction checkpoint this row reports
-    /// on. Live accounting and log projection both emit the matching usage
-    /// event after that source, so a re-applied update overwrites the row instead
-    /// of adding one. `None` for an update without identified durable ownership,
-    /// which stays append-only.
+    /// The response or compaction checkpoint this row reports on, by its
+    /// entry's id. `None` for a row no entry is named for.
     pub source_entry: Option<String>,
 }
 
-impl TurnUsageEntry {
+impl RoundUsageEntry {
     /// Render the `Token Usage - ...` line for this delta. Sub-agents
-    /// get a leading `(sub agent N)` tag so their per-turn counts stay
+    /// get a leading `(sub agent N)` tag so their per-response counts stay
     /// distinguishable in a shared scrollback.
     pub fn line(&self) -> String {
-        format_turn_usage_line(self.agent_id, &self.usage)
+        format_round_usage_line(self.agent_id, &self.usage)
     }
 }
 
 /// Render the `Token Usage - ...` line for one usage event.
-fn format_turn_usage_line(agent_id: AgentId, usage: &TokenUsage) -> String {
+fn format_round_usage_line(agent_id: AgentId, usage: &TokenUsage) -> String {
     // `format_tokens` renders the accumulated total bare when the operation
     // contributed nothing (e.g. a cached read of an existing tool
     // result), or `acc+turn` so the operation's delta is visible at a
@@ -333,13 +321,31 @@ fn format_turn_usage_line(agent_id: AgentId, usage: &TokenUsage) -> String {
 ///
 /// "Append-only" holds for the reducer. [`ChatState::quiesce`] is the
 /// one operation that drops entries, and it only ever drops the
-/// unfinalized streaming assistant entry, whose message is re-rendered
-/// from its `MessageEnd`.
-#[derive(Debug, Default)]
+/// unfinalized streaming assistant entry, whose message is rendered
+/// again from its entry.
+#[derive(Debug)]
 pub struct Transcript {
     pub(crate) entries: Vec<Entry>,
     /// Mints the next [`EntryId`].
     next_id: u64,
+    /// The lowest id in use, placed or reserved. Earlier history goes
+    /// below it.
+    first_id: u64,
+}
+
+/// The first id a transcript mints. Earlier history is prepended under
+/// lower ids (see [`ChatState::prepend_history`]), so ids stay ordered by
+/// position and this leaves room for it.
+const FIRST_ENTRY_ID: u64 = 1 << 40;
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: FIRST_ENTRY_ID,
+            first_id: FIRST_ENTRY_ID,
+        }
+    }
 }
 
 impl Transcript {
@@ -356,10 +362,28 @@ impl Transcript {
         id
     }
 
+    /// Mint an id and keep its place free. [`Self::place`] puts an entry
+    /// there later, between the entries appended before and after this
+    /// call. An id that is never used shows nothing.
+    pub(crate) fn reserve(&mut self) -> EntryId {
+        let id = EntryId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Put `kind` at the place `id` was reserved for. An id that already
+    /// names an entry keeps that entry.
+    pub(crate) fn place(&mut self, id: EntryId, kind: EntryKind) {
+        if let Err(at) = self.entries.binary_search_by_key(&id, |e| e.id) {
+            self.entries.insert(at, Entry { id, kind });
+        }
+    }
+
     /// Entry by id, if present.
     pub fn get(&self, id: EntryId) -> Option<&Entry> {
-        // Ids are minted monotonically and entries only append, so the
-        // vector is sorted by id and a binary search suffices.
+        // Ids are minted monotonically and earlier history is prepended
+        // under lower ids, so the vector is sorted by id and a binary
+        // search suffices.
         self.entries
             .binary_search_by_key(&id, |e| e.id)
             .ok()
@@ -396,37 +420,21 @@ impl Transcript {
     }
 }
 
-/// Durable assistant source immediately preceding an ordinary usage delta.
-#[derive(Debug, Clone)]
-pub(crate) struct UsageOrigin(Option<String>);
-
-impl UsageOrigin {
-    pub(crate) fn new(entry: Option<String>) -> Self {
-        Self(entry)
-    }
-
-    pub(crate) fn source_entry(&self) -> Option<&str> {
-        self.0.as_deref()
-    }
-}
-
 /// Per-agent streaming bookkeeping. One per agent, so streaming events
 /// route to the right entry inside that agent's own transcript.
 ///
-/// Three of the four fields are the agent's durable-identity state: the
-/// two indexes and the last assistant usage origin. They outlive a turn
-/// so a re-applied event finds the entry it already produced instead of
-/// appending a second one. Streaming state
+/// The indexes by call id outlive a turn, so a live event and an entry
+/// of one call find the one cell or place it has. Streaming state
 /// ([`Self::current_assistant`]) is per-turn and cleared on `AgentEnd`.
 #[derive(Debug, Default)]
 pub struct AgentRender {
     /// The in-flight assistant entry for this agent, or `None` between
-    /// turns.
+    /// rounds.
     ///
     /// The lazy materialization this drives (the first painting
     /// `MessageUpdate` opens the entry) rests on a stream contract: no
     /// `MessageUpdate` for a message may arrive after that message's
-    /// `MessageEnd`, or after a backfill finalized it. Otherwise the
+    /// entry was shown. Otherwise the
     /// update opens a second, unfinalized copy of a message that is
     /// already rendered, and nothing later removes it. Live flow honors
     /// this because the accumulator emits the updates before the end.
@@ -437,11 +445,11 @@ pub struct AgentRender {
     /// `tool_use_id` -> the tool entry it maps to, in this agent's
     /// transcript.
     pub(crate) tool_index: HashMap<String, EntryId>,
-    /// Durable message id -> the entry it produced, covering user,
-    /// finalized assistant and task-notification rows.
-    pub(crate) message_index: HashMap<String, EntryId>,
-    /// Durable assistant source a following ordinary usage event reports on.
-    pub(crate) last_usage_origin: Option<UsageOrigin>,
+    /// `tool_use_id` -> the place kept for what a delegation call shows.
+    /// Such a call has no cell: its sub-agent's box stands for it, and
+    /// takes this place when the run starts, so the box sits in the order
+    /// of the calls and not where the run happened to start.
+    pub(crate) slots: HashMap<String, EntryId>,
 }
 
 /// One background task tracked from `TaskStart` / `TaskEnd`. Drives a
@@ -483,7 +491,7 @@ pub struct AgentEntry {
     pub runtime: Option<Duration>,
     /// Whether the sub runs as a background task (concurrent with the
     /// parent) rather than blocking the parent's turn. Sourced from the
-    /// sub's `SubAgentStart`, so it is accurate live and after a resume.
+    /// run's spawn entry, so it is accurate live and after a resume.
     /// `false` for the main agent.
     pub background: bool,
 }
@@ -497,7 +505,7 @@ pub struct ChatState {
     /// host snapshots. Never written back to the goal or its persisted usage.
     goal_clock: Option<Instant>,
     /// Per-agent transcripts. Main is always present, a `Sub(n)`
-    /// transcript is created on `SubAgentStart`. A sub-agent's entries
+    /// transcript is created when its run's box opens. A sub-agent's entries
     /// live in its own transcript. The parent transcript holds a
     /// [`SubAgentEntry`] pointing at it.
     pub(crate) transcripts: HashMap<AgentId, Transcript>,
@@ -517,6 +525,9 @@ pub struct ChatState {
     /// Locates the `Sub(n)` box entry: the parent transcript that
     /// holds it plus the entry id inside it.
     pub(crate) sub_boxes: HashMap<usize, (AgentId, EntryId)>,
+    /// The row of the notice a session that is not stored opens with
+    /// (see [`Self::show_draft_context`]).
+    draft_context: Option<EntryId>,
     /// Last reported phase of an in-flight compaction, present only
     /// after the first `CompactionProgress`. Whether a compaction is
     /// in flight at all is the lifecycle's `compacting` set. A
@@ -527,6 +538,15 @@ pub struct ChatState {
     /// Which incarnation of the model this is, unique for the life of the
     /// process (see [`Self::generation`]).
     generation: u64,
+    /// Log position the attach block started at: every agent's transcript
+    /// covers the log from here on. Above `1`, earlier history exists on the
+    /// host.
+    history_start: u64,
+    /// Where an agent's transcript starts once pages of its earlier history
+    /// were fetched: below `history_start`, and `1` when it is whole.
+    history_starts: HashMap<AgentId, u64>,
+    /// Log position of the latest entry the transcripts cover.
+    log_end: u64,
 }
 
 /// Source of [`ChatState::generation`] values.
@@ -551,9 +571,125 @@ impl ChatState {
             queue: QueueState::default(),
             footers: AgentFooters::new(main_settings),
             sub_boxes: HashMap::new(),
+            draft_context: None,
             compaction_phase: HashMap::new(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            history_start: 1,
+            history_starts: HashMap::new(),
+            log_end: 0,
         }
+    }
+
+    /// How many log entries the main transcript covers and how many precede
+    /// them unfetched, for a view that estimates the extent of the latter.
+    pub fn history_extent(&self) -> (u64, u64) {
+        let start = self.history_start(AgentId::Main);
+        (
+            (self.log_end + 1).saturating_sub(start),
+            start.saturating_sub(1),
+        )
+    }
+
+    /// Record that the transcripts cover the log up to position `seq`.
+    pub fn note_log_end(&mut self, seq: u64) {
+        self.log_end = self.log_end.max(seq);
+    }
+
+    /// Log position `agent`'s transcript covers the log from. `1` when it
+    /// holds the agent's whole history.
+    pub fn history_start(&self, agent: AgentId) -> u64 {
+        let fetched = self.history_starts.get(&agent);
+        fetched.copied().unwrap_or(self.history_start)
+    }
+
+    /// Record that every transcript begins at log position `start`, as a
+    /// fresh attach block reports.
+    pub fn set_history_start(&mut self, start: u64) {
+        self.history_start = start;
+        self.history_starts.clear();
+    }
+
+    /// Put a page of `agent`'s earlier history in front of its transcript.
+    ///
+    /// `page` is a fresh model that the page's events were reduced into, and
+    /// `start` the log position the page begins at. Its entries get ids
+    /// below the ones already minted, in order, so ids held outside stay
+    /// valid and ids stay ordered by position. Only positions shift.
+    ///
+    /// A sub-agent whose run crosses the page boundary has a box on both
+    /// sides. The one already shown carries the run's state, and the page's
+    /// marks where the run began, so the shown box moves there and takes
+    /// the page entry's id. A tool call issued in the page and answered
+    /// after it is likewise one cell: the shown one, at the page's place.
+    pub fn prepend_history(&mut self, mut page: ChatState, agent: AgentId, start: u64) {
+        if let Some(older) = page.transcripts.remove(&agent) {
+            let mut entries = older.entries;
+            let shown = self.transcripts.entry(agent).or_default();
+            // Every id either side minted counts, a reserved place included.
+            let base = shown.first_id - (older.next_id - FIRST_ENTRY_ID);
+            shown.first_id = base;
+            let renumber = |id: EntryId| EntryId(base + (id.0 - FIRST_ENTRY_ID));
+            for entry in &mut entries {
+                entry.id = renumber(entry.id);
+            }
+            let mut answered = Vec::new();
+            for entry in &mut entries {
+                let EntryKind::Tool(cell) = &entry.kind else {
+                    continue;
+                };
+                let index = self.render.get(&agent).map(|render| &render.tool_index);
+                let Some(id) = index.and_then(|index| index.get(&cell.call_id)) else {
+                    continue;
+                };
+                let shown = self.transcripts.entry(agent).or_default();
+                if let Ok(at) = shown.entries.binary_search_by_key(id, |e| e.id) {
+                    answered.push((cell.call_id.clone(), entry.id));
+                    entry.kind = shown.entries.remove(at).kind;
+                }
+            }
+            if let Some(render) = self.render.get_mut(&agent) {
+                render.tool_index.extend(answered);
+            }
+            for entry in &mut entries {
+                let EntryKind::SubAgent(sub) = &entry.kind else {
+                    continue;
+                };
+                let child = sub.child;
+                let moved = self.sub_boxes.get(&child).and_then(|(parent, id)| {
+                    let shown = self.transcripts.get_mut(parent)?;
+                    let at = shown.entries.binary_search_by_key(id, |e| e.id).ok()?;
+                    Some(shown.entries.remove(at).kind)
+                });
+                if let Some(kind) = moved {
+                    entry.kind = kind;
+                }
+                self.sub_boxes.insert(child, (agent, entry.id));
+                self.transcripts.entry(AgentId::Sub(child)).or_default();
+            }
+            self.transcripts
+                .entry(agent)
+                .or_default()
+                .entries
+                .splice(0..0, entries);
+            if let Some(older) = page.render.get(&agent) {
+                let render = self.render.entry(agent).or_default();
+                for (key, id) in &older.tool_index {
+                    render
+                        .tool_index
+                        .entry(key.clone())
+                        .or_insert_with(|| renumber(*id));
+                }
+                for (key, id) in &older.slots {
+                    render
+                        .slots
+                        .entry(key.clone())
+                        .or_insert_with(|| renumber(*id));
+                }
+            }
+        }
+        // A sub-agent seen only in the page still needs its own footer.
+        self.footers.adopt_missing(page.footers);
+        self.history_starts.insert(agent, start);
     }
 
     pub(crate) fn note_goal(&mut self, goal: Option<Goal>) {
@@ -615,6 +751,54 @@ impl ChatState {
         }
     }
 
+    /// Show `text` as the notice a session that is not stored yet opens
+    /// with, in one row of the main agent's transcript. Returns whether
+    /// anything changed.
+    ///
+    /// The row stands for no entry: a draft has none to give a client, so
+    /// a client shows it from the host's `state`. When the session is
+    /// stored, its `Context` entry takes the row ([`Self::show_context`]).
+    pub fn show_draft_context(&mut self, text: &str) -> bool {
+        let transcript = self.transcripts.entry(AgentId::Main).or_default();
+        let shown = self.draft_context.and_then(|id| transcript.get_mut(id));
+        match shown.map(|row| &mut row.kind) {
+            Some(EntryKind::Notice(notice)) if notice.text == text => false,
+            Some(EntryKind::Notice(notice)) => {
+                notice.text = text.to_string();
+                true
+            }
+            _ => {
+                let row = EntryKind::Notice(NoticeEntry {
+                    level: NoticeLevel::Info,
+                    text: text.to_string(),
+                    entry: None,
+                });
+                self.draft_context = Some(transcript.append(row));
+                true
+            }
+        }
+    }
+
+    /// Show the notice of the session's `Context` entry `entry`. It takes
+    /// the row that stood for it while the session was a draft, when this
+    /// model shows one, so the notice stays where it was and shows once.
+    /// Any other model appends it.
+    pub(crate) fn show_context(&mut self, text: String, entry: &str) {
+        let transcript = self.transcripts.entry(AgentId::Main).or_default();
+        let shown = self.draft_context.take();
+        let shown = shown.and_then(|id| transcript.get_mut(id));
+        if let Some(EntryKind::Notice(notice)) = shown.map(|row| &mut row.kind) {
+            notice.text = text;
+            notice.entry = Some(entry.to_string());
+            return;
+        }
+        transcript.append(EntryKind::Notice(NoticeEntry {
+            level: NoticeLevel::Info,
+            text,
+            entry: Some(entry.to_string()),
+        }));
+    }
+
     /// Replace the text of the notice row `row` names, answering `false` when
     /// this model no longer holds that row (it was reset or replaced since),
     /// in which case nothing changed.
@@ -641,14 +825,14 @@ impl ChatState {
         self.active_view
     }
 
-    /// Whether the active view holds any real conversation, meaning at least
+    /// Whether the active view holds any message, meaning at least
     /// one user or assistant entry.
     ///
     /// Leading `Notice` rows (the startup config, restore, and auth
-    /// diagnostics) are chrome, not conversation, so a transcript that holds
+    /// diagnostics) are chrome, not messages, so a transcript that holds
     /// only notices still reads as empty. The empty-state splash gate reads
     /// this to choose between the splash and the transcript view.
-    pub fn has_conversation(&self) -> bool {
+    pub fn has_messages(&self) -> bool {
         self.transcripts.get(&self.active_view).is_some_and(|t| {
             t.entries()
                 .iter()
@@ -766,7 +950,7 @@ impl ChatState {
     /// the task that spawned it and its run status.
     ///
     /// A sub-agent is "known" once its parent transcript holds its box
-    /// entry (recorded in `sub_boxes` at `SubAgentStart`). The task and
+    /// entry (recorded in `sub_boxes` when the run's box opens). The task and
     /// status are read from that [`SubAgentEntry`], which the reducer
     /// keeps current.
     pub fn agents(&self) -> Vec<AgentEntry> {
@@ -832,65 +1016,6 @@ impl ChatState {
         matches!(agent_id, AgentId::Sub(_)) && self.active_view != agent_id
     }
 
-    /// Conclude the `Sub(n)` box after its run ended without a final
-    /// conclusion event: a still-running box flips to `Done` and
-    /// freezes its runtime clock. A box already carrying a
-    /// `SubAgentEnd` conclusion (`Done`/`Truncated`/`Failed`) and a
-    /// missing box are left untouched.
-    ///
-    /// A conclusion is therefore stable under a re-delivered lifecycle
-    /// bracket with one exception, which is the point of that exception:
-    /// `AgentStart(Sub n)` re-opens a `Done` box for a continuation
-    /// re-run, and this concludes that re-run as `Done` again.
-    pub fn conclude_sub_box(&mut self, n: usize) {
-        if let Some(b) = self.sub_box_mut(n)
-            && b.status == SubAgentStatus::Running
-        {
-            b.status = SubAgentStatus::Done;
-            b.finished_at = Some(Instant::now());
-        }
-    }
-
-    /// Re-open the `Sub(n)` box for a new run of a sub we already have a
-    /// box for: a `Done` box flips to `Running` and its runtime clock
-    /// starts over. A missing box and one that is already running are left
-    /// untouched.
-    ///
-    /// A `Done` box re-opens for continuation.
-    /// A `Truncated` or `Failed` conclusion is terminal,
-    /// and re-opening it would let the new run's plain `AgentEnd` conclude
-    /// the box `Done` and quietly rewrite a failure into a success.
-    pub(crate) fn reopen_sub_box(&mut self, n: usize) {
-        if let Some(b) = self.sub_box_mut(n)
-            && b.status == SubAgentStatus::Done
-        {
-            b.status = SubAgentStatus::Running;
-            // The clock restarts so the runtime times the new run, not the
-            // wall-clock since first spawn.
-            b.started_at = Instant::now();
-            b.finished_at = None;
-        }
-    }
-
-    /// Ending an owning turn also ends its outstanding foreground assignments.
-    /// Detached work and independent child continuations keep their own lifetime.
-    pub(crate) fn end_assignments(&mut self, parent: AgentId) {
-        let children: Vec<_> = self
-            .sub_boxes
-            .iter()
-            .filter_map(|(&n, &(owner, _))| (owner == parent).then_some(n))
-            .collect();
-        for n in children {
-            if let Some(b) = self.sub_box_mut(n)
-                && b.assignment_pending
-            {
-                b.assignment_pending = false;
-                b.status = SubAgentStatus::Failed;
-                b.finished_at = Some(Instant::now());
-            }
-        }
-    }
-
     /// Mutable access to the `Sub(n)` box entry, if one exists.
     pub(crate) fn sub_box_mut(&mut self, n: usize) -> Option<&mut SubAgentEntry> {
         let &(parent, id) = self.sub_boxes.get(&n)?;
@@ -909,28 +1034,6 @@ impl ChatState {
         }
     }
 
-    /// Resolve task `id`'s launch cell: the owner plus the cell's entry
-    /// id in the owner's transcript.
-    ///
-    /// Keyed on the launching `call_id` through the owner's `tool_index`,
-    /// which outlives the turn, so a background task that runs past its
-    /// turn stays routable. `None` for a task whose launching call has no
-    /// cell: an agent-kind task (the `agent` tool renders as a sub-agent
-    /// box), or a client that never saw the call's bracket. The lookup is
-    /// live rather than snapshotted at `TaskStart`, so a cell that shows
-    /// up afterwards (a late `ToolExecutionEnd` building it on miss)
-    /// starts receiving the task's output.
-    pub(crate) fn task_cell(&self, id: TaskId) -> Option<(AgentId, EntryId)> {
-        let info = self.tasks.get(&id)?;
-        let cell = self
-            .render
-            .get(&info.owner)?
-            .tool_index
-            .get(&info.call_id)
-            .copied()?;
-        Some((info.owner, cell))
-    }
-
     /// Drop the transient-derived in-flight detail before a re-attach
     /// backfill is applied (re-attach reconciliation).
     ///
@@ -939,18 +1042,13 @@ impl ChatState {
     /// the message it renders concludes either in the suffix or live. A
     /// running tool cell stays, keeping its `call_id`, tool name and
     /// arguments, and loses only the partial result the lossy
-    /// `ToolExecutionUpdate` painted: a tool that has not finished has no
-    /// log entry, so no backfill would ever regenerate the cell, and
-    /// dropping it would lose its arguments for good. A running
+    /// `ToolExecutionUpdate` painted: the cell is its call's place in the
+    /// transcript, and a backfill that continues from the cursor does not
+    /// carry the response that opened it again. A running
     /// sub-agent box keeps its status, report and child transcript and
     /// loses its activity line, because concluding it would show a
     /// finished box for a live sub and dropping it would orphan the child
     /// transcript. The host is authoritative for concluding sub boxes.
-    ///
-    /// Deliberately kept: `last_usage_origin`. It anchors the trailing usage
-    /// event of a re-served assistant entry, whose own durable frame the cursor
-    /// invariant drops, so clearing it would grow a second usage row on every
-    /// re-attach. Compaction usage shares the checkpoint's durable event and tag.
     ///
     /// NOTE: clearing `compaction_phase` costs the phase label of a
     /// compaction that is still running. Nothing re-seeds it: the `state`
@@ -993,6 +1091,20 @@ impl ChatState {
         }
     }
 
+    /// Drop what is left of `agent`'s responses that were streamed and
+    /// never finalized. A client calls this when a message of the agent was
+    /// committed: a response is committed before anything that follows it,
+    /// so one that is still a partial then was cut off and is no entry.
+    pub fn drop_partials(&mut self, agent: AgentId) {
+        if let Some(transcript) = self.transcripts.get_mut(&agent) {
+            transcript
+                .retain(|entry| !matches!(&entry.kind, EntryKind::Assistant(a) if !a.finalized));
+        }
+        if let Some(render) = self.render.get_mut(&agent) {
+            render.current_assistant = None;
+        }
+    }
+
     /// Drop everything the frame stream built.
     ///
     /// A client calls this when it adopts a different epoch for the session
@@ -1004,7 +1116,7 @@ impl ChatState {
     /// Main's footer keeps its settings seed, which the stream never wrote:
     /// a client reads the host's active settings off the `state` frame.
     /// Every other agent's footer goes with its transcript, and Main's
-    /// occupancy numerator goes with the turns it measured.
+    /// occupancy numerator goes with the responses it measured.
     pub fn reset(&mut self, lifecycle: &mut AgentLifecycle) {
         // Entry ids restart here, so this is a new incarnation and nothing
         // keyed on an id of the old one may survive it.
@@ -1019,11 +1131,12 @@ impl ChatState {
         self.goal = None;
         self.goal_clock = None;
         self.sub_boxes.clear();
+        self.draft_context = None;
         self.compaction_phase.clear();
+        self.history_start = 1;
+        self.history_starts.clear();
+        self.log_end = 0;
         self.footers.retain_main();
-        for agent in lifecycle.running_agents() {
-            lifecycle.mark_idle(agent);
-        }
         for agent in lifecycle.compacting_agents() {
             lifecycle.clear_compacting(agent);
         }
@@ -1034,7 +1147,7 @@ impl ChatState {
 mod tests {
     use super::*;
 
-    /// Build a TokenUsage carrying the supplied per-turn deltas and
+    /// Build a TokenUsage carrying the supplied per-response deltas and
     /// the running accumulator state observed before this turn was
     /// folded in (`already`), matching the wire semantic on
     /// `AgentEvent::UsageUpdate`.
@@ -1052,11 +1165,11 @@ mod tests {
     }
 
     #[test]
-    fn format_turn_usage_line_emits_acc_plus_turn_for_main_agent() {
+    fn format_round_usage_line_emits_acc_plus_turn_for_main_agent() {
         // First turn: the accumulator is still zero, so each field
         // prints `0+turn`.
         let usage = token_usage([100, 50, 30, 5], [0, 0, 0, 0]);
-        let line = format_turn_usage_line(AgentId::Main, &usage);
+        let line = format_round_usage_line(AgentId::Main, &usage);
         assert_eq!(
             line,
             "Token Usage - Input: 0+100 | Output: 0+50 | Cache Creation: 0+30 | Cache Read: 0+5",
@@ -1064,11 +1177,11 @@ mod tests {
     }
 
     #[test]
-    fn format_turn_usage_line_drops_turn_part_when_turn_is_zero() {
+    fn format_round_usage_line_drops_turn_part_when_turn_is_zero() {
         // The `+turn` suffix is hidden when the turn contributed
         // nothing, so routine cache hits don't show `+0` rows.
         let usage = token_usage([0, 0, 0, 0], [200, 80, 0, 14]);
-        let line = format_turn_usage_line(AgentId::Main, &usage);
+        let line = format_round_usage_line(AgentId::Main, &usage);
         assert_eq!(
             line,
             "Token Usage - Input: 200 | Output: 80 | Cache Creation: 0 | Cache Read: 14",
@@ -1076,9 +1189,9 @@ mod tests {
     }
 
     #[test]
-    fn format_turn_usage_line_prefixes_sub_agent_id() {
+    fn format_round_usage_line_prefixes_sub_agent_id() {
         let usage = token_usage([10, 5, 1, 0], [0, 0, 0, 0]);
-        let line = format_turn_usage_line(AgentId::Sub(2), &usage);
+        let line = format_round_usage_line(AgentId::Sub(2), &usage);
         assert_eq!(
             line,
             "(sub agent 2) Token Usage - Input: 0+10 | Output: 0+5 | Cache Creation: 0+1 | Cache Read: 0",
@@ -1194,10 +1307,41 @@ mod tests {
         assert_eq!(badge(&chat, AgentId::Sub(1)), None);
     }
 
+    /// A page's rows go in front of the shown ones under ids below
+    /// theirs, also when the page kept a place free that nothing took.
     #[test]
-    fn has_conversation_ignores_leading_notices() {
+    fn a_prepended_page_with_a_free_place_keeps_ids_in_order() {
+        let notice = |text: &str| {
+            EntryKind::Notice(NoticeEntry {
+                level: NoticeLevel::Info,
+                text: text.into(),
+                entry: None,
+            })
+        };
         let mut chat = chat_state();
-        assert!(!chat.has_conversation(), "a fresh model is empty");
+        let shown = chat.transcripts.entry(AgentId::Main).or_default();
+        let later = shown.append(notice("later"));
+
+        let mut page = chat_state();
+        let older = page.transcripts.entry(AgentId::Main).or_default();
+        let _free = older.reserve();
+        older.append(notice("earlier"));
+        chat.prepend_history(page, AgentId::Main, 1);
+
+        let transcript = chat.transcript(AgentId::Main).expect("main transcript");
+        let ids: Vec<EntryId> = transcript.entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[0] < ids[1], "ids follow positions: {ids:?}");
+        assert_eq!(ids[1], later, "a shown row keeps its id");
+        for id in ids {
+            assert!(transcript.get(id).is_some());
+        }
+    }
+
+    #[test]
+    fn has_messages_ignores_leading_notices() {
+        let mut chat = chat_state();
+        assert!(!chat.has_messages(), "a fresh model is empty");
 
         chat.transcripts
             .get_mut(&AgentId::Main)
@@ -1208,8 +1352,8 @@ mod tests {
                 entry: None,
             }));
         assert!(
-            !chat.has_conversation(),
-            "leading notices are chrome, not conversation"
+            !chat.has_messages(),
+            "leading notices are chrome, not messages"
         );
 
         chat.transcripts
@@ -1221,8 +1365,8 @@ mod tests {
                 branch_settings: None,
             }));
         assert!(
-            chat.has_conversation(),
-            "a user entry after the notices counts as conversation"
+            chat.has_messages(),
+            "a user entry after the notices counts as a message"
         );
     }
 }

@@ -1,6 +1,7 @@
-//! Detached branch preparation and explicit branch records.
+//! Detached branch preparation and explicit branch entries.
+use aj_session::LogEntryKind;
+
 use super::*;
-use aj_session::ThreadFilter;
 
 /// Build against private account choices. Cloning the runtime alone would
 /// leave its lazy credential resolvers attached to the live branch.
@@ -59,52 +60,85 @@ pub(super) async fn prepare(
     Ok((run, env))
 }
 
+/// Append the entries of a branch's explicit `changes`. Call inside a
+/// journal write.
 pub(super) fn append_changes(
-    log: &mut aj_session::ConversationLog,
+    log: &mut aj_session::SessionLog,
     changes: &aj_wire::BranchChanges,
     run: &RunConfigSnapshot,
     env: &BTreeMap<String, String>,
-) -> Result<(), HostError> {
+) -> Result<(), aj_session::SessionError> {
     let settings = run.settings();
-    let persist = |err| HostError::Internal(Box::new(err));
     if let Some(model) = &changes.settings.oracle_model {
-        log.append_oracle_model_change(&model.api, &model.name)
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::OracleModelChange {
+                provider: model.api.to_string(),
+                model_id: model.name.to_string(),
+            },
+        )?;
     }
     if let Some(effort) = &changes.settings.oracle_thinking {
-        log.append_oracle_thinking_change(effort).map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::OracleThinkingChange {
+                level: effort.to_string(),
+            },
+        )?;
     }
     if let Some(verbosity) = &changes.settings.oracle_verbosity {
-        log.append_oracle_verbosity_change(verbosity)
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::OracleVerbosityChange {
+                verbosity: verbosity.to_string(),
+            },
+        )?;
     }
     if changes.settings.model.is_some() {
-        log.append_model_change(
-            ThreadFilter::USER,
-            &settings.provider,
-            &settings.model_id,
-            settings.context_window,
-        )
-        .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::ModelChange {
+                provider: settings.provider.to_string(),
+                model_id: settings.model_id.to_string(),
+                context_window: settings.context_window,
+            },
+        )?;
     }
     if changes.settings.thinking.is_some() {
-        log.append_thinking_change(ThreadFilter::USER, &settings.thinking)
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::ThinkingChange {
+                level: settings.thinking.to_string(),
+            },
+        )?;
     }
     if changes.settings.speed.is_some() {
-        log.append_speed_change(ThreadFilter::USER, &settings.speed)
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::SpeedChange {
+                speed: settings.speed.to_string(),
+            },
+        )?;
     }
     if changes.settings.verbosity.is_some() {
-        log.append_verbosity_change(ThreadFilter::USER, &settings.verbosity)
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::VerbosityChange {
+                verbosity: settings.verbosity.to_string(),
+            },
+        )?;
     }
     for (provider, account) in &changes.accounts {
-        log.append_account_change(provider, account.as_deref())
-            .map_err(persist)?;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::AccountChange {
+                provider: provider.to_string(),
+                account: account.as_deref().map(str::to_string),
+            },
+        )?;
     }
     if !changes.env.is_empty() {
-        log.append_env_change(env.clone()).map_err(persist)?;
+        log.append(AgentId::Main, LogEntryKind::EnvChange { env: env.clone() })?;
     }
     Ok(())
 }

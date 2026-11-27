@@ -6,9 +6,10 @@
 //! directly.
 //!
 //! Rendering of [`aj_agent::tool::ToolDetails`] payloads onto a
-//! terminal lives in the binary that subscribes to the agent's bus
-//! ([`AgentEvent::ToolExecutionEnd`](aj_agent::events::AgentEvent::ToolExecutionEnd)
-//! carries the structured result); `aj-tools` is wire-only.
+//! terminal lives in the binary. A tool's result reaches it in the
+//! entry of the stored tool-result message, and its progress in
+//! [`AgentEvent::ToolExecutionUpdate`](aj_agent::events::AgentEvent::ToolExecutionUpdate).
+//! `aj-tools` renders nothing.
 
 pub mod image;
 pub mod path;
@@ -35,7 +36,6 @@ pub use tools::goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
 pub use tools::oracle::OracleTool;
 pub use tools::read_file::ReadFileTool;
 pub use tools::task::{TaskOutputTool, TaskStopTool};
-pub use tools::todo::{TodoReadTool, TodoWriteTool};
 pub use tools::wait::WaitTool;
 pub use tools::write_file::WriteFileTool;
 
@@ -54,6 +54,9 @@ pub struct BuiltinToolOptions {
     /// `None` uses the ambient temp directory; set via `spill_dir` in
     /// `~/.aj/config.toml`.
     pub spill_dir: Option<PathBuf>,
+    /// Where bash writes the output and exit files of background tasks.
+    /// `None` uses the spill directory.
+    pub task_dir: Option<PathBuf>,
 }
 
 impl Default for BuiltinToolOptions {
@@ -62,6 +65,7 @@ impl Default for BuiltinToolOptions {
             image_auto_resize: true,
             bash_rtk: false,
             spill_dir: None,
+            task_dir: None,
         }
     }
 }
@@ -76,7 +80,9 @@ pub fn get_builtin_tools(options: &BuiltinToolOptions) -> Vec<ErasedToolDefiniti
         AgentTool.into(),
         OracleTool::default().into(),
         ApplyPatchTool.into(),
-        BashTool::new(options.bash_rtk, options.spill_dir.clone()).into(),
+        BashTool::new(options.bash_rtk, options.spill_dir.clone())
+            .with_task_dir(options.task_dir.clone())
+            .into(),
         ReadFileTool::with_auto_resize(options.image_auto_resize).into(),
         WriteFileTool.into(),
         EditFileTool.into(),
@@ -86,8 +92,6 @@ pub fn get_builtin_tools(options: &BuiltinToolOptions) -> Vec<ErasedToolDefiniti
         CreateGoalTool.into(),
         GetGoalTool.into(),
         UpdateGoalTool.into(),
-        TodoReadTool.into(),
-        TodoWriteTool.into(),
     ]
 }
 

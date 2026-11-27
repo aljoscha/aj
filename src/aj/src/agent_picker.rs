@@ -422,7 +422,7 @@ fn task_status_label(status: TaskStatus) -> String {
     match status {
         TaskStatus::Running => "running".to_string(),
         TaskStatus::Exited(Some(code)) => format!("exited {code}"),
-        TaskStatus::Exited(None) => "signalled".to_string(),
+        TaskStatus::Exited(None) => "lost".to_string(),
         TaskStatus::CaptureFailed(Some(code)) => format!("capture failed, exited {code}"),
         TaskStatus::CaptureFailed(None) => "capture failed, signalled".to_string(),
         TaskStatus::Killed => "killed".to_string(),
@@ -440,7 +440,7 @@ fn sub_status_glyph(status: SubAgentStatus) -> &'static str {
     }
 }
 
-/// Flatten a free-form task string to a single display line: collapse each run
+/// Flatten a free-form task string to a single display line: collapse each sequence
 /// of `\r`/`\n` into one space and trim the ends. Interior spaces are left
 /// as-is (only line breaks are touched). Row widgets truncate to the row width
 /// but still break on hard newlines, so a raw multi-line task would render
@@ -450,7 +450,7 @@ fn single_line(text: &str) -> String {
     let mut last_was_newline = false;
     for ch in text.chars() {
         if matches!(ch, '\n' | '\r') {
-            // Collapse a run of line breaks to a single space.
+            // Collapse a sequence of line breaks to a single space.
             if !last_was_newline {
                 out.push(' ');
                 last_was_newline = true;
@@ -1002,7 +1002,6 @@ mod tests {
                     kind,
                     label: label.into(),
                 },
-                None,
             );
         }
         let snapshot = PickerSnapshot::gather(&chat, &lifecycle);
@@ -1166,58 +1165,52 @@ mod tests {
                 verbosity: "default".into(),
             };
             let mut chat = ChatState::new(settings.clone());
-            let mut lifecycle = AgentLifecycle::default();
+            let mut host = aj_app::test_support::Watcher::default();
             let child = AgentId::Sub(1);
-            for event in [
-                AgentEvent::SubAgentStart {
-                    parent: AgentId::Main,
-                    child,
-                    task: "work".into(),
-                    tool_name: "agent".into(),
-                    background: false,
-                    settings,
-                },
+            let start = aj_app::test_support::SpawnOf {
+                task: "work".into(),
+                tool_name: "agent".into(),
+                background: false,
+                settings,
+            };
+            host.delegate(&mut chat, child, start);
+            let _ = host.announce(
+                &mut chat,
                 AgentEvent::AgentStart {
                     agent_id: child,
                     assignment_pending: false,
                 },
-                AgentEvent::SubAgentEnd {
-                    parent: AgentId::Main,
-                    child,
-                    report: "historical report".into(),
-                    conclusion,
-                },
+            );
+            let end = aj_app::test_support::Sent::run_end(child, "historical report", conclusion);
+            let _ = host.give(&mut chat, end);
+            let _ = host.announce(
+                &mut chat,
                 AgentEvent::AgentEnd {
                     agent_id: child,
                     assignment_pending: false,
                     waiting: false,
-                    messages: vec![],
                 },
-            ] {
-                let _ = reduce(&mut chat, &mut lifecycle, event, None);
-            }
-            assert!(!lifecycle.is_running(child));
-            let idle = PickerSnapshot::gather(&chat, &lifecycle);
+            );
+            assert!(!host.lifecycle().is_running(child));
+            let idle = PickerSnapshot::gather(&chat, host.lifecycle());
             assert_eq!(
                 build_items(&idle.agents, &[], child, Scope::Running).len(),
                 1
             );
-            let _ = reduce(
+            let _ = host.announce(
                 &mut chat,
-                &mut lifecycle,
                 AgentEvent::AgentStart {
                     agent_id: child,
                     assignment_pending: false,
                 },
-                None,
             );
-            assert!(lifecycle.is_running(child));
+            assert!(host.lifecycle().is_running(child));
             assert_eq!(
                 chat.agents().iter().find(|a| a.id == child).unwrap().status,
                 Some(status)
             );
             chat.set_active_view(child);
-            let snapshot = PickerSnapshot::gather(&chat, &lifecycle);
+            let snapshot = PickerSnapshot::gather(&chat, host.lifecycle());
             let items = build_items(&snapshot.agents, &snapshot.tasks, child, Scope::Running);
             assert_eq!(items.len(), 2, "current turn stays in active scope");
             let select = Rc::new(RefCell::new(FilterableSelect::new(

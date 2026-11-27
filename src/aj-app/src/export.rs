@@ -1,4 +1,4 @@
-//! Self-contained HTML export of a conversation session.
+//! Self-contained HTML export of a session.
 //!
 //! [`render_session_html`] assembles a single static HTML document that
 //! renders the session entirely client-side. The exporter ships the
@@ -9,7 +9,7 @@
 //! transcript and the source data used by the page.
 //!
 //! What gets embedded:
-//! - the on-disk entries (`ConversationEntry`), with session environment
+//! - the on-disk entries (`LogEntry`), with session environment
 //!   values redacted, valid diff details normalized, and valid text body
 //!   references expanded one entry at a time,
 //! - the page renderer (`template.js`),
@@ -26,14 +26,10 @@
 
 use std::io::Write;
 
-use aj_agent::events::AgentEvent;
 use aj_agent::message::AgentMessageKind;
 use aj_agent::tool::ToolDetails;
 use aj_models::types::{Message, ToolResultMessage, UserContent};
-use aj_session::{
-    ConversationEntry, ConversationEntryKind, ConversationLog, EntryId, replay,
-    resolve_tool_details,
-};
+use aj_session::{EntryId, LogEntry, LogEntryKind, LogSnapshot, resolve_tool_details};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::Compression;
@@ -60,14 +56,14 @@ const MARKED_LICENSE: &str = include_str!("../assets/export/vendor/marked.LICENS
 #[derive(Serialize)]
 struct ExportData<'a> {
     session_id: &'a str,
-    /// The active user-thread tip, so the page opens on the same branch
+    /// The active main-thread tip, so the page opens on the same branch
     /// a resumed session would. `None` for a session with no user
     /// messages yet.
     leaf_id: Option<EntryId>,
     entries: Vec<ExportEntry<'a>>,
 }
 
-struct ExportEntry<'a>(&'a ConversationEntry);
+struct ExportEntry<'a>(&'a LogEntry);
 
 #[derive(Serialize)]
 struct ExportToolResultMessage<'a> {
@@ -86,9 +82,9 @@ impl Serialize for ExportEntry<'_> {
         S: Serializer,
     {
         let entry = self.0;
-        if matches!(entry.entry, ConversationEntryKind::EnvChange { .. }) {
+        if matches!(entry.entry, LogEntryKind::EnvChange { .. }) {
             let mut redacted = entry.clone();
-            let ConversationEntryKind::EnvChange { env } = &mut redacted.entry else {
+            let LogEntryKind::EnvChange { env } = &mut redacted.entry else {
                 unreachable!("entry kind was checked above");
             };
             for value in env.values_mut() {
@@ -96,7 +92,7 @@ impl Serialize for ExportEntry<'_> {
             }
             return redacted.serialize(serializer);
         }
-        let ConversationEntryKind::Message { message } = &entry.entry else {
+        let LogEntryKind::Message { message } = &entry.entry else {
             return entry.serialize(serializer);
         };
         if let AgentMessageKind::ToolActivity(activity) = &message.kind {
@@ -107,7 +103,7 @@ impl Serialize for ExportEntry<'_> {
                 return entry.serialize(serializer);
             };
             let mut normalized = entry.clone();
-            if let ConversationEntryKind::Message { message } = &mut normalized.entry
+            if let LogEntryKind::Message { message } = &mut normalized.entry
                 && let AgentMessageKind::ToolActivity(activity) = &mut message.kind
                 && let Message::ToolResult(result) = &mut activity.message
             {
@@ -138,7 +134,7 @@ fn normalized_details(result: &ToolResultMessage) -> Option<ToolDetails> {
 }
 
 fn serialize_normalized_tool_result<S>(
-    entry: &ConversationEntry,
+    entry: &LogEntry,
     result: &ToolResultMessage,
     details: &ToolDetails,
     serializer: S,
@@ -148,7 +144,7 @@ where
 {
     // Keep these patterns exhaustive so new persisted fields cannot disappear
     // from normalized exports without a compile error.
-    let ConversationEntry {
+    let LogEntry {
         id,
         parent_id,
         timestamp,
@@ -191,7 +187,7 @@ where
     map.end()
 }
 
-fn export_data(log: &ConversationLog) -> ExportData<'_> {
+fn export_data(log: &LogSnapshot) -> ExportData<'_> {
     ExportData {
         session_id: log.session_id(),
         leaf_id: log.head().cloned(),
@@ -205,9 +201,10 @@ fn export_data(log: &ConversationLog) -> ExportData<'_> {
 
 /// Render a whole session to a self-contained HTML document.
 ///
-/// Pure over the log: it reads but never mutates, so it is safe to call
-/// while a turn is in flight.
-pub fn render_session_html(log: &ConversationLog) -> String {
+/// `log` is a read of the whole session (see
+/// [`aj_session::SessionLog::whole`]), so rendering holds no lock and is
+/// safe while a turn is in flight.
+pub fn render_session_html(log: &LogSnapshot) -> String {
     let title = derive_title(log)
         .map(|t| truncate_title(&t))
         .unwrap_or_else(|| "aj session".to_string());
@@ -288,19 +285,18 @@ fn embed_session(data: &ExportData) -> String {
     BASE64.encode(gzipped)
 }
 
-/// The first user prompt's text, used for the page `<title>`. Derived
-/// from the replay stream so it tracks whatever the live view would show
-/// as the opening message.
-fn derive_title(log: &ConversationLog) -> Option<String> {
-    for event in replay(log) {
-        if let AgentEvent::MessageEnd { message, .. } = event
-            && let Some(Message::User(u)) = message.as_stored_wire()
-            && let Some(text) = first_text(&u.content)
-        {
-            return Some(text);
+/// The first user prompt's text on the selected branch, used for the page
+/// `<title>`.
+fn derive_title(log: &LogSnapshot) -> Option<String> {
+    log.shown(1, u64::MAX).find_map(|(_, entry)| {
+        let LogEntryKind::Message { message } = &entry.entry else {
+            return None;
+        };
+        match message.as_stored_wire() {
+            Some(Message::User(user)) => first_text(&user.content),
+            _ => None,
         }
-    }
-    None
+    })
 }
 
 /// The first non-empty text block of a message.
@@ -344,7 +340,8 @@ mod tests {
     use std::fs;
     use std::io::Read;
 
-    use aj_session::{ConversationLog, ConversationPersistence};
+    use aj_agent::events::AgentId;
+    use aj_session::{ProjectSessions, SessionLog};
     use flate2::read::GzDecoder;
     use tempfile::tempdir;
 
@@ -352,12 +349,12 @@ mod tests {
 
     /// Open a log from a JSONL fixture written into a temp sessions
     /// directory, exercising the same `resume` path the binary uses.
-    fn log_from_jsonl(lines: &[&str]) -> (tempfile::TempDir, ConversationLog) {
+    fn log_from_jsonl(lines: &[&str]) -> (tempfile::TempDir, SessionLog) {
         let dir = tempdir().expect("tempdir");
         let id = "test-session";
         fs::write(dir.path().join(format!("{id}.jsonl")), lines.join("\n")).expect("write fixture");
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
-        let log = ConversationLog::resume(&persistence, id).expect("resume fixture");
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
+        let log = SessionLog::resume(&persistence, id).expect("resume fixture");
         (dir, log)
     }
 
@@ -385,7 +382,7 @@ mod tests {
     const USER: &str = r#"{"id":"u0000001","parent_id":"root0001","timestamp":"2024-01-01T00:00:01Z","thread":"user","type":"message","message":{"role":"user","content":[{"type":"text","text":"Hello **world**"}],"timestamp":1704067201000}}"#;
     const ASSISTANT: &str = r#"{"id":"a0000001","parent_id":"u0000001","timestamp":"2024-01-01T00:00:02Z","thread":"user","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Reading the file."},{"type":"tool_call","id":"call-1","name":"read_file","arguments":{"path":"/tmp/x"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-test","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"total_tokens":15,"cost":{"input":0.0,"output":0.0,"cache_read":0.0,"cache_write":0.0,"total":0.0}},"stop_reason":"ToolUse","timestamp":1704067202000}}"#;
     const TOOL_RESULT: &str = r#"{"id":"t0000001","parent_id":"a0000001","timestamp":"2024-01-01T00:00:03Z","thread":"user","type":"message","message":{"role":"tool_result","tool_call_id":"call-1","tool_name":"read_file","content":[{"type":"text","text":"the file body"}],"details":{"kind":"text","summary":"read_file /tmp/x","body":"the file body"},"is_error":false,"timestamp":1704067203000}}"#;
-    // A task-completion notice on the user thread, in the new on-disk
+    // A task-task notification on the main thread, in the new on-disk
     // shape (`role:"task_notification"` with structured fields).
     const NOTIFICATION_ROOT: &str = r#"{"id":"n0000001","parent_id":"root0001","timestamp":"2024-01-01T00:00:01Z","thread":"user","type":"message","message":{"role":"task_notification","label":"cargo build","kind":"bash","outcome":{"status":"succeeded"},"body":"exit code 0"}}"#;
     const USER_AFTER_NOTICE: &str = r#"{"id":"u0000009","parent_id":"n0000001","timestamp":"2024-01-01T00:00:02Z","thread":"user","type":"message","message":{"role":"user","content":[{"type":"text","text":"typed after notice"}],"timestamp":1704067202000}}"#;
@@ -409,7 +406,7 @@ mod tests {
     #[test]
     fn assembles_self_contained_document() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
 
         assert!(html.starts_with("<!DOCTYPE html>"));
         // Every placeholder is filled.
@@ -424,7 +421,7 @@ mod tests {
     #[test]
     fn assembles_independent_sidebar_filters() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
 
         assert!(html.contains("id=\"filter-default\""));
         for category in ["user", "assistant", "tools", "subagents", "state"] {
@@ -439,14 +436,14 @@ mod tests {
     #[test]
     fn title_derived_from_first_prompt() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert!(html.contains("<title>Hello **world**</title>"));
     }
 
     #[test]
     fn title_falls_back_without_user_prompt() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert!(html.contains("<title>aj session</title>"));
     }
 
@@ -456,7 +453,10 @@ mod tests {
         // on the stored-wire accessor, which yields `None` for a notice,
         // so the title comes from the real prompt after it.
         let (_dir, log) = log_from_jsonl(&[SYSTEM, NOTIFICATION_ROOT, USER_AFTER_NOTICE]);
-        assert_eq!(derive_title(&log).as_deref(), Some("typed after notice"));
+        assert_eq!(
+            derive_title(&log.all()).as_deref(),
+            Some("typed after notice")
+        );
     }
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
         // with its structured fields (not a user bubble).
         let (_dir, log) =
             log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT, NOTIFICATION_TAIL]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let data = decoded_island(html.as_str());
         assert!(
             data.contains("\"role\":\"task_notification\""),
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn embeds_entries_and_leaf() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let data = decoded_island(html.as_str());
         // The session id, the derived leaf, and the entries all ride in
         // the island (the renderer needs them all).
@@ -504,14 +504,34 @@ mod tests {
         let (_dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
         let fork = log.head().cloned().expect("user head");
         let named = log
-            .append_account_change("openai", Some("</script><b>Work 界</b>"))
+            .append(
+                AgentId::Main,
+                LogEntryKind::AccountChange {
+                    provider: "openai".into(),
+                    account: Some("</script><b>Work 界</b>".into()),
+                },
+            )
             .expect("named");
         log.set_head(fork.clone()).expect("branch");
         let unnamed = log
-            .append_account_change("anthropic", Some(""))
+            .append(
+                AgentId::Main,
+                LogEntryKind::AccountChange {
+                    provider: "anthropic".into(),
+                    account: Some("".into()),
+                },
+            )
             .expect("unnamed");
-        let reset = log.append_account_change("openai", None).expect("reset");
-        let html = render_session_html(&log);
+        let reset = log
+            .append(
+                AgentId::Main,
+                LogEntryKind::AccountChange {
+                    provider: "openai".into(),
+                    account: None,
+                },
+            )
+            .expect("reset");
+        let html = render_session_html(&log.all());
         assert!(!data_island(&html).contains('<'));
         let data: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export JSON");
@@ -542,10 +562,10 @@ mod tests {
         let (dir, log) = log_from_jsonl(&[SYSTEM, env, user]);
         let source_path = dir.path().join("test-session.jsonl");
         let source_bytes = fs::read(&source_path).expect("read source log before export");
-        let source_entry = serde_json::to_value(log.entries_in_order()[1])
+        let source_entry = serde_json::to_value(log.all().entries_in_order()[1])
             .expect("serialize in-memory source entry before export");
 
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let decoded = decoded_island(&html);
         let data: serde_json::Value =
             serde_json::from_str(&decoded).expect("embedded export data parses");
@@ -579,7 +599,7 @@ mod tests {
             "the env value leaked into the raw HTML artifact"
         );
         assert_eq!(
-            serde_json::to_value(log.entries_in_order()[1])
+            serde_json::to_value(log.all().entries_in_order()[1])
                 .expect("serialize in-memory source entry after export"),
             source_entry,
             "export redaction mutated the in-memory log entry",
@@ -591,10 +611,11 @@ mod tests {
         );
 
         drop(log);
-        let persistence = ConversationPersistence::new(dir.path().to_path_buf());
-        let reread = ConversationLog::resume(&persistence, "test-session")
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
+        let reread = SessionLog::resume(&persistence, "test-session")
             .expect("re-read source log after export");
-        let ConversationEntryKind::EnvChange { env } = &reread.entries_in_order()[1].entry else {
+        let all = reread.all();
+        let LogEntryKind::EnvChange { env } = &all.entries_in_order()[1].entry else {
             panic!("source log lost its env entry");
         };
         assert_eq!(
@@ -613,7 +634,7 @@ mod tests {
         let compact = r#"{"id":"t0000002","parent_id":"t0000001","thread":"user","type":"message","message":{"role":"tool_result","tool_call_id":"call-2","tool_name":"edit_file","content":[{"type":"text","text":"compact model result"}],"details":{"kind":"diff","format":"display-v1","path":"src/\u001b[31mlib.rs","lines":["--- a/src/\u001b[31mlib.rs","+++ b/src/\u001b[31mlib.rs","- old","+ new"]},"is_error":false,"timestamp":0}}"#;
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, legacy, compact]);
 
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let data: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export data parses");
         let legacy = &data["entries"][3]["message"]["details"];
@@ -635,8 +656,9 @@ mod tests {
                 .is_some_and(|lines| { lines.iter().all(serde_json::Value::is_string) })
         );
 
-        let entries = log.entries_in_order();
-        let ConversationEntryKind::Message { message } = &entries[3].entry else {
+        let all = log.all();
+        let entries = all.entries_in_order();
+        let LogEntryKind::Message { message } = &entries[3].entry else {
             panic!("expected message entry");
         };
         let Some(Message::ToolResult(result)) = message.as_stored_wire() else {
@@ -652,7 +674,7 @@ mod tests {
         let compact_text = r#"{"id":"t0000001","parent_id":"a0000001","thread":"user","type":"message","message":{"role":"tool_result","tool_call_id":"call-1","tool_name":"read_file","content":[{"type":"text","text":"first block"},{"type":"text","text":"second block"}],"details":{"kind":"text","summary":"read_file x.rs","body_ref":{"source":"content_text","append_newline":true}},"is_error":false,"timestamp":0}}"#;
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, compact_text]);
 
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let data: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export data parses");
         assert_eq!(
@@ -664,8 +686,9 @@ mod tests {
             })
         );
 
-        let entries = log.entries_in_order();
-        let ConversationEntryKind::Message { message } = &entries[3].entry else {
+        let all = log.all();
+        let entries = all.entries_in_order();
+        let LogEntryKind::Message { message } = &entries[3].entry else {
             panic!("expected message entry");
         };
         let Some(Message::ToolResult(result)) = message.as_stored_wire() else {
@@ -689,9 +712,9 @@ mod tests {
             });
             let line = source.to_string();
             let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, &line]);
-            let before = serde_json::to_value(log.entries_in_order()[3]).unwrap();
+            let before = serde_json::to_value(log.all().entries_in_order()[3]).unwrap();
             let data: serde_json::Value =
-                serde_json::from_str(&decoded_island(&render_session_html(&log))).unwrap();
+                serde_json::from_str(&decoded_island(&render_session_html(&log.all()))).unwrap();
             let wrapper = &data["entries"][3]["message"];
             assert_eq!(wrapper["role"], "tool_activity");
             assert_eq!(wrapper["cell_id"], "cell-1");
@@ -704,7 +727,7 @@ mod tests {
                 assert_eq!(normalized["format"], "display-v1");
             }
             assert_eq!(
-                serde_json::to_value(log.entries_in_order()[3]).unwrap(),
+                serde_json::to_value(log.all().entries_in_order()[3]).unwrap(),
                 before
             );
         }
@@ -716,7 +739,7 @@ mod tests {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, malformed]);
 
         let source: serde_json::Value = serde_json::from_str(malformed).expect("source entry");
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let exported: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export data parses");
 
@@ -732,7 +755,7 @@ mod tests {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, text]);
 
         let source: serde_json::Value = serde_json::from_str(text).expect("source entry parses");
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         let exported: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export data parses");
         assert_eq!(
@@ -749,7 +772,7 @@ mod tests {
         // decoded.
         let user = r#"{"id":"u0000001","parent_id":"root0001","thread":"user","type":"message","message":{"role":"user","content":[{"type":"text","text":"</script><!--<script>x"}],"timestamp":1704067201000}}"#;
         let (_dir, log) = log_from_jsonl(&[SYSTEM, user]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert!(
             !data_island(html.as_str()).contains('<'),
             "raw '<' leaked into the data island"
@@ -764,7 +787,7 @@ mod tests {
     fn title_is_escaped() {
         let user = r#"{"id":"u0000001","parent_id":"root0001","thread":"user","type":"message","message":{"role":"user","content":[{"type":"text","text":"<b>hi</b>"}],"timestamp":1704067201000}}"#;
         let (_dir, log) = log_from_jsonl(&[SYSTEM, user]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert!(html.contains("<title>&lt;b&gt;hi&lt;/b&gt;</title>"));
     }
 
@@ -787,7 +810,7 @@ mod tests {
         // marked, renderer). A drift here means an asset leaked an extra
         // terminator.
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert_eq!(
             html.matches("</script>").count(),
             3,
@@ -805,10 +828,11 @@ mod tests {
     #[test]
     fn island_round_trips_export_envelope() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, TOOL_RESULT]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         // Decoding the island yields exactly the canonical export data before
         // the gzip and base64 transport steps.
-        let data = export_data(&log);
+        let all = log.all();
+        let data = export_data(&all);
         let expected = serde_json::to_string(&data).expect("serialize envelope");
         assert_eq!(decoded_island(html.as_str()), expected);
     }
@@ -816,7 +840,7 @@ mod tests {
     #[test]
     fn embeds_license_text() {
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER]);
-        let html = render_session_html(&log);
+        let html = render_session_html(&log.all());
         assert!(
             html.contains("Permission is hereby granted"),
             "MIT text missing"

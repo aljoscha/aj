@@ -44,8 +44,8 @@ pub(crate) struct FooterLine {
     styles: Rc<TranscriptStyles>,
     /// Working-directory display string for the focused session's host.
     cwd: String,
-    /// The session's task registry, read for the viewed agent's queued
-    /// notices. Session-scoped, so a session switch replaces it
+    /// The session's task registry, asked how many task notifications wait
+    /// for the viewed agent in the session's store. Session-scoped, so a session switch replaces it
     /// through [`FooterLine::set_task_registry`].
     ///
     /// `None` in connect mode. The count has no protocol equivalent: it is
@@ -81,8 +81,8 @@ impl FooterLine {
         self.cwd = cwd;
     }
 
-    /// Notices queued for `owner` in the session's registry, zero when there
-    /// is no registry to read.
+    /// How many task notifications wait for `owner`, zero when there
+    /// is no registry to ask.
     pub(crate) fn pending_notices(&self, owner: aj_agent::events::AgentId) -> usize {
         self.task_registry
             .as_ref()
@@ -330,6 +330,13 @@ mod tests {
         )
     }
 
+    /// A registry whose store holds the notifications pushed to it.
+    fn registry_with_store() -> TaskRegistry {
+        let registry = TaskRegistry::default();
+        registry.set_store(std::sync::Arc::new(aj_agent::store::MemoryStore::default()));
+        registry
+    }
+
     fn notice(owner: AgentId, task_id: usize) -> TaskNotice {
         TaskNotice {
             owner,
@@ -466,7 +473,7 @@ mod tests {
         let chat = chat_with_window(200_000);
         chat.borrow_mut()
             .footers_mut()
-            .record_turn_usage(AgentId::Main, &usage(12_345));
+            .record_round_usage(AgentId::Main, &usage(12_345));
         let mut f = footer(chat, StatusState::default());
         let r = draw_rows(&mut f, 80);
         assert_eq!(r.len(), 1, "one footer row: {r:?}");
@@ -485,7 +492,7 @@ mod tests {
         let chat = chat_with_window(0);
         chat.borrow_mut()
             .footers_mut()
-            .record_turn_usage(AgentId::Main, &usage(1_000));
+            .record_round_usage(AgentId::Main, &usage(1_000));
         let mut f = footer(chat, StatusState::default());
         let r = draw_rows(&mut f, 80);
         assert_eq!(r[0], " opus high  ·  /home/user/proj", "{r:?}");
@@ -503,7 +510,7 @@ mod tests {
             let chat = chat_with_window(200_000);
             chat.borrow_mut()
                 .footers_mut()
-                .record_turn_usage(AgentId::Main, &usage(tokens));
+                .record_round_usage(AgentId::Main, &usage(tokens));
             let mut f = footer(chat, StatusState::default());
             let surface = f.draw(&crate::test_support::draw_ctx(80, None));
             let grid = crate::test_support::flatten(&surface);
@@ -517,7 +524,7 @@ mod tests {
         let chat = chat_with_window(200_000);
         chat.borrow_mut()
             .footers_mut()
-            .record_turn_usage(AgentId::Main, &usage(20_000));
+            .record_round_usage(AgentId::Main, &usage(20_000));
         let mut f = footer(chat, StatusState::default());
         let surface = f.draw(&crate::test_support::draw_ctx(80, None));
         let grid = crate::test_support::flatten(&surface);
@@ -543,13 +550,8 @@ mod tests {
             let bash = |cmd: &str| TaskKind::Bash {
                 command: cmd.into(),
             };
-            let _ = reduce(
-                &mut c,
-                &mut life,
-                start(1, bash("sleep 5"), "sleep 5"),
-                None,
-            );
-            let _ = reduce(&mut c, &mut life, start(2, bash("make"), "make"), None);
+            let _ = reduce(&mut c, &mut life, start(1, bash("sleep 5"), "sleep 5"));
+            let _ = reduce(&mut c, &mut life, start(2, bash("make"), "make"));
             let _ = reduce(
                 &mut c,
                 &mut life,
@@ -560,7 +562,6 @@ mod tests {
                     },
                     "Code Mode cell cell-1 (open until collected)",
                 ),
-                None,
             );
             let _ = reduce(
                 &mut c,
@@ -573,7 +574,6 @@ mod tests {
                     },
                     "sub task",
                 ),
-                None,
             );
             // Task 2 finished: it drops out of the running count.
             let _ = reduce(
@@ -586,7 +586,6 @@ mod tests {
                     status: TaskStatus::Exited(Some(0)),
                     label: "make".into(),
                 },
-                None,
             );
         }
         let mut f = footer(
@@ -633,7 +632,7 @@ mod tests {
 
     #[test]
     fn footer_shows_a_single_pending_notice() {
-        let registry = TaskRegistry::default();
+        let registry = registry_with_store();
         registry.push_notice(notice(AgentId::Main, 1));
         let mut f =
             footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
@@ -643,7 +642,7 @@ mod tests {
 
     #[test]
     fn footer_pluralizes_several_pending_notices() {
-        let registry = TaskRegistry::default();
+        let registry = registry_with_store();
         for id in 1..=3 {
             registry.push_notice(notice(AgentId::Main, id));
         }
@@ -657,7 +656,7 @@ mod tests {
     /// notices are that agent's footer's business.
     #[test]
     fn footer_ignores_notices_owned_by_another_agent() {
-        let registry = TaskRegistry::default();
+        let registry = registry_with_store();
         registry.push_notice(notice(AgentId::Sub(1), 1));
         let mut f =
             footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
@@ -672,7 +671,7 @@ mod tests {
         let chat = chat_with_window(200_000);
         chat.borrow_mut()
             .footers_mut()
-            .record_turn_usage(AgentId::Main, &usage(12_345));
+            .record_round_usage(AgentId::Main, &usage(12_345));
         let mut f = footer(chat, StatusState::default());
         let surface = f.draw(&crate::test_support::draw_ctx(20, None));
         assert_eq!(surface.size.height, 1, "never wraps");

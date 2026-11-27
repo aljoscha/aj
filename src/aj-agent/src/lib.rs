@@ -1,10 +1,8 @@
-// Event-driven contract modules consumed by `aj`, `aj-session`,
-// and the in-tree `aj` binary. The agent runtime in this file drives
-// tools through the [`tool::ToolDefinition`] / [`tool::ToolContext`]
-// surface and emits every state transition through its internal
-// [`bus::EventBus`]; the binary subscribes a renderer listener and a
-// persistence listener (the latter lives in `aj-session`) and owns
-// the readline loop, log management, and history display.
+// The agent runtime. It drives tools through the
+// [`tool::ToolDefinition`] / [`tool::ToolContext`] surface, stores what is
+// durable through the session's [`store::SessionStore`], and announces
+// what is in flight on its [`bus::EventBus`]. A host owns the session
+// store and sends its clients both.
 mod assignment;
 pub mod bus;
 mod code_mode;
@@ -17,6 +15,7 @@ pub mod message;
 pub mod projection;
 pub mod queue;
 pub mod sanitize;
+pub mod store;
 pub mod tool;
 pub mod types;
 
@@ -24,7 +23,7 @@ pub use assignment::ForegroundAssignment;
 pub use error::BoxError;
 pub use sanitize::sanitize_terminal_output;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -40,16 +39,16 @@ use aj_models::types::{
 };
 
 use crate::bus::{EventBus, EventSubscriptions, Listener, SubscriptionHandle};
-use crate::events::{AgentEvent, AgentId, AgentSettings, CompactionReason, SubAgentConclusion};
+use crate::events::{AgentEvent, AgentId, AgentSettings, SubAgentConclusion};
 use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
 use crate::projection::transcript_to_messages;
-use crate::queue::{MessageQueues, PendingKind};
+use crate::queue::{ContextHint, PendingKind, WaitingKind};
+use crate::store::SessionStore;
 use crate::tool::{
     ErasedToolDefinition, ExecutionMode, SpawnMode, SpawnResult, SpawnedAgent, StartedTask,
-    TaskEventSink, TaskId, TaskKind, TaskNotice, TaskOutputSource, TaskRead, TaskStatus, TodoItem,
+    TaskEventSink, TaskId, TaskKind, TaskNotice, TaskOutputSource, TaskRead, TaskStatus,
     ToolContext, ToolDetails, ToolOutcome,
 };
-use crate::types::TokenUsage;
 use futures::StreamExt;
 use std::sync::Arc;
 use tokio_retry2::strategy::{ExponentialBackoff, jitter};
@@ -85,12 +84,12 @@ pub fn sub_agent_session_id(base: &str, agent_id: usize) -> String {
 /// A code on `Failed` therefore means exactly "the command ran to
 /// completion and exited non-zero", which frontends read as an answer
 /// rather than a broken task. A capture failure broke the task whatever
-/// the exit code, so it carries none. The notice body still names the
+/// the exit code, so it carries none. The notification body still names the
 /// code.
 ///
-/// Only reached for terminal notices, so `Running` should never occur.
+/// Only reached for terminal notifications, so `Running` should never occur.
 /// We fold it into `Failed { code: None }` defensively rather than
-/// panic: a stray non-terminal notice is a harmless "did not succeed",
+/// panic: a stray non-terminal notification is a harmless "did not succeed",
 /// not worth aborting a turn over.
 fn task_outcome(kind: TaskNotificationKind, status: TaskStatus) -> TaskOutcome {
     match (kind, status) {
@@ -106,6 +105,53 @@ fn task_outcome(kind: TaskNotificationKind, status: TaskStatus) -> TaskOutcome {
             TaskNotificationKind::Bash,
             TaskStatus::CaptureFailed(_) | TaskStatus::Exited(None) | TaskStatus::Running,
         ) => TaskOutcome::Failed { code: None },
+    }
+}
+
+/// How long a task's driver waits between tries to save the task's end.
+pub const TASK_END_SAVE_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// The notification the parent of background sub-agent `n` gets when the run's
+/// host ended before the run did. The host that finds the run cut short
+/// saves it. Its id is also the id of the run's own task notification (see
+/// [`TaskRegistry::name_notice`]). A sub-agent number is used once per
+/// session and has one background run, so the id names one notification.
+pub fn interrupted_run_notice(n: usize) -> AgentMessage {
+    let mut notice = AgentMessage::task_notification(TaskNotification::new(
+        format!("agent {n}"),
+        TaskNotificationKind::Agent,
+        TaskOutcome::Failed { code: None },
+        format!(
+            "Background agent {n} was interrupted before it finished: the session ended \
+             while it ran. It keeps its history and can be continued by sending it a \
+             message."
+        ),
+    ));
+    notice.set_id(format!("agent-{n}-run-end"));
+    notice
+}
+
+impl TaskNotice {
+    /// The transcript message this notification is delivered as, with a fresh id.
+    pub fn to_message(&self) -> AgentMessage {
+        let kind = match &self.kind {
+            TaskKind::Bash { .. } => TaskNotificationKind::Bash,
+            TaskKind::Agent { .. } => TaskNotificationKind::Agent,
+            TaskKind::CodeMode { .. } => TaskNotificationKind::CodeMode,
+        };
+        AgentMessage::task_notification(TaskNotification::new(
+            self.label.clone(),
+            kind,
+            task_outcome(kind, self.status),
+            // Store the exact model-facing text: trimming the trailing
+            // whitespace here keeps the projected framing byte-identical
+            // to the pre-typed tagged string.
+            self.body.trim_end().to_string(),
+        ))
     }
 }
 
@@ -138,10 +184,9 @@ mod task_outcome_tests {
 /// on the session's log. Passed to [`Agent::seed_session`].
 #[derive(Debug, Default)]
 pub struct AgentSeed {
-    /// Replaces the agent's in-memory transcript. On resume the
-    /// binary opens the log, linearizes the user thread, and passes
-    /// the resulting messages so the next turn sees the prior
-    /// conversation. Empty for a fresh session.
+    /// Replaces the agent's in-memory transcript. On resume the host
+    /// reads the stored messages of the agent's thread and passes them, so
+    /// the next turn sees them. Empty for a fresh session.
     pub transcript: Vec<AgentMessage>,
     /// The fully-assembled system prompt for the session: either
     /// reused verbatim from the log (cache-warm resume) or freshly
@@ -165,8 +210,8 @@ pub struct AgentSeed {
 ///
 /// A hard failure is an `Err` from `run_single_turn`, not a variant here, so
 /// `conclusion` is only ever `Completed` or `Truncated`. The spawn paths map
-/// the `Err` to [`SubAgentConclusion::Failed`] when they build the parent's
-/// `SubAgentEnd`.
+/// the `Err` to [`SubAgentConclusion::Failed`] when they store the run's
+/// end.
 #[derive(Clone, Debug)]
 pub struct SubAgentOutcome {
     /// The child's final assistant text.
@@ -185,7 +230,7 @@ pub const SUBAGENT_TRUNCATION_NOTE: &str = "[note: the sub-agent's report was \
 /// `Truncated` report is annotated with [`SUBAGENT_TRUNCATION_NOTE`] so the
 /// model treats the token-capped text as incomplete rather than final.
 /// Every other conclusion is delivered verbatim. Shared by the blocking
-/// `agent` tool result and the background completion notice so the two stay
+/// `agent` tool result and the background task notification so the two stay
 /// in sync. The box's own report is always the raw text. This only shapes
 /// the model-facing copy.
 pub fn delivered_report(conclusion: SubAgentConclusion, report: &str) -> String {
@@ -195,24 +240,8 @@ pub fn delivered_report(conclusion: SubAgentConclusion, report: &str) -> String 
     }
 }
 
-/// Selects the protocol transition emitted for one accounted usage delta.
-///
-/// Assistant terminals emit one [`AgentEvent::UsageUpdate`]. A committed
-/// compaction emits one successful [`AgentEvent::CompactionEnd`] carrying usage.
-/// Failed and canceled operations do not enter this boundary.
-#[derive(Debug)]
-pub enum UsageAccounting {
-    AssistantTerminal,
-    CommittedCompaction {
-        reason: CompactionReason,
-        tokens_before: u64,
-        tokens_after: u64,
-        summary: String,
-    },
-}
-
 pub struct Agent {
-    /// The fully-assembled system prompt for the current run.
+    /// The fully-assembled system prompt of this agent.
     /// Populated by [`Agent::seed_session`] (resume path or fresh
     /// assembly) before any turn runs. Inference reads it directly.
     /// Defaults to the empty string, which every provider tolerates
@@ -262,11 +291,13 @@ pub struct Agent {
     /// [`SessionContextWrapper::spawn_agent`] override this so
     /// listeners can route nested transcripts.
     agent_id: AgentId,
-    /// Internal event bus. Every state transition the agent goes
-    /// through is mirrored here as an [`AgentEvent`]; the binary
-    /// subscribes a renderer listener and a persistence listener
-    /// (the latter lives in `aj_session::persistence_listener`).
+    /// Internal event bus. What the agent has in flight is announced
+    /// here as an [`AgentEvent`]. An announcement stores nothing, and
+    /// nothing that is stored is announced.
     bus: EventBus,
+    /// Where this agent stores what is durable, before it holds it.
+    /// `None` stores nothing.
+    store: Option<Arc<dyn SessionStore>>,
     /// Cancellation token for the in-flight turn. The agent does not
     /// fire it: the binary installs a fresh token per turn (via
     /// [`Agent::prompt`] and friends) and calls `cancel()` from a
@@ -292,10 +323,10 @@ pub struct Agent {
     /// `content`, `details`, or `is_error` before the bus event
     /// and the wire projection fire.
     after_tool_call: Option<hooks::AfterToolCallHook>,
-    /// Optional hook consulted after every assistant turn finishes
-    /// its tool batch. Set via [`Agent::set_should_stop_after_turn`];
+    /// Optional hook consulted after every round finishes
+    /// its tool batch. Set via [`Agent::set_should_stop_after_round`];
     /// returning `true` ends the turn without a follow-up inference.
-    should_stop_after_turn: Option<hooks::ShouldStopAfterTurnHook>,
+    should_stop_after_round: Option<hooks::ShouldStopAfterRoundHook>,
     /// Application-owned work at the paused continuation boundary.
     /// Not inherited by sub-agents.
     before_continuation: Option<hooks::BeforeContinuationHook>,
@@ -327,16 +358,11 @@ pub struct Agent {
     goal_control: Option<goal::GoalControl>,
     goal_admission: Option<goal::GoalAdmission>,
     inference_goal_revision: u64,
-    /// Shared steering / follow-up message queues, keyed by
-    /// [`AgentId`]. The binary injects a shared instance and threads a
-    /// clone into each spawned sub-agent (see
-    /// [`SessionContextWrapper::spawn_agent`]) so the TUI can enqueue
-    /// while a turn runs; the turn driver drains them at the in-loop
-    /// steering point and the run-top (wake) point. A default handle
-    /// is used by print mode and tests, where nothing enqueues.
-    message_queues: MessageQueues,
+    /// Context the host wants read before the next inference (see
+    /// [`ContextHint`]).
+    context: ContextHint,
     /// Maximum number of tool calls this agent runs concurrently within
-    /// one turn (see [`max_tool_concurrency`]). Read once at
+    /// one round (see [`max_tool_concurrency`]). Read once at
     /// construction so a turn never re-reads the environment.
     max_tool_concurrency: usize,
     code_mode_requested: bool,
@@ -412,11 +438,12 @@ impl Agent {
             speed: None,
             agent_id: AgentId::Main,
             bus: EventBus::new(),
+            store: None,
             cancellation: CancellationToken::new(),
             transcript: Vec::new(),
             before_tool_call: None,
             after_tool_call: None,
-            should_stop_after_turn: None,
+            should_stop_after_round: None,
             before_continuation: None,
             block_images: false,
             sub_agent_registry: SubAgentRegistry::default(),
@@ -425,7 +452,7 @@ impl Agent {
             goal_control: None,
             goal_admission: None,
             inference_goal_revision: 0,
-            message_queues: MessageQueues::default(),
+            context: ContextHint::default(),
             max_tool_concurrency: concurrency,
             code_mode_requested: false,
             code_mode: None,
@@ -451,9 +478,8 @@ impl Agent {
     ///
     /// Used by [`SessionContextWrapper::spawn_agent`] to make a
     /// sub-agent share the parent's bus: every event the child emits
-    /// then reaches every listener the binary registered on the parent
-    /// (rendering, persistence), tagged by the child's
-    /// [`AgentId::Sub`]. Must be called before any turn runs;
+    /// then reaches every listener registered on the parent, tagged by
+    /// the child's [`AgentId::Sub`]. Must be called before any turn runs;
     /// subscriptions registered on the bus that's about to be
     /// replaced are silently dropped.
     fn set_bus(&mut self, bus: EventBus) {
@@ -465,7 +491,7 @@ impl Agent {
     /// Used by [`SessionContextWrapper::spawn_agent`] to make a
     /// sub-agent inherit a child token derived from the parent's
     /// token, and by
-    /// [`Agent::prompt`] / [`Agent::continue_run`] /
+    /// [`Agent::prompt`] / [`Agent::continue_turn`] /
     /// [`Agent::run_single_turn`] to install the per-turn token the
     /// binary owns and can `cancel()` from a different code path
     /// (e.g. the TUI's Ctrl+C handler) without locking the agent.
@@ -500,6 +526,18 @@ impl Agent {
         self.block_images = block;
     }
 
+    /// What this agent's sub-agents are built with (see
+    /// [`SubAgentBuilder`]). Take it once the store and the task registry
+    /// are injected: it shares the ones the agent holds then.
+    pub fn sub_agent_builder(&self) -> SubAgentBuilder {
+        SubAgentBuilder {
+            session_state: self.session_state.clone(),
+            bus: self.bus.clone(),
+            store: self.store.clone(),
+            task_registry: self.task_registry.clone(),
+        }
+    }
+
     /// Inject the shared sub-agent registry.
     ///
     /// The binary calls this on the main agent so the agent and the
@@ -522,15 +560,16 @@ impl Agent {
         self.task_registry = registry;
     }
 
-    /// Inject the shared steering / follow-up message queues.
-    ///
-    /// The binary calls this on the main agent so the agent and the
-    /// binary share one handle; the agent threads a clone into every
-    /// spawned sub-agent so the TUI can steer or queue for any agent
-    /// it views. Callers that never inject one get a default handle
-    /// that nothing ever enqueues onto.
-    pub fn set_message_queues(&mut self, queues: MessageQueues) {
-        self.message_queues = queues;
+    /// The slot a host sets this agent's [`ContextHint`] through.
+    pub fn context_hint(&self) -> ContextHint {
+        self.context.clone()
+    }
+
+    /// Give the agent the session's store. The agent, and every sub-agent
+    /// spawned from here on, then holds a message only after the store
+    /// has committed it. Call this before any turn runs.
+    pub fn set_store(&mut self, store: Arc<dyn SessionStore>) {
+        self.store = Some(store);
     }
 
     /// Subscribe an async listener to the agent's internal event
@@ -545,66 +584,57 @@ impl Agent {
         self.bus.subscribe(listener)
     }
 
-    /// Emit one non-accounting event on the agent's bus.
+    /// Announce one event on the agent's bus.
     ///
     /// Lets the host drive out-of-band lifecycle events that the agent
-    /// loop itself doesn't produce, including compaction progress and
-    /// unsuccessful terminal events. Usage updates and a successful
-    /// checkpoint end belong exclusively to [`Self::account_usage`], which
-    /// couples their delivery to the accumulator transition. Listeners are
-    /// awaited inline (a failing listener maps to [`TurnError::Fatal`]),
-    /// exactly like the agent's own emits, so the event reaches the renderer
-    /// and any out-of-process sinks in order.
+    /// loop itself doesn't produce, such as compaction progress and the
+    /// end of a compaction that wrote nothing. The event is announced and
+    /// nothing is stored for it. Listeners are awaited inline (a
+    /// failing listener maps to [`TurnError::Fatal`]), exactly like the
+    /// agent's own emits, so the event reaches the session's stream in
+    /// order.
     pub async fn emit_event(&self, event: AgentEvent) -> Result<(), TurnError> {
-        if matches!(
-            &event,
-            AgentEvent::UsageUpdate { .. }
-                | AgentEvent::CompactionEnd { usage: Some(_), .. }
-                | AgentEvent::CompactionEnd {
-                    summary: Some(_),
-                    error: None,
-                    ..
-                }
-        ) {
-            return Err(TurnError::Fatal(BoxError::from(
-                "accounting events must be emitted through Agent::account_usage",
-            )));
-        }
         self.bus.emit(event).await.map_err(TurnError::Fatal)
     }
 
-    /// Subscribe a channel-style sink for the agent's event bus.
-    ///
-    /// Registers a non-blocking forwarding listener that pushes
-    /// each [`AgentEvent`] into a `tokio::sync::mpsc::UnboundedSender`
-    /// and returns the matching receiver alongside the
-    /// [`SubscriptionHandle`] that owns the subscription's
-    /// lifetime. The listener returns `Ok(())` even if the
-    /// receiver has been dropped, so a renderer that hangs up
-    /// mid-run does not fail the agent's turn.
-    ///
-    /// This is the channel sugar the TUI's event pump uses to
-    /// decouple itself from the
-    /// agent's emit timing. The agent never blocks on a slow
-    /// renderer because the forwarder's `send` is non-blocking;
-    /// renderers see events at their own pace by polling the
-    /// receiver from a `tokio::select!`.
-    pub fn subscribe_channel(
+    /// Take up a task an earlier process of this session recorded, under
+    /// the id it has. The plumbing is what
+    /// [`ToolContext::start_background_task`] hands a tool, and the caller
+    /// spawns the driver through it in the same way. `None` when the task
+    /// registry already tracks that id.
+    pub fn resume_background_task(
         &self,
-    ) -> (
-        SubscriptionHandle,
-        tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let listener = crate::bus::listener_from_sync(move |event: &AgentEvent| {
-            // `send` only fails when the receiver has been dropped;
-            // we treat that as the consumer no longer being
-            // interested, not as an agent-level error. Dropping the
-            // event keeps the agent's turn making progress.
-            let _ = tx.send(event.clone());
-        });
-        let handle = self.bus.subscribe(listener);
-        (handle, rx)
+        id: TaskId,
+        owner: AgentId,
+        call_id: String,
+        kind: TaskKind,
+        label: String,
+        running_for: Duration,
+        output: Arc<dyn TaskOutputSource>,
+    ) -> Option<StartedTask> {
+        let (cancel, driver) = self.task_registry.resume_driver(
+            id,
+            owner,
+            call_id.clone(),
+            kind,
+            label.clone(),
+            running_for,
+            output,
+        )?;
+        let events = TaskEventSink::new(
+            self.bus.clone(),
+            self.task_registry.clone(),
+            owner,
+            id,
+            call_id,
+            label,
+        );
+        Some(StartedTask {
+            id,
+            cancel,
+            events,
+            driver,
+        })
     }
 
     /// Return a cloneable subscription-only handle for this agent's event bus.
@@ -620,54 +650,15 @@ impl Agent {
         self.session_state.accumulated_usage()
     }
 
-    /// Fold one completed operation into this agent's usage and emit its
-    /// corresponding usage event.
+    /// Fold spend into this agent's usage: what a response reported, or
+    /// what the summarizer of a committed checkpoint cost. A failed or
+    /// canceled compaction accounts nothing.
     ///
-    /// The payload carries the accumulator snapshot from before `delta`, and
-    /// the complete delta is folded under one state lock before listener
-    /// delivery begins. The exclusive receiver serializes that fold with its
-    /// emission, so two operations cannot publish duplicate or reordered
-    /// cumulative snapshots. Cancellation or listener failure cannot erase
-    /// spend already incurred.
-    ///
-    /// Callers selecting [`UsageAccounting::CommittedCompaction`] must invoke
-    /// this only after the checkpoint append commits. The successful end carries
-    /// usage in the same event, so listeners observe both together.
-    pub async fn account_usage(
-        &mut self,
-        delta: &Usage,
-        accounting: UsageAccounting,
-    ) -> Result<(), TurnError> {
-        let usage = self.session_state.account_usage(delta);
-        let delivered = match accounting {
-            UsageAccounting::AssistantTerminal => {
-                self.bus
-                    .emit(AgentEvent::UsageUpdate {
-                        agent_id: self.agent_id,
-                        usage,
-                    })
-                    .await
-            }
-            UsageAccounting::CommittedCompaction {
-                reason,
-                tokens_before,
-                tokens_after,
-                summary,
-            } => {
-                self.bus
-                    .emit(AgentEvent::CompactionEnd {
-                        agent_id: self.agent_id,
-                        reason,
-                        tokens_before,
-                        tokens_after,
-                        usage: Some(usage),
-                        summary: Some(summary),
-                        error: None,
-                    })
-                    .await
-            }
-        };
-        delivered.map_err(TurnError::Fatal)
+    /// Nothing is announced. The spend is in the entry that reports it,
+    /// and a reader sums entries. It does not await, so the step that
+    /// commits a checkpoint can call it while it holds the log.
+    pub fn account_usage(&mut self, delta: &Usage) {
+        self.session_state.account_usage(delta);
     }
 
     /// Borrow the agent's in-memory transcript. The binary uses
@@ -726,10 +717,10 @@ impl Agent {
     }
 
     /// Replace the in-memory transcript wholesale. Contract: call only
-    /// while no run is in flight, or from a [`hooks::BeforeContinuationHook`]
-    /// while the run is paused with its entire tool batch recorded. Used by
+    /// while no turn is in flight, or from a [`hooks::BeforeContinuationHook`]
+    /// while the turn is paused with its entire tool batch recorded. Used by
     /// host-driven compaction to install the reduced post-compaction
-    /// projection; the durable record is the conversation log's
+    /// projection; the durable form is the session log's
     /// compaction entry, from which an identical transcript is
     /// reconstructed on resume. The assembled system prompt and
     /// sub-agent counter are untouched.
@@ -737,29 +728,50 @@ impl Agent {
         self.transcript = transcript;
     }
 
-    /// Drop the todo list. Contract as [`Self::reseed_transcript`]: no turn
-    /// in flight.
+    /// Set what this agent's operations have reported as usage so far, as
+    /// the session's store sums it. Contract as
+    /// [`Self::reseed_transcript`]: no turn in flight.
     ///
-    /// The list is in-memory only, so a resume onto a branch starts with an
-    /// empty one. A host moving a session's head has to clear it for the
-    /// same reason: it holds the plan of the branch being left, and the
-    /// next inference on the new branch would read it back through
-    /// `todo_read`.
-    pub fn clear_todo_list(&mut self) {
-        self.session_state.set_todo_list(Vec::new());
+    /// An agent built for a stored thread starts from the thread's
+    /// total, so [`Self::accumulated_usage`] is what a reading of the
+    /// store sums.
+    pub fn seed_usage(&mut self, usage: Usage) {
+        self.session_state.lock().accumulated_usage = usage;
     }
 
-    /// Replace JavaScript state with the selected branch's committed values.
-    /// Call only after the host has established that no run or task is live.
+    /// Shut the live JavaScript evaluator down. The committed values stay,
+    /// and the next turn that needs an evaluator builds one from them. Call
+    /// only after the host has established that no turn or task is live.
+    ///
+    /// On an error the evaluator is gone all the same, and the agent is
+    /// as usable as after a success.
+    pub async fn shutdown_code_mode(&mut self) -> Result<(), BoxError> {
+        if let Some(mode) = self.code_mode.take() {
+            mode.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Replace JavaScript state with a branch's committed values:
+    /// [`Self::shutdown_code_mode`], then [`Self::set_code_mode_store`].
     pub async fn reset_code_mode(
         &mut self,
         store: BTreeMap<String, serde_json::Value>,
     ) -> Result<(), BoxError> {
-        if let Some(mode) = self.code_mode.take() {
-            mode.shutdown().await?;
-        }
-        self.code_mode_store = Arc::new(StdMutex::new(code_mode::Store::new(store)));
+        self.shutdown_code_mode().await?;
+        self.set_code_mode_store(store);
         Ok(())
+    }
+
+    /// Replace the committed JavaScript values with `store`, a branch's.
+    /// For an agent without a live evaluator (see
+    /// [`Self::shutdown_code_mode`]). Cannot fail.
+    pub fn set_code_mode_store(&mut self, store: BTreeMap<String, serde_json::Value>) {
+        debug_assert!(
+            self.code_mode.is_none(),
+            "the evaluator holds the old values"
+        );
+        self.code_mode_store = Arc::new(StdMutex::new(code_mode::Store::new(store)));
     }
 
     /// Install a hook fired before every tool call, replacing any
@@ -783,18 +795,18 @@ impl Agent {
         self.after_tool_call = hook;
     }
 
-    /// Install a hook consulted after each assistant turn completes
+    /// Install a hook consulted after each round completes
     /// its tool batch, replacing any previous hook. Returning `true`
     /// short-circuits the turn — the agent emits no follow-up
     /// inference and returns control to the caller. Use case:
     /// context-window guards, per-turn budget enforcement.
-    pub fn set_should_stop_after_turn(&mut self, hook: Option<hooks::ShouldStopAfterTurnHook>) {
-        self.should_stop_after_turn = hook;
+    pub fn set_should_stop_after_round(&mut self, hook: Option<hooks::ShouldStopAfterRoundHook>) {
+        self.should_stop_after_round = hook;
     }
 
     /// Install application work before the next tool-continuation request.
     /// The hook is not inherited by sub-agents. Hosts replace it when
-    /// configuring a run, and pass `None` to disable it.
+    /// configuring a turn, and pass `None` to disable it.
     pub fn set_before_continuation(&mut self, hook: Option<hooks::BeforeContinuationHook>) {
         self.before_continuation = hook;
     }
@@ -1017,16 +1029,13 @@ impl Agent {
     }
 
     /// Append `message` as a user-role text input to the transcript
-    /// and run one assistant turn against it.
+    /// and run a turn against it.
     ///
-    /// Emits [`AgentEvent::MessageStart`] / [`AgentEvent::MessageEnd`]
-    /// for the user message before driving
-    /// the assistant turn loop so the persistence listener writes
-    /// the user's input to disk. The turn loop runs one inference,
+    /// Stores the user message before driving the round loop. The round loop runs one inference,
     /// processes any tool calls the assistant emits (each with its
     /// own [`AgentEvent::ToolExecutionStart`] /
     /// [`AgentEvent::ToolExecutionEnd`] bracket), and loops until
-    /// the assistant produces a non-tool turn.
+    /// the assistant responds without tool calls.
     ///
     /// The whole call is bracketed by [`AgentEvent::AgentStart`] /
     /// [`AgentEvent::AgentEnd`] events tagged with this agent's id
@@ -1035,9 +1044,9 @@ impl Agent {
     /// `cancel` is the per-turn [`CancellationToken`] the binary
     /// fires from a different code path (e.g. Ctrl+C in the TUI)
     /// to abort the in-flight turn. On cancellation `prompt`
-    /// emits a synthetic
-    /// `AssistantMessage { stop_reason: Aborted, ... }` `MessageEnd`
-    /// — plus `is_error: true` tool-result `MessageEnd`s for any
+    /// stores a synthetic
+    /// `AssistantMessage { stop_reason: Aborted, ... }`
+    /// — plus `is_error: true` tool results for any
     /// in-flight tool calls — and returns
     /// [`TurnError::Aborted`]; the transcript is left internally
     /// consistent so subsequent prompts work without manual repair.
@@ -1050,10 +1059,8 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<(), TurnError> {
         self.cancellation = cancel;
-        self.run_top_level_turn(Some(AgentMessage::wire(Message::User(UserMessage::text(
-            message,
-        )))))
-        .await
+        let prompt = AgentMessage::wire(Message::User(UserMessage::text(message)));
+        self.run_top_level_turn(Some(prompt), None).await
     }
 
     /// Run a normal turn with host context instead of user-authored input.
@@ -1065,10 +1072,8 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<(), TurnError> {
         self.cancellation = cancel;
-        self.run_top_level_turn(Some(AgentMessage::internal_context_with_notice(
-            text, notice,
-        )))
-        .await
+        let context = AgentMessage::internal_context_with_notice(text, notice);
+        self.run_top_level_turn(Some(context), None).await
     }
 
     /// Install the main-agent application capability. It is never inherited.
@@ -1103,47 +1108,53 @@ impl Agent {
     /// text) alongside the prompt, e.g. from CLI `@file` arguments.
     /// `content` must be non-empty; an empty vector produces a user
     /// message the provider rejects.
+    ///
+    /// `stored`, when given, is sent once the prompt is committed as a
+    /// message, which is when a caller that accepts it on behalf of a user
+    /// may say so. It is dropped unsent when the turn fails before that,
+    /// and nothing of the prompt is stored then.
     pub async fn prompt_with_content(
         &mut self,
         content: Vec<UserContent>,
         cancel: CancellationToken,
+        stored: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), TurnError> {
         self.cancellation = cancel;
-        self.run_top_level_turn(Some(AgentMessage::wire(Message::User(UserMessage::new(
-            content,
-        )))))
-        .await
+        let prompt = AgentMessage::wire(Message::User(UserMessage::new(content)));
+        self.run_top_level_turn(Some(prompt), stored).await
     }
 
-    /// Wake the agent on pending work it can react to without a fresh
-    /// user prompt: queued task-completion notices and messages the
-    /// user queued while the agent was busy (steering / follow-up).
-    /// Drains them into the transcript and runs a turn.
+    /// Wake the agent on what waits for it in its store: task
+    /// notifications and pending input (steering / follow-up), which is how a
+    /// host delivers a prompt to a busy agent. Takes them into the transcript and
+    /// runs a turn.
     ///
     /// Returns [`WakeOutcome::Empty`] — emitting no events at all —
     /// when there is nothing pending, which makes the binary's wake
     /// triggers idempotent: several may fire for the same work and the
     /// losers are cheap no-ops. Otherwise this is
-    /// [`Agent::continue_run`] minus the ends-in-user-message
-    /// precondition — the drained notices and queued messages are
+    /// [`Agent::continue_turn`] minus the ends-in-user-message
+    /// precondition — the drained notifications and queued messages are
     /// themselves the user-role messages that make the transcript
     /// valid for inference.
     pub async fn wake(&mut self, cancel: CancellationToken) -> Result<WakeOutcome, TurnError> {
-        // Only the owner drains its own queues, and every drain point
-        // holds `&mut self`, so nothing can consume them between this
-        // check and the drain inside `run_top_level_turn_inner`.
-        if !self.task_registry.has_notices(self.agent_id)
-            && !self.message_queues.has_pending(self.agent_id)
-        {
+        // Only this agent takes what waits for it, and every drain point
+        // holds `&mut self`. A host can still withdraw an input between
+        // this check and the drain, and the turn then runs without it.
+        let waiting = self
+            .store
+            .as_ref()
+            .map(|store| store.waiting(self.agent_id));
+        if waiting.is_none_or(|waiting| waiting.is_empty()) {
             return Ok(WakeOutcome::Empty);
         }
         self.cancellation = cancel;
-        self.run_top_level_turn(None)
+        self.run_top_level_turn(None, None)
             .await
             .map(|()| WakeOutcome::Ran)
     }
 
-    /// Run one assistant turn against the existing transcript
+    /// Run a turn against the existing transcript
     /// without appending a new user message.
     ///
     /// Used after a recoverable turn error, when the user's input
@@ -1157,9 +1168,9 @@ impl Agent {
     /// Like [`Agent::prompt`], the call is bracketed by
     /// [`AgentEvent::AgentStart`] / [`AgentEvent::AgentEnd`] events,
     /// and `cancel` is honoured the same way.
-    pub async fn continue_run(&mut self, cancel: CancellationToken) -> Result<(), TurnError> {
+    pub async fn continue_turn(&mut self, cancel: CancellationToken) -> Result<(), TurnError> {
         // Check the projected role: a task notification has no stored wire
-        // message but projects to a user message, so a notice-tailed
+        // message but projects to a user message, so a notification-tailed
         // transcript is a valid provider request and must pass this guard.
         let last_is_user_or_tool_result = matches!(
             self.transcript.last().and_then(|m| m.to_projected_wire()),
@@ -1167,29 +1178,41 @@ impl Agent {
         );
         if !last_is_user_or_tool_result {
             return Err(TurnError::Fatal(
-                "continue_run requires the transcript to end in a user-role message".into(),
+                "continue_turn requires the transcript to end in a user-role message".into(),
             ));
         }
         self.cancellation = cancel;
-        self.run_top_level_turn(None).await
+        self.run_top_level_turn(None, None).await
     }
 
-    /// Shared driver for [`Agent::prompt`] / [`Agent::continue_run`]
+    /// Shared driver for [`Agent::prompt`] / [`Agent::continue_turn`]
     /// / [`Agent::wake`].
     ///
     /// `prompt` is `Some` for [`Agent::prompt`] /
     /// [`Agent::prompt_with_content`] (a fresh user message is
     /// appended before inference) and `None` for
-    /// [`Agent::continue_run`] and [`Agent::wake`] (the existing
-    /// transcript — including any just-drained notices — is fed back
+    /// [`Agent::continue_turn`] and [`Agent::wake`] (the existing
+    /// transcript — including any just-drained notifications — is fed back
     /// to the model unchanged).
-    async fn run_top_level_turn(&mut self, prompt: Option<AgentMessage>) -> Result<(), TurnError> {
+    ///
+    /// `stored` is sent once `prompt` is committed (see
+    /// [`Self::prompt_stored`]).
+    async fn run_top_level_turn(
+        &mut self,
+        prompt: Option<AgentMessage>,
+        stored: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), TurnError> {
         let mut assignment_guard =
             assignment::AssignmentTurnGuard(self.assignment.clone().filter(|a| a.is_pending()));
-        // Mirror the run as `AgentStart` / `AgentEnd` events on the
-        // bus. `AgentEnd` carries a clone of the agent's transcript
-        // so a listener can take a final snapshot without replaying
-        // the message stream.
+        if let Some(store) = &self.store {
+            store
+                .turn_started(self.agent_id)
+                .await
+                .map_err(TurnError::Fatal)?;
+        }
+        // Announce the turn as `AgentStart` / `AgentEnd` on the bus.
+        // Neither carries a message: what the turn stored is read from
+        // the session's store.
         self.bus
             .emit(AgentEvent::AgentStart {
                 agent_id: self.agent_id,
@@ -1199,7 +1222,7 @@ impl Agent {
             .map_err(TurnError::Fatal)?;
 
         let mut outcome = match self.prepare_code_mode().await {
-            Ok(()) => self.run_top_level_turn_inner(prompt).await,
+            Ok(()) => self.run_top_level_turn_inner(prompt, stored).await,
             Err(error) => Err(error),
         };
         if self.cancellation.is_cancelled()
@@ -1208,6 +1231,17 @@ impl Agent {
             if let Err(error) = mode.interrupt().await {
                 outcome = Err(TurnError::Fatal(error));
             }
+        }
+
+        // The turn's tool calls are over. A call that was dropped without
+        // passing through its runner's cancel path (a call beside one that
+        // failed, a call inside a Code Mode cell) left its run for here.
+        // A store that refuses is the turn's failure, unless it has one.
+        let ended = end_abandoned_runs(&self.sub_agent_registry, &self.store, self.agent_id);
+        if let Err(error) = ended.await
+            && outcome.is_ok()
+        {
+            outcome = Err(TurnError::Fatal(error));
         }
 
         let reply = if matches!(outcome, Err(TurnError::Aborted)) {
@@ -1220,7 +1254,6 @@ impl Agent {
         self.bus
             .emit(AgentEvent::AgentEnd {
                 agent_id: self.agent_id,
-                messages: self.transcript.clone(),
                 waiting,
                 assignment_pending: self.assignment.as_ref().is_some_and(|a| a.is_pending()),
             })
@@ -1241,6 +1274,7 @@ impl Agent {
     async fn run_top_level_turn_inner(
         &mut self,
         prompt: Option<AgentMessage>,
+        stored: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), TurnError> {
         // A synthetic continuation was prepared before this task started. Newer
         // steering and user input must follow it, not be superseded by it.
@@ -1253,21 +1287,22 @@ impl Agent {
             }
             other => other,
         };
-        // Notices that arrived while the agent was idle land before
+        // Notifications that arrived while the agent was idle land before
         // the user's new message, in arrival order.
         self.drain_task_notices().await?;
 
-        // Messages the user queued while the agent was busy are
-        // delivered here on the wake / continuation path: steering
-        // first (more urgent), then follow-up. On a fresh user prompt
-        // both queues are empty (the queue box only appears while the
-        // agent is busy), so these are no-ops.
+        // Pending input is taken here: steering first (more urgent),
+        // then follow-up. On a wake this is where a user's message
+        // that waited enters the transcript.
         self.drain_context().await?;
-        self.drain_queued_messages(PendingKind::Steering).await?;
-        self.drain_queued_messages(PendingKind::FollowUp).await?;
+        self.drain_inputs(PendingKind::Steering).await?;
+        self.drain_inputs(PendingKind::FollowUp).await?;
 
         if let Some(user_message) = prompt {
             self.record_input(user_message).await?;
+            if let Some(stored) = stored {
+                let _ = stored.send(());
+            }
         }
 
         self.execute_turn().await
@@ -1278,13 +1313,11 @@ impl Agent {
     /// use.
     ///
     /// Appends `prompt` as a user message on the sub-agent's own
-    /// transcript, runs the assistant turn loop, and returns the
+    /// transcript, runs the round loop, and returns the
     /// final assistant text the sub-agent produced.
     pub async fn run_single_turn(&mut self, prompt: String) -> Result<SubAgentOutcome, BoxError> {
-        self.run_top_level_turn(Some(AgentMessage::wire(Message::User(UserMessage::text(
-            prompt,
-        )))))
-        .await?;
+        let prompt = AgentMessage::wire(Message::User(UserMessage::text(prompt)));
+        self.run_top_level_turn(Some(prompt), None).await?;
         self.sub_agent_outcome()
     }
 
@@ -1319,7 +1352,7 @@ impl Agent {
         //
         // NOTE: a returned `Ok` always carries a `Stop` or `Length` terminal.
         // `ToolUse` would only surface as an `Ok` terminal via the
-        // `should_stop_after_turn` hook, which no sub-agent installs. If one
+        // `should_stop_after_round` hook, which no sub-agent installs. If one
         // ever did, this `_ => Completed` and replay's `ToolUse -> Failed`
         // (which reads a `ToolUse` terminal as an interrupted run) would
         // disagree, so a sub-agent must not install that hook.
@@ -1334,27 +1367,22 @@ impl Agent {
         })
     }
 
-    /// Execute one assistant-message turn against the in-memory
+    /// Execute the rounds of one turn against the in-memory
     /// transcript: run inference, process any tool calls, append
-    /// each result, loop until the assistant produces a non-tool
-    /// turn.
+    /// each result, loop until the assistant responds without tool
+    /// calls.
     ///
-    /// The turn's writes (assistant message, per-tool user
-    /// outputs, tool-result user message) flow out as
-    /// [`AgentEvent::MessageEnd`] events. The persistence
-    /// listener subscribed on the bus translates them into
-    /// `aj-session` log appends, one JSONL line per
-    /// event, so the on-disk state stays at-most one event behind
-    /// reality.
+    /// Each message of the turn (the assistant's response, every tool
+    /// result) is stored by its own call to the session's store. None is
+    /// announced: a reader is given the entry.
     ///
     /// Cancellation is honoured at three checkpoints:
     ///
     /// 1. **Streaming inference.** The `response_stream.next()`
     ///    poll is `select!`-ed against [`Self::cancellation`]; on
     ///    cancel the running partial is projected onto a synthetic
-    ///    `AssistantMessage { stop_reason: Aborted }` and emitted
-    ///    through the normal `MessageUpdate` /  `MessageEnd`
-    ///    sequence so listeners see a clean shutdown.
+    ///    `AssistantMessage { stop_reason: Aborted }` and stored like
+    ///    any other response, so readers see a clean shutdown.
     /// 2. **Provider-side cancel.** The token also rides on
     ///    [`SimpleStreamOptions::base.cancel`] so the provider's
     ///    own SSE loop tears down the HTTP request and emits an
@@ -1377,18 +1405,18 @@ impl Agent {
         let mut retry_attempt: u32 = 0;
         let mut retry_strategy = None;
 
-        // A turn is one inference plus the tool batch it triggers,
-        // bracketed by `TurnStart` / `TurnEnd`. A transient-error
-        // retry re-enters the loop for the *same* turn, so it must not
-        // re-emit `TurnStart`: `retrying` is set on the retry path and
-        // suppresses the emit on that one re-entry. A fresh turn (the
+        // A round is one inference plus the tool batch it triggers,
+        // announced by `RoundStart`. A transient-error
+        // retry re-enters the loop for the *same* round, so it must not
+        // re-emit `RoundStart`: `retrying` is set on the retry path and
+        // suppresses the emit on that one re-entry. A fresh round (the
         // first, or a tool-continuation) emits it.
         let mut retrying = false;
 
         'outer: loop {
             self.check_code_mode_store()?;
             // Pre-iteration cancel check (cheap atomic). Lets us
-            // skip an inference when cancel fired between turns
+            // skip an inference when cancel fired between rounds
             // (e.g. while we were in the tool batch below).
             if self.cancellation.is_cancelled() {
                 return Err(TurnError::Aborted);
@@ -1396,7 +1424,7 @@ impl Agent {
 
             if !retrying {
                 self.bus
-                    .emit(AgentEvent::TurnStart {
+                    .emit(AgentEvent::RoundStart {
                         agent_id: self.agent_id,
                     })
                     .await
@@ -1410,17 +1438,12 @@ impl Agent {
             self.admit_goal_inference(self.cancellation.clone()).await?;
             self.drain_context().await?;
 
-            // Bracket the streaming inference with `MessageStart` /
-            // `MessageEnd`.
-            // `MessageStart` carries an identity-stamped empty
-            // assistant message so renderers can open their assistant
-            // slot before the first content event arrives; the
-            // matching `MessageEnd` fires after the stream terminates
-            // and carries the finalized message.
+            // `MessageStart` says an inference begins, before any
+            // content. The host's goal accounting attributes a
+            // sub-agent's inference by it.
             self.bus
                 .emit(AgentEvent::MessageStart {
                     agent_id: self.agent_id,
-                    message: AgentMessage::wire(Message::Assistant(self.empty_assistant_message())),
                 })
                 .await
                 .map_err(TurnError::Fatal)?;
@@ -1503,10 +1526,9 @@ impl Agent {
                         // Forward the provider event as a `MessageUpdate` on
                         // the bus. Renderers consume the inner
                         // `AssistantMessageEvent` directly (drives text /
-                        // thinking / tool-call blocks); persistence listeners
-                        // can ignore these since the finalized
-                        // `MessageEnd` event below carries the finalized
-                        // after the stream terminates.
+                        // thinking / tool-call blocks). Nothing of it is
+                        // stored: the finalized message is, once the
+                        // stream has terminated.
                         let partial = event.partial().clone();
                         let is_terminal = event.is_terminal();
                         self.bus
@@ -1564,59 +1586,56 @@ impl Agent {
             };
             drop(response_stream);
 
-            // Emit `MessageEnd` so renderers can finalize their
-            // assistant slot (close in-flight blocks, mark the turn
-            // complete). Fires for success, error, and abort
-            // terminations alike; the abort branches below consume
-            // the message before the retry/recoverable handling.
-            self.bus
-                .emit(AgentEvent::MessageEnd {
-                    agent_id: self.agent_id,
-                    message: AgentMessage::wire(Message::Assistant(final_message.clone())),
-                })
-                .await
-                .map_err(TurnError::Fatal)?;
+            // Provider-side cancellation (in the model layer) surfaces
+            // as a terminal `Error` event with `category == Aborted`.
+            let is_aborted_err = final_was_error
+                && final_message
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.category == ErrorCategory::Aborted);
+
+            // Store the response, then take it into the transcript.
+            // Success, error and abort are all stored. A renderer
+            // finalizes its assistant slot when it is given the entry,
+            // so nothing is announced here.
+            //
+            // The transcript takes a success, and an aborted partial so
+            // that resume sees the same shape the live session did. The
+            // wire-transform layer
+            // (`aj_models::transform::transform_messages`, rule 5) drops
+            // `stop_reason == Aborted` assistant messages, and their
+            // orphaned `tool_call` IDs, before the next inference, so the
+            // model never sees the half-formed response. A response that
+            // failed otherwise is retried or ends the turn, and the
+            // transcript does not take it.
+            let message = AgentMessage::wire(Message::Assistant(final_message.clone()));
+            self.store_message(&message).await?;
+            if aborted_during_stream || is_aborted_err || !final_was_error {
+                self.transcript.push(message);
+            }
 
             // Retain the terminal message for the host's post-turn
-            // policy (overflow classification, occupancy). Captured
-            // here, before the abort branches below move `final_message`,
-            // so it covers success, error, and abort alike.
+            // policy (overflow classification, occupancy). It covers
+            // success, error, and abort alike.
             self.last_assistant = Some(final_message.clone());
 
             if aborted_during_stream {
-                // Push the aborted partial onto the transcript so
-                // resume sees the same shape the live session
-                // did. The wire-transform layer
-                // (`aj_models::transform::transform_messages`, rule
-                // 5) drops `stop_reason == Aborted` assistant
-                // messages — and their orphaned `tool_call` IDs —
-                // before sending the next inference, so the model
-                // never sees the half-formed turn.
-                self.transcript
-                    .push(AgentMessage::wire(Message::Assistant(final_message)));
                 return Err(TurnError::Aborted);
             }
 
             if final_was_error {
                 let assistant_err = final_message.error.clone();
-                // Provider-side cancellation (in the model layer)
-                // surfaces here as a terminal `Error` event
-                // with `category == Aborted`. Route it onto the
-                // same `TurnError::Aborted` path the streaming-side
-                // `select!` uses so callers see one cancellation
-                // shape regardless of which side won the race.
-                let is_aborted_err = assistant_err
-                    .as_ref()
-                    .is_some_and(|e| e.category == ErrorCategory::Aborted);
+                // Route a provider-side abort onto the same
+                // `TurnError::Aborted` path the streaming-side `select!`
+                // uses so callers see one cancellation shape regardless
+                // of which side won the race.
                 if is_aborted_err {
-                    self.transcript
-                        .push(AgentMessage::wire(Message::Assistant(final_message)));
                     return Err(TurnError::Aborted);
                 }
                 // Auto-retry the transport-transient categories with
                 // backoff. `Transient` covers a stream that dropped
-                // before its terminal frame (a truncated turn):
-                // retrying re-issues the turn instead of surfacing a
+                // before its terminal frame (a truncated response):
+                // retrying re-issues the request instead of surfacing a
                 // cut-off answer as final.
                 // `Overloaded` (provider 529/503) retries for the same
                 // reason. `RateLimit` is also retryable but
@@ -1634,8 +1653,8 @@ impl Agent {
                     }
                     let retry_sleep = retry_strategy.as_mut().expect("known to be some").next();
                     if let Some(retry_sleep) = retry_sleep {
-                        // The failed attempt's error already travels on
-                        // its `MessageEnd` (`AssistantMessage.error`). We
+                        // The failed attempt's error is already stored
+                        // with its message (`AssistantMessage.error`). We
                         // emit only the retry cadence here so a renderer
                         // can show a "retrying…" indicator without
                         // duplicating that error.
@@ -1681,7 +1700,7 @@ impl Agent {
 
             self.check_code_mode_store()?;
             let response = final_message;
-            let turn_usage = response.usage.clone();
+            let round_usage = response.usage.clone();
 
             // Collect tool calls off the finalized assistant
             // content.
@@ -1700,24 +1719,14 @@ impl Agent {
                 .collect();
             let has_tool_use = !tool_calls.is_empty();
 
-            // Append the finalized assistant message to the
-            // transcript. Persistence listeners subscribe to the
-            // matching [`AgentEvent::MessageEnd`] event emitted
-            // above before the loop body resumed (see the
-            // bracketing earlier in this function) so the on-disk
-            // record lands without a separate persistence event.
-            self.transcript
-                .push(AgentMessage::wire(Message::Assistant(response.clone())));
-
-            self.account_usage(&turn_usage, UsageAccounting::AssistantTerminal)
-                .await?;
+            self.account_usage(&round_usage);
 
             // Execute tool calls if any
             if has_tool_use {
                 // Partition the batch into contiguous concurrency
                 // groups and run each group through a bounded pool.
                 // `Sequential` tools (file edits) are singleton
-                // barrier groups; a contiguous run of `Parallel` tools
+                // barrier groups; a contiguous sequence of `Parallel` tools
                 // becomes one group that runs concurrently. Groups run
                 // one at a time and each is fully finalized before the
                 // next starts, so a `Sequential` tool never overlaps
@@ -1731,20 +1740,17 @@ impl Agent {
                 });
 
                 let mut aborted = false;
-                // This turn's tool results, collected in call order for
-                // the `TurnEnd` payload below. Only the non-aborted
-                // path reaches `TurnEnd`, so the cancelled-drain branch
-                // doesn't bother collecting.
-                let mut turn_tool_results: Vec<ToolResultMessage> = Vec::new();
+                // How many calls of this round got a result on the
+                // path that was not cancelled.
+                let mut round_tool_results = 0usize;
                 for group in groups {
                     if aborted {
                         // An earlier group was cancelled. Synthesize
                         // cancelled `tool_result`s for the remaining
                         // calls, in order, so no `tool_use` is left
                         // without a matching `tool_result`. Each emits
-                        // its own ToolExecutionStart / MessageStart /
-                        // MessageEnd / ToolExecutionEnd bracket so
-                        // listeners get a uniform shape.
+                        // its own ToolExecutionStart / ToolExecutionEnd
+                        // bracket so listeners get a uniform shape.
                         for (call_id, tool_name, args) in group {
                             self.bus
                                 .emit(AgentEvent::ToolExecutionStart {
@@ -1763,36 +1769,57 @@ impl Agent {
                     }
 
                     // Drive the group's calls concurrently, capped at
-                    // `cap`. `buffered` (not `buffer_unordered`) keeps
-                    // the collected results in original call order, so
-                    // finalization below stays deterministic. Each
+                    // `cap`. `buffered` (not `buffer_unordered`) yields
+                    // the results in original call order, each as soon
+                    // as it and the calls before it have finished. Each
                     // future only borrows `&self`, so the whole group
                     // can be in flight at once.
-                    let results: Vec<Result<RunToolResult, TurnError>> = futures::stream::iter(
-                        group.into_iter().map(|(call_id, tool_name, args)| {
-                            self.run_tool_call(call_id, tool_name, args, cancel.clone())
-                        }),
-                    )
-                    .buffered(cap)
-                    .collect()
-                    .await;
-
-                    // Finalize in original call order under `&mut
-                    // self`. A cancelled call flips `aborted`, which
-                    // drains every remaining group as cancelled above
-                    // before we return `Aborted`.
-                    for result in results {
-                        let RunToolResult {
-                            call_id,
-                            tool_name,
-                            outcome,
-                            aborted: call_aborted,
-                        } = result?;
-                        let tool_result = self
-                            .finalize_tool_result(&call_id, &tool_name, outcome)
-                            .await?;
-                        turn_tool_results.push(tool_result);
-                        aborted = aborted || call_aborted;
+                    //
+                    // A result is stored when the stream
+                    // yields it, not when the group ends, so a host that
+                    // dies while a slow call runs keeps the results before
+                    // it. The transcript takes the stored results once
+                    // the group no longer borrows the agent. A cancelled
+                    // call flips `aborted`, which drains every
+                    // remaining group as cancelled above before we
+                    // return `Aborted`.
+                    let mut stored: Vec<AgentMessage> = Vec::new();
+                    let mut failed = None;
+                    {
+                        let mut results = futures::stream::iter(group.into_iter().map(
+                            |(call_id, tool_name, args)| {
+                                self.run_tool_call(call_id, tool_name, args, cancel.clone())
+                            },
+                        ))
+                        .buffered(cap);
+                        while let Some(result) = results.next().await {
+                            let stored_result = match result {
+                                Ok(RunToolResult {
+                                    call_id,
+                                    tool_name,
+                                    outcome,
+                                    aborted: call_aborted,
+                                }) => {
+                                    aborted = aborted || call_aborted;
+                                    self.store_tool_result(&call_id, &tool_name, outcome).await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            match stored_result {
+                                Ok(message) => {
+                                    round_tool_results += 1;
+                                    stored.push(message);
+                                }
+                                Err(error) => {
+                                    failed = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.transcript.extend(stored);
+                    if let Some(error) = failed {
+                        return Err(error);
                     }
                 }
 
@@ -1802,31 +1829,17 @@ impl Agent {
 
                 // Waiting must not suppress the inference that receives sibling
                 // results. Clear a mixed-batch request before any stop hook can
-                // end the run, so it cannot label that end or affect later steps.
-                if turn_tool_results.len() != 1 {
+                // end the turn, so it cannot label that end or affect later steps.
+                if round_tool_results != 1 {
                     self.session_state.lock().wait_requested = false;
                 }
 
-                // The turn (this inference plus its tool batch) is
-                // complete. `TurnEnd` carries the finalized assistant
-                // message and the batch's tool results. The
-                // should-stop hook below runs after it, mirroring the
-                // documented ordering.
-                self.bus
-                    .emit(AgentEvent::TurnEnd {
-                        agent_id: self.agent_id,
-                        message: response,
-                        tool_results: turn_tool_results,
-                    })
-                    .await
-                    .map_err(TurnError::Fatal)?;
-
-                // Consult the should-stop-after-turn hook (if
+                // Consult the should-stop-after-round hook (if
                 // installed). Returning `true` ends the turn here
                 // with no follow-up inference, even though tool
                 // calls completed successfully. Typical use:
                 // context-window guards, per-turn budget caps.
-                if let Some(hook) = self.should_stop_after_turn.clone() {
+                if let Some(hook) = self.should_stop_after_round.clone() {
                     if hook().await {
                         break;
                     }
@@ -1845,7 +1858,7 @@ impl Agent {
                     return Err(TurnError::Aborted);
                 }
 
-                // Notices that arrived while the tool batch ran reach
+                // Notifications that arrived while the tool batch ran reach
                 // the model immediately before the next inference
                 // step.
                 self.drain_task_notices().await?;
@@ -1856,25 +1869,14 @@ impl Agent {
                 // path. Follow-up messages are left for the wake drain
                 // when the turn ends.
                 self.drain_context().await?;
-                self.drain_queued_messages(PendingKind::Steering).await?;
+                self.drain_inputs(PendingKind::Steering).await?;
 
-                // Continue the conversation loop to get the model's
+                // Continue the round loop to get the model's
                 // response to tool results.
                 continue;
             } else {
-                // We are now ready to finish this turn. Every message
-                // event that belongs to it has already been emitted
-                // individually; there is no per-turn save. `TurnEnd`
-                // closes the turn with the finalized assistant message
-                // and no tool results (this turn called none).
-                self.bus
-                    .emit(AgentEvent::TurnEnd {
-                        agent_id: self.agent_id,
-                        message: response,
-                        tool_results: Vec::new(),
-                    })
-                    .await
-                    .map_err(TurnError::Fatal)?;
+                // The turn is finished. Every message of it is stored
+                // already: there is no per-turn save.
                 break;
             }
         }
@@ -1882,13 +1884,12 @@ impl Agent {
         Ok(())
     }
 
-    /// Drain this agent's queued task-completion notices into the
-    /// transcript.
+    /// Take the task notifications that wait for this agent into the
+    /// transcript, in the order their tasks ended.
     ///
-    /// Each notice becomes one typed
-    /// [`AgentMessageKind::TaskNotification`] entry, emitted with the
-    /// same `MessageStart` / `MessageEnd` pair the prompt path uses so
-    /// it persists and renders like any other message. Only when the
+    /// Each becomes one typed
+    /// [`AgentMessageKind::TaskNotification`] entry, so it is kept and
+    /// renders like any other message. Only when the
     /// entry projects onto the wire does it acquire the
     /// `<task-notification>` framing (see
     /// [`AgentMessage::to_projected_wire`]).
@@ -1901,109 +1902,79 @@ impl Agent {
                     .await?;
             }
         }
-        let notices = self.task_registry.drain_notices(self.agent_id);
-        for notice in notices {
-            let kind = match &notice.kind {
-                TaskKind::Bash { .. } => TaskNotificationKind::Bash,
-                TaskKind::Agent { .. } => TaskNotificationKind::Agent,
-                TaskKind::CodeMode { .. } => TaskNotificationKind::CodeMode,
-            };
-            let outcome = task_outcome(kind, notice.status);
-            let message = AgentMessage::task_notification(TaskNotification::new(
-                notice.label,
-                kind,
-                outcome,
-                // Store the exact model-facing text: trimming the
-                // trailing whitespace here keeps the projected framing
-                // byte-identical to the pre-typed tagged string.
-                notice.body.trim_end().to_string(),
-            ));
-            self.transcript.push(message.clone());
-            self.bus
-                .emit(AgentEvent::MessageStart {
-                    agent_id: self.agent_id,
-                    message: message.clone(),
-                })
-                .await
-                .map_err(TurnError::Fatal)?;
-            self.bus
-                .emit(AgentEvent::MessageEnd {
-                    agent_id: self.agent_id,
-                    message,
-                })
-                .await
-                .map_err(TurnError::Fatal)?;
-        }
+        self.take_waiting(WaitingKind::TaskNotification).await?;
         Ok(())
     }
 
+    /// Take every item of `kind` that waits for this agent, oldest first:
+    /// the store stores each as its message, then the transcript holds
+    /// it. Returns whether anything was taken.
+    ///
+    /// A refused commit fails this with the item still waiting in the
+    /// store, so the next turn takes it.
+    async fn take_waiting(&mut self, kind: WaitingKind) -> Result<bool, TurnError> {
+        let Some(store) = self.store.clone() else {
+            return Ok(false);
+        };
+        let mut taken = false;
+        loop {
+            let stored = store.take_waiting(self.agent_id, kind).await;
+            let Some(message) = stored.map_err(TurnError::Fatal)? else {
+                return Ok(taken);
+            };
+            taken = true;
+            self.transcript.push(message);
+        }
+    }
+
     async fn drain_context(&mut self) -> Result<(), TurnError> {
-        if let Some(text) = self.message_queues.take_context(self.agent_id) {
+        if let Some(text) = self.context.take() {
             self.record_input(AgentMessage::internal_context(text))
                 .await?;
         }
         Ok(())
     }
 
+    /// Store `message`, then take it into the transcript.
+    ///
+    /// A store that refuses fails this before the transcript changes, so
+    /// the transcript only ever holds what was stored. An assistant
+    /// message follows the same order.
     async fn record_input(&mut self, message: AgentMessage) -> Result<(), TurnError> {
-        // Transcript ownership precedes publication to renderers and persistence.
-        self.transcript.push(message.clone());
-        self.bus
-            .emit(AgentEvent::MessageStart {
-                agent_id: self.agent_id,
-                message: message.clone(),
-            })
-            .await
-            .map_err(TurnError::Fatal)?;
-        self.bus
-            .emit(AgentEvent::MessageEnd {
-                agent_id: self.agent_id,
-                message,
-            })
-            .await
-            .map_err(TurnError::Fatal)
+        self.store_message(&message).await?;
+        self.transcript.push(message);
+        Ok(())
     }
 
-    /// Drain `kind`'s queued messages for this agent into the
-    /// transcript as user messages, emitting a `MessageStart` /
-    /// `MessageEnd` pair for each plus a trailing `QueueUpdate`.
-    /// Returns whether anything was drained.
+    /// Store a finished `message` on this agent's thread. Returns once the
+    /// commit landed. On an error nothing was stored, and the caller must
+    /// not hold the message.
+    async fn store_message(&self, message: &AgentMessage) -> Result<(), TurnError> {
+        if let Some(store) = &self.store {
+            store
+                .message(self.agent_id, message)
+                .await
+                .map_err(TurnError::Fatal)?;
+        }
+        Ok(())
+    }
+
+    /// Take the input of `kind` that waits for this agent into the
+    /// transcript as user messages, then announce what still waits with a
+    /// `QueueUpdate`. Returns whether anything was taken.
     ///
-    /// Unlike [`Self::drain_task_notices`] these are genuine user
-    /// messages with no `<task-notification>` wrapper: the user typed
-    /// them while the agent was busy, so they read like any prompt.
-    async fn drain_queued_messages(&mut self, kind: PendingKind) -> Result<bool, TurnError> {
-        let texts = match kind {
-            PendingKind::Steering => self.message_queues.drain_steering(self.agent_id),
-            PendingKind::FollowUp => self.message_queues.drain_follow_up(self.agent_id),
-        };
-        if texts.is_empty() {
+    /// These are genuine user messages with no `<task-notification>`
+    /// wrapper: the user typed them while the agent was busy, so they
+    /// read like any prompt.
+    async fn drain_inputs(&mut self, kind: PendingKind) -> Result<bool, TurnError> {
+        if !self.take_waiting(WaitingKind::Input(kind)).await? {
             return Ok(false);
         }
-        for text in texts {
-            let message = AgentMessage::wire(Message::User(UserMessage::text(text)));
-            self.transcript.push(message.clone());
-            self.bus
-                .emit(AgentEvent::MessageStart {
-                    agent_id: self.agent_id,
-                    message: message.clone(),
-                })
-                .await
-                .map_err(TurnError::Fatal)?;
-            self.bus
-                .emit(AgentEvent::MessageEnd {
-                    agent_id: self.agent_id,
-                    message,
-                })
-                .await
-                .map_err(TurnError::Fatal)?;
-        }
-        // Announce the post-drain queue state so view listeners can
-        // clear the pending-message box. Renderers re-read the handle
-        // rather than trusting this payload (see `crate::queue`), but
-        // the snapshot keeps the wire event honest for out-of-process
-        // consumers.
-        let (steering, follow_up) = self.message_queues.event_messages(self.agent_id);
+        let waiting = self
+            .store
+            .as_ref()
+            .map(|store| store.waiting(self.agent_id));
+        let (steering, follow_up) = waiting.unwrap_or_default().queued();
         self.bus
             .emit(AgentEvent::QueueUpdate {
                 agent_id: self.agent_id,
@@ -2016,74 +1987,57 @@ impl Agent {
     }
 
     /// Project a finalized [`ToolOutcome`] onto a unified
-    /// [`Message::ToolResult`] entry, append it to the transcript,
-    /// and emit the matching `MessageStart` / `MessageEnd` /
-    /// `ToolExecutionEnd` bracket on the bus. Shared between the
-    /// success and cancellation paths of [`Self::execute_turn`] so
-    /// the persisted shape is identical regardless of why the
-    /// outcome was produced.
-    ///
-    /// Returns the projected [`ToolResultMessage`] so the caller can
-    /// collect a turn's results for its `TurnEnd` payload.
+    /// [`Message::ToolResult`] entry, store it, announce that the call
+    /// ended (`ToolExecutionEnd`), and append it to the transcript.
+    /// Shared between the success and cancellation paths of
+    /// [`Self::execute_turn`] so the stored shape is identical
+    /// regardless of why the outcome was produced.
     async fn finalize_tool_result(
         &mut self,
         tool_id: &str,
         tool_name: &str,
         outcome: ToolOutcome,
-    ) -> Result<ToolResultMessage, TurnError> {
-        // Project the outcome onto a unified
-        // [`Message::ToolResult`] entry. The structured `details`
-        // ride twice: once on the per-call
-        // [`AgentEvent::ToolExecutionEnd`] event below (for live
-        // renderers) and once as the `details: Option<Value>` field
-        // on the [`ToolResultMessage`] we append to the transcript
-        // and emit through `MessageEnd` (for resumed sessions and
-        // persistence). The latter is serialized via
-        // `serde_json::to_value` so it survives the on-disk JSONL
-        // round-trip.
+    ) -> Result<(), TurnError> {
+        let message = self.store_tool_result(tool_id, tool_name, outcome).await?;
+        self.transcript.push(message);
+        Ok(())
+    }
+
+    /// [`Self::finalize_tool_result`] without the transcript: store the
+    /// result, announce that the call ended, and return the message the
+    /// caller then takes into the transcript.
+    async fn store_tool_result(
+        &self,
+        tool_id: &str,
+        tool_name: &str,
+        outcome: ToolOutcome,
+    ) -> Result<AgentMessage, TurnError> {
+        // Project the outcome onto a unified [`Message::ToolResult`]
+        // entry. The structured `details` ride on the message as
+        // `details: Option<Value>`, which is where every reader gets a
+        // result from. The event below only says the call ended.
         let details_value = serde_json::to_value(&outcome.details).ok();
-        // Snapshot the wire content as an `Arc<[UserContent]>` for the
-        // `ToolExecutionEnd` event; cloning the Arc is O(1) and keeps
-        // image-bearing results cheap to fan out across the bus.
-        let content_arc: std::sync::Arc<[UserContent]> =
-            std::sync::Arc::from(outcome.content.clone().into_boxed_slice());
         let tool_result = ToolResultMessage {
             tool_call_id: tool_id.to_string(),
             tool_name: tool_name.to_string(),
-            content: outcome.content.clone(),
+            content: outcome.content,
             details: details_value,
             is_error: outcome.is_error,
             timestamp: 0,
         };
-        let tool_result_message = AgentMessage::wire(Message::ToolResult(tool_result.clone()));
-        self.transcript.push(tool_result_message.clone());
-        self.bus
-            .emit(AgentEvent::MessageStart {
-                agent_id: self.agent_id,
-                message: tool_result_message.clone(),
-            })
-            .await
-            .map_err(TurnError::Fatal)?;
-        self.bus
-            .emit(AgentEvent::MessageEnd {
-                agent_id: self.agent_id,
-                message: tool_result_message,
-            })
-            .await
-            .map_err(TurnError::Fatal)?;
+        let message = AgentMessage::wire(Message::ToolResult(tool_result));
+        self.store_message(&message).await?;
 
         self.bus
             .emit(AgentEvent::ToolExecutionEnd {
                 agent_id: self.agent_id,
                 call_id: tool_id.to_string(),
                 tool: tool_name.to_string(),
-                result: outcome.details,
-                content: content_arc,
                 is_error: outcome.is_error,
             })
             .await
             .map_err(TurnError::Fatal)?;
-        Ok(tool_result)
+        Ok(message)
     }
 
     /// Creates a retry strategy for handling overloaded API errors.
@@ -2095,10 +2049,8 @@ impl Agent {
     }
 
     /// Build an empty [`AssistantMessage`] stamped with the agent's
-    /// active provider / api / model identity. Used as the
-    /// `MessageStart` payload before any provider event arrives, so
-    /// renderers can open their assistant slot with a structurally
-    /// complete message even though the content is empty.
+    /// active provider / api / model identity: the partial a cancelled
+    /// inference ends with when no provider event arrived.
     fn empty_assistant_message(&self) -> AssistantMessage {
         AssistantMessage {
             content: Vec::new(),
@@ -2189,6 +2141,7 @@ impl Agent {
             stream_options: self.stream_options.clone(),
             sub_agent_tools: self.tool_definitions.values().cloned().collect(),
             parent_bus: self.bus.clone(),
+            store: self.store.clone(),
             agent_id: self.agent_id,
             cancellation: self.cancellation.child_token(),
             block_images: self.block_images,
@@ -2198,7 +2151,6 @@ impl Agent {
             task_registry: self.task_registry.clone(),
             goal_control: self.goal_control.clone(),
             goal_revision: self.inference_goal_revision,
-            message_queues: self.message_queues.clone(),
             call_id: String::new(),
             tool_name: String::new(),
             tool_args: serde_json::Value::Null,
@@ -2279,6 +2231,122 @@ impl Agent {
     }
 }
 
+/// What a session's sub-agents share with the agent that spawns them: its
+/// event bus, store, working directory and environment overlay and task
+/// registry. Clones share all of it.
+///
+/// The `agent` and `oracle` tools build a sub-agent through this inside a
+/// tool call. A host takes one from its main agent
+/// ([`Agent::sub_agent_builder`]) to build a sub-agent outside one, as when
+/// it picks a stored run up again.
+#[derive(Clone)]
+pub struct SubAgentBuilder {
+    /// The parent's. A sub-agent takes the working directory and shares the
+    /// environment overlay, and keeps bookkeeping of its own.
+    session_state: SessionState,
+    bus: EventBus,
+    store: Option<Arc<dyn SessionStore>>,
+    task_registry: TaskRegistry,
+}
+
+/// What one sub-agent is built from.
+pub struct SubAgentConfig {
+    /// The `n` of its [`AgentId::Sub`].
+    pub agent_id: usize,
+    /// Its model, settings, tools and prompt suffix. The prompt-cache key
+    /// in `stream_options` is the session's, and the builder scopes it to
+    /// the sub-agent ([`sub_agent_session_id`]). The goal and wait tools
+    /// are the main agent's and are left out.
+    pub bundle: tool::SpawnAgentConfig,
+    /// Whether the names of `bundle.tools` stay a ceiling for every tool
+    /// catalog the sub-agent is given later ([`Agent::set_tools`]).
+    pub restrict_tools: bool,
+    /// The session's assembled system prompt, which the suffix follows.
+    pub system_prompt: String,
+    pub disabled_tools: Vec<String>,
+    pub block_images: bool,
+    pub code_mode: bool,
+    /// The run a sub-agent continues: its transcript and committed Code
+    /// Mode values. Both empty for a new one.
+    pub transcript: Vec<AgentMessage>,
+    pub code_mode_store: BTreeMap<String, serde_json::Value>,
+}
+
+impl SubAgentBuilder {
+    /// Build the sub-agent `config` describes. It emits on the shared bus
+    /// as `Sub(agent_id)`, owns its tasks and waiting input under that id,
+    /// and holds a cancellation token nothing fires: the caller installs
+    /// the one its run belongs to. The caller also retains it
+    /// ([`SubAgentRegistry`]).
+    pub fn build(&self, config: SubAgentConfig) -> Agent {
+        let SubAgentConfig {
+            agent_id,
+            bundle,
+            restrict_tools,
+            system_prompt,
+            disabled_tools,
+            block_images,
+            code_mode,
+            transcript,
+            code_mode_store,
+        } = config;
+        let allowed_tool_names =
+            restrict_tools.then(|| bundle.tools.iter().map(|tool| tool.name.clone()).collect());
+        let mut tools = bundle.tools;
+        tools.retain(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "create_goal" | "get_goal" | "update_goal" | "wait"
+            )
+        });
+        // Scoping the cache key keeps the sub-agent's distinct prefix from
+        // colliding with the main thread's or a sibling's. A bundle without
+        // a key (a provider that does not key caching on it) leaves the
+        // sub-agent without one too.
+        let mut stream_options = bundle.stream_options;
+        if let Some(base) = stream_options.session_id.as_deref() {
+            stream_options.session_id = Some(sub_agent_session_id(base, agent_id));
+        }
+        let mut agent = Agent::with_provider(
+            self.session_state.working_directory(),
+            tools,
+            disabled_tools,
+            bundle.provider,
+            bundle.model_info,
+            stream_options,
+            None,
+        );
+        agent.allowed_tool_names = allowed_tool_names;
+        agent.set_agent_id(AgentId::Sub(agent_id));
+        agent.seed_session(AgentSeed {
+            transcript,
+            assembled_system_prompt: Some(format!(
+                "{system_prompt}{}",
+                bundle.system_prompt_suffix
+            )),
+            // A sub-agent spawns none of its own.
+            sub_agent_counter: 0,
+            code_mode_store,
+        });
+        agent.set_block_images(block_images);
+        // Tool subshells read the session's overlay through the sub-agent's
+        // own context, and a later change to it reaches them.
+        agent.session_state.session_env = Arc::clone(&self.session_state.session_env);
+        agent.set_default_thinking(bundle.thinking);
+        agent.set_speed(bundle.speed);
+        agent.set_code_mode(code_mode);
+        // Tasks the sub-agent starts land in the map the host observes,
+        // with notifications scoped to its own id.
+        agent.set_task_registry(self.task_registry.clone());
+        // Every event the sub-agent emits reaches the listeners registered
+        // on its parent, tagged with `Sub(n)`. It stores through the
+        // session's store, on its own thread.
+        agent.set_bus(self.bus.clone());
+        agent.store = self.store.clone();
+        agent
+    }
+}
+
 /// A live, re-promptable agent handle shared between the runtime and
 /// the binary. Wrapping in a `tokio::sync::Mutex` lets a turn lock the
 /// agent across `.await` points while other agents run concurrently.
@@ -2292,10 +2360,11 @@ pub type SharedAgent = Arc<tokio::sync::Mutex<Agent>>;
 /// `tokio::sync::Mutex` is what callers lock to drive a turn.
 ///
 /// The binary injects one instance onto the main agent so both share
-/// the same map: the main agent inserts each sub-agent on spawn and the
-/// binary resolves handles to drive continuations. Sub-agents never set
+/// the same map: the main agent inserts each sub-agent on spawn, the
+/// binary inserts the ones it builds from a stored run, and it resolves
+/// handles to drive continuations. Sub-agents never set
 /// one — they can't spawn, since the `agent` tool is filtered out of
-/// their toolset. Callers that never inject one (print mode, tests) get
+/// their toolset. Callers that never inject one (tests) get
 /// the default-empty registry; retained sub-agents then live for the
 /// lifetime of the owning `Agent` and drop with it.
 #[derive(Clone, Default)]
@@ -2309,8 +2378,9 @@ struct RetainedAgent {
 }
 
 impl SubAgentRegistry {
-    /// Retain `agent` under key `n`. `Sub(n)` indices are minted
-    /// monotonically per session, so each key is inserted exactly once.
+    /// Retain `agent` under key `n`, with no foreground assignment. For a
+    /// host that built the agent from a stored run. A handle already
+    /// retained under `n` is replaced.
     pub fn insert(&self, n: usize, agent: SharedAgent) {
         self.inner.lock().expect("registry mutex poisoned").insert(
             n,
@@ -2340,6 +2410,18 @@ impl SubAgentRegistry {
             .filter(|assignment| assignment.is_pending())
     }
 
+    /// Take the foreground runs whose caller, a tool call of `parent`, was
+    /// dropped before it stored the run's end, in ascending order. Each is
+    /// returned once.
+    fn take_abandoned(&self, parent: AgentId) -> Vec<usize> {
+        let inner = self.inner.lock().expect("registry mutex poisoned");
+        let abandoned = inner.iter().filter(|(_, entry)| {
+            let assignment = entry.assignment.as_ref();
+            assignment.is_some_and(|assignment| assignment.take_abandoned(parent))
+        });
+        abandoned.map(|(&n, _)| n).collect()
+    }
+
     /// Retained sub-agent indices in ascending order.
     pub fn ids(&self) -> Vec<usize> {
         self.inner
@@ -2350,14 +2432,12 @@ impl SubAgentRegistry {
             .collect()
     }
 
-    /// Drop every retained handle, so no `Sub(n)` of the work this registry
-    /// tracked is promptable any more.
+    /// Drop every retained handle.
     ///
-    /// For a host that moves a session's head to another branch: the
-    /// sub-agents of the branch it left must not stay addressable, or a
-    /// prompt to one would grow that branch under the new head's epoch.
-    /// Ids are minted per session and never reused, so a cleared registry
-    /// cannot be repopulated with an id it once held.
+    /// For a host that moves a session's head to another branch: a
+    /// sub-agent the new branch does not show must not stay addressable,
+    /// or a prompt to one would grow the branch that was left. The host
+    /// retains a sub-agent again when it builds it from its stored run.
     pub fn clear(&self) {
         self.inner.lock().expect("registry mutex poisoned").clear();
     }
@@ -2381,6 +2461,18 @@ struct TaskEntry {
     /// flips the status via [`TaskRegistry::finish`].
     cancel: CancellationToken,
     output: Arc<dyn TaskOutputSource>,
+    /// Whether [`TaskRegistry::kill`] asked for this task to be stopped.
+    /// Set before the token is cancelled, so a driver that sees the token
+    /// fire can tell a stop from the registry letting go.
+    kill_requested: bool,
+    /// Whether the session's [`TaskStore`] holds the task (see
+    /// [`TaskRegistry::record`]). A recorded task belongs to its record,
+    /// not to this registry.
+    recorded: bool,
+    /// The id of the task's task notification, when it has a fixed one
+    /// (see [`TaskRegistry::name_notice`] and
+    /// [`TaskRegistry::announce_loss`]).
+    notice_id: Option<String>,
 }
 
 /// Display snapshot of one task, for the picker and the footer.
@@ -2388,7 +2480,7 @@ struct TaskEntry {
 pub struct TaskSummary {
     /// Task id.
     pub id: TaskId,
-    /// Agent that owns the task and receives its notices.
+    /// Agent that owns the task and receives its notifications.
     pub owner: AgentId,
     /// Tool call that launched the task, which is how its output finds
     /// the cell that started it.
@@ -2406,20 +2498,66 @@ pub struct TaskSummary {
 /// Outcome of [`Agent::wake`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeOutcome {
-    /// The notice queue was empty; nothing ran and no events were
+    /// Nothing waited; nothing ran and no events were
     /// emitted.
     Empty,
-    /// Queued notices were drained into the transcript and a turn ran
-    /// against them.
+    /// What waited was taken into the transcript and a turn ran
+    /// against it.
     Ran,
+}
+
+/// A task that outlives the process, as a [`TaskStore`] records it.
+#[derive(Clone, Debug)]
+pub struct RecordedTask {
+    pub id: TaskId,
+    /// The agent that started the work and receives its notification.
+    pub owner: AgentId,
+    /// The tool call that launched the work.
+    pub call_id: String,
+    pub label: String,
+    /// What the tool needs to find the work again in a later process.
+    /// Opaque here.
+    pub state: serde_json::Value,
+}
+
+/// A session's durable record of background tasks. Its methods run on the
+/// calling task's thread and must not block long.
+pub trait TaskStore: Send + Sync {
+    /// Note that task id `id` is taken, so that a later process does not
+    /// mint it again.
+    fn minted(&self, id: TaskId) -> Result<(), BoxError>;
+
+    /// Record a running task that outlives this process. On an error
+    /// nothing is recorded.
+    fn record(&self, task: &RecordedTask) -> Result<(), BoxError>;
+
+    /// Save `lost` as the notification `owner` gets if this host ends
+    /// before task `id` does. It is for a later host: this one's agent is
+    /// not shown it. On an error nothing is saved.
+    fn announce_loss(
+        &self,
+        id: TaskId,
+        owner: AgentId,
+        lost: &AgentMessage,
+    ) -> Result<(), BoxError>;
+
+    /// End task `id`: save `notice`, drop the task's record if it has one,
+    /// and hold the notification as waiting for `owner`'s agent (see
+    /// [`store::SessionStore::take_waiting`]), as one step. It replaces an
+    /// announced loss saved under the same id. On an error nothing
+    /// happened.
+    fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError>;
+
+    /// How many of `owner`'s ended tasks its agent has not been told of.
+    fn undelivered(&self, owner: AgentId) -> usize;
 }
 
 #[derive(Default)]
 struct TaskRegistryInner {
     entries: BTreeMap<TaskId, TaskEntry>,
-    /// Per-owner completion-notice queues, drained by the owning
-    /// agent at its drain points in arrival order.
-    notices: HashMap<AgentId, VecDeque<TaskNotice>>,
+    /// Where tasks are recorded and where the notification of an ended
+    /// task waits for its owner. A registry without one tells no owner.
+    store: Option<Arc<dyn TaskStore>>,
     /// Last minted task id; ids start at 1 and are monotonic per
     /// session.
     last_id: TaskId,
@@ -2453,8 +2591,10 @@ struct TaskDriver {
 /// Cheaply cloneable; all clones share one map. The inner mutex guards
 /// short map operations only and is never held across `.await`. Task
 /// cancel tokens are children of `root_cancel`, which is
-/// session-scoped: the binary cancels it on shutdown so background
-/// tasks survive turn end but not process exit.
+/// session-scoped: the binary cancels it on shutdown, so a background
+/// task survives turn end and its driver does not survive the session.
+/// A task the session's [`TaskStore`] recorded keeps running without its
+/// driver (see [`TaskRegistry::record`]). Every other task ends with it.
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
     inner: Arc<StdMutex<TaskRegistryInner>>,
@@ -2489,6 +2629,20 @@ impl TaskDriverRegistration {
             driver.await;
         });
         registry.arm_driver(task_id, handle.abort_handle());
+    }
+}
+
+impl TaskDriverRegistration {
+    /// Give up a task whose launch failed before anyone was told of it.
+    /// The registry forgets the entry. Its id stays used.
+    pub fn abandon(self) {
+        let mut inner = self
+            .registry
+            .inner
+            .lock()
+            .expect("task registry mutex poisoned");
+        inner.entries.remove(&self.task_id);
+        // Dropping `self` settles the driver record.
     }
 }
 
@@ -2547,9 +2701,99 @@ impl TaskRegistry {
         output: Arc<dyn TaskOutputSource>,
     ) -> (TaskId, CancellationToken) {
         let cancel = self.root_cancel.child_token();
+        let (id, store) = {
+            let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+            inner.last_id += 1;
+            let id = inner.last_id;
+            inner.entries.insert(
+                id,
+                TaskEntry {
+                    owner,
+                    call_id,
+                    kind,
+                    label,
+                    status: TaskStatus::Running,
+                    started_at: Instant::now(),
+                    cancel: cancel.clone(),
+                    output,
+                    kill_requested: false,
+                    recorded: false,
+                    notice_id: None,
+                },
+            );
+            (id, inner.store.clone())
+        };
+        // A task that is recorded saves its id with its record. For the
+        // others this is the only save, and a later process could mint the
+        // id again if it fails.
+        if let Some(store) = store
+            && let Err(error) = store.minted(id)
+        {
+            tracing::warn!(task_id = id, "could not save a minted task id: {error}");
+        }
+        (id, cancel)
+    }
+
+    /// Start minting ids above `last`, the highest id an earlier process
+    /// of this session minted.
+    pub fn seed_last_id(&self, last: TaskId) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.last_id += 1;
-        let id = inner.last_id;
+        inner.last_id = inner.last_id.max(last);
+    }
+
+    /// Save task `id` in the session's [`TaskStore`], with the `state` its
+    /// tool needs to find the work again. `Ok(true)` means the task is
+    /// recorded. From then on it belongs to its record: only
+    /// [`Self::kill`] stops it, and [`Self::shutdown`] ends its driver and
+    /// leaves the work running. `Ok(false)` means the session has no store, and the task
+    /// ends with this registry. On an error nothing is recorded.
+    pub fn record(&self, id: TaskId, state: serde_json::Value) -> Result<bool, BoxError> {
+        let (store, task) = {
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
+            let Some(store) = inner.store.clone() else {
+                return Ok(false);
+            };
+            let entry = inner.entries.get(&id).ok_or("no such background task")?;
+            let task = RecordedTask {
+                id,
+                owner: entry.owner,
+                call_id: entry.call_id.clone(),
+                label: entry.label.clone(),
+                state,
+            };
+            (store, task)
+        };
+        store.record(&task)?;
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        if let Some(entry) = inner.entries.get_mut(&id) {
+            entry.recorded = true;
+        }
+        Ok(true)
+    }
+
+    /// Register the driver of a task an earlier registry recorded, under
+    /// the id it has. The task started `running_for` ago. `None` when this
+    /// registry already tracks that id.
+    ///
+    /// The registration is consumed as [`Self::register_driver`]'s is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_driver(
+        &self,
+        id: TaskId,
+        owner: AgentId,
+        call_id: String,
+        kind: TaskKind,
+        label: String,
+        running_for: Duration,
+        output: Arc<dyn TaskOutputSource>,
+    ) -> Option<(CancellationToken, TaskDriverRegistration)> {
+        let now = Instant::now();
+        let cancel = self.root_cancel.child_token();
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        if inner.entries.contains_key(&id) {
+            return None;
+        }
+        inner.last_id = inner.last_id.max(id);
         inner.entries.insert(
             id,
             TaskEntry {
@@ -2558,12 +2802,29 @@ impl TaskRegistry {
                 kind,
                 label,
                 status: TaskStatus::Running,
-                started_at: Instant::now(),
+                started_at: now.checked_sub(running_for).unwrap_or(now),
                 cancel: cancel.clone(),
                 output,
+                kill_requested: false,
+                recorded: true,
+                notice_id: None,
             },
         );
-        (id, cancel)
+        inner.drivers.insert(
+            id,
+            TaskDriver {
+                abort: None,
+                force_abort: false,
+            },
+        );
+        drop(inner);
+        Some((
+            cancel,
+            TaskDriverRegistration {
+                registry: self.clone(),
+                task_id: id,
+            },
+        ))
     }
 
     /// Insert a synthetic task entry with no detached driver.
@@ -2640,13 +2901,19 @@ impl TaskRegistry {
         {
             let mut inner = self.inner.lock().expect("task registry mutex poisoned");
             inner.drivers.remove(&id);
-            if let Some(entry) = inner.entries.get_mut(&id)
-                && entry.status == TaskStatus::Running
-            {
+            match inner.entries.get_mut(&id) {
+                // The work goes on under its record. This registry only
+                // stops watching it, and a later one picks it up.
+                Some(entry) if entry.status == TaskStatus::Running && entry.recorded => {
+                    inner.entries.remove(&id);
+                }
                 // An aborted or panicked driver cannot publish its normal
                 // terminal event. The registry still must not report work as
                 // live after the task that owned it is gone.
-                entry.status = TaskStatus::Killed;
+                Some(entry) if entry.status == TaskStatus::Running => {
+                    entry.status = TaskStatus::Killed;
+                }
+                _ => {}
             }
         }
         self.status_changed.notify_waiters();
@@ -2665,12 +2932,24 @@ impl TaskRegistry {
         Some((status, output.snapshot()))
     }
 
+    /// Current status of task `id` and the file holding its full output,
+    /// without reading any of it. `None` for unknown ids.
+    pub fn spill_path(&self, id: TaskId) -> Option<(TaskStatus, Option<PathBuf>)> {
+        let (status, output) = {
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
+            let entry = inner.entries.get(&id)?;
+            (entry.status, Arc::clone(&entry.output))
+        };
+        Some((status, output.spill_path()))
+    }
+
     /// Cancel task `id`'s token. The driver observes the cancellation
     /// and flips the status. Returns `false` for unknown ids.
     pub fn kill(&self, id: TaskId) -> bool {
-        let inner = self.inner.lock().expect("task registry mutex poisoned");
-        match inner.entries.get(&id) {
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        match inner.entries.get_mut(&id) {
             Some(entry) => {
+                entry.kill_requested = true;
                 entry.cancel.cancel();
                 true
             }
@@ -2678,10 +2957,21 @@ impl TaskRegistry {
         }
     }
 
+    /// Whether [`Self::kill`] was called for task `id`. The driver of a
+    /// recorded task reads this when its token fires: without a kill, the
+    /// registry is only letting go and the work keeps running.
+    pub fn kill_requested(&self, id: TaskId) -> bool {
+        let inner = self.inner.lock().expect("task registry mutex poisoned");
+        inner
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.kill_requested)
+    }
+
     /// Record task `id`'s new status. No-op for unknown ids.
     ///
-    /// A terminating driver goes through [`TaskRegistry::finish`]
-    /// instead, so its notice and its status flip land together.
+    /// A terminating driver saves the task's end first (see
+    /// [`TaskRegistry::save_end`]).
     pub fn set_status(&self, id: TaskId, status: TaskStatus) {
         {
             let mut inner = self.inner.lock().expect("task registry mutex poisoned");
@@ -2692,32 +2982,89 @@ impl TaskRegistry {
         self.status_changed.notify_waiters();
     }
 
-    /// Terminate task `id`: queue `notice` and record `status` under a
-    /// single lock acquisition. No-op on the status for unknown ids,
-    /// the notice is queued regardless (it is keyed by owner, not by
-    /// task).
-    ///
-    /// The two mutations share the lock because the status flip is
-    /// what releases [`TaskRegistry::wait_terminal`] waiters, and a
-    /// released waiter must always find the notice already queued.
-    /// Otherwise a blocking read could return, its tool batch
-    /// finalize, and the post-batch notice drain run, all before the
-    /// notice existed, stranding it until the next drain point. Like
-    /// [`TaskRegistry::set_status`] we notify only after dropping the
-    /// lock so a woken waiter never contends on it.
-    pub fn finish(&self, id: TaskId, status: TaskStatus, notice: TaskNotice) {
-        {
-            let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-            inner
-                .notices
-                .entry(notice.owner)
-                .or_default()
-                .push_back(notice);
-            if let Some(entry) = inner.entries.get_mut(&id) {
-                entry.status = status;
-            }
+    /// Give task `id`'s task notification the id `notice_id`, so that a
+    /// later host that saves a notification for the task under the same id
+    /// cannot tell its owner twice.
+    pub fn name_notice(&self, id: TaskId, notice_id: &str) {
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        if let Some(entry) = inner.entries.get_mut(&id) {
+            entry.notice_id = Some(notice_id.to_owned());
         }
-        self.status_changed.notify_waiters();
+    }
+
+    /// Save, before the work goes on, the notification task `id`'s owner gets if
+    /// this host ends before the task does. For a task that lives in the
+    /// host's memory and leaves no other stored trace, a Code Mode cell:
+    /// nothing else would tell a later host that it existed.
+    ///
+    /// `lost` is saved under its own id, and the task's task notification
+    /// takes that id (see [`Self::save_end`]). So the notification the owner
+    /// gets is the announcement while the task is unfinished and its
+    /// completion from the moment that is saved, and never both. A later
+    /// host finds whichever is stored among the owner's pending work.
+    ///
+    /// On an error nothing is saved, and the caller does not start or
+    /// keep the work. A registry without a store saves nothing and
+    /// succeeds: its session is not one a later host opens.
+    pub fn announce_loss(&self, id: TaskId, lost: AgentMessage) -> Result<(), BoxError> {
+        let (store, owner) = {
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
+            let entry = inner.entries.get(&id).ok_or("no such background task")?;
+            (inner.store.clone(), entry.owner)
+        };
+        if let Some(store) = store {
+            store.announce_loss(id, owner, &lost)?;
+        }
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        if let Some(entry) = inner.entries.get_mut(&id) {
+            entry.notice_id = Some(lost.id().to_owned());
+        }
+        Ok(())
+    }
+
+    /// Commit the end of task `id`: the session's store saves `notice` as
+    /// the message it is delivered as and holds it as waiting for its
+    /// owner, in the step that removes the task's record or replaces its
+    /// announced loss ([`TaskStore::finish`]).
+    ///
+    /// The caller then records the terminal status with
+    /// [`Self::set_status`]. That order matters: the status flip is what
+    /// releases [`TaskRegistry::wait_terminal`] waiters, and a released
+    /// waiter's agent must find the notification waiting. Otherwise a
+    /// blocking read could return, its tool batch finalize, and the
+    /// post-batch drain run, all before the notification existed,
+    /// stranding it until the next drain point.
+    ///
+    /// On an error nothing has changed: the task still runs as far as the
+    /// store and this registry can tell, so the caller tries again or
+    /// leaves the task to a later host. Without a store nothing holds the
+    /// notification and its owner is not told.
+    pub fn save_end(&self, id: TaskId, notice: &TaskNotice) -> Result<(), BoxError> {
+        let mut message = notice.to_message();
+        let store = {
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
+            if let Some(notice_id) = inner.entries.get(&id).and_then(|e| e.notice_id.clone()) {
+                message.set_id(notice_id);
+            }
+            inner.store.clone()
+        };
+        if let Some(store) = store {
+            store.finish(id, notice.owner, &message)?;
+        }
+        Ok(())
+    }
+
+    /// Terminate task `id`: [`Self::save_end`], then record `status`. On
+    /// an error neither happened.
+    pub fn finish(
+        &self,
+        id: TaskId,
+        status: TaskStatus,
+        notice: TaskNotice,
+    ) -> Result<(), BoxError> {
+        self.save_end(id, &notice)?;
+        self.set_status(id, status);
+        Ok(())
     }
 
     /// Current status of task `id`, `None` for unknown ids.
@@ -2808,62 +3155,43 @@ impl TaskRegistry {
             .collect()
     }
 
-    /// Forget every tracked task and every queued notice.
+    /// Forget every tracked task.
     ///
-    /// Contract: only valid when nothing is running. A host uses it when a
-    /// session's head moves to another branch, having refused the switch
-    /// while any task was live, so the entries it drops are all terminal and
-    /// belong to the branch being left. The minted-id counter is untouched,
-    /// so a later task cannot reuse an id a client still has output for.
+    /// Contract: only valid when no driver is running. A host uses it when
+    /// a session's head moves to another branch, having refused the switch
+    /// while a task was live, so the entries it
+    /// drops are all terminal and belong to the branch being left. The minted-id
+    /// counter is untouched, so a later task cannot reuse an id a client
+    /// still has output for.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
         inner.entries.clear();
-        inner.notices.clear();
     }
 
-    /// Queue a completion notice on its owner's queue.
+    /// Hand the store the notification of a task this registry does not
+    /// track. For fixtures: a task's own end goes through
+    /// [`Self::finish`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn push_notice(&self, notice: TaskNotice) {
+        self.save_end(notice.task_id, &notice)
+            .expect("the store takes the notification");
+    }
+
+    /// Install the session's [`TaskStore`].
+    pub fn set_store(&self, store: Arc<dyn TaskStore>) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner
-            .notices
-            .entry(notice.owner)
-            .or_default()
-            .push_back(notice);
+        inner.store = Some(store);
     }
 
-    /// Take all queued notices for `owner`, in arrival order.
-    pub fn drain_notices(&self, owner: AgentId) -> Vec<TaskNotice> {
-        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner
-            .notices
-            .remove(&owner)
-            .map(Vec::from)
-            .unwrap_or_default()
-    }
-
-    /// Whether `owner` has notices queued. The binary's wake triggers
-    /// poll this.
-    pub fn has_notices(&self, owner: AgentId) -> bool {
-        let inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.notices.get(&owner).is_some_and(|q| !q.is_empty())
-    }
-
-    /// Whether any agent has an undelivered task-completion notice.
-    ///
-    /// A notice lives only here until the agent it belongs to runs again, so a
-    /// caller about to drop the registry has to ask: dropping it would discard
-    /// a completion the model never saw.
-    pub fn has_any_notices(&self) -> bool {
-        let inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.notices.values().any(|queue| !queue.is_empty())
-    }
-
-    /// How many notices are queued for `owner`, 0 when it has none.
-    /// A frontend polls this to show that finished tasks are waiting
-    /// to be delivered.
+    /// How many of `owner`'s ended tasks its agent has not been told of,
+    /// as the session's store counts them. A frontend polls this to show
+    /// that finished tasks are waiting to be delivered.
     pub fn pending_notices(&self, owner: AgentId) -> usize {
-        let inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.notices.get(&owner).map_or(0, |q| q.len())
+        let store = {
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
+            inner.store.clone()
+        };
+        store.map_or(0, |store| store.undelivered(owner))
     }
 
     /// Cancel the session-scoped root token, which cancels every
@@ -2932,7 +3260,7 @@ impl TaskRegistry {
     /// Used after [`TaskRegistry::abort_drivers`]. Tokio task abortion is
     /// cooperative at await points, while process-owning drivers finish through
     /// their cancellation path. Returning before this barrier would let a
-    /// snapshotted persistence listener or child process outlive its session
+    /// snapshotted journal or child process outlive its session
     /// lock.
     pub async fn wait_for_quiescence(&self) {
         loop {
@@ -2953,10 +3281,10 @@ impl TaskRegistry {
 }
 
 /// Session-scoped state read and mutated by tool calls through
-/// [`ToolContext`], plus the run loop's own turn / usage bookkeeping.
+/// [`ToolContext`], plus the agent loop's own turn / usage bookkeeping.
 ///
 /// A cheaply-cloneable handle over one shared inner, mirroring
-/// [`TaskRegistry`] / [`SubAgentRegistry`] / [`MessageQueues`]: clones
+/// [`TaskRegistry`] / [`SubAgentRegistry`]: clones
 /// share the same state. The inner [`std::sync::Mutex`] guards short
 /// field/map operations only and is never held across `.await`, so
 /// concurrent foreground tool calls can each hold a clone and mutate
@@ -2977,7 +3305,6 @@ pub(crate) struct SessionState {
 #[derive(Debug)]
 struct SessionStateInner {
     working_directory: PathBuf,
-    todo_list: Vec<TodoItem>,
     turn_counter: usize,
     accumulated_usage: Usage,
     sub_agent_counter: usize,
@@ -2990,7 +3317,6 @@ impl SessionState {
         Self {
             inner: Arc::new(StdMutex::new(SessionStateInner {
                 working_directory,
-                todo_list: Vec::new(),
                 turn_counter: 0,
                 accumulated_usage: Usage::default(),
                 sub_agent_counter: 0,
@@ -3020,14 +3346,6 @@ impl SessionState {
         *self.session_env.lock().expect("session env mutex poisoned") = session_env;
     }
 
-    fn get_todo_list(&self) -> Vec<TodoItem> {
-        self.lock().todo_list.clone()
-    }
-
-    fn set_todo_list(&self, todos: Vec<TodoItem>) {
-        self.lock().todo_list = todos;
-    }
-
     pub(crate) fn turn_counter(&self) -> usize {
         self.lock().turn_counter
     }
@@ -3040,22 +3358,8 @@ impl SessionState {
         self.lock().accumulated_usage.clone()
     }
 
-    /// Build one pre-add event payload and fold its complete delta atomically.
-    fn account_usage(&self, delta: &Usage) -> TokenUsage {
-        let mut inner = self.lock();
-        let accumulated = &inner.accumulated_usage;
-        let usage = TokenUsage {
-            accumulated_input: accumulated.input,
-            turn_input: delta.input,
-            accumulated_output: accumulated.output,
-            turn_output: delta.output,
-            accumulated_cache_write: accumulated.cache_write,
-            turn_cache_write: delta.cache_write,
-            accumulated_cache_read: accumulated.cache_read,
-            turn_cache_read: delta.cache_read,
-        };
-        inner.accumulated_usage.accumulate(delta);
-        usage
+    fn account_usage(&self, delta: &Usage) {
+        self.lock().accumulated_usage.accumulate(delta);
     }
 
     fn next_sub_agent_id(&self) -> usize {
@@ -3264,6 +3568,292 @@ mod task_registry_tests {
         assert_eq!(old, 1, "the fixture really staged an older entry");
     }
 
+    /// A [`TaskStore`] that keeps what it is given and can be made to
+    /// refuse.
+    #[derive(Default)]
+    struct RecordingStore {
+        refuse: std::sync::atomic::AtomicBool,
+        minted: std::sync::Mutex<Vec<TaskId>>,
+        recorded: std::sync::Mutex<Vec<TaskId>>,
+        /// Every notification saved, an announced loss included.
+        notices: std::sync::Mutex<Vec<(TaskId, AgentMessage)>>,
+        /// What waits for each owner.
+        waiting: crate::store::MemoryStore,
+        probe: std::sync::Mutex<Option<TaskRegistry>>,
+    }
+
+    impl RecordingStore {
+        fn refused(&self) -> Result<(), crate::BoxError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("injected store failure".into());
+            }
+            Ok(())
+        }
+
+        fn waiting(&self, owner: AgentId) -> Vec<AgentMessage> {
+            let waiting = crate::store::SessionStore::waiting(&self.waiting, owner);
+            waiting.iter().cloned().map(Waiting::into_message).collect()
+        }
+    }
+
+    impl super::TaskStore for RecordingStore {
+        fn minted(&self, id: TaskId) -> Result<(), crate::BoxError> {
+            self.minted.lock().unwrap().push(id);
+            Ok(())
+        }
+
+        fn record(&self, task: &super::RecordedTask) -> Result<(), crate::BoxError> {
+            self.refused()?;
+            self.recorded.lock().unwrap().push(task.id);
+            Ok(())
+        }
+
+        fn announce_loss(
+            &self,
+            id: TaskId,
+            _: AgentId,
+            lost: &AgentMessage,
+        ) -> Result<(), crate::BoxError> {
+            self.refused()?;
+            self.notices.lock().unwrap().push((id, lost.clone()));
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            id: TaskId,
+            owner: AgentId,
+            notice: &AgentMessage,
+        ) -> Result<(), crate::BoxError> {
+            self.refused()?;
+            if let Some(probe) = &*self.probe.lock().unwrap() {
+                let status = probe.status(id);
+                assert_eq!(status, Some(TaskStatus::Running), "saved before it ends");
+            }
+            self.recorded.lock().unwrap().retain(|task| *task != id);
+            self.notices.lock().unwrap().push((id, notice.clone()));
+            self.waiting.notify(owner, notice.clone());
+            Ok(())
+        }
+
+        fn undelivered(&self, owner: AgentId) -> usize {
+            self.waiting(owner).len()
+        }
+    }
+
+    use crate::message::AgentMessage;
+    use crate::queue::Waiting;
+    use crate::tool::TaskId;
+
+    /// A task's notification waits for its owner in the store before the
+    /// task reads as ended, so whoever a terminal status releases finds
+    /// it.
+    #[test]
+    fn a_task_end_is_saved_before_the_task_reads_as_ended() {
+        let registry = TaskRegistry::default();
+        let store = Arc::new(RecordingStore::default());
+        *store.probe.lock().unwrap() = Some(registry.clone());
+        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        let (id, _) = register(&registry, AgentId::Main, "make");
+        let ended = TaskStatus::Exited(Some(0));
+        registry
+            .finish(id, ended, notice(AgentId::Main, id, "done"))
+            .expect("finish");
+        assert_eq!(registry.status(id), Some(ended));
+        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        assert_eq!(store.notices.lock().unwrap().len(), 1);
+    }
+
+    /// A recorded task whose end cannot be saved has not ended: it stays
+    /// running and recorded, and no notification waits for its owner, so
+    /// the record is still the one account of it.
+    #[test]
+    fn a_recorded_task_does_not_finish_unless_its_end_is_saved() {
+        let registry = TaskRegistry::default();
+        let store = Arc::new(RecordingStore::default());
+        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        let (id, _) = register(&registry, AgentId::Main, "sleep 5");
+        assert_eq!(*store.minted.lock().unwrap(), vec![id]);
+        assert!(registry.record(id, serde_json::json!({})).expect("record"));
+
+        store
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = registry.finish(
+            id,
+            TaskStatus::Exited(Some(0)),
+            notice(AgentId::Main, id, "x"),
+        );
+        assert!(refused.is_err());
+        assert_eq!(registry.status(id), Some(TaskStatus::Running));
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        registry
+            .finish(
+                id,
+                TaskStatus::Exited(Some(0)),
+                notice(AgentId::Main, id, "x"),
+            )
+            .expect("finish");
+        assert_eq!(registry.status(id), Some(TaskStatus::Exited(Some(0))));
+        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        assert!(store.recorded.lock().unwrap().is_empty());
+    }
+
+    /// A registry without a store records nothing. A refused record leaves
+    /// the task unrecorded. Its end is not accepted either while the store
+    /// refuses it: nothing waits for an owner that the store did not save.
+    #[test]
+    fn a_task_is_recorded_only_by_a_store_that_accepts_it() {
+        let registry = TaskRegistry::default();
+        let (id, _) = register(&registry, AgentId::Main, "a");
+        assert!(
+            !registry
+                .record(id, serde_json::json!({}))
+                .expect("no store")
+        );
+
+        let store = Arc::new(RecordingStore::default());
+        store
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        assert!(registry.record(id, serde_json::json!({})).is_err());
+        let ended = TaskStatus::Exited(Some(0));
+        let finished = registry.finish(id, ended, notice(AgentId::Main, id, "x"));
+        assert!(finished.is_err());
+        assert_eq!(registry.status(id), Some(TaskStatus::Running));
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+    }
+
+    /// A task that lives in the host's memory announces its loss before it
+    /// goes on. Its completion is saved under the announcement's id, so the
+    /// store holds one notification for it at any time. A refused announcement
+    /// is an error, and a refused completion leaves the announcement.
+    #[test]
+    fn an_announced_loss_is_replaced_by_the_completion_under_one_id() {
+        let registry = TaskRegistry::default();
+        let store = Arc::new(RecordingStore::default());
+        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        let (id, _) = register(&registry, AgentId::Main, "agent 1");
+        let refuse = |refuse| {
+            store
+                .refuse
+                .store(refuse, std::sync::atomic::Ordering::SeqCst)
+        };
+
+        refuse(true);
+        let lost = crate::interrupted_run_notice(1);
+        assert!(registry.announce_loss(id, lost.clone()).is_err());
+        assert!(store.notices.lock().unwrap().is_empty());
+        refuse(false);
+        registry.announce_loss(id, lost.clone()).expect("announce");
+        assert_eq!(
+            registry.pending_notices(AgentId::Main),
+            0,
+            "an announced loss is for a later host"
+        );
+
+        refuse(true);
+        let ended = TaskStatus::Exited(Some(0));
+        let refused = registry.finish(id, ended, notice(AgentId::Main, id, "report"));
+        assert!(refused.is_err());
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        refuse(false);
+        registry
+            .finish(id, ended, notice(AgentId::Main, id, "report"))
+            .expect("finish");
+
+        let saved = store.notices.lock().unwrap().clone();
+        let ids: Vec<_> = saved.iter().map(|(_, notice)| notice.id()).collect();
+        assert_eq!(ids, [lost.id(), lost.id()], "one id for both saves");
+        let waiting = store.waiting(AgentId::Main);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id(), lost.id());
+        assert!(format!("{:?}", waiting[0]).contains("report"));
+    }
+
+    /// A shutdown ends a recorded task's driver without a kill and drops
+    /// the entry. A kill is told apart by its flag.
+    #[tokio::test]
+    async fn a_recorded_task_leaves_a_shut_down_registry_without_a_kill() {
+        let mut seen = Vec::new();
+        for kill in [false, true] {
+            let registry = TaskRegistry::default();
+            registry.set_store(Arc::new(RecordingStore::default()));
+            let (id, cancel, driver) = registry.register_driver(
+                AgentId::Main,
+                "call".into(),
+                TaskKind::Bash {
+                    command: "sleep 5".into(),
+                },
+                "sleep 5".into(),
+                Arc::new(StubOutput),
+            );
+            assert!(registry.record(id, serde_json::json!({})).expect("record"));
+            let (probe, tx) = (registry.clone(), tokio::sync::oneshot::channel());
+            let (tx, rx) = tx;
+            driver.spawn(async move {
+                cancel.cancelled().await;
+                let _ = tx.send(probe.kill_requested(id));
+            });
+            if kill {
+                assert!(registry.kill(id));
+            } else {
+                registry.shutdown();
+            }
+            seen.push(rx.await.expect("driver reports"));
+            assert!(registry.quiesce(Duration::from_secs(5)).await);
+            assert_eq!(registry.status(id), None, "the entry is gone");
+        }
+        assert_eq!(seen, vec![false, true]);
+
+        // An earlier registry's id is taken up as it is, once.
+        let registry = TaskRegistry::default();
+        registry.set_store(Arc::new(RecordingStore::default()));
+        let resumed = registry.resume_driver(
+            7,
+            AgentId::Main,
+            "call".into(),
+            TaskKind::Bash {
+                command: "sleep 5".into(),
+            },
+            "sleep 5".into(),
+            Duration::from_secs(90),
+            Arc::new(StubOutput),
+        );
+        let (_, driver) = resumed.expect("a free id");
+        let age = registry.summary(7).unwrap().started_at.elapsed();
+        assert!(
+            age >= Duration::from_secs(90),
+            "it started earlier: {age:?}"
+        );
+        assert!(
+            registry
+                .resume_driver(
+                    7,
+                    AgentId::Main,
+                    "call".into(),
+                    TaskKind::Bash {
+                        command: "sleep 5".into()
+                    },
+                    "sleep 5".into(),
+                    Duration::ZERO,
+                    Arc::new(StubOutput),
+                )
+                .is_none()
+        );
+        drop(driver);
+        let (next, _) = register(&registry, AgentId::Main, "b");
+        assert_eq!(next, 8, "ids continue above a resumed one");
+        registry.seed_last_id(20);
+        let (next, _) = register(&registry, AgentId::Main, "c");
+        assert_eq!(next, 21);
+    }
+
     #[test]
     fn shutdown_cancels_all_task_tokens() {
         let registry = TaskRegistry::default();
@@ -3282,47 +3872,20 @@ mod task_registry_tests {
         assert!(cancel_c.is_cancelled());
     }
 
-    #[test]
-    fn notices_queue_per_owner_in_arrival_order() {
-        let registry = TaskRegistry::default();
-        assert!(!registry.has_notices(AgentId::Main));
-        assert!(registry.drain_notices(AgentId::Main).is_empty());
-
-        registry.push_notice(notice(AgentId::Main, 1, "first"));
-        registry.push_notice(notice(AgentId::Sub(2), 2, "sub"));
-        registry.push_notice(notice(AgentId::Main, 3, "second"));
-
-        assert!(registry.has_notices(AgentId::Main));
-        assert!(registry.has_notices(AgentId::Sub(2)));
-
-        let drained: Vec<String> = registry
-            .drain_notices(AgentId::Main)
-            .into_iter()
-            .map(|n| n.body)
-            .collect();
-        assert_eq!(drained, vec!["first", "second"]);
-
-        // Draining one owner leaves the other's queue intact, and a
-        // second drain returns nothing.
-        assert!(!registry.has_notices(AgentId::Main));
-        assert!(registry.drain_notices(AgentId::Main).is_empty());
-        assert_eq!(registry.drain_notices(AgentId::Sub(2)).len(), 1);
-    }
-
     /// `read` is a pure observation: an explicit terminal read does
-    /// not consume the completion notice — the lifecycle is
-    /// unconditional (task ends → notice queued → notice drained).
+    /// not consume the task notification, which waits until its owner's
+    /// agent takes it.
     #[test]
     fn terminal_read_does_not_consume_notices() {
         let registry = TaskRegistry::default();
+        registry.set_store(Arc::new(crate::store::MemoryStore::default()));
         let (id, _) = register(&registry, AgentId::Main, "echo hi");
         registry.set_status(id, TaskStatus::Exited(Some(0)));
         registry.push_notice(notice(AgentId::Main, id, "done"));
 
         let (status, _) = registry.read(id).expect("terminal task stays readable");
         assert!(status.is_terminal());
-        assert!(registry.has_notices(AgentId::Main));
-        assert_eq!(registry.drain_notices(AgentId::Main).len(), 1);
+        assert_eq!(registry.pending_notices(AgentId::Main), 1);
     }
 
     #[tokio::test]
@@ -3487,7 +4050,7 @@ mod task_registry_tests {
 struct SessionContextWrapper {
     code_mode_requested: bool,
     session_state: SessionState,
-    /// The fully-assembled system prompt for the current run,
+    /// The fully-assembled system prompt of the calling agent,
     /// captured at the moment the tool is invoked. Sub-agents
     /// spawned through this wrapper inherit it, optionally with an
     /// explicitly configured suffix.
@@ -3505,16 +4068,16 @@ struct SessionContextWrapper {
     /// Clone of the parent agent's event bus. Sub-agents share
     /// this bus so every event a child emits reaches the listeners
     /// the binary registered on the parent, tagged with
-    /// [`AgentId::Sub`]. The wrapper also
-    /// emits [`AgentEvent::SubAgentStart`] / [`AgentEvent::SubAgentEnd`]
-    /// correlation events on this bus before / after the child
-    /// runs.
+    /// [`AgentId::Sub`].
     parent_bus: EventBus,
+    /// The parent agent's store. The wrapper stores the start and the end
+    /// of a sub-agent run through it, and a sub-agent it spawns stores
+    /// through it too.
+    store: Option<Arc<dyn SessionStore>>,
     /// Identity of the agent whose tool call this wrapper serves.
     /// Surfaced through [`ToolContext::agent_id`], recorded as the
-    /// owner of the background tasks this agent starts, and carried as
-    /// the `parent` of [`AgentEvent::SubAgentStart`] /
-    /// [`AgentEvent::SubAgentEnd`] for the children it spawns.
+    /// owner of the background tasks this agent starts, and stored as
+    /// the parent of the sub-agent runs it starts.
     agent_id: AgentId,
     /// Cancellation token surfaced through
     /// [`ToolContext::cancellation`]. Derived from the parent
@@ -3530,8 +4093,8 @@ struct SessionContextWrapper {
     /// (and so non-reasoning models never receive an explicit
     /// `disabled` they reject) rather than always defaulting off.
     default_thinking: Option<ThinkingConfig>,
-    /// Parent's inference speed mode; reported on the
-    /// `SubAgentStart` event and propagated to spawned sub-agents.
+    /// Parent's inference speed mode; stored with the start of a
+    /// sub-agent's run and propagated to spawned sub-agents.
     speed: Option<Speed>,
     /// Shared registry the parent agent uses to retain spawned
     /// sub-agents. Cloned from the parent so [`Self::spawn_agent`]
@@ -3545,10 +4108,6 @@ struct SessionContextWrapper {
     /// Main-only capability borrowed by goal tools.
     goal_control: Option<goal::GoalControl>,
     goal_revision: u64,
-    /// Shared steering / follow-up message queues, cloned from the
-    /// parent so a spawned sub-agent drains the same per-agent slots
-    /// the binary's TUI enqueues onto.
-    message_queues: MessageQueues,
     /// Id of the tool call this wrapper was built for. Captured on the
     /// [`TaskEventSink`] so task lifecycle events correlate with the
     /// originating transcript cell.
@@ -3564,6 +4123,15 @@ struct SessionContextWrapper {
 }
 
 impl SessionContextWrapper {
+    fn sub_agents(&self) -> SubAgentBuilder {
+        SubAgentBuilder {
+            session_state: self.session_state.clone(),
+            bus: self.parent_bus.clone(),
+            store: self.store.clone(),
+            task_registry: self.task_registry.clone(),
+        }
+    }
+
     fn spawn_child<'b>(
         &'b mut self,
         task: String,
@@ -3573,10 +4141,8 @@ impl SessionContextWrapper {
         Box<dyn std::future::Future<Output = Result<SpawnResult, BoxError>> + Send + 'b>,
     > {
         Box::pin(async move {
-            let allowed_tool_names = config
-                .as_ref()
-                .map(|config| config.tools.iter().map(|tool| tool.name.clone()).collect());
-            let mut config = config.unwrap_or_else(|| tool::SpawnAgentConfig {
+            let restrict_tools = config.is_some();
+            let config = config.unwrap_or_else(|| tool::SpawnAgentConfig {
                 provider: Arc::clone(&self.provider),
                 model_info: Arc::clone(&self.model_info),
                 stream_options: self.stream_options.clone(),
@@ -3591,111 +4157,50 @@ impl SessionContextWrapper {
                     .collect(),
                 system_prompt_suffix: String::new(),
             });
-            config.tools.retain(|tool| {
-                !matches!(
-                    tool.name.as_str(),
-                    "create_goal" | "get_goal" | "update_goal" | "wait"
-                )
-            });
             // Get the next agent ID
             let agent_id = self.session_state.next_sub_agent_id();
-            let child_id = AgentId::Sub(agent_id);
 
-            // Mirror sub-agent lifecycle on the parent's bus so a
-            // single listener (e.g. the future TUI's event pump,
-            // or the persistence listener that needs to capture
-            // the parent anchor for the child's first write) can
-            // group nested transcripts under the parent's
-            // tool-execution component.
-            // The bundle identity carried on the event mirrors the
-            // selected bundle, which is exactly what the child is
-            // built from below.
-            self.parent_bus
-                .emit(AgentEvent::SubAgentStart {
-                    parent: self.agent_id,
-                    child: child_id,
-                    task: task.clone(),
-                    tool_name: self.tool_name.clone(),
-                    background: matches!(mode, SpawnMode::Background),
-                    settings: AgentSettings {
-                        context_window: config.model_info.context_window,
-                        provider: config.model_info.provider.clone(),
-                        model_id: config.model_info.id.clone(),
-                        thinking: aj_models::thinking_config_name(config.thinking.as_ref())
-                            .to_string(),
-                        thinking_display: config.thinking_display,
-                        speed: aj_models::speed_name(config.speed.as_ref()).to_string(),
-                        verbosity: aj_models::verbosity_name(config.stream_options.verbosity)
-                            .to_string(),
-                    },
-                })
-                .await?;
-
-            let disabled_tools = self.disabled_tools.to_vec();
-
-            // Create a new agent rooted in this session's working
-            // directory and tools. Its transcript starts empty; the
-            // prompt the tool invoked us with is appended as the first
-            // user message inside `run_single_turn`. The selected bundle
-            // is retained on the child for later continuations as well.
-            //
-            // Scoping the cache key keeps the child's distinct prefix
-            // from colliding with the main thread's or a sibling's. A
-            // bundle without a key (provider that doesn't key caching
-            // on it) leaves the child without one too.
-            let mut sub_stream_options = config.stream_options;
-            if let Some(base) = sub_stream_options.session_id.as_deref() {
-                sub_stream_options.session_id = Some(sub_agent_session_id(base, agent_id));
+            // Store the start of the run, which starts the child's
+            // thread, before the child exists. A reader groups the
+            // child's transcript under the parent's tool call by it.
+            // The bundle identity it carries mirrors the selected bundle,
+            // which is exactly what the child is built from below.
+            let start = store::SubAgentStart {
+                parent: self.agent_id,
+                child: agent_id,
+                task: task.clone(),
+                tool_name: self.tool_name.clone(),
+                call_id: Some(self.call_id.clone()),
+                background: matches!(mode, SpawnMode::Background),
+                settings: AgentSettings {
+                    context_window: config.model_info.context_window,
+                    provider: config.model_info.provider.clone(),
+                    model_id: config.model_info.id.clone(),
+                    thinking: aj_models::thinking_config_name(config.thinking.as_ref()).to_string(),
+                    thinking_display: config.thinking_display.clone(),
+                    speed: aj_models::speed_name(config.speed.as_ref()).to_string(),
+                    verbosity: aj_models::verbosity_name(config.stream_options.verbosity)
+                        .to_string(),
+                },
+            };
+            if let Some(store) = &self.store {
+                store.sub_agent_start(&start).await?;
             }
-            let mut sub_agent = Agent::with_provider(
-                self.session_state.working_directory(),
-                config.tools,
-                disabled_tools,
-                config.provider,
-                config.model_info,
-                sub_stream_options,
-                None,
-            );
-            sub_agent.allowed_tool_names = allowed_tool_names;
-            sub_agent.set_agent_id(child_id);
-            // Inherit the assembled prompt plus any explicit suffix. The transcript
-            // and counter parts of the seed stay at their defaults:
-            // the child starts with an empty history and mints no
-            // persisted-id collisions of its own.
-            sub_agent.seed_session(AgentSeed {
-                assembled_system_prompt: Some(format!(
-                    "{}{}",
-                    self.assembled_system_prompt, config.system_prompt_suffix
-                )),
-                ..AgentSeed::default()
+
+            // The child's transcript starts empty: the prompt the tool
+            // invoked us with is appended as the first user message inside
+            // `run_single_turn`.
+            let mut sub_agent = self.sub_agents().build(SubAgentConfig {
+                agent_id,
+                restrict_tools,
+                bundle: config,
+                system_prompt: self.assembled_system_prompt.clone(),
+                disabled_tools: self.disabled_tools.clone(),
+                block_images: self.block_images,
+                code_mode: self.code_mode_requested,
+                transcript: Vec::new(),
+                code_mode_store: BTreeMap::new(),
             });
-            // Sub-agents inherit the parent's `image_block` setting
-            // so the defense-in-depth gate stays uniform across the
-            // hierarchy.
-            sub_agent.set_block_images(self.block_images);
-            // Tool subshells inherit the session overlay through the child's
-            // own context rather than through its shared tool instances.
-            sub_agent.session_state.session_env = Arc::clone(&self.session_state.session_env);
-            // Keep the selected thinking and speed on the retained child.
-            sub_agent.set_default_thinking(config.thinking);
-            sub_agent.set_speed(config.speed.clone());
-            sub_agent.set_code_mode(self.code_mode_requested);
-            // Share the background-task registry so tasks the
-            // sub-agent starts land in the same map the binary
-            // observes, with notices scoped to the sub-agent's own
-            // id.
-            sub_agent.set_task_registry(self.task_registry.clone());
-            // Share the steering / follow-up queues so the user can
-            // steer or queue for this sub-agent from its view; the
-            // sub-agent drains its own `Sub(n)`-keyed slots.
-            sub_agent.set_message_queues(self.message_queues.clone());
-            // Share the parent's bus: every event the sub-agent emits
-            // during its run reaches the listeners the binary registered
-            // on the parent (rendering, persistence), tagged with
-            // `Sub(n)`. Without this the sub-agent runs on its
-            // own bus and the binary's bridge listener never sees
-            // its activity.
-            sub_agent.set_bus(self.parent_bus.clone());
 
             // Foreground assignment ownership survives an interrupted turn.
             // Background work must outlive the parent's turn, so it hangs off the
@@ -3704,10 +4209,14 @@ impl SessionContextWrapper {
             // shutdown all reach the run through it. Cancelling the
             // parent's turn deliberately does not.
             let foreground = matches!(mode, SpawnMode::Blocking)
-                .then(|| ForegroundAssignment::new(&self.cancellation));
-            let _assignment_guard = foreground
-                .as_ref()
-                .map(|(assignment, _)| assignment::AssignmentGuard(Arc::clone(assignment)));
+                .then(|| ForegroundAssignment::new(self.agent_id, &self.cancellation));
+            let mut assignment_guard =
+                foreground
+                    .as_ref()
+                    .map(|(assignment, _)| assignment::AssignmentGuard {
+                        assignment: Arc::clone(assignment),
+                        end_stored: false,
+                    });
             let background = match mode {
                 SpawnMode::Blocking => {
                     let assignment = &foreground.as_ref().expect("foreground assignment").0;
@@ -3728,6 +4237,13 @@ impl SessionContextWrapper {
                         format!("agent {agent_id}"),
                         output_dyn,
                     );
+                    // The run lives in this host's memory. Its spawn
+                    // record and working turn are stored, which is what
+                    // tells a later host that it was cut short. Its
+                    // notification has one id whoever saves it, so the
+                    // parent is told once.
+                    self.task_registry
+                        .name_notice(started.id, interrupted_run_notice(agent_id).id());
                     sub_agent.set_cancellation(started.cancel.clone());
                     Some((started, kind, output))
                 }
@@ -3754,7 +4270,7 @@ impl SessionContextWrapper {
             // one synchronous ownership handoff. If this future is dropped
             // before the spawn, TaskDriverRegistration settles the entry as
             // killed. Once spawned, the driver owns all task lifecycle
-            // emissions: `TaskStart` first, then `TaskOutput` / `TaskEnd`. That
+            // emissions: `TaskStart` first, then `TaskEnd`. That
             // first emit races this future's own return, so `TaskStart` may land
             // before or after the spawn's `ToolExecutionEnd`.
             if let Some((started, kind, output)) = background {
@@ -3771,7 +4287,7 @@ impl SessionContextWrapper {
                     agent_id,
                     task_id: id,
                     parent: self.agent_id,
-                    parent_bus: self.parent_bus.clone(),
+                    store: self.store.clone(),
                     cancel,
                     events,
                     output,
@@ -3789,9 +4305,8 @@ impl SessionContextWrapper {
             let (assignment, reply) = foreground.expect("blocking assignment");
             let result = assignment.wait(reply).await;
 
-            // Emit `SubAgentEnd` regardless of success — listeners
-            // need to clean up nested-transcript framing on errors
-            // too. The report carries the child's final assistant
+            // Store the run's end regardless of success: a reader
+            // closes the run's box on errors too. The report carries the child's final assistant
             // text (or the error string) so the parent's listener
             // sees a single complete summary, and `conclusion` tells
             // it apart from a clean run: a token-cap `Truncated` from
@@ -3803,14 +4318,10 @@ impl SessionContextWrapper {
                     SubAgentConclusion::Failed,
                 ),
             };
-            self.parent_bus
-                .emit(AgentEvent::SubAgentEnd {
-                    parent: self.agent_id,
-                    child: child_id,
-                    report,
-                    conclusion,
-                })
-                .await?;
+            end_sub_agent(&self.store, self.agent_id, agent_id, report, conclusion).await?;
+            if let Some(guard) = &mut assignment_guard {
+                guard.end_stored = true;
+            }
 
             // Surface the freshly-allocated sub-agent id alongside
             // the child's final assistant text and how it concluded.
@@ -3855,14 +4366,6 @@ impl ToolContext for SessionContextWrapper {
         self.session_state.session_env()
     }
 
-    fn get_todo_list(&self) -> Vec<TodoItem> {
-        self.session_state.get_todo_list()
-    }
-
-    fn set_todo_list(&mut self, todos: Vec<TodoItem>) {
-        self.session_state.set_todo_list(todos);
-    }
-
     fn spawn_agent<'b>(
         &'b mut self,
         task: String,
@@ -3903,8 +4406,7 @@ impl ToolContext for SessionContextWrapper {
         Box::pin(async move {
             // Progress is best-effort: a listener error here is dropped
             // rather than aborting the turn. The durable record is the
-            // persisted `MessageEnd` for the tool result, whose own emit
-            // would resurface the same failure as `TurnError::Fatal`.
+            // tool result's stored message.
             let _ = bus.emit(event).await;
         })
     }
@@ -3998,15 +4500,63 @@ struct BackgroundAgentRun {
     agent_id: usize,
     task_id: TaskId,
     parent: AgentId,
-    parent_bus: EventBus,
+    store: Option<Arc<dyn SessionStore>>,
     cancel: CancellationToken,
     events: TaskEventSink,
     output: Arc<AgentTaskOutput>,
 }
 
+/// How the end record reports a foreground run whose caller was dropped
+/// while it waited for the run.
+const DROPPED_RUN: &str = "sub-agent cancelled: the call that waited for it was cancelled. \
+     Send it a message to continue.";
+
+/// Store the end of every foreground run that a tool call of `parent`
+/// started and was dropped before it stored one.
+///
+/// A cancel drops a call's future where it stands, and with it the run it
+/// waited for, which then has nothing else to end it. A reader of the
+/// session shows a run as its end record says, so the end is stored like
+/// the rest of what a cancel closes. A run whose host died instead is
+/// closed when the session is opened again.
+async fn end_abandoned_runs(
+    registry: &SubAgentRegistry,
+    store: &Option<Arc<dyn SessionStore>>,
+    parent: AgentId,
+) -> Result<(), BoxError> {
+    for child in registry.take_abandoned(parent) {
+        let conclusion = SubAgentConclusion::Failed;
+        end_sub_agent(store, parent, child, DROPPED_RUN.to_owned(), conclusion).await?;
+    }
+    Ok(())
+}
+
+/// Store the end of sub-agent `child`'s run.
+async fn end_sub_agent(
+    store: &Option<Arc<dyn SessionStore>>,
+    parent: AgentId,
+    child: usize,
+    report: String,
+    conclusion: SubAgentConclusion,
+) -> Result<(), BoxError> {
+    if let Some(store) = store {
+        store
+            .sub_agent_end(parent, child, conclusion, &report)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Drive a background agent spawn to completion: announce it with
-/// `TaskStart`, run the child's initial turn, emit `SubAgentEnd`, and
-/// finish the task with the report as the notice body.
+/// `TaskStart`, run the child's initial turn, save the task notification,
+/// store the run's end, and finish the task. A run the session ends under
+/// stores neither the end nor a notification.
+///
+/// The notification is committed before the end record, and it replaces the
+/// loss announced when the run started. So a host that ends anywhere in
+/// here leaves the parent exactly one notification: the announcement before the
+/// save, the report after it. A save that keeps failing leaves the
+/// announcement and no end record, as a host that ended does.
 async fn drive_background_agent(run: BackgroundAgentRun) {
     let BackgroundAgentRun {
         shared,
@@ -4015,7 +4565,7 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
         agent_id,
         task_id,
         parent,
-        parent_bus,
+        store,
         cancel,
         events,
         output,
@@ -4025,18 +4575,14 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
 
     let result = shared.lock().await.run_single_turn(task).await;
 
-    // Emit `SubAgentEnd` regardless of success — same contract as the
-    // blocking path; listeners need to clean up nested-transcript
-    // framing on errors too. Listener failures are logged and
-    // swallowed like the sink does: a run finishing outside any turn
-    // has no turn to abort.
-    //
-    // NOTE: this emit happens after the child's own `AgentEnd` and
-    // after the lock is released, so a wake on the sub-agent (for a
-    // task it owns itself) can interleave as `AgentEnd(Sub)` →
-    // `AgentStart(Sub)` → `SubAgentEnd`. Benign: the pump's running
-    // set keys off the `Agent*` pair, and persistence tolerates
-    // post-`SubAgentEnd` continuations.
+    // A token that fired without a kill is the session ending under the
+    // run. The run is then left as a host that died leaves it: without an
+    // end record, with its loss announced. A run that completed before the
+    // token fired still ends as completed below.
+    if result.is_err() && cancel.is_cancelled() && !events.kill_requested() {
+        return;
+    }
+
     let (report, conclusion) = match &result {
         Ok(r) => (r.text.clone(), r.conclusion),
         Err(err) => (
@@ -4044,48 +4590,29 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
             SubAgentConclusion::Failed,
         ),
     };
-    let emit_result = parent_bus
-        .emit(AgentEvent::SubAgentEnd {
-            parent,
-            child: AgentId::Sub(agent_id),
-            report: report.clone(),
-            conclusion,
-        })
-        .await;
-    if let Err(err) = emit_result {
-        tracing::warn!(task_id, "sub-agent end listener failed: {err:#}");
-    }
 
     // Status mapping: agent runs have no process exit code, so we
     // borrow the process conventions the shared status rendering
     // reads naturally. A completed run is `Exited(Some(0))`, a
-    // failed one `Exited(Some(1))`, and a run cancelled through the
-    // task token (task_stop / TUI kill / targeted sub-agent cancel /
-    // shutdown) is `Killed`. A run that completed before a late
+    // failed one `Exited(Some(1))`, and a run killed through the
+    // task token (task_stop / TUI kill / targeted sub-agent cancel)
+    // is `Killed`. A run that completed before a late
     // cancel still counts as completed. Any *error* under a fired
     // token classifies as `Killed`. A genuine run failure racing a
     // concurrent kill loses its error text, which is acceptable: the
     // kill was requested and the run is gone either way.
     let (status, report_text) = match &result {
         // A truncated background run still delivers its partial text, but
-        // the completion notice flags it so the parent model does not take
+        // the task notification flags it so the parent model does not take
         // the token-capped text as final. This mirrors the blocking `agent`
-        // tool result. The box's own report (emitted above) stays raw.
+        // tool result. The box's own report (emitted below) stays raw.
         Ok(r) => {
             let text = delivered_report(r.conclusion, &r.text);
             (TaskStatus::Exited(Some(0)), Some(text))
         }
         Err(_) if cancel.is_cancelled() => (TaskStatus::Killed, None),
-        Err(_) => (TaskStatus::Exited(Some(1)), Some(report)),
+        Err(_) => (TaskStatus::Exited(Some(1)), Some(report.clone())),
     };
-    // Store the report before the status flips terminal so a
-    // terminal `task_output` read never observes a finished task
-    // without its report. A killed run stores none — the status line
-    // already says everything.
-    if let Some(text) = &report_text {
-        output.set_report(text.clone());
-    }
-
     let outcome_text = report_text.as_deref().unwrap_or("killed");
     let label = events.label().to_string();
     let notice = TaskNotice {
@@ -4096,7 +4623,36 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
         status,
         body: format!("Background task #{task_id} finished: {label} — {outcome_text}"),
     };
-    events.finished(status, notice).await;
+    // From here on the notification waits for the parent, which may take
+    // it before the steps below are done.
+    if !events.save_end(&notice).await {
+        return;
+    }
+
+    // Store the run's end for every outcome, the same contract as the
+    // blocking path: a reader closes the run's box on errors too. A
+    // failure is logged and swallowed like the sink does: a run
+    // finishing outside any turn has no turn to abort.
+    //
+    // NOTE: this happens after the child's own `AgentEnd` and after the
+    // lock is released, so a wake on the sub-agent (for a task it owns
+    // itself) can come between: `AgentEnd(Sub)`, `AgentStart(Sub)`, then
+    // the end record. Benign: the pump's running set keys off the
+    // `Agent*` pair, and the store accepts entries of a run after its
+    // end.
+    let ended = end_sub_agent(&store, parent, agent_id, report, conclusion).await;
+    if let Err(err) = ended {
+        tracing::warn!(task_id, "could not end the sub-agent's run: {err:#}");
+    }
+
+    // Store the report before the status flips terminal so a
+    // terminal `task_output` read never observes a finished task
+    // without its report. A killed run stores none: the status line
+    // already says everything.
+    if let Some(text) = report_text {
+        output.set_report(text);
+    }
+    events.publish_end(status).await;
 }
 
 /// Inspect a freshly-seeded transcript for `tool_call` blocks that
@@ -4129,14 +4685,15 @@ fn scan_dangling_tool_uses(transcript: &[AgentMessage]) -> std::collections::Has
     used.difference(&resolved).cloned().collect()
 }
 
-/// Error returned from [`Agent::prompt`] / [`Agent::continue_run`] /
+/// Error returned from [`Agent::prompt`] / [`Agent::continue_turn`] /
 /// [`Agent::run_single_turn`].
 ///
 /// `Recoverable` errors (model API failures, malformed streaming
 /// responses, etc.) are surfaced to the user so they can retry or
-/// rephrase, rather than aborting the program. `Fatal` errors
-/// (listener-write failures, internal invariant violations) bubble
-/// out so the user gets a clean exit instead of silently looping.
+/// rephrase, rather than aborting the program. `Fatal` errors (a
+/// refused store write, a failed bus listener, internal invariant
+/// violations) bubble out so the user gets a clean exit instead of
+/// silently looping.
 /// `Aborted` mirrors `Recoverable` from the binary's perspective —
 /// the session stays alive and the user can re-prompt — but
 /// distinguishes "the user cancelled this turn" from "the model
@@ -4148,16 +4705,16 @@ pub enum TurnError {
     /// retry by submitting another message.
     #[error("{0}")]
     Recoverable(BoxError),
-    /// A persistent failure (e.g. failed disk write through the
-    /// persistence listener) or an internal invariant violation.
+    /// A persistent failure (e.g. the session's store refused or failed
+    /// a write) or an internal invariant violation.
     /// Bubble out to the top level.
     #[error(transparent)]
     Fatal(BoxError),
     /// The current turn was cancelled via the agent's
     /// [`CancellationToken`]. Before returning the agent has already
-    /// emitted the synthetic
-    /// `AssistantMessage { stop_reason: Aborted }` `MessageEnd` and
-    /// any `is_error: true` tool-result `MessageEnd`s needed to keep
+    /// stored the synthetic
+    /// `AssistantMessage { stop_reason: Aborted }` and
+    /// any `is_error: true` tool results needed to keep
     /// the transcript internally consistent, so callers can treat
     /// this exactly like `Recoverable` and continue the session.
     #[error("turn aborted by client")]
@@ -4209,7 +4766,7 @@ fn cancelled_tool_outcome(tool_name: &str) -> ToolOutcome {
     }
 }
 
-/// One pending tool call from an assistant turn:
+/// One pending tool call from an assistant message:
 /// `(call_id, tool_name, arguments)`.
 type PendingToolCall = (String, String, serde_json::Value);
 
@@ -4224,13 +4781,13 @@ struct RunToolResult {
     aborted: bool,
 }
 
-/// Partition a turn's tool calls into contiguous concurrency groups.
+/// Partition a round's tool calls into contiguous concurrency groups.
 ///
-/// A maximal contiguous run of tools for which `is_parallel` returns
+/// A maximal contiguous sequence of tools for which `is_parallel` returns
 /// `true` forms one group that runs concurrently; every other tool —
 /// serial, or unknown to `is_parallel` — is its own singleton group
 /// and acts as a barrier. Order is preserved, so a serial tool never
-/// overlaps the parallel runs on either side of it, and finalizing
+/// overlaps the parallel groups on either side of it, and finalizing
 /// groups in order reproduces the model's original call order.
 fn group_tool_calls(
     calls: Vec<PendingToolCall>,
@@ -4239,7 +4796,7 @@ fn group_tool_calls(
     let mut groups: Vec<Vec<PendingToolCall>> = Vec::new();
     // Whether the previous call extended a parallel group we can keep
     // appending to. A serial call leaves this false, so it both stands
-    // alone and breaks the run after it.
+    // alone and breaks the sequence after it.
     let mut extend_previous = false;
     for call in calls {
         let parallel = is_parallel(&call.1);
@@ -4256,13 +4813,13 @@ fn group_tool_calls(
     groups
 }
 
-/// Maximum number of tool calls one turn runs concurrently.
+/// Maximum number of tool calls one round runs concurrently.
 ///
 /// `AJ_MAX_TOOL_CONCURRENCY` overrides the default when set to a
 /// positive integer. The cap guards against a model emitting a large
 /// fan-out that would exhaust file descriptors or provider rate
 /// limits. Groups run one at a time, so this also bounds an agent's
-/// total in-flight tool work per turn.
+/// total in-flight tool work per round.
 fn max_tool_concurrency() -> usize {
     const DEFAULT: usize = 8;
     std::env::var("AJ_MAX_TOOL_CONCURRENCY")
@@ -4296,16 +4853,15 @@ mod event_protocol_tests {
     };
     use tokio_util::sync::CancellationToken;
 
-    use crate::bus::listener_from_sync;
-    use crate::events::{AgentEvent, AgentId, CompactionReason, SubAgentConclusion};
+    use crate::bus::{SubscriptionHandle, listener_from_sync};
+    use crate::events::{AgentEvent, AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
-    use crate::queue::MessageQueues;
+    use crate::store::{MemoryStore, SessionStore, Stored};
     use crate::tool::{
         ErasedToolDefinition, TaskId, TaskKind, TaskNotice, TaskStatus, ToolContext,
         ToolDefinition, ToolDetails, ToolOutcome,
     };
-    use crate::types::TokenUsage;
-    use crate::{Agent, AgentSeed, SubAgentRegistry, TaskRegistry, UsageAccounting, tool};
+    use crate::{Agent, AgentSeed, SubAgentRegistry, TaskRegistry, tool};
 
     /// Trivial tool that returns a fixed string. Implements the
     /// [`ToolDefinition`] trait so the test exercises the same
@@ -4389,7 +4945,7 @@ mod event_protocol_tests {
 
     /// Identity stamped on every scripted [`AssistantMessage`] in this
     /// module. Matches what [`ScriptedProvider`]'s demos use so the
-    /// agent's TUI / persistence listeners see a coherent provider
+    /// agent's TUI listeners and the journal see a coherent provider
     /// identity even in tests.
     const SCRIPT_API: &str = "scripted";
     const SCRIPT_PROVIDER: &str = "scripted";
@@ -4522,9 +5078,9 @@ mod event_protocol_tests {
 
     /// Build a script whose terminal event is a retryable transient
     /// `Error` — the shape a provider emits for a stream that dropped
-    /// before its terminal frame (a truncated turn, via
+    /// before its terminal frame (a truncated response, via
     /// `AssistantMessageEvent::truncated`).
-    /// The agent's retry layer should re-issue the turn rather than
+    /// The agent's retry layer should re-issue the request rather than
     /// surface this as a finished answer.
     fn transient_error_script() -> Vec<AssistantMessageEvent> {
         use aj_models::streaming::ErrorReason;
@@ -4586,7 +5142,7 @@ mod event_protocol_tests {
     enum EventLabel {
         AgentStart(AgentId),
         AgentEnd(AgentId),
-        TurnStart(AgentId),
+        RoundStart(AgentId),
         Notice(AgentId, String),
         Warning(AgentId, String),
         Error(AgentId, String),
@@ -4599,8 +5155,6 @@ mod event_protocol_tests {
             agent_id: AgentId,
             call_id: String,
             tool: String,
-            summary: String,
-            body: String,
             is_error: bool,
         },
         SubAgentStart {
@@ -4613,12 +5167,13 @@ mod event_protocol_tests {
             child: AgentId,
         },
         StreamRetry(AgentId, u32),
-        /// Unified message lifecycle event. `kind` records the
-        /// inner wire-message variant (`User` / `Assistant` /
-        /// `ToolResult`) so test assertions stay legible.
-        Message {
+        /// A response's stream began.
+        MessageStart(AgentId),
+        /// A message the agent stored, read off the test's store. `kind`
+        /// records the inner wire-message variant (`User` / `Assistant`
+        /// / `ToolResult`) so test assertions stay legible.
+        Stored {
             agent_id: AgentId,
-            phase: &'static str,
             kind: &'static str,
         },
         /// `MessageUpdate` carrying an `AssistantMessageEvent`. The
@@ -4629,15 +5184,112 @@ mod event_protocol_tests {
             agent_id: AgentId,
             event_kind: &'static str,
         },
-        UsageUpdate(AgentId),
         Other(&'static str),
+    }
+
+    /// The label of one thing an agent stored.
+    fn stored_label(stored: &Stored) -> EventLabel {
+        match stored {
+            Stored::Message { agent, message } => EventLabel::Stored {
+                agent_id: *agent,
+                kind: agent_message_kind_label(message),
+            },
+            Stored::SubAgentStart(start) => EventLabel::SubAgentStart {
+                parent: start.parent,
+                child: AgentId::Sub(start.child),
+                task: start.task.clone(),
+            },
+            Stored::SubAgentEnd { parent, child, .. } => EventLabel::SubAgentEnd {
+                parent: *parent,
+                child: AgentId::Sub(*child),
+            },
+            Stored::CodeMode { .. } => EventLabel::Other("CodeModeStore"),
+        }
+    }
+
+    /// Record what `agent` announces and what it stores in one list, in
+    /// the order it happens. The agent stores into the returned store.
+    fn observe(
+        agent: &mut Agent,
+    ) -> (SubscriptionHandle, MemoryStore, Arc<Mutex<Vec<EventLabel>>>) {
+        let store = memory_store(agent);
+        let (handle, recorded) = observe_with(agent, &store);
+        (handle, store, recorded)
+    }
+
+    /// Give `agent` a store that holds what it stores, to read back.
+    fn memory_store(agent: &mut Agent) -> MemoryStore {
+        let store = MemoryStore::default();
+        agent.set_store(Arc::new(store.clone()));
+        store
+    }
+
+    /// The messages stored in `store` so far, of every agent, in order.
+    fn stored_messages(store: &MemoryStore) -> Vec<AgentMessage> {
+        let messages = store.messages().into_iter();
+        messages.map(|(_, message)| message).collect()
+    }
+
+    /// One thing a test saw an agent do: announce an event on its bus, or
+    /// store something.
+    #[derive(Debug, Clone)]
+    enum Seen {
+        Announced(AgentEvent),
+        Stored(Stored),
+    }
+
+    impl Seen {
+        /// The message, when this is a stored message.
+        fn stored_message(&self) -> Option<&AgentMessage> {
+            match self {
+                Seen::Stored(Stored::Message { message, .. }) => Some(message),
+                _ => None,
+            }
+        }
+
+        /// The event, when this is an announcement.
+        fn announced(&self) -> Option<&AgentEvent> {
+            match self {
+                Seen::Announced(event) => Some(event),
+                Seen::Stored(_) => None,
+            }
+        }
+    }
+
+    /// Record everything `agent` announces and everything it stores into
+    /// `store` in one list, in the order it happens.
+    fn see(agent: &Agent, store: &MemoryStore) -> (SubscriptionHandle, Arc<Mutex<Vec<Seen>>>) {
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored = Arc::clone(&seen);
+        store.watch(move |item| stored.lock().unwrap().push(Seen::Stored(item.clone())));
+        let announced = Arc::clone(&seen);
+        let handle = agent.subscribe(listener_from_sync(move |event| {
+            let event = Seen::Announced(event.clone());
+            announced.lock().unwrap().push(event);
+        }));
+        (handle, seen)
+    }
+
+    /// [`observe`] for an agent that already stores into `store`.
+    fn observe_with(
+        agent: &Agent,
+        store: &MemoryStore,
+    ) -> (SubscriptionHandle, Arc<Mutex<Vec<EventLabel>>>) {
+        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored = Arc::clone(&recorded);
+        store.watch(move |item| stored.lock().unwrap().push(stored_label(item)));
+        let announced = Arc::clone(&recorded);
+        let handle = agent.subscribe(listener_from_sync(move |event| {
+            announced.lock().unwrap().push(label(event));
+        }));
+        (handle, recorded)
     }
 
     fn label(event: &AgentEvent) -> EventLabel {
         match event {
             AgentEvent::AgentStart { agent_id, .. } => EventLabel::AgentStart(*agent_id),
             AgentEvent::AgentEnd { agent_id, .. } => EventLabel::AgentEnd(*agent_id),
-            AgentEvent::TurnStart { agent_id } => EventLabel::TurnStart(*agent_id),
+            AgentEvent::RoundStart { agent_id } => EventLabel::RoundStart(*agent_id),
             AgentEvent::Notice { agent_id, text } => EventLabel::Notice(*agent_id, text.clone()),
             AgentEvent::Warning { agent_id, text } => EventLabel::Warning(*agent_id, text.clone()),
             AgentEvent::Error { agent_id, text } => EventLabel::Error(*agent_id, text.clone()),
@@ -4655,68 +5307,30 @@ mod event_protocol_tests {
                 agent_id,
                 call_id,
                 tool,
-                result,
-                content: _,
                 is_error,
-            } => {
-                let (summary, body) = match result {
-                    ToolDetails::Text { summary, body } => (summary.clone(), body.clone()),
-                    other => (format!("{other:?}"), "<non-text variant>".to_string()),
-                };
-                EventLabel::ToolExecutionEnd {
-                    agent_id: *agent_id,
-                    call_id: call_id.clone(),
-                    tool: tool.clone(),
-                    summary,
-                    body,
-                    is_error: *is_error,
-                }
-            }
-            AgentEvent::SubAgentStart {
-                parent,
-                child,
-                task,
-                ..
-            } => EventLabel::SubAgentStart {
-                parent: *parent,
-                child: *child,
-                task: task.clone(),
+            } => EventLabel::ToolExecutionEnd {
+                agent_id: *agent_id,
+                call_id: call_id.clone(),
+                tool: tool.clone(),
+                is_error: *is_error,
             },
-            AgentEvent::SubAgentEnd { parent, child, .. } => EventLabel::SubAgentEnd {
-                parent: *parent,
-                child: *child,
-            },
-            AgentEvent::SubAgentSettings { .. } => EventLabel::Other("SubAgentSettings"),
             AgentEvent::StreamRetry {
                 agent_id, attempt, ..
             } => EventLabel::StreamRetry(*agent_id, *attempt),
-            AgentEvent::UsageUpdate { agent_id, .. } => EventLabel::UsageUpdate(*agent_id),
-            AgentEvent::TurnEnd { .. } => EventLabel::Other("TurnEnd"),
-            AgentEvent::MessageStart { agent_id, message } => EventLabel::Message {
-                agent_id: *agent_id,
-                phase: "start",
-                kind: agent_message_kind_label(message),
-            },
+            AgentEvent::MessageStart { agent_id } => EventLabel::MessageStart(*agent_id),
             AgentEvent::MessageUpdate {
                 agent_id, event, ..
             } => EventLabel::MessageStream {
                 agent_id: *agent_id,
                 event_kind: assistant_event_kind_label(event),
             },
-            AgentEvent::MessageEnd { agent_id, message } => EventLabel::Message {
-                agent_id: *agent_id,
-                phase: "end",
-                kind: agent_message_kind_label(message),
-            },
             AgentEvent::ToolExecutionUpdate { .. } => EventLabel::Other("ToolExecutionUpdate"),
             AgentEvent::QueueUpdate { .. } => EventLabel::Other("QueueUpdate"),
             AgentEvent::TaskStart { .. } => EventLabel::Other("TaskStart"),
-            AgentEvent::TaskOutput { .. } => EventLabel::Other("TaskOutput"),
             AgentEvent::TaskEnd { .. } => EventLabel::Other("TaskEnd"),
             AgentEvent::CompactionStart { .. } => EventLabel::Other("CompactionStart"),
             AgentEvent::CompactionProgress { .. } => EventLabel::Other("CompactionProgress"),
             AgentEvent::CompactionEnd { .. } => EventLabel::Other("CompactionEnd"),
-            AgentEvent::CodeModeStore { .. } => EventLabel::Other("CodeModeStore"),
         }
     }
 
@@ -4754,6 +5368,16 @@ mod event_protocol_tests {
             Done { .. } => "done",
             Error { .. } => "error",
         }
+    }
+
+    /// Give `agent` a task registry and a store that holds what waits in
+    /// memory, so that a task's notification reaches the agent.
+    fn memory_tasks(agent: &mut Agent) -> (TaskRegistry, MemoryStore) {
+        let (registry, store) = (TaskRegistry::default(), MemoryStore::default());
+        registry.set_store(Arc::new(store.clone()));
+        agent.set_task_registry(registry.clone());
+        agent.set_store(Arc::new(store.clone()));
+        (registry, store)
     }
 
     fn build_agent(
@@ -4911,171 +5535,40 @@ mod event_protocol_tests {
     }
 
     #[tokio::test]
-    async fn out_of_band_emission_rejects_accounting_events() {
-        fn usage() -> TokenUsage {
-            TokenUsage {
-                accumulated_input: 0,
-                turn_input: 1,
-                accumulated_output: 0,
-                turn_output: 2,
-                accumulated_cache_write: 0,
-                turn_cache_write: 3,
-                accumulated_cache_read: 0,
-                turn_cache_read: 4,
-            }
-        }
-
-        let agent = build_agent(Vec::new(), Vec::new());
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&observed);
-        let _subscription = agent.subscribe(listener_from_sync(move |event| {
-            recorded.lock().unwrap().push(label(event));
-        }));
-        let accounting_events = [
-            AgentEvent::UsageUpdate {
-                agent_id: AgentId::Main,
-                usage: usage(),
-            },
-            AgentEvent::CompactionEnd {
-                agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-                tokens_before: 200,
-                tokens_after: 100,
-                usage: Some(usage()),
-                summary: None,
-                error: Some("failed with fabricated usage".to_string()),
-            },
-            AgentEvent::CompactionEnd {
-                agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-                tokens_before: 200,
-                tokens_after: 100,
-                usage: None,
-                summary: Some("legacy summary".to_string()),
-                error: None,
-            },
-        ];
-
-        for event in accounting_events {
-            let error = agent
-                .emit_event(event)
-                .await
-                .expect_err("accounting has one typed emission boundary");
-            assert!(matches!(error, crate::TurnError::Fatal(_)));
-        }
-        assert!(
-            observed.lock().unwrap().is_empty(),
-            "a rejected accounting event reached listeners",
-        );
-
-        agent
-            .emit_event(AgentEvent::CompactionEnd {
-                agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-                tokens_before: 200,
-                tokens_after: 0,
-                usage: None,
-                summary: None,
-                error: Some("summary failed".to_string()),
-            })
-            .await
-            .expect("an unsuccessful host lifecycle event is allowed");
-        assert_eq!(observed.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn account_usage_keeps_one_pre_add_chain_across_assistant_and_compaction() {
+    async fn account_usage_sums_assistant_and_compaction_spend() {
         let mut agent = build_agent(Vec::new(), Vec::new());
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&updates);
-        let _subscription = agent.subscribe(listener_from_sync(move |event| match event {
-            AgentEvent::UsageUpdate { usage, .. }
-            | AgentEvent::CompactionEnd {
-                usage: Some(usage), ..
-            } => {
-                recorded.lock().unwrap().push(usage.clone());
-            }
-            _ => {}
-        }));
-        let first = Usage {
+        let spend = |input, output, cache_write, cache_read, total_tokens, cost| Usage {
             served_speed: None,
-            input: 1,
-            output: 2,
-            cache_write: 3,
-            cache_read: 4,
-            total_tokens: 10,
+            input,
+            output,
+            cache_write,
+            cache_read,
+            total_tokens,
             cost: UsageCost {
-                total: 0.5,
-                ..UsageCost::default()
-            },
-        };
-        let second = Usage {
-            served_speed: None,
-            input: 10,
-            output: 20,
-            cache_write: 30,
-            cache_read: 40,
-            total_tokens: 100,
-            cost: UsageCost {
-                total: 1.5,
-                ..UsageCost::default()
-            },
-        };
-        let third = Usage {
-            served_speed: None,
-            input: 100,
-            output: 200,
-            cache_write: 300,
-            cache_read: 400,
-            total_tokens: 1_000,
-            cost: UsageCost {
-                total: 2.5,
+                total: cost,
                 ..UsageCost::default()
             },
         };
 
-        agent
-            .account_usage(&first, UsageAccounting::AssistantTerminal)
-            .await
-            .expect("first accounting");
-        agent
-            .account_usage(
-                &second,
-                UsageAccounting::CommittedCompaction {
-                    reason: CompactionReason::Manual,
-                    tokens_before: 200,
-                    tokens_after: 100,
-                    summary: "summary".to_string(),
-                },
-            )
-            .await
-            .expect("compaction accounting");
-        agent
-            .account_usage(&third, UsageAccounting::AssistantTerminal)
-            .await
-            .expect("third accounting");
-
-        let updates = updates.lock().unwrap();
-        assert_eq!(updates.len(), 3);
-        assert_eq!(updates[0].accumulated_input, 0);
-        assert_eq!(updates[0].turn_input, 1);
-        assert_eq!(updates[1].accumulated_input, 1);
-        assert_eq!(updates[1].turn_input, 10);
-        assert_eq!(updates[1].accumulated_output, 2);
-        assert_eq!(updates[1].turn_output, 20);
-        assert_eq!(updates[1].accumulated_cache_write, 3);
-        assert_eq!(updates[1].turn_cache_write, 30);
-        assert_eq!(updates[1].accumulated_cache_read, 4);
-        assert_eq!(updates[1].turn_cache_read, 40);
-        assert_eq!(updates[2].accumulated_input, 11);
-        assert_eq!(updates[2].turn_input, 100);
-        assert_eq!(updates[2].accumulated_output, 22);
-        assert_eq!(updates[2].turn_output, 200);
-        assert_eq!(updates[2].accumulated_cache_write, 33);
-        assert_eq!(updates[2].turn_cache_write, 300);
-        assert_eq!(updates[2].accumulated_cache_read, 44);
-        assert_eq!(updates[2].turn_cache_read, 400);
-        drop(updates);
+        agent.account_usage(&spend(1, 2, 3, 4, 10, 0.5));
+        let accumulated = agent.accumulated_usage();
+        assert_eq!(
+            (accumulated.input, accumulated.output),
+            (1, 2),
+            "the first spend is held before the next is added"
+        );
+        agent.account_usage(&spend(10, 20, 30, 40, 100, 1.5));
+        let accumulated = agent.accumulated_usage();
+        assert_eq!(
+            (
+                accumulated.input,
+                accumulated.output,
+                accumulated.cache_write,
+                accumulated.cache_read
+            ),
+            (11, 22, 33, 44)
+        );
+        agent.account_usage(&spend(100, 200, 300, 400, 1_000, 2.5));
 
         let accumulated = agent.accumulated_usage();
         assert_eq!(accumulated.input, 111);
@@ -5084,141 +5577,6 @@ mod event_protocol_tests {
         assert_eq!(accumulated.cache_read, 444);
         assert_eq!(accumulated.total_tokens, 1_110);
         assert!((accumulated.cost.total - 4.5).abs() < f64::EPSILON);
-    }
-
-    #[tokio::test]
-    async fn account_usage_keeps_spend_when_event_delivery_fails() {
-        let mut agent = build_agent(Vec::new(), Vec::new());
-        let _subscription = agent.subscribe(Arc::new(|_| {
-            Box::pin(async { Err(crate::BoxError::from("injected usage listener failure")) })
-        }));
-        let delta = Usage {
-            served_speed: None,
-            input: 7,
-            output: 11,
-            cache_write: 13,
-            cache_read: 17,
-            total_tokens: 48,
-            cost: UsageCost {
-                total: 0.25,
-                ..UsageCost::default()
-            },
-        };
-
-        let error = agent
-            .account_usage(&delta, UsageAccounting::AssistantTerminal)
-            .await
-            .expect_err("listener failure remains fatal");
-
-        assert!(matches!(error, crate::TurnError::Fatal(_)));
-        let accumulated = agent.accumulated_usage();
-        assert_eq!(accumulated.input, 7);
-        assert_eq!(accumulated.output, 11);
-        assert_eq!(accumulated.cache_write, 13);
-        assert_eq!(accumulated.cache_read, 17);
-        assert_eq!(accumulated.total_tokens, 48);
-        assert!((accumulated.cost.total - 0.25).abs() < f64::EPSILON);
-    }
-
-    #[tokio::test]
-    async fn compaction_accounting_delivers_one_complete_event_before_listener_failure() {
-        let mut agent = build_agent(Vec::new(), Vec::new());
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&events);
-        let _first = agent.subscribe(listener_from_sync(move |event| {
-            recorded.lock().unwrap().push(event.clone());
-        }));
-        let _second = agent.subscribe(Arc::new(|_| {
-            Box::pin(async { Err(crate::BoxError::from("injected listener failure")) })
-        }));
-        let delta = Usage {
-            input: 7,
-            total_tokens: 7,
-            ..Usage::default()
-        };
-
-        let error = agent
-            .account_usage(
-                &delta,
-                UsageAccounting::CommittedCompaction {
-                    reason: CompactionReason::Manual,
-                    tokens_before: 200,
-                    tokens_after: 100,
-                    summary: "checkpoint".to_string(),
-                },
-            )
-            .await
-            .expect_err("listener failure remains fatal");
-
-        assert!(matches!(error, crate::TurnError::Fatal(_)));
-        let events = events.lock().unwrap();
-        let [
-            AgentEvent::CompactionEnd {
-                agent_id: AgentId::Main,
-                reason: CompactionReason::Manual,
-                tokens_before: 200,
-                tokens_after: 100,
-                usage: Some(usage),
-                summary: Some(summary),
-                error: None,
-            },
-        ] = events.as_slice()
-        else {
-            panic!("expected one complete compaction event: {events:?}");
-        };
-        assert_eq!(summary, "checkpoint");
-        assert_eq!(usage.accumulated_input, 0);
-        assert_eq!(usage.turn_input, 7);
-        assert_eq!(agent.accumulated_usage().input, 7);
-    }
-
-    #[tokio::test]
-    async fn committed_compaction_accounting_survives_future_cancellation() {
-        let mut agent = build_agent(Vec::new(), Vec::new());
-        let listener_entered = Arc::new(tokio::sync::Notify::new());
-        let entered = Arc::clone(&listener_entered);
-        let _subscription = agent.subscribe(Arc::new(move |_| {
-            let entered = Arc::clone(&entered);
-            Box::pin(async move {
-                entered.notify_one();
-                std::future::pending().await
-            })
-        }));
-        let delta = Usage {
-            served_speed: None,
-            input: 7,
-            output: 11,
-            cache_write: 13,
-            cache_read: 17,
-            total_tokens: 48,
-            cost: UsageCost {
-                total: 0.25,
-                ..UsageCost::default()
-            },
-        };
-        let mut accounting = Box::pin(agent.account_usage(
-            &delta,
-            UsageAccounting::CommittedCompaction {
-                reason: CompactionReason::Manual,
-                tokens_before: 200,
-                tokens_after: 100,
-                summary: "checkpoint".to_string(),
-            },
-        ));
-
-        tokio::select! {
-            () = listener_entered.notified() => {}
-            result = &mut accounting => panic!("listener did not hold accounting: {result:?}"),
-        }
-        drop(accounting);
-
-        let accumulated = agent.accumulated_usage();
-        assert_eq!(accumulated.input, 7);
-        assert_eq!(accumulated.output, 11);
-        assert_eq!(accumulated.cache_write, 13);
-        assert_eq!(accumulated.cache_read, 17);
-        assert_eq!(accumulated.total_tokens, 48);
-        assert!((accumulated.cost.total - 0.25).abs() < f64::EPSILON);
     }
 
     #[tokio::test]
@@ -5236,15 +5594,11 @@ mod event_protocol_tests {
         let mut agent = build_agent(scripts, vec![ping]);
         // Mirror what `SessionContextWrapper::spawn_agent` does in
         // production: tagging the agent with its sub-agent id keeps
-        // bus events aligned to the [`ThreadKind::Subagent`]
-        // entries the persistence listener would write.
+        // bus events aligned to the [`ThreadKind::Sub`]
+        // entries the journal would write.
         agent.set_agent_id(AgentId::Sub(1));
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         agent
             .run_single_turn("run ping".to_string())
@@ -5254,32 +5608,19 @@ mod event_protocol_tests {
         let events = recorded.lock().unwrap().clone();
         let expected = vec![
             EventLabel::AgentStart(AgentId::Sub(1)),
-            // The sub-agent's user prompt brackets with
-            // MessageStart/End around the User wire-message; the
-            // persistence listener subscribes to MessageEnd
-            // directly.
-            EventLabel::Message {
+            // The sub-agent's user prompt is stored before the
+            // first round.
+            EventLabel::Stored {
                 agent_id: AgentId::Sub(1),
-                phase: "start",
                 kind: "User",
             },
-            EventLabel::Message {
-                agent_id: AgentId::Sub(1),
-                phase: "end",
-                kind: "User",
-            },
-            EventLabel::TurnStart(AgentId::Sub(1)),
+            EventLabel::RoundStart(AgentId::Sub(1)),
             // First inference: MessageStart opens the assistant
             // slot, the streaming protocol's Start event flows
             // through MessageUpdate (script step 0 emits Start
-            // + Done), then MessageEnd carries the finalized
-            // tool-use message (persistence subscribes to
-            // MessageEnd directly).
-            EventLabel::Message {
-                agent_id: AgentId::Sub(1),
-                phase: "start",
-                kind: "Assistant",
-            },
+            // + Done), then the finalized tool-use message is
+            // stored.
+            EventLabel::MessageStart(AgentId::Sub(1)),
             EventLabel::MessageStream {
                 agent_id: AgentId::Sub(1),
                 event_kind: "start",
@@ -5288,50 +5629,33 @@ mod event_protocol_tests {
                 agent_id: AgentId::Sub(1),
                 event_kind: "done",
             },
-            EventLabel::Message {
+            EventLabel::Stored {
                 agent_id: AgentId::Sub(1),
-                phase: "end",
                 kind: "Assistant",
             },
-            EventLabel::UsageUpdate(AgentId::Sub(1)),
             EventLabel::ToolExecutionStart {
                 agent_id: AgentId::Sub(1),
                 call_id: "tu-1".to_string(),
                 tool: "ping".to_string(),
             },
-            // After each tool call: MessageStart/End around the
-            // ToolResult wire-message, then ToolExecutionEnd with
-            // the structured renderer payload.
-            EventLabel::Message {
+            // After each tool call: the stored ToolResult
+            // wire-message, which carries the result, then
+            // ToolExecutionEnd, which says the call ended.
+            EventLabel::Stored {
                 agent_id: AgentId::Sub(1),
-                phase: "start",
-                kind: "ToolResult",
-            },
-            EventLabel::Message {
-                agent_id: AgentId::Sub(1),
-                phase: "end",
                 kind: "ToolResult",
             },
             EventLabel::ToolExecutionEnd {
                 agent_id: AgentId::Sub(1),
                 call_id: "tu-1".to_string(),
                 tool: "ping".to_string(),
-                summary: "ping".to_string(),
-                body: "pong".to_string(),
                 is_error: false,
             },
-            // The tool turn closes with `TurnEnd` (carrying the
-            // assistant message + the ping tool result), then the
-            // next turn opens with a fresh `TurnStart`.
-            EventLabel::Other("TurnEnd"),
-            EventLabel::TurnStart(AgentId::Sub(1)),
-            // Second inference: same Start/stream/End bracket as
-            // the first; the model returned plain text this time.
-            EventLabel::Message {
-                agent_id: AgentId::Sub(1),
-                phase: "start",
-                kind: "Assistant",
-            },
+            // The next round opens with a fresh `RoundStart`.
+            EventLabel::RoundStart(AgentId::Sub(1)),
+            // Second inference: same start, stream and stored
+            // response as the first; the model returned plain text this time.
+            EventLabel::MessageStart(AgentId::Sub(1)),
             EventLabel::MessageStream {
                 agent_id: AgentId::Sub(1),
                 event_kind: "start",
@@ -5340,24 +5664,43 @@ mod event_protocol_tests {
                 agent_id: AgentId::Sub(1),
                 event_kind: "done",
             },
-            EventLabel::Message {
+            EventLabel::Stored {
                 agent_id: AgentId::Sub(1),
-                phase: "end",
                 kind: "Assistant",
             },
-            EventLabel::UsageUpdate(AgentId::Sub(1)),
-            EventLabel::Other("TurnEnd"),
             EventLabel::AgentEnd(AgentId::Sub(1)),
         ];
         assert_eq!(events, expected, "unexpected event sequence: {events:#?}");
+        assert_eq!(
+            tool_results(&agent),
+            [("ping".to_string(), "pong".to_string(), false)],
+            "the stored result carries the tool's payload"
+        );
+    }
+
+    /// Summary, body and error flag of every tool result in `agent`'s
+    /// transcript, which holds what the agent stored.
+    fn tool_results(agent: &Agent) -> Vec<(String, String, bool)> {
+        let results = agent.messages().into_iter().filter_map(|message| {
+            let Some(Message::ToolResult(result)) = message.as_stored_wire() else {
+                return None;
+            };
+            let details = result.details.clone().expect("a result has details");
+            let details: ToolDetails = serde_json::from_value(details).expect("tool details");
+            let ToolDetails::Text { summary, body } = details else {
+                panic!("a text result: {details:?}");
+            };
+            Some((summary, body, result.is_error))
+        });
+        results.collect()
     }
 
     #[tokio::test]
-    async fn turn_end_carries_message_and_results_agent_end_carries_transcript() {
-        // A tool-use turn followed by a text turn. Each `TurnEnd`
-        // carries that turn's finalized assistant message. The tool
-        // turn also carries its one tool result, the text turn none.
-        // `AgentEnd` carries the full transcript snapshot.
+    async fn a_turn_ends_after_the_messages_of_its_rounds_are_stored() {
+        // A tool-use round followed by a text round. The tool round
+        // stores its response and its one tool result, the text round its
+        // response. `AgentEnd` follows, with the whole turn in the
+        // transcript.
         let scripts = vec![
             finalize_script(finalize_tool_use("tu-1", "ping")),
             finalize_script(finalize_text("done")),
@@ -5365,15 +5708,32 @@ mod event_protocol_tests {
         let mut agent = build_agent(scripts, vec![PingTool.into()]);
         agent.set_agent_id(AgentId::Main);
 
-        let captured: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if matches!(
-                event,
-                AgentEvent::TurnEnd { .. } | AgentEvent::AgentEnd { .. }
-            ) {
-                captured_clone.lock().unwrap().push(event.clone());
-            }
+        let store = MemoryStore::default();
+        agent.set_store(Arc::new(store.clone()));
+        let timeline: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored = Arc::clone(&timeline);
+        store.watch(move |item| {
+            let Stored::Message { message, .. } = item else {
+                return;
+            };
+            let what = match message.as_stored_wire() {
+                Some(Message::User(_)) => "user".to_string(),
+                Some(Message::Assistant(assistant)) => {
+                    let calls = assistant.content.iter();
+                    let calls = calls.filter(|c| matches!(c, AssistantContent::ToolCall(_)));
+                    let texts = assistant.content.iter();
+                    let texts = texts.filter(|c| matches!(c, AssistantContent::Text(_)));
+                    format!("assistant calls={} texts={}", calls.count(), texts.count())
+                }
+                Some(Message::ToolResult(result)) => format!("result of {}", result.tool_name),
+                None => "other".to_string(),
+            };
+            stored.lock().unwrap().push(what);
+        });
+        let announced = Arc::clone(&timeline);
+        let _handle = agent.subscribe(listener_from_sync(move |event| match event {
+            AgentEvent::AgentEnd { .. } => announced.lock().unwrap().push("agent end".into()),
+            _ => {}
         }));
 
         agent
@@ -5381,65 +5741,23 @@ mod event_protocol_tests {
             .await
             .expect("run");
 
-        let events = captured.lock().unwrap().clone();
         assert_eq!(
-            events.len(),
-            3,
-            "two TurnEnds then one AgentEnd: {events:#?}"
+            *timeline.lock().unwrap(),
+            [
+                "user",
+                // First round: the tool-use response and the ping result.
+                "assistant calls=1 texts=0",
+                "result of ping",
+                // Second round: the text reply, no tools.
+                "assistant calls=0 texts=1",
+                "agent end",
+            ]
         );
-
-        // First turn: the tool-use assistant message + the ping result.
-        match &events[0] {
-            AgentEvent::TurnEnd {
-                message,
-                tool_results,
-                ..
-            } => {
-                assert!(
-                    message
-                        .content
-                        .iter()
-                        .any(|c| matches!(c, AssistantContent::ToolCall(_))),
-                    "first turn's message carries the tool call"
-                );
-                assert_eq!(tool_results.len(), 1, "one tool result this turn");
-                assert_eq!(tool_results[0].tool_name, "ping");
-            }
-            other => panic!("expected TurnEnd, got {other:?}"),
-        }
-
-        // Second turn: the text reply, no tools.
-        match &events[1] {
-            AgentEvent::TurnEnd {
-                message,
-                tool_results,
-                ..
-            } => {
-                assert!(tool_results.is_empty(), "text turn calls no tools");
-                assert!(
-                    message
-                        .content
-                        .iter()
-                        .any(|c| matches!(c, AssistantContent::Text(_))),
-                    "second turn's message carries text"
-                );
-            }
-            other => panic!("expected TurnEnd, got {other:?}"),
-        }
-
-        // AgentEnd snapshots the whole transcript: user prompt, the
-        // tool-use assistant message, its tool result, and the final
-        // text assistant message.
-        match &events[2] {
-            AgentEvent::AgentEnd { messages, .. } => {
-                assert_eq!(
-                    messages.len(),
-                    4,
-                    "transcript snapshot: user + assistant + tool_result + assistant"
-                );
-            }
-            other => panic!("expected AgentEnd, got {other:?}"),
-        }
+        assert_eq!(
+            agent.messages().len(),
+            4,
+            "transcript: user + assistant + tool_result + assistant"
+        );
     }
 
     #[tokio::test]
@@ -5525,13 +5843,12 @@ mod event_protocol_tests {
 
     #[tokio::test]
     async fn tool_result_persistence_event_carries_structured_details_by_id() {
-        // Every tool call produces a `MessageEnd { ToolResult }`
-        // event whose `details` field carries the structured
-        // [`ToolDetails`] payload serialized to `Value`. A
-        // downstream persistence listener relies on this so the
+        // Every tool call stores a `ToolResult` message whose
+        // `details` field carries the structured [`ToolDetails`]
+        // payload serialized to `Value`, so the
         // on-disk record can pin both the LLM-facing content (used
         // by the next inference) and the renderer payload (used by
-        // resumed sessions to rehydrate diffs / todo snapshots /
+        // resumed sessions to rehydrate diffs /
         // bash exit codes / sub-agent reports without re-running
         // the tool).
         use crate::message::AgentMessageKind;
@@ -5543,38 +5860,29 @@ mod event_protocol_tests {
         let mut agent = build_agent(scripts, vec![ping]);
         agent.set_agent_id(AgentId::Sub(42));
 
-        let captured: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            // Capture every `MessageEnd` carrying a `ToolResult`
-            // so the test can assert on the rich payload.
-            if let AgentEvent::MessageEnd { message, .. } = event {
-                if matches!(
-                    &message.kind,
-                    AgentMessageKind::Wire(Message::ToolResult(_))
-                ) {
-                    captured_clone.lock().unwrap().push(event.clone());
-                }
-            }
-        }));
+        let store = memory_store(&mut agent);
 
         agent
             .run_single_turn("run ping".to_string())
             .await
             .expect("run_single_turn");
 
-        let events = captured.lock().unwrap().clone();
+        // Every stored `ToolResult`, so the test can assert on the rich
+        // payload.
+        let mut results = stored_messages(&store);
+        results.retain(|message| {
+            matches!(
+                &message.kind,
+                AgentMessageKind::Wire(Message::ToolResult(_))
+            )
+        });
         assert_eq!(
-            events.len(),
+            results.len(),
             1,
-            "expected exactly one ToolResult MessageEnd event: {events:#?}"
+            "expected exactly one stored ToolResult: {results:#?}"
         );
-
-        let AgentEvent::MessageEnd { message, .. } = &events[0] else {
-            panic!("captured non-MessageEnd event: {:#?}", events[0]);
-        };
-        let AgentMessageKind::Wire(Message::ToolResult(tr)) = &message.kind else {
-            panic!("captured MessageEnd with non-ToolResult body: {message:#?}");
+        let AgentMessageKind::Wire(Message::ToolResult(tr)) = &results[0].kind else {
+            unreachable!("only tool results were kept");
         };
 
         assert_eq!(tr.tool_call_id, "tu-only");
@@ -5701,26 +6009,18 @@ mod event_protocol_tests {
             ],
             Vec::new(),
         );
-        agent
-            .message_queues
-            .set_context(AgentId::Main, Some("snapshot".into()));
+        agent.context.set(Some("snapshot".into()));
         assert!(matches!(
             agent.wake(CancellationToken::new()).await.unwrap(),
             crate::WakeOutcome::Empty
         ));
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::MessageEnd { message, .. } = event {
-                sink.lock().unwrap().push(message.clone());
-            }
-        }));
+        let waiting = memory_store(&mut agent);
         agent
             .prompt("real user".into(), CancellationToken::new())
             .await
             .unwrap();
         {
-            let messages = recorded.lock().unwrap();
+            let messages = stored_messages(&waiting);
             assert!(matches!(
                 messages[0].kind,
                 AgentMessageKind::InternalContext(_)
@@ -5730,20 +6030,14 @@ mod event_protocol_tests {
                 AgentMessageKind::Wire(Message::User(_))
             ));
         }
-        agent
-            .message_queues
-            .set_context(AgentId::Main, Some("stale goal".into()));
-        agent
-            .message_queues
-            .set_context(AgentId::Main, Some("revised goal".into()));
-        agent
-            .message_queues
-            .append_follow_up(AgentId::Main, "new user request");
+        agent.context.set(Some("stale goal".into()));
+        agent.context.set(Some("revised goal".into()));
+        waiting.follow_up(AgentId::Main, "new user request");
         agent
             .prompt_context("continue goal".into(), None, CancellationToken::new())
             .await
             .unwrap();
-        let messages = recorded.lock().unwrap();
+        let messages = stored_messages(&waiting);
         assert!(matches!(
             &messages[3].kind,
             AgentMessageKind::InternalContext(context) if context.text == "continue goal"
@@ -5759,7 +6053,7 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn run_single_turn_brackets_with_agent_lifecycle() {
         // Drives `run_single_turn` (the public sub-agent entry
-        // point) and verifies the bus brackets every run with an
+        // point) and verifies the bus brackets every turn with an
         // `AgentStart` / `AgentEnd` pair tagged with the agent's
         // id.
         let scripts = vec![finalize_script(finalize_text("ok"))];
@@ -5767,11 +6061,7 @@ mod event_protocol_tests {
         let mut agent = build_agent(scripts, Vec::new());
         agent.set_agent_id(AgentId::Sub(7));
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         agent
             .run_single_turn("test prompt".to_string())
@@ -5783,22 +6073,12 @@ mod event_protocol_tests {
             events,
             vec![
                 EventLabel::AgentStart(AgentId::Sub(7)),
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Sub(7),
-                    phase: "start",
                     kind: "User",
                 },
-                EventLabel::Message {
-                    agent_id: AgentId::Sub(7),
-                    phase: "end",
-                    kind: "User",
-                },
-                EventLabel::TurnStart(AgentId::Sub(7)),
-                EventLabel::Message {
-                    agent_id: AgentId::Sub(7),
-                    phase: "start",
-                    kind: "Assistant",
-                },
+                EventLabel::RoundStart(AgentId::Sub(7)),
+                EventLabel::MessageStart(AgentId::Sub(7)),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Sub(7),
                     event_kind: "start",
@@ -5807,13 +6087,10 @@ mod event_protocol_tests {
                     agent_id: AgentId::Sub(7),
                     event_kind: "done",
                 },
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Sub(7),
-                    phase: "end",
                     kind: "Assistant",
                 },
-                EventLabel::UsageUpdate(AgentId::Sub(7)),
-                EventLabel::Other("TurnEnd"),
                 EventLabel::AgentEnd(AgentId::Sub(7)),
             ],
             "unexpected event sequence: {events:#?}"
@@ -5821,21 +6098,16 @@ mod event_protocol_tests {
     }
 
     #[tokio::test]
-    async fn prompt_emits_user_message_lifecycle_events() {
-        // The top-level entry point appends the user prompt to the
-        // transcript and emits a `MessageStart` / `MessageEnd` pair
-        // for it before the assistant turn loop begins. This is the
-        // contract the binary's persistence listener relies on to
-        // write the user's typed input to disk.
+    async fn prompt_stores_the_user_message_before_the_first_round() {
+        // The top-level entry point stores the user prompt and
+        // appends it to the transcript before the round loop
+        // begins. This is what writes the user's typed input to
+        // disk.
         let scripts = vec![finalize_script(finalize_text("done"))];
 
         let mut agent = build_agent(scripts, Vec::new());
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         agent
             .prompt("hello agent".to_string(), CancellationToken::new())
@@ -5847,22 +6119,12 @@ mod event_protocol_tests {
             events,
             vec![
                 EventLabel::AgentStart(AgentId::Main),
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Main,
-                    phase: "start",
                     kind: "User",
                 },
-                EventLabel::Message {
-                    agent_id: AgentId::Main,
-                    phase: "end",
-                    kind: "User",
-                },
-                EventLabel::TurnStart(AgentId::Main),
-                EventLabel::Message {
-                    agent_id: AgentId::Main,
-                    phase: "start",
-                    kind: "Assistant",
-                },
+                EventLabel::RoundStart(AgentId::Main),
+                EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,
                     event_kind: "start",
@@ -5871,13 +6133,10 @@ mod event_protocol_tests {
                     agent_id: AgentId::Main,
                     event_kind: "done",
                 },
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Main,
-                    phase: "end",
                     kind: "Assistant",
                 },
-                EventLabel::UsageUpdate(AgentId::Main),
-                EventLabel::Other("TurnEnd"),
                 EventLabel::AgentEnd(AgentId::Main),
             ],
             "unexpected event sequence: {events:#?}"
@@ -5921,14 +6180,14 @@ mod event_protocol_tests {
 
     #[tokio::test]
     async fn continue_run_drives_existing_transcript_without_appending() {
-        // `continue_run` is the recovery / continuation entry point:
+        // `continue_turn` is the recovery / continuation entry point:
         // the binary uses it after a recoverable error to retry
         // inference against the user message that's already on the
-        // transcript, without re-emitting a `MessageStart`/`MessageEnd`
-        // for the user prompt (the prior `prompt` call already wrote
-        // it). Here we seed a transcript ending in a user-role
-        // message and verify `continue_run` drives one assistant
-        // turn without firing any extra User message events.
+        // transcript, without storing the user prompt again (the
+        // prior `prompt` call already wrote it). Here we seed a
+        // transcript ending in a user-role message and verify
+        // `continue_turn` drives one turn without storing any extra
+        // User message.
         let scripts = vec![finalize_script(finalize_text("retried"))];
 
         // Seed a user-role last message — typically the prompt the
@@ -5942,31 +6201,23 @@ mod event_protocol_tests {
             )))],
         );
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         agent
-            .continue_run(CancellationToken::new())
+            .continue_turn(CancellationToken::new())
             .await
-            .expect("continue_run");
+            .expect("continue_turn");
 
         let events = recorded.lock().unwrap().clone();
         assert_eq!(
             events,
             vec![
                 EventLabel::AgentStart(AgentId::Main),
-                // No User-message bracketing here — that's the
-                // distinguishing feature of `continue_run` vs
+                // No stored User message here — that's the
+                // distinguishing feature of `continue_turn` vs
                 // `prompt`.
-                EventLabel::TurnStart(AgentId::Main),
-                EventLabel::Message {
-                    agent_id: AgentId::Main,
-                    phase: "start",
-                    kind: "Assistant",
-                },
+                EventLabel::RoundStart(AgentId::Main),
+                EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,
                     event_kind: "start",
@@ -5975,13 +6226,10 @@ mod event_protocol_tests {
                     agent_id: AgentId::Main,
                     event_kind: "done",
                 },
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Main,
-                    phase: "end",
                     kind: "Assistant",
                 },
-                EventLabel::UsageUpdate(AgentId::Main),
-                EventLabel::Other("TurnEnd"),
                 EventLabel::AgentEnd(AgentId::Main),
             ],
             "unexpected event sequence: {events:#?}"
@@ -5996,7 +6244,7 @@ mod event_protocol_tests {
     async fn continue_run_rejects_assistant_role_last_message() {
         // The wire layer requires the transcript to end in a
         // user-role (or tool-result) message before inference.
-        // `continue_run` enforces that precondition with a fatal
+        // `continue_turn` enforces that precondition with a fatal
         // error rather than letting the model API surface an
         // obscure 4xx.
         // Seed an assistant-role last message.
@@ -6013,9 +6261,9 @@ mod event_protocol_tests {
         );
 
         let err = agent
-            .continue_run(CancellationToken::new())
+            .continue_turn(CancellationToken::new())
             .await
-            .expect_err("continue_run must reject assistant-role last message");
+            .expect_err("continue_turn must reject assistant-role last message");
         assert!(
             matches!(err, crate::TurnError::Fatal(_)),
             "expected Fatal error, got: {err:?}"
@@ -6030,9 +6278,9 @@ mod event_protocol_tests {
         let mut agent = build_agent(Vec::new(), Vec::new());
 
         let err = agent
-            .continue_run(CancellationToken::new())
+            .continue_turn(CancellationToken::new())
             .await
-            .expect_err("continue_run must reject empty transcript");
+            .expect_err("continue_turn must reject empty transcript");
         assert!(
             matches!(err, crate::TurnError::Fatal(_)),
             "expected Fatal error, got: {err:?}"
@@ -6042,11 +6290,11 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn continue_run_accepts_task_notification_last_message() {
         // A task notification has no stored wire message but projects to
-        // a user-role message, so a notice-tailed transcript is a valid
+        // a user-role message, so a notification-tailed transcript is a valid
         // provider request. This is the wake+overflow recovery shape: a
-        // task finishes while idle, its notice is drained as the tail,
+        // task finishes while idle, its notification is drained as the tail,
         // inference overflows, and compaction reseeds a transcript ending
-        // in the notice. `continue_run` must accept it rather than
+        // in the notification. `continue_turn` must accept it rather than
         // fatal-error on the missing stored wire message.
         let scripts = vec![finalize_script(finalize_text("woke up"))];
         let mut agent = build_agent_with_transcript(
@@ -6061,9 +6309,9 @@ mod event_protocol_tests {
         );
 
         agent
-            .continue_run(CancellationToken::new())
+            .continue_turn(CancellationToken::new())
             .await
-            .expect("continue_run must accept a task-notification tail");
+            .expect("continue_turn must accept a task-notification tail");
     }
 
     #[tokio::test]
@@ -6118,11 +6366,7 @@ mod event_protocol_tests {
         let scripts = vec![finalize_script(finalize_text("should not run"))];
         let mut agent = build_agent(scripts, Vec::new());
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         let token = CancellationToken::new();
         token.cancel();
@@ -6137,16 +6381,9 @@ mod event_protocol_tests {
         );
 
         let events = recorded.lock().unwrap().clone();
-        let saw_assistant_start = events.iter().any(|ev| {
-            matches!(
-                ev,
-                EventLabel::Message {
-                    phase: "start",
-                    kind: "Assistant",
-                    ..
-                }
-            )
-        });
+        let saw_assistant_start = events
+            .iter()
+            .any(|ev| matches!(ev, EventLabel::MessageStart(_)));
         assert!(
             !saw_assistant_start,
             "pre-cancelled prompt must not open an assistant slot, got: {events:?}"
@@ -6354,11 +6591,11 @@ mod event_protocol_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn truncated_turn_is_retried_then_succeeds() {
+    async fn truncated_response_is_retried_then_succeeds() {
         // A provider stream that drops before its terminal frame
         // surfaces as a transient `Error` (via
         // `AssistantMessageEvent::truncated`). The agent's retry layer
-        // must re-issue the turn rather than accept the truncated turn
+        // must re-issue the request rather than accept the truncated response
         // as final. Strict-mode provider: exactly two inferences are
         // scripted (the truncation, then the recovery), so a missing
         // retry would surface `Recoverable` and a spurious extra
@@ -6369,11 +6606,7 @@ mod event_protocol_tests {
         ];
         let mut agent = build_agent(scripts, Vec::new());
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, _store, recorded) = observe(&mut agent);
 
         let final_text = agent
             .run_single_turn("hello".to_string())
@@ -6393,26 +6626,18 @@ mod event_protocol_tests {
             .collect();
         assert_eq!(retries, vec![1], "expected exactly one stream retry");
 
-        // The retry re-runs the same turn's inference, so it must not
-        // re-bracket the turn: exactly one `TurnStart` and one
-        // `TurnEnd` despite the two inference attempts.
+        // The retry re-runs the same round's inference, so it must not
+        // announce the round again: exactly one `RoundStart` despite the
+        // two inference attempts.
         let recorded = recorded.lock().unwrap();
-        let turn_starts = recorded
+        let round_starts = recorded
             .iter()
-            .filter(|l| matches!(l, EventLabel::TurnStart(_)))
+            .filter(|l| matches!(l, EventLabel::RoundStart(_)))
             .count();
-        let turn_ends = recorded
-            .iter()
-            .filter(|l| matches!(l, EventLabel::Other("TurnEnd")))
-            .count();
-        assert_eq!(turn_starts, 1, "a retry must not emit a second TurnStart");
-        assert_eq!(
-            turn_ends, 1,
-            "the turn closes once, after the retry succeeds"
-        );
+        assert_eq!(round_starts, 1, "a retry must not emit a second RoundStart");
         drop(recorded);
 
-        // Only the recovered turn — not the truncated one — landed on
+        // Only the recovered response — not the truncated one — landed on
         // the transcript.
         let messages = agent.messages();
         let last_assistant = match messages.last().and_then(|m| m.as_stored_wire()) {
@@ -6485,33 +6710,28 @@ mod event_protocol_tests {
     }
 
     /// The load-bearing premise of resume fidelity: a failing sub-agent turn
-    /// still emits a `MessageEnd` for its error terminal, carrying
-    /// `stop_reason == Error`, even though that message is kept out of the
-    /// in-memory transcript. The persistence listener writes every
-    /// `MessageEnd` to disk, so replay reconstructs `Failed` from this
-    /// terminal. If this stopped holding, resume would silently report a
-    /// failed sub as `Completed`.
+    /// still stores its error terminal, carrying `stop_reason == Error`,
+    /// even though that message is kept out of the in-memory transcript.
+    /// Replay reconstructs `Failed` from this terminal. If this stopped
+    /// holding, resume would silently report a failed sub as `Completed`.
     #[tokio::test]
-    async fn a_failed_turn_emits_an_error_stop_reason_terminal() {
+    async fn a_failed_turn_stores_an_error_stop_reason_terminal() {
         let mut agent = build_agent(vec![overflow_error_script()], Vec::new());
-
-        let stop_reasons: Arc<Mutex<Vec<StopReason>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&stop_reasons);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::MessageEnd { message, .. } = event
-                && let Some(Message::Assistant(a)) = message.as_stored_wire()
-            {
-                seen.lock().unwrap().push(a.stop_reason.clone());
-            }
-        }));
+        let store = memory_store(&mut agent);
 
         let result = agent.run_single_turn("hi".to_string()).await;
         assert!(result.is_err(), "non-retryable overflow surfaces as error");
 
+        let stop_reasons: Vec<StopReason> = stored_messages(&store)
+            .iter()
+            .filter_map(|message| match message.as_stored_wire() {
+                Some(Message::Assistant(a)) => Some(a.stop_reason.clone()),
+                _ => None,
+            })
+            .collect();
         assert!(
-            stop_reasons.lock().unwrap().contains(&StopReason::Error),
-            "the error terminal must be emitted so persistence records it and \
-             replay can reconstruct Failed"
+            stop_reasons.contains(&StopReason::Error),
+            "the error terminal must be stored so replay can reconstruct Failed"
         );
     }
 
@@ -6623,26 +6843,14 @@ mod event_protocol_tests {
         });
         agent.set_before_tool_call(Some(hook));
 
-        // Capture every `ToolExecutionEnd` so we can assert the
-        // mutated args reached the tool's execute body.
-        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let bodies_clone = Arc::clone(&bodies);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::ToolExecutionEnd {
-                result: ToolDetails::Text { body, .. },
-                ..
-            } = event
-            {
-                bodies_clone.lock().unwrap().push(body.clone());
-            }
-        }));
-
         agent
             .run_single_turn("run echo".to_string())
             .await
             .expect("run_single_turn");
 
-        let recorded = bodies.lock().unwrap().clone();
+        // The result says what the tool's execute body was given.
+        let results = tool_results(&agent);
+        let recorded: Vec<_> = results.iter().map(|(_, body, _)| body.as_str()).collect();
         assert_eq!(
             recorded,
             vec!["flag=true"],
@@ -6705,28 +6913,15 @@ mod event_protocol_tests {
         });
         agent.set_before_tool_call(Some(hook));
 
-        let outcomes: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
-        let outcomes_clone = Arc::clone(&outcomes);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::ToolExecutionEnd {
-                result: ToolDetails::Text { summary, .. },
-                is_error,
-                ..
-            } = event
-            {
-                outcomes_clone
-                    .lock()
-                    .unwrap()
-                    .push((summary.clone(), *is_error));
-            }
-        }));
-
         agent
             .run_single_turn("attempt denied".to_string())
             .await
             .expect("run_single_turn");
 
-        let recorded = outcomes.lock().unwrap().clone();
+        let results = tool_results(&agent).into_iter();
+        let recorded: Vec<_> = results
+            .map(|(summary, _, error)| (summary, error))
+            .collect();
         assert_eq!(
             recorded,
             vec![("denied: blocked by policy".to_string(), true)]
@@ -6758,40 +6953,25 @@ mod event_protocol_tests {
         });
         agent.set_after_tool_call(Some(hook));
 
-        let outcomes: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
-        let outcomes_clone = Arc::clone(&outcomes);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::ToolExecutionEnd {
-                result: ToolDetails::Text { body, .. },
-                is_error,
-                ..
-            } = event
-            {
-                outcomes_clone
-                    .lock()
-                    .unwrap()
-                    .push((body.clone(), *is_error));
-            }
-        }));
-
         agent
             .run_single_turn("run ping".to_string())
             .await
             .expect("run_single_turn");
 
-        let recorded = outcomes.lock().unwrap().clone();
+        let results = tool_results(&agent).into_iter();
+        let recorded: Vec<_> = results.map(|(_, body, error)| (body, error)).collect();
         assert_eq!(recorded, vec![("[redacted]".to_string(), true)]);
     }
 
     #[tokio::test]
-    async fn should_stop_after_turn_hook_ends_turn_before_next_inference() {
+    async fn should_stop_after_round_hook_ends_turn_before_next_inference() {
         // The hook returns `true` so the agent breaks out of the
-        // turn loop after the first tool batch — no second
+        // round loop after the first tool batch — no second
         // inference is run, and the strict-mode scripted provider
         // would panic if a second inference were attempted.
         use std::sync::Arc;
 
-        use crate::hooks::ShouldStopAfterTurnHook;
+        use crate::hooks::ShouldStopAfterRoundHook;
 
         // Only one script: the tool_use. If the hook fails to
         // short-circuit, the loop would call `stream_simple` a
@@ -6799,10 +6979,10 @@ mod event_protocol_tests {
         let scripts = vec![finalize_script(finalize_tool_use("tu-1", "ping"))];
         let mut agent = build_agent(scripts, vec![PingTool.into()]);
 
-        let hook: ShouldStopAfterTurnHook = Arc::new(|| Box::pin(async { true }));
-        agent.set_should_stop_after_turn(Some(hook));
+        let hook: ShouldStopAfterRoundHook = Arc::new(|| Box::pin(async { true }));
+        agent.set_should_stop_after_round(Some(hook));
 
-        // Sanity check: the run completes without panicking.
+        // Sanity check: the turn completes without panicking.
         agent
             .run_single_turn("run ping".to_string())
             .await
@@ -7082,6 +7262,7 @@ mod event_protocol_tests {
         let original_model = Arc::clone(&parent.model_info);
         let registry = SubAgentRegistry::default();
         parent.set_sub_agent_registry(registry.clone());
+        let store = memory_store(&mut parent);
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         let _subscription = parent.subscribe(listener_from_sync(move |event| {
@@ -7142,24 +7323,36 @@ mod event_protocol_tests {
         assert_eq!(calls[0].1.messages.len(), 1);
         assert_eq!(calls[1].1.messages.len(), 3);
         let events = events.lock().unwrap();
-        assert!(events.iter().any(|event| matches!(event,
-            AgentEvent::SubAgentStart { parent: AgentId::Main, child: AgentId::Sub(1), tool_name, settings, background: false, .. }
+        let stored = store.stored();
+        assert!(stored.iter().any(|stored| matches!(stored,
+            Stored::SubAgentStart(crate::store::SubAgentStart { parent: AgentId::Main, child: 1, tool_name, settings, background: false, .. })
                 if tool_name == "consult" && settings.model_id == "selected-model" && settings.provider == "selected-provider"
                 && settings.thinking == "high" && settings.thinking_display == "visible" && settings.speed == "fast"
         )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEvent::SubAgentEnd {
+        assert!(stored.iter().any(|stored| matches!(
+            stored,
+            Stored::SubAgentEnd {
                 parent: AgentId::Main,
-                child: AgentId::Sub(1),
+                child: 1,
                 report,
                 conclusion: SubAgentConclusion::Completed,
             } if report == "selected report"
         )));
-        assert!(events.iter().any(|event| matches!(event,
-            AgentEvent::ToolExecutionEnd { agent_id: AgentId::Main, result: ToolDetails::Text { body, .. }, is_error: false, .. }
-                if body == "selected report"
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolExecutionEnd {
+                agent_id: AgentId::Main,
+                is_error: false,
+                ..
+            }
         )));
+        assert_eq!(
+            tool_results(&parent)
+                .iter()
+                .map(|(_, body, error)| (body.as_str(), *error))
+                .collect::<Vec<_>>(),
+            [("selected report", false)]
+        );
     }
 
     /// After a spawn, the parent's injected registry retains the
@@ -7172,7 +7365,7 @@ mod event_protocol_tests {
         use crate::message::{AgentMessage, AgentMessageKind};
 
         // The parent and the sub-agent share one `ScriptedProvider`,
-        // so scripts are consumed in run order across both:
+        // so scripts are consumed in request order across both:
         //   0. parent emits the `agent` tool call,
         //   1. the sub-agent's single-turn text report,
         //   2. the parent's final text after the tool result.
@@ -7221,7 +7414,7 @@ mod event_protocol_tests {
     async fn re_prompting_retained_sub_agent_extends_its_transcript() {
         use crate::SubAgentRegistry;
 
-        // One shared `ScriptedProvider` serves scripts in run order
+        // One shared `ScriptedProvider` serves scripts in request order
         // across the parent and the sub-agent:
         //   0. parent emits the `agent` tool call,
         //   1. the sub-agent's initial single-turn report,
@@ -7301,14 +7494,14 @@ mod event_protocol_tests {
     // ---- Background agent spawns ------------------------------------------
 
     /// A background spawn returns a `Started` result with both ids,
-    /// retains the handle like a blocking spawn, still emits
-    /// `SubAgentEnd`, and delivers the child's report as a completion
-    /// notice.
+    /// retains the handle like a blocking spawn, still stores the run's
+    /// end, and delivers the child's report as a completion
+    /// notification.
     #[tokio::test]
     async fn background_spawn_delivers_report_notice() {
         use crate::SubAgentRegistry;
 
-        // Script consumption is deterministic: the stop-after-turn
+        // Script consumption is deterministic: the stop-after-round
         // hook ends the parent's turn right after the tool batch, so
         // only the detached child consumes script 1, and the wake
         // afterwards consumes script 2.
@@ -7322,15 +7515,11 @@ mod event_protocol_tests {
         let mut agent = build_agent(scripts, vec![tool.into()]);
         let sub_registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(sub_registry.clone());
-        let tasks = TaskRegistry::default();
-        agent.set_task_registry(tasks.clone());
-        let stop_hook: crate::hooks::ShouldStopAfterTurnHook =
+        let (tasks, store) = memory_tasks(&mut agent);
+        let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
-        agent.set_should_stop_after_turn(Some(stop_hook));
+        agent.set_should_stop_after_round(Some(stop_hook));
 
-        let sub_agent_ends: Arc<Mutex<Vec<(AgentId, AgentId, String)>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let sub_agent_ends_clone = Arc::clone(&sub_agent_ends);
         // The binary's submit/wake gating keys off the `Agent*`
         // bracketing of the child's run; record it so the test pins
         // that contract for background initial runs.
@@ -7342,17 +7531,6 @@ mod event_protocol_tests {
         let task_events: Arc<Mutex<Vec<(&'static str, TaskId)>>> = Arc::new(Mutex::new(Vec::new()));
         let task_events_clone = Arc::clone(&task_events);
         let _handle = agent.subscribe(listener_from_sync(move |event| match event {
-            AgentEvent::SubAgentEnd {
-                parent,
-                child,
-                report,
-                ..
-            } => {
-                sub_agent_ends_clone
-                    .lock()
-                    .unwrap()
-                    .push((*parent, *child, report.clone()));
-            }
             AgentEvent::AgentStart { agent_id, .. } if *agent_id == AgentId::Sub(1) => {
                 sub_lifecycle_clone.lock().unwrap().push("start");
             }
@@ -7378,19 +7556,32 @@ mod event_protocol_tests {
         // The handle is retained exactly like a blocking spawn's.
         assert_eq!(sub_registry.ids(), vec![1]);
 
-        // Quiescence includes the driver's notice and terminal bus events,
+        // Quiescence includes the driver's notification and terminal bus events,
         // not just its displayed status.
         assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
-        assert!(tasks.has_notices(AgentId::Main));
+        assert!(tasks.pending_notices(AgentId::Main) > 0);
         assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(0))));
         assert_eq!(
             *task_events.lock().unwrap(),
             vec![("start", 1), ("end", 1)],
             "TaskStart precedes TaskEnd"
         );
+        let sub_agent_ends: Vec<_> = store
+            .stored()
+            .into_iter()
+            .filter_map(|stored| match stored {
+                Stored::SubAgentEnd {
+                    parent,
+                    child,
+                    report,
+                    ..
+                } => Some((parent, child, report)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            *sub_agent_ends.lock().unwrap(),
-            vec![(AgentId::Main, AgentId::Sub(1), "sub report".to_string())]
+            sub_agent_ends,
+            vec![(AgentId::Main, 1, "sub report".to_string())]
         );
         // The detached run bracketed itself with `AgentStart(Sub 1)` /
         // `AgentEnd(Sub 1)` on the shared bus — while it ran, the
@@ -7402,7 +7593,7 @@ mod event_protocol_tests {
         let (_, read) = tasks.read(1).expect("task readable");
         assert_eq!(read.report.as_deref(), Some("sub report"));
 
-        // Wake drains the notice into the transcript.
+        // Wake drains the notification into the transcript.
         let outcome = agent
             .wake(CancellationToken::new())
             .await
@@ -7437,19 +7628,10 @@ mod event_protocol_tests {
 
         let (tool, started) = SpawnTool::background();
         let mut agent = build_agent(scripts, vec![tool.into()]);
-        let tasks = TaskRegistry::default();
-        agent.set_task_registry(tasks.clone());
-        let stop_hook: crate::hooks::ShouldStopAfterTurnHook =
+        let (tasks, store) = memory_tasks(&mut agent);
+        let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
-        agent.set_should_stop_after_turn(Some(stop_hook));
-
-        let conclusions: Arc<Mutex<Vec<SubAgentConclusion>>> = Arc::new(Mutex::new(Vec::new()));
-        let conclusions_clone = Arc::clone(&conclusions);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::SubAgentEnd { conclusion, .. } = event {
-                conclusions_clone.lock().unwrap().push(*conclusion);
-            }
-        }));
+        agent.set_should_stop_after_round(Some(stop_hook));
 
         agent
             .prompt("delegate".to_string(), CancellationToken::new())
@@ -7458,12 +7640,17 @@ mod event_protocol_tests {
         assert_eq!(*started.lock().unwrap(), vec![(1, 1)]);
 
         assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
-        assert!(tasks.has_notices(AgentId::Main));
+        assert!(tasks.pending_notices(AgentId::Main) > 0);
         assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(1))));
-        assert_eq!(
-            *conclusions.lock().unwrap(),
-            vec![SubAgentConclusion::Failed]
-        );
+        let conclusions: Vec<_> = store
+            .stored()
+            .into_iter()
+            .filter_map(|stored| match stored {
+                Stored::SubAgentEnd { conclusion, .. } => Some(conclusion),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conclusions, vec![SubAgentConclusion::Failed]);
         let (_, read) = tasks.read(1).expect("task readable");
         assert_eq!(
             read.report.as_deref(),
@@ -7523,11 +7710,10 @@ mod event_protocol_tests {
         let mut agent = build_agent_scripts(scripts, vec![tool.into()]);
         let sub_registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(sub_registry.clone());
-        let tasks = TaskRegistry::default();
-        agent.set_task_registry(tasks.clone());
-        let stop_hook: crate::hooks::ShouldStopAfterTurnHook =
+        let (tasks, waiting) = memory_tasks(&mut agent);
+        let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
-        agent.set_should_stop_after_turn(Some(stop_hook));
+        agent.set_should_stop_after_round(Some(stop_hook));
 
         agent
             .prompt("delegate".to_string(), CancellationToken::new())
@@ -7548,7 +7734,7 @@ mod event_protocol_tests {
         let (_, read) = tasks.read(1).expect("task readable");
         assert_eq!(read.report, None);
 
-        let notices = tasks.drain_notices(AgentId::Main);
+        let notices = waiting.notifications(AgentId::Main);
         assert_eq!(notices.len(), 1);
         assert_eq!(
             notices[0].body,
@@ -7559,7 +7745,7 @@ mod event_protocol_tests {
         assert!(sub_registry.get(1).is_some());
     }
 
-    // ---- Task-notice drain points ----------------------------------------
+    // ---- Task-notification drain points ----------------------------------------
 
     /// The projected user-facing text of an [`AgentMessage`], `None`
     /// for other roles.
@@ -7596,39 +7782,19 @@ mod event_protocol_tests {
         }
     }
 
-    /// Idle drain point: a notice queued while the agent is idle is
+    /// Idle drain point: a notification queued while the agent is idle is
     /// injected as a `<task-notification>` user message *before* the
-    /// user's new prompt, with a persistence-shaped `MessageStart` /
-    /// `MessageEnd` pair like any other message.
+    /// user's new prompt, and stored like any other message.
     #[tokio::test]
     async fn queued_notice_drains_before_prompt_user_message() {
         let scripts = vec![finalize_script(finalize_text("ok"))];
         let mut agent = build_agent(scripts, Vec::new());
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
+        let (registry, store) = memory_tasks(&mut agent);
         registry.push_notice(bash_notice(
             AgentId::Main,
             3,
             "Background task #3 finished: cargo build — exit code 0",
         ));
-
-        let starts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let ends: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let starts_clone = Arc::clone(&starts);
-        let ends_clone = Arc::clone(&ends);
-        let _handle = agent.subscribe(listener_from_sync(move |event| match event {
-            AgentEvent::MessageStart { message, .. } => {
-                if let Some(text) = user_text(message) {
-                    starts_clone.lock().unwrap().push(text);
-                }
-            }
-            AgentEvent::MessageEnd { message, .. } => {
-                if let Some(text) = user_text(message) {
-                    ends_clone.lock().unwrap().push(text);
-                }
-            }
-            _ => {}
-        }));
 
         agent
             .prompt("hello".to_string(), CancellationToken::new())
@@ -7641,18 +7807,19 @@ mod event_protocol_tests {
                 .to_string(),
             "hello".to_string(),
         ];
-        assert_eq!(*ends.lock().unwrap(), expected);
-        // Every drained notice gets the full MessageStart/MessageEnd
-        // bracket — the same shape the persistence listener consumes.
-        assert_eq!(*starts.lock().unwrap(), expected);
+        let stored: Vec<String> = stored_messages(&store)
+            .iter()
+            .filter_map(user_text)
+            .collect();
+        assert_eq!(stored, expected);
 
-        // The queue is consumed and the notice is on the transcript.
-        assert!(!registry.has_notices(AgentId::Main));
+        // The queue is consumed and the notification is on the transcript.
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
         let first = user_text(&agent.messages()[0]).expect("first transcript message is user");
         assert!(first.starts_with("<task-notification>"));
     }
 
-    /// The drained notice is stored as the typed
+    /// The drained notification is stored as the typed
     /// `AgentMessageKind::TaskNotification`, carrying the label, kind,
     /// outcome (mapped from the status), and the trimmed body, rather
     /// than as a tagged user wire message.
@@ -7662,8 +7829,7 @@ mod event_protocol_tests {
 
         let scripts = vec![finalize_script(finalize_text("ok"))];
         let mut agent = build_agent(scripts, Vec::new());
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
+        let (registry, _) = memory_tasks(&mut agent);
         registry.push_notice(TaskNotice {
             owner: AgentId::Main,
             task_id: 4,
@@ -7705,8 +7871,7 @@ mod event_protocol_tests {
 
         let scripts = vec![finalize_script(finalize_text("ok"))];
         let mut agent = build_agent(scripts, Vec::new());
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
+        let (registry, _) = memory_tasks(&mut agent);
         registry.push_notice(TaskNotice {
             owner: AgentId::Main,
             task_id: 7,
@@ -7734,7 +7899,7 @@ mod event_protocol_tests {
         }
     }
 
-    /// Tool that queues a completion notice for `Main` through the
+    /// Tool that queues a task notification for `Main` through the
     /// shared registry, standing in for a background driver finishing
     /// while a tool batch runs.
     #[derive(Clone)]
@@ -7748,7 +7913,7 @@ mod event_protocol_tests {
         }
 
         fn description(&self) -> &'static str {
-            "Test tool that queues a task notice"
+            "Test tool that queues a task notification"
         }
 
         async fn execute(
@@ -7778,7 +7943,7 @@ mod event_protocol_tests {
         }
     }
 
-    /// Mid-run drain point: a notice queued while a tool batch runs is
+    /// Mid-turn drain point: a notification queued while a tool batch runs is
     /// injected after the batch's tool results and before the next
     /// inference step.
     #[tokio::test]
@@ -7788,14 +7953,8 @@ mod event_protocol_tests {
             finalize_script(finalize_text("done")),
         ];
         let mut agent = build_agent(scripts, vec![FinishTaskTool.into()]);
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
-
-        let captured: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            captured_clone.lock().unwrap().push(event.clone());
-        }));
+        let (registry, store) = memory_tasks(&mut agent);
+        let (_handle, captured) = see(&agent, &store);
 
         agent
             .prompt("go".to_string(), CancellationToken::new())
@@ -7805,27 +7964,19 @@ mod event_protocol_tests {
         let events = captured.lock().unwrap().clone();
         let tool_end_idx = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::ToolExecutionEnd { .. }))
+            .position(|e| matches!(e.announced(), Some(AgentEvent::ToolExecutionEnd { .. })))
             .expect("tool batch finished");
         let notice_end_idx = events
             .iter()
-            .position(|e| match e {
-                AgentEvent::MessageEnd { message, .. } => {
-                    user_text(message).is_some_and(|t| t.starts_with("<task-notification>"))
-                }
-                _ => false,
+            .position(|e| {
+                let text = e.stored_message().and_then(user_text);
+                text.is_some_and(|t| t.starts_with("<task-notification>"))
             })
-            .expect("notice user message emitted");
+            .expect("notice user message stored");
         let second_inference_idx = events
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                matches!(
-                    e,
-                    AgentEvent::MessageStart { message, .. }
-                        if matches!(message.as_stored_wire(), Some(Message::Assistant(_)))
-                )
-            })
+            .filter(|(_, e)| matches!(e.announced(), Some(AgentEvent::MessageStart { .. })))
             .map(|(i, _)| i)
             .nth(1)
             .expect("second inference started");
@@ -7839,24 +7990,16 @@ mod event_protocol_tests {
 
         // Body shape: the pre-rendered body verbatim inside the tag,
         // with the tag delimiters on their own lines.
-        let AgentEvent::MessageEnd { message, .. } = &events[notice_end_idx] else {
-            unreachable!()
-        };
+        let message = events[notice_end_idx].stored_message().unwrap();
         assert_eq!(
             user_text(message).unwrap(),
             "<task-notification>\nBackground task #1 finished: sleep 1 — exit code 0\
              \n</task-notification>"
         );
-        // The matching MessageStart fired right before the end.
-        assert!(matches!(
-            &events[notice_end_idx - 1],
-            AgentEvent::MessageStart { message, .. }
-                if user_text(message).is_some_and(|t| t.starts_with("<task-notification>"))
-        ));
-        assert!(!registry.has_notices(AgentId::Main));
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
     }
 
-    /// Sub-agent runs share the prompt-top drain: notices owned by the
+    /// Sub-agent runs share the prompt-top drain: notifications owned by the
     /// sub-agent land at the start of its run, while other owners'
     /// queues are untouched.
     #[tokio::test]
@@ -7864,29 +8007,23 @@ mod event_protocol_tests {
         let scripts = vec![finalize_script(finalize_text("sub done"))];
         let mut agent = build_agent(scripts, Vec::new());
         agent.set_agent_id(AgentId::Sub(2));
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
+        let (registry, store) = memory_tasks(&mut agent);
 
         registry.push_notice(bash_notice(AgentId::Sub(2), 5, "task #5 done"));
         registry.push_notice(bash_notice(AgentId::Main, 6, "task #6 done"));
-
-        let ends: Arc<Mutex<Vec<(AgentId, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let ends_clone = Arc::clone(&ends);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::MessageEnd { agent_id, message } = event {
-                if let Some(text) = user_text(message) {
-                    ends_clone.lock().unwrap().push((*agent_id, text));
-                }
-            }
-        }));
 
         agent
             .run_single_turn("work".to_string())
             .await
             .expect("run_single_turn");
 
+        let stored: Vec<(AgentId, String)> = store
+            .messages()
+            .iter()
+            .filter_map(|(agent, message)| Some((*agent, user_text(message)?)))
+            .collect();
         assert_eq!(
-            *ends.lock().unwrap(),
+            stored,
             vec![
                 (
                     AgentId::Sub(2),
@@ -7896,33 +8033,28 @@ mod event_protocol_tests {
             ]
         );
         // The other owner's queue is untouched.
-        assert!(registry.has_notices(AgentId::Main));
-        assert!(!registry.has_notices(AgentId::Sub(2)));
+        assert!(registry.pending_notices(AgentId::Main) > 0);
+        assert_eq!(registry.pending_notices(AgentId::Sub(2)), 0);
     }
 
     // ---- Agent::wake ------------------------------------------------------
 
-    /// A wake drains the queued notices and runs a full turn with the
-    /// same event bracketing every top-level run gets: AgentStart,
-    /// the notice's user-message pair, TurnStart, the assistant
-    /// stream, UsageUpdate, AgentEnd.
+    /// A wake drains the queued notifications and runs a full turn with the
+    /// same event bracketing every turn gets: AgentStart,
+    /// the stored notification, RoundStart, the assistant
+    /// stream and its stored response, AgentEnd.
     #[tokio::test]
     async fn wake_drains_notices_and_runs_bracketed_turn() {
         let scripts = vec![finalize_script(finalize_text("reacted"))];
         let mut agent = build_agent(scripts, Vec::new());
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
+        let (registry, store) = memory_tasks(&mut agent);
         registry.push_notice(bash_notice(
             AgentId::Main,
             2,
             "Background task #2 finished: cargo build — exit code 0",
         ));
 
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         let outcome = agent
             .wake(CancellationToken::new())
@@ -7935,22 +8067,12 @@ mod event_protocol_tests {
             events,
             vec![
                 EventLabel::AgentStart(AgentId::Main),
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Main,
-                    phase: "start",
                     kind: "TaskNotification",
                 },
-                EventLabel::Message {
-                    agent_id: AgentId::Main,
-                    phase: "end",
-                    kind: "TaskNotification",
-                },
-                EventLabel::TurnStart(AgentId::Main),
-                EventLabel::Message {
-                    agent_id: AgentId::Main,
-                    phase: "start",
-                    kind: "Assistant",
-                },
+                EventLabel::RoundStart(AgentId::Main),
+                EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,
                     event_kind: "start",
@@ -7959,22 +8081,19 @@ mod event_protocol_tests {
                     agent_id: AgentId::Main,
                     event_kind: "done",
                 },
-                EventLabel::Message {
+                EventLabel::Stored {
                     agent_id: AgentId::Main,
-                    phase: "end",
                     kind: "Assistant",
                 },
-                EventLabel::UsageUpdate(AgentId::Main),
-                EventLabel::Other("TurnEnd"),
                 EventLabel::AgentEnd(AgentId::Main),
             ],
             "unexpected event sequence: {events:#?}"
         );
 
-        // The drained notice is the turn's user-role message.
+        // The drained notification is the turn's user-role message.
         let first = user_text(&agent.messages()[0]).expect("first message is the notice");
         assert!(first.starts_with("<task-notification>\nBackground task #2"));
-        assert!(!registry.has_notices(AgentId::Main));
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
     }
 
     /// An empty queue makes wake a pure no-op: `Empty` outcome, no
@@ -7983,14 +8102,8 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn wake_on_empty_queue_returns_empty_without_events() {
         let mut agent = build_agent(Vec::new(), Vec::new());
-        let registry = TaskRegistry::default();
-        agent.set_task_registry(registry.clone());
-
-        let recorded: Arc<Mutex<Vec<EventLabel>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            recorded_clone.lock().unwrap().push(label(event));
-        }));
+        let (_, store) = memory_tasks(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         let outcome = agent
             .wake(CancellationToken::new())
@@ -7999,7 +8112,7 @@ mod event_protocol_tests {
         assert_eq!(outcome, crate::WakeOutcome::Empty);
         assert!(
             recorded.lock().unwrap().is_empty(),
-            "empty wake must not emit events: {:#?}",
+            "empty wake must neither announce nor store: {:#?}",
             recorded.lock().unwrap()
         );
         assert!(agent.messages().is_empty());
@@ -8008,11 +8121,11 @@ mod event_protocol_tests {
     // ---- steering / follow-up queues --------------------------------------
 
     /// Tool that enqueues a steering message for `Main` through the
-    /// shared [`MessageQueues`] while it runs, standing in for the user
+    /// session's store while it runs, standing in for the user
     /// pressing Alt+Enter during a tool batch.
     #[derive(Clone)]
     struct SteerTool {
-        queues: MessageQueues,
+        queues: MemoryStore,
     }
 
     impl ToolDefinition for SteerTool {
@@ -8031,7 +8144,7 @@ mod event_protocol_tests {
             _ctx: &mut dyn ToolContext,
             _input: PingInput,
         ) -> Result<ToolOutcome, crate::BoxError> {
-            self.queues.append_steering(AgentId::Main, "steer now");
+            self.queues.steer(AgentId::Main, "steer now");
             Ok(ToolOutcome {
                 structured_content: None,
                 content: vec![aj_models::types::UserContent::text("ok".to_string())],
@@ -8050,7 +8163,7 @@ mod event_protocol_tests {
     /// now-empty queue.
     #[tokio::test]
     async fn steering_queued_mid_batch_drains_after_tool_batch() {
-        let queues = MessageQueues::default();
+        let queues = MemoryStore::default();
         let scripts = vec![
             finalize_script(finalize_tool_use("tu-1", "steer_tool")),
             finalize_script(finalize_text("done")),
@@ -8064,13 +8177,8 @@ mod event_protocol_tests {
                 .into(),
             ],
         );
-        agent.set_message_queues(queues.clone());
-
-        let captured: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            captured_clone.lock().unwrap().push(event.clone());
-        }));
+        agent.set_store(Arc::new(queues.clone()));
+        let (_handle, captured) = see(&agent, &queues);
 
         agent
             .prompt("go".to_string(), CancellationToken::new())
@@ -8080,27 +8188,19 @@ mod event_protocol_tests {
         let events = captured.lock().unwrap().clone();
         let tool_end_idx = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::ToolExecutionEnd { .. }))
+            .position(|e| matches!(e.announced(), Some(AgentEvent::ToolExecutionEnd { .. })))
             .expect("tool batch finished");
         let steer_end_idx = events
             .iter()
-            .position(|e| match e {
-                AgentEvent::MessageEnd { message, .. } => {
-                    user_text(message).is_some_and(|t| t == "steer now")
-                }
-                _ => false,
+            .position(|e| {
+                let text = e.stored_message().and_then(user_text);
+                text.is_some_and(|t| t == "steer now")
             })
-            .expect("steering user message emitted");
+            .expect("steering user message stored");
         let second_inference_idx = events
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                matches!(
-                    e,
-                    AgentEvent::MessageStart { message, .. }
-                        if matches!(message.as_stored_wire(), Some(Message::Assistant(_)))
-                )
-            })
+            .filter(|(_, e)| matches!(e.announced(), Some(AgentEvent::MessageStart { .. })))
             .map(|(i, _)| i)
             .nth(1)
             .expect("second inference started");
@@ -8115,43 +8215,33 @@ mod event_protocol_tests {
         // the injected message.
         let queue_update_idx = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::QueueUpdate { .. }))
+            .position(|e| matches!(e.announced(), Some(AgentEvent::QueueUpdate { .. })))
             .expect("QueueUpdate emitted on drain");
         assert!(steer_end_idx < queue_update_idx);
-        let AgentEvent::QueueUpdate {
+        let Some(AgentEvent::QueueUpdate {
             steering,
             follow_up,
             ..
-        } = &events[queue_update_idx]
+        }) = events[queue_update_idx].announced()
         else {
             unreachable!()
         };
         assert!(steering.is_empty() && follow_up.is_empty());
-        assert!(!queues.has_pending(AgentId::Main));
+        assert!(queues.waiting(AgentId::Main).is_empty());
     }
 
-    /// Wake delivers a queued follow-up: with no task notices but a
+    /// Wake delivers a queued follow-up: with no task notifications but a
     /// pending follow-up, `wake` runs a bracketed turn whose user
     /// message is the queued text, then the queue is empty. This is the
     /// path the binary's turn-completion trigger drives when a turn
     /// finishes with a follow-up pending.
     #[tokio::test]
     async fn wake_delivers_queued_follow_up() {
-        let queues = MessageQueues::default();
+        let queues = MemoryStore::default();
         let scripts = vec![finalize_script(finalize_text("on it"))];
         let mut agent = build_agent(scripts, Vec::new());
-        agent.set_message_queues(queues.clone());
-        queues.append_follow_up(AgentId::Main, "then clean up the temp files");
-
-        let ends: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let ends_clone = Arc::clone(&ends);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            if let AgentEvent::MessageEnd { message, .. } = event {
-                if let Some(text) = user_text(message) {
-                    ends_clone.lock().unwrap().push(text);
-                }
-            }
-        }));
+        agent.set_store(Arc::new(queues.clone()));
+        queues.follow_up(AgentId::Main, "then clean up the temp files");
 
         let outcome = agent
             .wake(CancellationToken::new())
@@ -8159,13 +8249,224 @@ mod event_protocol_tests {
             .expect("wake runs the queued follow-up");
         assert_eq!(outcome, crate::WakeOutcome::Ran);
 
-        assert_eq!(
-            *ends.lock().unwrap(),
-            vec!["then clean up the temp files".to_string()]
-        );
+        let stored: Vec<String> = stored_messages(&queues)
+            .iter()
+            .filter_map(user_text)
+            .collect();
+        assert_eq!(stored, vec!["then clean up the temp files".to_string()]);
         let first = user_text(&agent.messages()[0]).expect("first message is the follow-up");
         assert_eq!(first, "then clean up the temp files");
-        assert!(!queues.has_pending(AgentId::Main));
+        assert!(queues.waiting(AgentId::Main).is_empty());
+    }
+
+    /// A session store that notes each call in `calls`, and refuses the
+    /// message call numbered `refuse`, counted from zero, as a session
+    /// whose store is busy does.
+    #[derive(Default)]
+    struct TestStore {
+        calls: Arc<Mutex<Vec<String>>>,
+        messages: std::sync::atomic::AtomicUsize,
+        refuse: Option<usize>,
+        /// What waits. An item it takes is stored as any message is, so
+        /// the refused call can be the one that takes it.
+        waiting: MemoryStore,
+    }
+
+    impl TestStore {
+        fn refusing(message: usize) -> Arc<Self> {
+            Arc::new(Self {
+                refuse: Some(message),
+                ..Self::default()
+            })
+        }
+
+        fn note(&self, call: String) -> u64 {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(call);
+            u64::try_from(calls.len()).expect("fits u64")
+        }
+    }
+
+    fn message_label(agent: AgentId, message: &AgentMessage) -> String {
+        let role = match message.as_stored_wire() {
+            Some(Message::User(_)) => "user",
+            Some(Message::Assistant(_)) => "assistant",
+            Some(Message::ToolResult(_)) => "tool result",
+            None => "other",
+        };
+        format!("{agent:?} {role}")
+    }
+
+    impl crate::store::SessionStore for TestStore {
+        fn turn_started(&self, _: AgentId) -> crate::store::StoreFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn message<'a>(
+            &'a self,
+            agent: AgentId,
+            message: &'a AgentMessage,
+        ) -> crate::store::StoreFuture<'a, u64> {
+            Box::pin(async move {
+                let n = self
+                    .messages
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.refuse == Some(n) {
+                    return Err("store busy".into());
+                }
+                Ok(self.note(format!("store {}", message_label(agent, message))))
+            })
+        }
+
+        fn sub_agent_start<'a>(
+            &'a self,
+            start: &'a crate::store::SubAgentStart,
+        ) -> crate::store::StoreFuture<'a, u64> {
+            Box::pin(async move { Ok(self.note(format!("store start of {}", start.child))) })
+        }
+
+        fn sub_agent_end<'a>(
+            &'a self,
+            _: AgentId,
+            child: usize,
+            _: SubAgentConclusion,
+            _: &'a str,
+        ) -> crate::store::StoreFuture<'a, Option<u64>> {
+            Box::pin(async move { Ok(Some(self.note(format!("store end of {child}")))) })
+        }
+
+        fn code_mode_store<'a>(
+            &'a self,
+            _: AgentId,
+            _: &'a std::collections::BTreeMap<String, serde_json::Value>,
+        ) -> crate::store::StoreFuture<'a, u64> {
+            Box::pin(async move { Ok(self.note("store code mode".into())) })
+        }
+
+        fn waiting(&self, agent: AgentId) -> crate::queue::WaitingList {
+            self.waiting.waiting(agent)
+        }
+
+        fn take_waiting(
+            &self,
+            agent: AgentId,
+            kind: crate::queue::WaitingKind,
+        ) -> crate::store::StoreFuture<'_, Option<AgentMessage>> {
+            Box::pin(async move {
+                let Some(item) = self.waiting.waiting(agent).next(kind).cloned() else {
+                    return Ok(None);
+                };
+                let message = item.into_message();
+                self.message(agent, &message).await?;
+                self.waiting.delivered(agent, message.id());
+                Ok(Some(message))
+            })
+        }
+    }
+
+    /// Everything durable is stored, in order, by the agent and by the
+    /// sub-agent it spawns, which stores through the same store. None of
+    /// it is announced: a reader is given the entry.
+    #[tokio::test]
+    async fn an_agent_stores_what_is_durable_and_announces_none_of_it() {
+        let scripts = vec![
+            finalize_script(finalize_tool_use("tu-1", "agent")),
+            finalize_script(finalize_text("sub report")),
+            finalize_script(finalize_text("parent done")),
+        ];
+        let mut agent = build_agent(scripts, vec![SpawnTool::blocking().into()]);
+        let store = Arc::new(TestStore::default());
+        agent.set_store(Arc::<TestStore>::clone(&store));
+
+        agent
+            .prompt("delegate work".to_string(), CancellationToken::new())
+            .await
+            .expect("prompt");
+
+        let durable = [
+            "Main user",
+            "Main assistant",
+            "start of 1",
+            "Sub(1) user",
+            "Sub(1) assistant",
+            "end of 1",
+            "Main tool result",
+            "Main assistant",
+        ];
+        let expected: Vec<String> = durable.iter().map(|item| format!("store {item}")).collect();
+        assert_eq!(*store.calls.lock().unwrap(), expected);
+    }
+
+    /// A response the store refuses is not held, and the turn ends.
+    #[tokio::test]
+    async fn a_response_whose_commit_is_refused_ends_the_turn_unheld() {
+        let mut agent = build_agent(vec![finalize_script(finalize_text("lost"))], Vec::new());
+        // Message 0 is the prompt, message 1 the response.
+        let store = TestStore::refusing(1);
+        agent.set_store(Arc::<TestStore>::clone(&store));
+
+        let refused = agent
+            .prompt("hello".to_string(), CancellationToken::new())
+            .await;
+        assert!(
+            matches!(refused, Err(crate::TurnError::Fatal(_))),
+            "{refused:?}"
+        );
+        assert_eq!(*store.calls.lock().unwrap(), ["store Main user"]);
+        assert_eq!(agent.messages().len(), 1, "the transcript holds the prompt");
+        assert_eq!(user_text(&agent.messages()[0]).as_deref(), Some("hello"));
+    }
+
+    /// An accepted input whose commit is refused is still accepted: it
+    /// stays waiting in the store, the agent holds nothing of it, and the
+    /// next turn delivers it.
+    #[tokio::test]
+    async fn an_input_whose_commit_is_refused_stays_queued() {
+        let store = TestStore::refusing(0);
+        let queues = store.waiting.clone();
+        let mut agent = build_agent(vec![finalize_script(finalize_text("on it"))], Vec::new());
+        agent.set_store(store);
+        queues.follow_up(AgentId::Main, "the prompt");
+
+        let refused = agent.wake(CancellationToken::new()).await;
+        assert!(
+            matches!(refused, Err(crate::TurnError::Fatal(_))),
+            "{refused:?}"
+        );
+        assert!(agent.messages().is_empty(), "nothing was stored");
+        let (_, waiting) = queues.waiting(AgentId::Main).input().expect("it waits");
+        assert_eq!(waiting.text(), "the prompt");
+
+        let outcome = agent.wake(CancellationToken::new()).await.expect("wake");
+        assert_eq!(outcome, crate::WakeOutcome::Ran);
+        assert_eq!(
+            user_text(&agent.messages()[0]).as_deref(),
+            Some("the prompt")
+        );
+        assert!(queues.waiting(AgentId::Main).is_empty());
+    }
+
+    /// The same for a task notification.
+    #[tokio::test]
+    async fn a_notification_whose_commit_is_refused_stays_queued() {
+        let mut agent = build_agent(vec![finalize_script(finalize_text("ok"))], Vec::new());
+        let store = TestStore::refusing(0);
+        let registry = TaskRegistry::default();
+        registry.set_store(Arc::new(store.waiting.clone()));
+        agent.set_task_registry(registry.clone());
+        agent.set_store(store);
+        registry.push_notice(bash_notice(AgentId::Main, 2, "Background task #2 finished"));
+
+        let refused = agent.wake(CancellationToken::new()).await;
+        assert!(
+            matches!(refused, Err(crate::TurnError::Fatal(_))),
+            "{refused:?}"
+        );
+        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+
+        agent.wake(CancellationToken::new()).await.expect("wake");
+        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(agent.messages().len(), 2);
     }
 
     /// A wake turn (driven by `Agent::wake` to deliver a queued
@@ -8176,9 +8477,9 @@ mod event_protocol_tests {
     /// mid-turn drain applies regardless of how the turn started.
     #[tokio::test]
     async fn steering_drains_mid_wake_turn_with_single_tool_call() {
-        let queues = MessageQueues::default();
+        let queues = MemoryStore::default();
         // A pending follow-up is what makes `wake` run a turn at all.
-        queues.append_follow_up(AgentId::Main, "the follow-up");
+        queues.follow_up(AgentId::Main, "the follow-up");
 
         let scripts = vec![
             finalize_script(finalize_tool_use("tu-1", "steer_tool")),
@@ -8193,13 +8494,8 @@ mod event_protocol_tests {
                 .into(),
             ],
         );
-        agent.set_message_queues(queues.clone());
-
-        let captured: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let _handle = agent.subscribe(listener_from_sync(move |event| {
-            captured_clone.lock().unwrap().push(event.clone());
-        }));
+        agent.set_store(Arc::new(queues.clone()));
+        let (_handle, captured) = see(&agent, &queues);
 
         let outcome = agent
             .wake(CancellationToken::new())
@@ -8210,27 +8506,19 @@ mod event_protocol_tests {
         let events = captured.lock().unwrap().clone();
         let tool_end_idx = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::ToolExecutionEnd { .. }))
+            .position(|e| matches!(e.announced(), Some(AgentEvent::ToolExecutionEnd { .. })))
             .expect("the wake turn's tool batch finished");
         let steer_end_idx = events
             .iter()
-            .position(|e| match e {
-                AgentEvent::MessageEnd { message, .. } => {
-                    user_text(message).is_some_and(|t| t == "steer now")
-                }
-                _ => false,
+            .position(|e| {
+                let text = e.stored_message().and_then(user_text);
+                text.is_some_and(|t| t == "steer now")
             })
             .expect("steering injected during the wake turn");
         let second_inference_idx = events
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                matches!(
-                    e,
-                    AgentEvent::MessageStart { message, .. }
-                        if matches!(message.as_stored_wire(), Some(Message::Assistant(_)))
-                )
-            })
+            .filter(|(_, e)| matches!(e.announced(), Some(AgentEvent::MessageStart { .. })))
             .map(|(i, _)| i)
             .nth(1)
             .expect("the wake turn's second inference started");
@@ -8240,7 +8528,7 @@ mod event_protocol_tests {
              next inference (tool_end={tool_end_idx}, steer={steer_end_idx}, \
              inference={second_inference_idx})"
         );
-        assert!(!queues.has_pending(AgentId::Main));
+        assert!(queues.waiting(AgentId::Main).is_empty());
     }
 
     // ===== Parallel tool execution =====
@@ -8250,7 +8538,7 @@ mod event_protocol_tests {
     /// Build a finalized assistant message carrying several `tool_call`
     /// blocks, `stop_reason = ToolUse`. Each `(id, name, args)` becomes
     /// one block, so the parallel-execution tests can put a whole batch
-    /// in one assistant turn.
+    /// in one assistant message.
     fn finalize_tool_uses(calls: &[(&str, &str, serde_json::Value)]) -> AssistantMessage {
         AssistantMessage {
             content: calls
@@ -8420,6 +8708,60 @@ mod event_protocol_tests {
             "the no-delay call should finish first, proving overlap"
         );
         assert_eq!(*state.max_active.lock().unwrap(), 2);
+    }
+
+    /// A result is stored while a later call of its group still runs. A
+    /// host that dies then keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_stored_before_its_group_ends() {
+        let state = Arc::new(ProbeState::default());
+        let probe = ProbeTool {
+            name: "probe",
+            mode: ExecutionMode::Parallel,
+            state: Arc::clone(&state),
+            cancel_on_start: None,
+        };
+        let scripts = vec![
+            finalize_script(finalize_tool_uses(&[
+                (
+                    "c0",
+                    "probe",
+                    serde_json::json!({"id": "c0", "delay_ms": 0}),
+                ),
+                (
+                    "c1",
+                    "probe",
+                    serde_json::json!({"id": "c1", "delay_ms": 60}),
+                ),
+            ])),
+            finalize_script(finalize_text("done")),
+        ];
+        let mut agent = build_agent(scripts, vec![probe.into()]);
+        // What had finished when each result was stored.
+        let seen: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        memory_store(&mut agent).watch({
+            let (seen, state) = (Arc::clone(&seen), Arc::clone(&state));
+            move |stored| {
+                if let Stored::Message { message, .. } = stored
+                    && let Some(Message::ToolResult(result)) = message.as_stored_wire()
+                {
+                    let finished = state.finish_order.lock().unwrap().clone();
+                    seen.lock()
+                        .unwrap()
+                        .push((result.tool_call_id.clone(), finished));
+                }
+            }
+        });
+        agent.run_single_turn("go".to_string()).await.expect("turn");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("c0".to_string(), vec!["c0".to_string()]),
+                ("c1".to_string(), vec!["c0".to_string(), "c1".to_string()]),
+            ]
+        );
+        assert_eq!(tool_result_ids(&agent), vec!["c0", "c1"]);
     }
 
     /// Serial tools are singleton barrier groups: two calls to a

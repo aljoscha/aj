@@ -104,7 +104,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
     bounded("task output adapters", async {
         let dir = tempfile::tempdir().unwrap();
         super::history_tests::write_prompts(
-            &dir.path().join("sessions"),
+            &aj_session::ProjectSessions::new(dir.path().join("sessions")),
             "cold",
             &[("stored session", 1)],
         );

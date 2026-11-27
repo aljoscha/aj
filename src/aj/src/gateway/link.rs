@@ -188,6 +188,7 @@ async fn attempt(
                 // on that client's own spliced stream instead, and so does the
                 // refusal of one it cannot serve.
                 Frame::Event { .. }
+                | Frame::Entries { .. }
                 | Frame::State { .. }
                 | Frame::CaughtUp { .. }
                 | Frame::Error { .. }

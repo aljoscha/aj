@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use aj_agent::bus::{SubscriptionHandle, listener_from_sync};
-use aj_agent::events::{AgentEvent, AgentId};
+use aj_agent::events::AgentId;
+use aj_agent::store::MemoryStore;
 use aj_agent::tool::{ErasedToolDefinition, TaskStatus};
 use aj_agent::{Agent, AgentSeed, TaskRegistry};
 use aj_models::provider::Provider;
@@ -19,15 +19,6 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 const SCRIPTED: &str = "scripted";
-
-#[derive(Clone, Debug)]
-struct ToolOutput {
-    agent_id: AgentId,
-    tool: String,
-    text: String,
-}
-
-type ToolOutputs = Arc<Mutex<Vec<ToolOutput>>>;
 
 fn model_info() -> ModelInfo {
     ModelInfo {
@@ -117,39 +108,32 @@ fn text_of(content: &[UserContent]) -> String {
         .collect()
 }
 
-fn capture_tool_outputs(agent: &Agent) -> (SubscriptionHandle, ToolOutputs) {
-    let outputs = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&outputs);
-    let handle = agent.subscribe(listener_from_sync(move |event| {
-        if let AgentEvent::ToolExecutionEnd {
-            agent_id,
-            tool,
-            content,
-            ..
-        } = event
-        {
-            sink.lock().unwrap().push(ToolOutput {
-                agent_id: *agent_id,
-                tool: tool.clone(),
-                text: text_of(content),
-            });
-        }
-    }));
-    (handle, outputs)
+/// Give `agent` a store to read its tool results back from. A sub-agent
+/// it spawns stores through the same one.
+fn capture_tool_outputs(agent: &mut Agent) -> MemoryStore {
+    let store = MemoryStore::default();
+    agent.set_store(Arc::new(store.clone()));
+    store
 }
 
-fn only_output(outputs: &ToolOutputs, agent_id: AgentId, tool: &str) -> String {
-    let outputs = outputs.lock().unwrap();
-    let matching: Vec<_> = outputs
-        .iter()
-        .filter(|output| output.agent_id == agent_id && output.tool == tool)
-        .collect();
+/// The text of every result of `tool` that `agent_id` stored, in order.
+fn outputs_of(store: &MemoryStore, agent_id: AgentId, tool: &str) -> Vec<String> {
+    let results = store.tool_results().into_iter();
+    results
+        .filter(|(agent, result)| *agent == agent_id && result.tool_name == tool)
+        .map(|(_, result)| text_of(&result.content))
+        .collect()
+}
+
+fn only_output(store: &MemoryStore, agent_id: AgentId, tool: &str) -> String {
+    let mut matching = outputs_of(store, agent_id, tool);
     assert_eq!(
         matching.len(),
         1,
-        "expected one {tool} output from {agent_id:?}, saw {outputs:?}"
+        "expected one {tool} output from {agent_id:?}, saw {:?}",
+        store.tool_results()
     );
-    matching[0].text.clone()
+    matching.remove(0)
 }
 
 fn assert_host_env_absent(key: &str) {
@@ -184,7 +168,7 @@ async fn session_env_layers_between_process_inheritance_and_fixed_bash_overrides
         ("NO_COLOR".to_string(), "session-color".to_string()),
         ("AGENT".to_string(), "session-agent".to_string()),
     ]));
-    let (_subscription, outputs) = capture_tool_outputs(&agent);
+    let outputs = capture_tool_outputs(&mut agent);
 
     agent
         .prompt("read it".to_string(), CancellationToken::new())
@@ -217,8 +201,8 @@ async fn one_shared_bash_tool_reads_each_agents_own_session_env() {
         KEY.to_string(),
         "first-session".to_string(),
     )]));
-    let (_first_subscription, first_outputs) = capture_tool_outputs(&first);
-    let (_second_subscription, second_outputs) = capture_tool_outputs(&second);
+    let first_outputs = capture_tool_outputs(&mut first);
+    let second_outputs = capture_tool_outputs(&mut second);
 
     first
         .prompt("read it".to_string(), CancellationToken::new())
@@ -284,7 +268,7 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
         KEY.to_string(),
         "parent-session".to_string(),
     )]));
-    let (_subscription, outputs) = capture_tool_outputs(&agent);
+    let outputs = capture_tool_outputs(&mut agent);
 
     agent
         .prompt("delegate".to_string(), CancellationToken::new())
@@ -296,7 +280,6 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
         "parent-session\n",
         "the real spawn path must share the parent overlay onto the child's context"
     );
-    outputs.lock().unwrap().clear();
     agent.set_session_env(BTreeMap::from([(KEY.into(), "edited-parent".into())]));
     registry
         .get(1)
@@ -307,8 +290,9 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
         .await
         .expect("child continuation");
     assert_eq!(
-        only_output(&outputs, AgentId::Sub(1), "bash"),
-        "edited-parent\n"
+        outputs_of(&outputs, AgentId::Sub(1), "bash"),
+        ["parent-session\n", "edited-parent\n"],
+        "the continuation ran one more command, under the edited overlay"
     );
 }
 

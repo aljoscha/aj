@@ -283,12 +283,11 @@ async fn follow(
         None => not_reachable,
     };
     for session in group.namespaced() {
-        let unreachable = DecodedFrame::try_from(Frame::Error {
+        let unreachable = DecodedFrame::from(Frame::Error {
             session,
             code: HOST_UNREACHABLE_CODE.to_string(),
             message: reason.clone(),
-        })
-        .expect("an error frame carries nothing that could fail validation");
+        });
         // Paced, as the block it stands in for would be.
         if !queue.send_paced(unreachable).await {
             return None;
@@ -444,10 +443,9 @@ fn ends_a_block(frame: &DecodedFrame) -> bool {
 
 /// A `reset` for one namespaced session.
 fn reset(session: &str) -> DecodedFrame {
-    DecodedFrame::try_from(Frame::Reset {
+    DecodedFrame::from(Frame::Reset {
         session: session.to_string(),
     })
-    .expect("a reset frame carries nothing that could fail validation")
 }
 
 /// The refusal one unresolvable session is owed: a session-scoped `error`
@@ -484,12 +482,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let (sender, frames) =
             outbound::channel(NonZeroUsize::new(4).expect("non-zero"), cancel.clone());
-        let refusal = DecodedFrame::try_from(Frame::Error {
+        let refusal = DecodedFrame::from(Frame::Error {
             session: "left:s-1".to_string(),
             code: "locked".to_string(),
             message: "held".to_string(),
-        })
-        .expect("a locked refusal");
+        });
         assert!(
             sender.offer(refusal) == Offered::Queued,
             "the refusal never reached the splice queue",

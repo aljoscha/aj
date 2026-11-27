@@ -9,9 +9,9 @@ use serde_json::json;
 #[path = "goals/wait.rs"]
 mod wait;
 
-struct Recorded {
+pub(super) struct Recorded {
     script: Arc<ScriptedProvider>,
-    contexts: StdMutex<Vec<Context>>,
+    pub(super) contexts: StdMutex<Vec<Context>>,
 }
 
 type HeldInference = (
@@ -112,7 +112,7 @@ impl Provider for Recorded {
     }
 }
 
-fn recorded(messages: Vec<AssistantMessage>) -> (Harness, Arc<Recorded>) {
+pub(super) fn recorded(messages: Vec<AssistantMessage>) -> (Harness, Arc<Recorded>) {
     let script = scripted(messages, 0, Duration::ZERO);
     let provider = Arc::new(Recorded {
         script: Arc::clone(&script),
@@ -211,11 +211,13 @@ async fn goal_create_resume_and_replace_adopt_busy_work_without_charging_earlier
         let (stream, cancel) = bounded("held inference", ready).await.unwrap();
         // The first request is already in flight before pursuit changes. Its
         // eventual usage must not migrate to a replacement or resumed goal.
-        frames_until(&mut events, "inference started", |frame| matches!(frame,
-            Frame::Event { event, .. } if matches!(event.known(),
-                Some(AgentEvent::MessageStart { message, .. })
-                    if matches!(message.as_stored_wire(), Some(aj_models::types::Message::Assistant(_))))
-        )).await;
+        frames_until(&mut events, "inference started", |frame| {
+            matches!(frame,
+                Frame::Event { event, .. } if matches!(event.known(),
+                    Some(AgentEvent::MessageStart { .. }))
+            )
+        })
+        .await;
         let adopted = match operation {
             "create" => action(&h.host, &session, create()).await.unwrap(),
             "resume" => {
@@ -368,7 +370,7 @@ async fn goal_model_stops_return_a_final_subtotal_before_reporting() {
         assert_eq!(reported["goal"]["tokens_used"], stopped.tokens_used);
         let handles = h.host.local_handles(&session).await.unwrap();
         let log = handles.log.lock().await;
-        assert_eq!(log.goal_at(log.head().unwrap()), Some(stopped));
+        assert_eq!(log.all().goal_at(log.head().unwrap()), Some(stopped));
         drop(log);
         h.host.shutdown().await;
     }
@@ -492,10 +494,13 @@ async fn goal_stop_excludes_late_background_descendants_and_their_wake() {
         stream,
         used(finalized_text_message("descendant finished"), 13),
     );
-    frames_until(&mut events, "late result delivered", |frame| matches!(frame,
-        Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::MessageEnd { agent_id: AgentId::Main, message })
-            if serde_json::to_string(message).unwrap().contains("received late child result"))
-    )).await;
+    frames_until(&mut events, "late result delivered", |frame| {
+        stored(frame).iter().any(|(agent, message)| {
+            let text = serde_json::to_string(message).unwrap();
+            *agent == AgentId::Main && text.contains("received late child result")
+        })
+    })
+    .await;
     until_idle(&mut events).await;
     assert_eq!(
         goal(&h.host, &session).await,
@@ -522,21 +527,13 @@ async fn goal_checkpoint_write_failure_uses_session_teardown_without_duplicate_e
             None
         };
         assert_eq!(provider.contexts.lock().unwrap().len(), 1);
-        let path = h
-            .persistence
-            .sessions_dir()
-            .join(format!("{session}.jsonl"));
-        let fault = AppendFaultFixture::new(AppendFault::ShortWrite(23));
         let baseline = {
             let handles = h.host.local_handles(&session).await.unwrap();
             let mut log = handles.log.lock().await;
             // With inference held (or idle) and prior writes flushed, the next
             // write is the goal checkpoint, not an assistant-message append.
-            log.flush_pending().unwrap();
-            let baseline = std::fs::read(&path).unwrap();
-            assert!(baseline.ends_with(b"\n"));
-            fault.install(&mut log).unwrap();
-            baseline
+            fail_sqlite_commits(&mut log);
+            h.stored(&session)
         };
         let command = if active {
             GoalAction::Edit {
@@ -583,68 +580,101 @@ async fn goal_checkpoint_write_failure_uses_session_teardown_without_duplicate_e
                 "session teardown must cancel active inference"
             );
         }
-        let torn = std::fs::read(&path).unwrap();
-        assert_eq!(torn.len(), baseline.len() + 23);
-        assert!(torn.starts_with(&baseline));
         assert_eq!(
-            fault.writes(),
-            2,
-            "no writes after the partial write and failed continuation"
+            h.stored(&session),
+            baseline,
+            "the failed commit stored nothing"
         );
         h.host.shutdown().await;
     }
 }
 
+/// A goal change is committed before it takes effect. One whose commit is
+/// refused, by a store that takes no write but is not broken, did not
+/// happen: the command is refused, which is how its user is told, and the
+/// goal in effect is the one before it. Nothing is patched up in memory,
+/// and the session goes on.
 #[tokio::test]
-async fn goal_checkpoint_rejection_without_a_write_fuse_stops_pursuit_and_reports_error() {
+async fn a_goal_change_whose_commit_is_refused_leaves_the_old_goal_in_effect() {
     let (h, provider) = recorded(Vec::new());
     let session = h.create().await;
     let mut client = Client::attach(&h.host, &session).await;
     let handles = h.host.local_handles(&session).await.unwrap();
-    let persistence = ConversationPersistence::new(h._dir.path().join("invalid-goal-parent"));
-    let mut replacement = ConversationLog::create(&persistence).unwrap();
-    replacement
-        .append(
-            None,
-            aj_session::ThreadKind::Meta,
-            None,
-            aj_session::ConversationEntryKind::ThinkingChange {
-                level: "off".into(),
-            },
-        )
-        .unwrap();
-    assert!(matches!(
-        replacement.append_goal_change(None),
-        Err(aj_session::ConversationError::InvalidAppend(_))
-    ));
-    assert!(replacement.write_failure().is_none());
-    // Retain the real log and its failure sender while the invalid-parent log
-    // exercises a checkpoint rejection that cannot signal the write fuse.
-    let original = std::mem::replace(&mut *handles.log.lock().await, replacement);
+    // A log that rejects a goal record without fusing, to stand in for a
+    // commit the store refuses: a new session whose creation the store
+    // does not take.
+    let rejecting = || {
+        let persistence = ProjectSessions::new(h._dir.path().join("refused-creation"));
+        let mut replacement = SessionLog::create(&persistence).unwrap();
+        aj_session::fail_sqlite_commits(&mut replacement);
+        let goal = aj_session::LogEntryKind::GoalChange { goal: None };
+        let refused = replacement.append(aj_agent::events::AgentId::Main, goal);
+        assert!(refused.is_err(), "the goal record was stored");
+        assert!(replacement.write_failure().is_none());
+        replacement
+    };
+    let refused = |request: GoalAction| {
+        let (host, session) = (h.host.clone(), session.clone());
+        async move {
+            let outcome = host.command(&session, Command::Goal(request.into()));
+            let refused = bounded("the refused goal command", outcome).await;
+            refused.expect_err("the commit was refused").to_string()
+        }
+    };
+
+    // A goal that cannot be committed does not come into effect: no goal
+    // is shown, and nothing is started for it.
+    let original = std::mem::replace(&mut *handles.log.lock().await, rejecting());
+    let told = refused(create()).await;
+    assert!(!told.is_empty());
+    assert!(action(&h.host, &session, GoalAction::Get).await.is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(provider.contexts.lock().unwrap().is_empty());
+    *handles.log.lock().await = original;
+
+    // A status change that cannot be committed leaves the status as it
+    // was, here an active goal whose first turn is waiting on its model.
+    let held = hold_first(&h, &session, Arc::clone(&provider)).await;
+    action(&h.host, &session, create()).await;
+    let (stream, _cancel) = bounded("the goal's first inference", held).await.unwrap();
+    let original = std::mem::replace(&mut *handles.log.lock().await, rejecting());
+    for change in [GoalAction::Pause, GoalAction::Block, GoalAction::Clear] {
+        refused(change).await;
+        let goal = goal(&h.host, &session).await;
+        assert_eq!(goal.status, GoalStatus::Active, "the old goal is in effect");
+    }
+    let frames = client.drain_into_fold();
+    let shown: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::State { goal, .. } => goal.as_ref().map(|goal| goal.status),
+            _ => None,
+        })
+        .collect();
     assert!(
-        bounded(
-            "rejected goal",
-            h.host.command(&session, Command::Goal(create().into()))
-        )
-        .await
-        .is_err()
+        shown.iter().all(|status| *status == GoalStatus::Active),
+        "no client was shown a state that was not committed: {shown:?}"
     );
-    let frames = frames_until(&mut client.stream, "goal error", |frame| {
-        matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::Error { .. })))
-    }).await;
-    assert_eq!(errors(&frames).len(), 1);
     assert!(
         !frames.iter().any(
             |frame| matches!(frame, Frame::Error { code, .. } if code == "persistence_failed")
-        )
+        ),
+        "a refused commit does not end the session"
     );
-    assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Blocked);
-    assert!(provider.contexts.lock().unwrap().is_empty());
     {
         let mut log = handles.log.lock().await;
         assert!(log.write_failure().is_none());
         *log = original;
     }
+
+    // With the store back, the same change is committed and takes effect.
+    let paused = action(&h.host, &session, GoalAction::Pause).await.unwrap();
+    assert_eq!(paused.status, GoalStatus::Paused);
+    let stored = h.stored(&session).to_string();
+    assert!(stored.contains(r#""status":"paused""#), "{stored}");
+    release(stream, finalized_text_message("stopping here"));
+    client.pump_until_idle().await;
+    drop(handles);
     h.host.shutdown().await;
 }
 
@@ -744,12 +774,12 @@ async fn goal_edit_steers_the_running_turn_and_rejects_completion_of_the_old_obj
     assert!(!cancel.is_cancelled());
     h.prompt(&session, "discard this queued user input").await;
     let handles = h.host.local_handles(&session).await.unwrap();
-    assert_eq!(handles.queues.pending_counts(), (0, 1));
+    assert_eq!(queued_counts(&handles.journal), (0, 1));
     h.host
         .command(&session, Command::Queue(QueueOp::Clear))
         .await
         .unwrap();
-    assert_eq!(handles.queues.pending_counts(), (0, 0));
+    assert_eq!(queued_counts(&handles.journal), (0, 0));
     release(
         stream,
         used(
@@ -829,7 +859,12 @@ async fn goal_edit_preserves_stopped_states_and_reactivates_completed_work_with_
             .log
             .lock()
             .await
-            .append_goal_change(Some(original.clone()))
+            .append(
+                aj_agent::events::AgentId::Main,
+                aj_session::LogEntryKind::GoalChange {
+                    goal: Some(original.clone()),
+                },
+            )
             .unwrap();
         h.host
             .command(
@@ -1129,7 +1164,7 @@ async fn goal_tools_continue_across_turns_and_account_only_the_goal_work() {
     assert!(continuation.contains("Verify the entire requested change"));
     let handles = h.host.local_handles(&session).await.unwrap();
     let log = handles.log.lock().await;
-    assert_eq!(log.goal_at(log.head().unwrap()), Some(result));
+    assert_eq!(log.all().goal_at(log.head().unwrap()), Some(result));
     drop(log);
     h.host.shutdown().await;
 }
@@ -1182,12 +1217,11 @@ async fn goal_usage_is_recorded_at_turn_boundaries_and_published_between_them() 
     let handles = h.host.local_handles(&session).await.unwrap();
     let recorded = || async {
         let log = handles.log.lock().await;
-        log.entries_in_order()
+        log.all()
+            .entries_in_order()
             .iter()
             .filter_map(|entry| match &entry.entry {
-                aj_session::ConversationEntryKind::GoalChange { goal: Some(goal) } => {
-                    Some(goal.tokens_used)
-                }
+                aj_session::LogEntryKind::GoalChange { goal: Some(goal) } => Some(goal.tokens_used),
                 _ => None,
             })
             .collect::<Vec<u64>>()
@@ -1296,18 +1330,9 @@ async fn goal_execution_failures_stop_pursuit_and_successful_tools_reset_the_aud
         })
         .await;
         assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Blocked);
-        let failures = frames
-            .iter()
-            .filter(|frame| {
-                matches!(frame,
-                    Frame::Event { event, .. } if matches!(event.known(),
-                        Some(AgentEvent::ToolExecutionEnd {
-                            tool, is_error: true,
-                            result: aj_agent::tool::ToolDetails::Bash { exit_code: None, .. }, ..
-                        }) if tool == "bash"
-                    )
-                )
-            })
+        let failures = bash_results(&session, &frames)
+            .into_iter()
+            .filter(|(exit_code, is_error)| exit_code.is_none() && *is_error)
             .count();
         assert_eq!(
             failures,
@@ -1315,6 +1340,40 @@ async fn goal_execution_failures_stop_pursuit_and_successful_tools_reset_the_aud
         );
         h.host.shutdown().await;
     }
+}
+
+/// The exit code and the error flag of every finished `bash` call, as a
+/// client of `session` shows its cell that was given `frames`: everything
+/// its stream carried from the attach on.
+fn bash_results(session: &str, frames: &[Frame]) -> Vec<(Option<i32>, bool)> {
+    assert!(
+        matches!(
+            frames.first(),
+            Some(Frame::State {
+                opens_block: true,
+                ..
+            })
+        ),
+        "the frames start with the attach block"
+    );
+    let mut client = SessionClient::new(session.to_string());
+    let mut chat = ChatState::new(settings());
+    for frame in frames {
+        let _ = client.apply(&mut chat, frame.clone());
+    }
+    let rows = chat.transcript(AgentId::Main).expect("a main transcript");
+    let rows = rows.entries().iter();
+    rows.filter_map(|row| match &row.kind {
+        aj_app::chat::EntryKind::Tool(cell) => match (&cell.details, cell.status) {
+            (
+                Some(aj_agent::tool::ToolDetails::Bash { exit_code, .. }),
+                aj_app::chat::ToolStatus::Done { is_error },
+            ) => Some((*exit_code, is_error)),
+            _ => None,
+        },
+        _ => None,
+    })
+    .collect()
 }
 
 #[tokio::test]
@@ -1347,16 +1406,9 @@ async fn goal_nonzero_command_exits_are_not_execution_failures() {
     .await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Complete);
     assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| matches!(frame,
-                Frame::Event { event, .. } if matches!(event.known(),
-                    Some(AgentEvent::ToolExecutionEnd {
-                        tool, is_error: false,
-                        result: aj_agent::tool::ToolDetails::Bash { exit_code: Some(1), .. }, ..
-                    }) if tool == "bash"
-                )
-            ))
+        bash_results(&session, &frames)
+            .into_iter()
+            .filter(|(exit_code, is_error)| *exit_code == Some(1) && !is_error)
             .count(),
         4,
         "the real bash tool must report ordinary exits, not tool errors"
@@ -1407,7 +1459,7 @@ async fn goal_main_cancel_pauses_but_attaching_to_live_work_does_not() {
     })
     .await;
     action(&h.host, &session, create()).await;
-    frames_until(&mut stream, "goal inference", |frame| matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::TurnStart { .. })))).await;
+    frames_until(&mut stream, "goal inference", |frame| matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::RoundStart { .. })))).await;
     let mut second = h.host.attach(&[attach_request(&session)]).await.unwrap();
     let attached = frames_until(&mut second, "live reattach", |frame| {
         matches!(frame, Frame::CaughtUp { .. })
@@ -1442,9 +1494,18 @@ async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a
     };
     let branch_point = {
         let mut log = handles.log.lock().await;
-        let entry = log.append_goal_change(Some(seed.clone())).unwrap();
-        log.flush_pending().unwrap();
-        assert_eq!(log.goal_at(&entry.id).unwrap().status, GoalStatus::Active);
+        let entry = log
+            .append(
+                aj_agent::events::AgentId::Main,
+                aj_session::LogEntryKind::GoalChange {
+                    goal: Some(seed.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            log.all().goal_at(&entry.id).unwrap().status,
+            GoalStatus::Active
+        );
         entry.id
     };
     drop(handles);

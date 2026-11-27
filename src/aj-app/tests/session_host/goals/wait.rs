@@ -167,7 +167,7 @@ async fn mixed_wait_returns_all_results_and_does_not_affect_later_steps() {
         }));
         let (h, provider) = recorded(vec![
             batch,
-            calling("inspect work", "next", "todo_read", json!({})),
+            calling("inspect work", "next", "get_goal", json!({})),
             calling("wait now", "standalone-wait", "wait", json!({})),
         ]);
         let session = h.create().await;
@@ -175,7 +175,7 @@ async fn mixed_wait_returns_all_results_and_does_not_affect_later_steps() {
         action(&h.host, &session, create()).await;
         let frames = yielded(&mut client).await;
         let ends = super::super::events(&frames)
-            .into_iter()
+            .iter()
             .filter(|event| {
                 matches!(
                     event,
@@ -258,7 +258,7 @@ async fn wait_after_sampling_an_edited_goal_is_honored() {
     .await;
     release(
         stream,
-        calling("check current work", "todos", "todo_read", json!({})),
+        calling("check current work", "goal", "get_goal", json!({})),
     );
     yielded(&mut client).await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Active);
@@ -319,11 +319,11 @@ async fn user_input_queued_before_yield_is_not_lost() {
     let (stream, _) = bounded("held Main inference", held).await.unwrap();
     h.prompt(&session, "queued user input").await;
     let handles = h.host.local_handles(&session).await.unwrap();
-    assert!(handles.queues.has_pending(AgentId::Main));
+    assert!(queued_kind(&handles.journal, AgentId::Main).is_some());
     release(stream, waiting());
     completed(&mut client).await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Complete);
-    assert!(!handles.queues.has_pending(AgentId::Main));
+    assert!(!queued_kind(&handles.journal, AgentId::Main).is_some());
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
     assert!(
@@ -346,25 +346,28 @@ async fn completion_already_queued_before_yield_is_not_lost() {
     let (stream, _) = bounded("held Main inference", held).await.unwrap();
     // A real registry notice is queued while Main is still busy. Its own
     // AgentEnd must wake the owner even though no later task event arrives.
-    handles.task_registry.finish(
-        task,
-        TaskStatus::Exited(Some(0)),
-        aj_agent::tool::TaskNotice {
-            owner: AgentId::Main,
-            task_id: task,
-            kind: TaskKind::Bash {
-                command: "server".into(),
+    handles
+        .task_registry
+        .finish(
+            task,
+            TaskStatus::Exited(Some(0)),
+            aj_agent::tool::TaskNotice {
+                owner: AgentId::Main,
+                task_id: task,
+                kind: TaskKind::Bash {
+                    command: "server".into(),
+                },
+                label: "server".into(),
+                status: TaskStatus::Exited(Some(0)),
+                body: "server completed before yield".into(),
             },
-            label: "server".into(),
-            status: TaskStatus::Exited(Some(0)),
-            body: "server completed before yield".into(),
-        },
-    );
-    assert!(handles.task_registry.has_notices(AgentId::Main));
+        )
+        .expect("an unrecorded task's end is not refused");
+    assert!(handles.task_registry.pending_notices(AgentId::Main) > 0);
     release(stream, waiting());
     completed(&mut client).await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Complete);
-    assert!(!handles.task_registry.has_notices(AgentId::Main));
+    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
     assert!(

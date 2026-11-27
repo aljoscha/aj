@@ -1,8 +1,10 @@
-//! The on-disk part of the host's session directory.
+//! The stored part of the host's session directory: the sessions the host
+//! is not holding live, as it last read them from the store.
 //!
 //! A `list` frame is produced on a coalescing tick whose frequent trigger is
-//! session events, so producing one may not touch the filesystem. It does
-//! not: a refresh reads [`ColdSessions::rows`], which is memory. The rows
+//! session events, so producing one may touch neither the database nor the
+//! filesystem. It does not: a refresh reads [`ColdSessions::rows`], which
+//! is memory. The rows
 //! are brought up to date at enumeration points, which are rare and externally
 //! paced (host startup, an explicit session listing, a stream attach), and by
 //! the host recording its own structural changes.
@@ -15,22 +17,21 @@
 //! to it is refused, since membership is answered off the store rather than off
 //! these rows.
 //!
-//! An enumeration does not open session logs. The only per-session file it
-//! opens is a tag sidecar, only for cold sessions that have one. Labels are
-//! read afresh at each enumeration point. The archived sidecars cost
-//! one more listing of the same directory and no read at all: the file's
-//! existence is the whole answer. A row itself is built from the `stat` the
-//! enumeration already did, which is what keeps host startup off the store's
-//! bytes: deriving a cold session's `last_seq` would cost a read of every log
-//! in the directory, and the row does not carry one.
+//! An enumeration asks the store for its listing, its labels, its archived
+//! ids and its locks, one question each, and never reads a session's
+//! records. Labels are read afresh at each enumeration point. A session
+//! file that was never imported is a row like any other, with the file's
+//! modification time as its stamp and no label until it is opened. A row
+//! keeps the fingerprint its listing gave it, and an activity stamp in
+//! place of a durable position: the position of a cold session is not
+//! worth a query per row.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
 use aj_session::{
-    ConversationError, ConversationPersistence, LockMetadata, SessionLock, SessionMetadata,
-    SidecarMetadata,
+    LockMetadata, ProjectSessions, SessionError, SessionLock, SessionMetadata, TagListing,
 };
 
 use crate::host::live::ReleasedRow;
@@ -42,68 +43,54 @@ use chrono::{DateTime, Utc};
 /// *not* perform, which the values it returns cannot show. The tests drive it
 /// with a store that counts them.
 pub(crate) trait SessionStore {
-    /// Every session log in the store, with its fingerprint. Opens no file.
-    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, ConversationError>;
+    /// Every stored session with its fingerprint, without reading transcripts.
+    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError>;
 
-    /// The fingerprint of one session's log, `Ok(None)` when the store holds
-    /// no log under that id. One `stat`, no directory read.
-    fn session_metadata(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<SessionMetadata>, ConversationError>;
+    /// The listing's row for one session, `Ok(None)` when the store holds
+    /// no session under that id. One query, and one `stat` when the
+    /// database does not hold the session. No directory read.
+    fn session_metadata(&self, session_id: &str) -> Result<Option<SessionMetadata>, SessionError>;
 
-    /// Every tag sidecar in the store, with its fingerprint. One directory
-    /// read, and none at all for a store that has no tagged session.
-    fn enumerate_tags(&self) -> Result<Vec<SidecarMetadata>, ConversationError>;
+    /// The label of every labelled session. The listing is the whole
+    /// answer for this axis.
+    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError>;
 
-    /// Every archived sidecar in the store, with its fingerprint. The same
-    /// one directory read, for the axis whose answer is the file's existence.
-    fn enumerate_archived(&self) -> Result<Vec<SidecarMetadata>, ConversationError>;
+    /// Archived session IDs. The listing is the whole answer for this axis.
+    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError>;
 
     /// Every session lock in the store, with whether it carries a holder
     /// record. One directory read plus a `stat` each, and no lock is asked
     /// about.
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, ConversationError>;
+    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError>;
 
     /// Whether a writer holds this session's lock right now. One non-blocking
     /// shared probe, which writes nothing.
-    fn probe_lock(&self, session_id: &str) -> Result<bool, ConversationError>;
-
-    /// The tag in one session's sidecar, `Ok(None)` when it has none or its
-    /// sidecar says nothing usable. Opens the file and reads it.
-    fn read_tag(&self, session_id: &str) -> Result<Option<String>, ConversationError>;
+    fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError>;
 }
 
-impl SessionStore for ConversationPersistence {
-    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, ConversationError> {
-        ConversationPersistence::list_sessions(self)
+impl SessionStore for ProjectSessions {
+    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
+        ProjectSessions::list_sessions(self)
     }
 
-    fn session_metadata(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<SessionMetadata>, ConversationError> {
-        ConversationPersistence::session_metadata(self, session_id)
+    fn session_metadata(&self, session_id: &str) -> Result<Option<SessionMetadata>, SessionError> {
+        ProjectSessions::session_metadata(self, session_id)
     }
 
-    fn enumerate_tags(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
-        ConversationPersistence::enumerate_tags(self)
+    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
+        ProjectSessions::enumerate_tags(self)
     }
 
-    fn enumerate_archived(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
-        ConversationPersistence::enumerate_archived(self)
+    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
+        ProjectSessions::enumerate_archived(self)
     }
 
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, ConversationError> {
+    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
         SessionLock::enumerate_locks(self)
     }
 
-    fn probe_lock(&self, session_id: &str) -> Result<bool, ConversationError> {
+    fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
         SessionLock::is_held(self, session_id)
-    }
-
-    fn read_tag(&self, session_id: &str) -> Result<Option<String>, ConversationError> {
-        ConversationPersistence::read_tag(self, session_id)
     }
 }
 
@@ -115,11 +102,9 @@ impl SessionStore for ConversationPersistence {
 pub(crate) struct ColdSession {
     pub(crate) id: String,
     pub(crate) last_activity: DateTime<Utc>,
-    /// The session's label, `None` when it has no sidecar or none this host
-    /// could read.
+    /// The session's label, `None` when it has none this host could read.
     pub(crate) tag: Option<String>,
-    /// Whether the user has put the session away, which is the existence of
-    /// its archived sidecar.
+    /// Whether the user has put the session away.
     pub(crate) archived: bool,
     /// Whether a writer that is not this host holds the session's lock.
     pub(crate) locked: bool,
@@ -136,21 +121,14 @@ pub(crate) struct ColdSessions<S> {
     lock_probes: AtomicU64,
 }
 
-/// A log file's identity for caching: a file whose modification time and size
-/// have not moved cannot have changed shape.
-///
-/// Not a content hash, so a rewrite that preserves both is invisible to it.
-/// Only a hand-edited log does that.
+/// A session's identity for caching: one whose modification time and last
+/// position (see [`SessionMetadata::last_seq`]) have not moved cannot have
+/// changed shape. A session file that was never imported has no position,
+/// and gets one when it is opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
     modified: DateTime<Utc>,
-    size: u64,
-}
-
-impl Fingerprint {
-    fn of(modified: DateTime<Utc>, size: u64) -> Self {
-        Self { modified, size }
-    }
+    last_seq: Option<u64>,
 }
 
 /// A cold row's activity stamp, plus the file state it describes.
@@ -182,9 +160,9 @@ struct Row {
 /// that [`ColdSessions::contains`] adds in between are not evicted until the
 /// next enumeration.
 ///
-/// Sidecars can outlive their logs. Labels also retain cleared publications
+/// Metadata can outlive its log. Labels also retain cleared publications
 /// while the session exists, so overlapping scans cannot resurrect a label
-/// after its sidecar has been removed.
+/// after its stored label has been removed.
 #[derive(Default)]
 struct Cache {
     /// The answer a refresh serves. What an enumeration point last found, plus
@@ -195,19 +173,18 @@ struct Cache {
     /// when its text is unchanged. A release records clears as `None` for the
     /// same reason. A cleared publication stays while its session exists.
     tags: HashMap<String, Arc<Option<String>>>,
-    /// One entry per session this host knows the archived bit of: those whose
-    /// sidecar a listing found, and those a release recorded. Absence is the
-    /// unarchived answer, which is what makes an unarchived store cost
-    /// nothing.
+    /// One entry per session this host knows the archived bit of: those a
+    /// listing found archived, and those a release recorded. Absence is the
+    /// unarchived answer.
     ///
     /// The bit is held rather than implied by the entry's presence, because a
-    /// listing only ever reports the sidecars that exist. An entry saying
+    /// listing only ever reports archived sessions. An entry saying
     /// `false` is what a release leaves behind to say the session was
     /// unarchived under its own lock, and it is what makes that release
     /// tellable from an id the cache never held (see
     /// [`ColdSessions::record_archived`]).
     ///
-    /// The listing's own report that the sidecar exists is the whole answer.
+    /// The listing's own report that a session is archived is the whole answer.
     archived: HashMap<String, bool>,
     /// The sessions a rival writer holds, as the host last established. Its
     /// members are the rows that read `locked`.
@@ -269,7 +246,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// The label this host holds for `id`, if it holds one.
     ///
     /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the sidecar itself: a read that failed says nothing about
+    /// cannot read the stored metadata: a read that failed says nothing about
     /// the label (see [`Self::tag`]), and what the last enumeration or release
     /// recorded is the best answer left.
     pub(crate) fn label(&self, id: &str) -> Option<String> {
@@ -282,7 +259,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// Whether this host last knew `id` to be archived.
     ///
     /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the sidecar itself, on the reasoning [`Self::label`] gives.
+    /// cannot read the stored metadata, on the reasoning [`Self::label`] gives.
     pub(crate) fn archived(&self, id: &str) -> bool {
         self.cache().archived.get(id).copied().unwrap_or(false)
     }
@@ -297,7 +274,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// stand rather than dropped, so a session released while this runs keeps
     /// the row its release recorded instead of falling out of the directory
     /// until the next enumeration point.
-    pub(crate) fn enumerate(&self, live: impl Fn(&str) -> bool) -> Result<(), ConversationError> {
+    pub(crate) fn enumerate(&self, live: impl Fn(&str) -> bool) -> Result<(), SessionError> {
         // What this scan is entitled to evict, taken before the directory read
         // so that everything in it predates this scan's view of the store.
         //
@@ -337,43 +314,34 @@ impl<S: SessionStore> ColdSessions<S> {
                 );
             }
         }
-        // The second directory read, over `meta/`. A store with no tagged
-        // session has no such directory, so this costs one failed open and
-        // reads nothing.
-        //
-        // A sidecar directory we cannot read costs the labels their refresh
-        // and nothing else: a label is display metadata, and one that cannot
-        // be re-read must not take a session's row down with it. The cached
-        // labels stand until a scan gets a look at the files again, which is
-        // also why nothing is evicted on this path.
-        match self.enumerate_sidecars() {
-            Ok(sidecars) => {
-                for sidecar in &sidecars {
-                    // A live session's label is the host's own, held in memory
-                    // and handed to the cold cache by its release, so reading
-                    // the file would only offer a staler answer.
-                    if live(&sidecar.session_id) {
+        // Labels refresh independently of rows. A failed enumeration says
+        // nothing about the labels, so cached publications stand until the
+        // store can be read again.
+        match self.enumerate_tags() {
+            Ok(tags) => {
+                for tag in &tags {
+                    // A live session answers from its driver's memory. Its
+                    // release hands that label to the cache.
+                    if live(&tag.session_id) {
                         continue;
                     }
-                    self.tag(&sidecar.session_id, labelled.get(&sidecar.session_id));
+                    self.tag(tag, labelled.get(&tag.session_id));
                 }
-                self.clear_missing_tags(&sidecars, &enumerated, &labelled);
+                self.clear_missing_tags(&tags, &enumerated, &labelled);
             }
-            Err(err) => tracing::warn!("could not read the store's tag sidecars: {err}"),
+            Err(err) => tracing::warn!("could not read the store's labels: {err}"),
         }
-        // The third, over the same directory for the second sidecar axis. It
-        // costs one more `readdir` at an enumeration point and no per-file
-        // read at all, since the sidecar's existence is the whole answer.
-        match self.enumerate_archived_sidecars() {
-            Ok(sidecars) => self.record_archived(&sidecars, &filed),
-            Err(err) => tracing::warn!("could not read the store's archived sidecars: {err}"),
+        // Archive metadata is a separate enumeration, with no per-session read.
+        match self.enumerate_archived() {
+            Ok(ids) => self.record_archived(&ids, &filed),
+            Err(err) => tracing::warn!("could not read the store's archived sessions: {err}"),
         }
         // The fourth, over `locks/`, for the one axis whose fact belongs to
         // another writer. A stat per lock file, and a probe only of
         // the ones a stat shows a holder record on.
         //
         // A directory this host cannot read costs the axis its refresh and
-        // nothing else, on the same reasoning as the tag sidecars: the bit is a
+        // nothing else, on the same reasoning as the labels: the bit is a
         // hint, and one that cannot be re-established must not take a row down
         // with it.
         match self.enumerate_locks() {
@@ -472,19 +440,18 @@ impl<S: SessionStore> ColdSessions<S> {
     /// on. Only [`Self::enumerate`] reads the directory: a membership question
     /// is answered off a single `stat` (see [`Self::contains`]).
     ///
-    /// The store's own directory. The sidecar one an enumeration also reads
-    /// has its own counter, [`Self::sidecar_directory_reads`].
+    /// Session enumeration. Label and archive enumeration have their own
+    /// counter, [`Self::sidecar_directory_reads`].
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn directory_reads(&self) -> u64 {
         self.directory_reads.load(Ordering::Relaxed)
     }
 
-    /// How many times this has read the store's `meta/` directory.
+    /// How many label and archive enumerations reached the store.
     ///
-    /// The same contract as [`Self::directory_reads`], for the sidecar
-    /// directory an enumeration also reads, once per axis. It needs its own
-    /// counter because a readdir and a `stat` transfer no bytes. A refresh
-    /// that listed the sidecars would be invisible to a byte-read budget.
+    /// Counted once per axis, whether it is a database query or a read of
+    /// a JSONL sidecar directory. A refresh must perform neither, even when
+    /// no transcript bytes are read.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn sidecar_directory_reads(&self) -> u64 {
         self.sidecar_directory_reads.load(Ordering::Relaxed)
@@ -504,7 +471,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// How many times this has read the store's lock directory.
     ///
     /// One read per enumeration point, never one per session: the same shape
-    /// the sidecar axes are swept with, and the number the `locked` axis's
+    /// the metadata axes are swept with, and the number the `locked` axis's
     /// cost budget is about.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn lock_directory_reads(&self) -> u64 {
@@ -539,7 +506,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// directory twice, once live and once cold, until the next enumeration
     /// drops the alias. Unreachable through a client that only ever echoes ids
     /// the directory gave it.
-    pub(crate) fn contains(&self, id: &str) -> Result<bool, ConversationError> {
+    pub(crate) fn contains(&self, id: &str) -> Result<bool, SessionError> {
         self.membership_lookups.fetch_add(1, Ordering::Relaxed);
         Ok(self.store.session_metadata(id)?.is_some())
     }
@@ -572,27 +539,16 @@ impl<S: SessionStore> ColdSessions<S> {
             .insert(file.session_id.clone(), Arc::new(tag.clone()));
         // The bit the driver held, including a cleared bit: an entry saying
         // the session is not archived is how a release states what it did
-        // under the session's lock, which a sidecar listing taken before that
+        // under the session's lock, which a metadata listing taken before that
         // write must not undo (see [`Self::record_archived`]).
         cache.archived.insert(file.session_id.clone(), *archived);
     }
 
-    /// Read a cold label without holding the directory lock. Only replace the
-    /// publication this scan started with, so a concurrent release wins.
-    ///
-    /// A failed read leaves the known label alone rather than recording
-    /// "untagged": the failure says nothing about the label.
-    fn tag(&self, session_id: &str, before: Option<&Arc<Option<String>>>) {
-        let tag = match self.store.read_tag(session_id) {
-            Ok(tag) => tag,
-            Err(err) => {
-                tracing::warn!(
-                    session = session_id,
-                    "could not read a session's tag: {err}"
-                );
-                return;
-            }
-        };
+    /// Publish a listed label. Only replace the publication this scan
+    /// started with, so a concurrent release wins.
+    fn tag(&self, listing: &TagListing, before: Option<&Arc<Option<String>>>) {
+        let session_id = &listing.session_id;
+        let tag = Some(listing.tag.clone());
         let mut cache = self.cache();
         let unchanged = match (cache.tags.get(session_id), before) {
             (Some(held), Some(before)) => Arc::ptr_eq(held, before),
@@ -622,21 +578,18 @@ impl<S: SessionStore> ColdSessions<S> {
         cache.rows.retain(|id, _| !gone(id));
     }
 
-    /// Clear labels whose sidecars are gone, without undoing publications that
+    /// Clear labels absent from the listing, without undoing publications that
     /// arrived during the scan. Keep the clear while its session exists: an
     /// older scan may have started with no label and still be reading one.
     /// Removing the clear would let that scan mistake absence for permission
     /// to publish its stale read.
     fn clear_missing_tags(
         &self,
-        sidecars: &[SidecarMetadata],
+        tags: &[TagListing],
         sessions: &[SessionMetadata],
         labelled: &HashMap<String, Arc<Option<String>>>,
     ) {
-        let present: HashSet<&str> = sidecars
-            .iter()
-            .map(|sidecar| sidecar.session_id.as_str())
-            .collect();
+        let present: HashSet<&str> = tags.iter().map(|tag| tag.session_id.as_str()).collect();
         let sessions: HashSet<&str> = sessions
             .iter()
             .map(|session| session.session_id.as_str())
@@ -656,12 +609,11 @@ impl<S: SessionStore> ColdSessions<S> {
         });
     }
 
-    /// Fold the archived listing into the cache: the sidecars it found say
-    /// their sessions are archived, and the entries whose sidecars are gone
-    /// leave.
+    /// Fold the archived listing into the cache: listed sessions are archived,
+    /// and entries absent from the listing leave.
     ///
     /// One pass under one guard, where the label needs two, because this axis
-    /// opens no file: the listing is the entire answer, so there is no read to
+    /// needs no per-session read: the listing is the entire answer, with no I/O to
     /// keep out of the lock.
     ///
     /// `filed` is what the cache held before this scan read anything, and both
@@ -670,56 +622,51 @@ impl<S: SessionStore> ColdSessions<S> {
     /// listing does, a release recording the bit its driver held under the
     /// session's own lock, and the scan neither overwrites nor evicts it. The
     /// bit has to be compared, not just the entry's presence: a listing
-    /// reports only the sidecars that exist, so without the release's own
+    /// reports only archived sessions, so without the release's own
     /// `false` an unarchive that landed mid-scan would read as an id the cache
     /// never held and be quietly re-archived until the next enumeration point.
     ///
     /// The comparison catches a republished entry, it does not prove one is
     /// absent. A session archived and unarchived again while the scan ran
     /// leaves the value it started at and is written from the listing, which
-    /// stands until the next enumeration point. The window is the tail of one
-    /// `readdir` and no test can reach it; recording a generation per entry is
-    /// what closing it would cost, for a race between a scan and two commands
-    /// on one session.
+    /// stands until the next enumeration point. Recording a generation per
+    /// entry would close this race between a scan and two commands on one session.
     ///
     /// A live session's entry is written like any other. Nothing reads it
     /// while the session is live, a directory answers a live row from the
     /// host's own status, and its release overwrites the entry with what its
     /// driver held.
-    fn record_archived(&self, sidecars: &[SidecarMetadata], filed: &HashMap<String, bool>) {
-        let present: HashSet<&str> = sidecars
-            .iter()
-            .map(|sidecar| sidecar.session_id.as_str())
-            .collect();
+    fn record_archived(&self, archived: &[String], filed: &HashMap<String, bool>) {
+        let present: HashSet<&str> = archived.iter().map(String::as_str).collect();
         let mut cache = self.cache();
         let gone = |id: &String, held: &bool| {
             filed.get(id) == Some(held) && !present.contains(id.as_str())
         };
         cache.archived.retain(|id, held| !gone(id, held));
-        for sidecar in sidecars {
-            if cache.archived.get(&sidecar.session_id) != filed.get(&sidecar.session_id) {
+        for id in archived {
+            if cache.archived.get(id) != filed.get(id) {
                 continue;
             }
-            cache.archived.insert(sidecar.session_id.clone(), true);
+            cache.archived.insert(id.clone(), true);
         }
     }
 
-    fn enumerate_store(&self) -> Result<Vec<SessionMetadata>, ConversationError> {
+    fn enumerate_store(&self) -> Result<Vec<SessionMetadata>, SessionError> {
         self.directory_reads.fetch_add(1, Ordering::Relaxed);
         self.store.list_sessions()
     }
 
-    fn enumerate_sidecars(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
+    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
         self.sidecar_directory_reads.fetch_add(1, Ordering::Relaxed);
         self.store.enumerate_tags()
     }
 
-    fn enumerate_archived_sidecars(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
+    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
         self.sidecar_directory_reads.fetch_add(1, Ordering::Relaxed);
         self.store.enumerate_archived()
     }
 
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, ConversationError> {
+    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
         self.lock_directory_reads.fetch_add(1, Ordering::Relaxed);
         self.store.enumerate_locks()
     }
@@ -727,7 +674,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// Ask the filesystem whether a rival holds one session's lock.
     ///
     /// Counted, because a probe transfers no bytes and no budget can see it.
-    pub(crate) fn probe_lock(&self, session_id: &str) -> Result<bool, ConversationError> {
+    pub(crate) fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
         self.lock_probes.fetch_add(1, Ordering::Relaxed);
         self.store.probe_lock(session_id)
     }
@@ -738,7 +685,10 @@ impl<S: SessionStore> ColdSessions<S> {
 }
 
 fn fingerprint(metadata: &SessionMetadata) -> Fingerprint {
-    Fingerprint::of(metadata.modified_at, metadata.size_bytes)
+    Fingerprint {
+        modified: metadata.modified_at,
+        last_seq: metadata.last_seq,
+    }
 }
 
 #[cfg(test)]
@@ -749,19 +699,17 @@ mod tests {
     #[derive(Default)]
     struct FakeStore {
         files: StdMutex<Vec<FakeFile>>,
-        sidecars: StdMutex<Vec<FakeSidecar>>,
-        /// The archived sidecars, by id and modification time. No contents:
-        /// the file's existence is the bit, so this axis has no read at all.
-        archived: StdMutex<Vec<(String, i64)>>,
+        sidecars: StdMutex<Vec<FakeTag>>,
+        /// Archived session IDs. The listing is the whole answer.
+        archived: StdMutex<Vec<String>>,
+        /// Run after labels are captured, before the scan publishes them.
+        during_tag_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Set to fail the read of the sidecar directory, as a permission
         /// change on `meta/` does.
         sidecars_unreadable: StdMutex<bool>,
         /// Run once after a session listing has been captured, so a test can
         /// act while a scan is between its directory read and its eviction.
         during_session_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// The same, inside the first sidecar read of a scan, which is after
-        /// the sidecar listing was taken and before the labels are evicted.
-        during_tag_read: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The same, inside the archived listing and after it was taken, which
         /// is the only window that axis has: it reads no file, so a release
         /// landing here is one the scan's listing cannot know about.
@@ -801,27 +749,11 @@ mod tests {
         size: u64,
     }
 
-    /// One tag sidecar, independent of the session log.
+    /// One label the listing reports.
     #[derive(Clone)]
-    struct FakeSidecar {
+    struct FakeTag {
         id: String,
-        /// Epoch seconds, the sidecar's own modification time.
-        modified: i64,
-        /// What the sidecar reads as, `None` for one that says nothing usable.
-        tag: Option<String>,
-        /// Whether the store can read the file at all. A sidecar that cannot
-        /// be read is a different answer from one that reads as untagged, and
-        /// the cache is only allowed to remember the second.
-        readable: bool,
-    }
-
-    impl FakeSidecar {
-        /// The file size reported by the listing.
-        fn size(&self) -> u64 {
-            self.tag.as_ref().map_or(0, |tag| {
-                u64::try_from(tag.len()).expect("a label fits a u64")
-            })
-        }
+        tag: String,
     }
 
     impl FakeFile {
@@ -835,7 +767,7 @@ mod tests {
     }
 
     impl SessionStore for FakeStore {
-        fn list_sessions(&self) -> Result<Vec<SessionMetadata>, ConversationError> {
+        fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
             // `list` preserves the store's order, and the real one is
             // latest-first. Ascending here, so assertions read in order.
             let mut files = self.files.lock().expect("files").clone();
@@ -852,7 +784,7 @@ mod tests {
         fn session_metadata(
             &self,
             session_id: &str,
-        ) -> Result<Option<SessionMetadata>, ConversationError> {
+        ) -> Result<Option<SessionMetadata>, SessionError> {
             // A `stat` of one path: it does not touch the directory, which is
             // what the `directory_reads` assertions rest on.
             Ok(self
@@ -860,23 +792,27 @@ mod tests {
                 .map(|file| SessionMetadata::new(file.id, at(file.modified), file.size)))
         }
 
-        fn enumerate_tags(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
+        fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
             if *self.sidecars_unreadable.lock().expect("readable") {
                 return Err(std::io::Error::other("meta/ is not readable").into());
             }
             let mut sidecars = self.sidecars.lock().expect("sidecars").clone();
             sidecars.sort_by(|left, right| left.id.cmp(&right.id));
-            Ok(sidecars
+            let listed = sidecars
                 .iter()
-                .map(|sidecar| SidecarMetadata {
+                .map(|sidecar| TagListing {
                     session_id: sidecar.id.clone(),
-                    modified_at: at(sidecar.modified),
-                    size_bytes: sidecar.size(),
+                    tag: sidecar.tag.clone(),
                 })
-                .collect())
+                .collect();
+            let interleave = self.during_tag_listing.lock().expect("hook").take();
+            if let Some(interleave) = interleave {
+                interleave();
+            }
+            Ok(listed)
         }
 
-        fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, ConversationError> {
+        fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
             if *self.locks_unreadable.lock().expect("readable") {
                 return Err(std::io::Error::other("locks/ is not readable").into());
             }
@@ -895,7 +831,7 @@ mod tests {
             Ok(listed)
         }
 
-        fn probe_lock(&self, session_id: &str) -> Result<bool, ConversationError> {
+        fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
             self.probes
                 .lock()
                 .expect("probes")
@@ -908,39 +844,16 @@ mod tests {
                 .any(|lock| lock.id == session_id && lock.held))
         }
 
-        fn read_tag(&self, session_id: &str) -> Result<Option<String>, ConversationError> {
-            let sidecar = self.sidecar(session_id);
-            if sidecar.as_ref().is_some_and(|sidecar| !sidecar.readable) {
-                return Err(std::io::Error::other("the sidecar is not readable").into());
-            }
-            // Captured before the hook runs, as a real read is: the hook then
-            // stands for everything that happens while the read is in flight.
-            let read = sidecar.and_then(|sidecar| sidecar.tag);
-            if let Some(interleave) = self.during_tag_read.lock().expect("hook").take() {
-                interleave();
-            }
-            Ok(read)
-        }
-
-        fn enumerate_archived(&self) -> Result<Vec<SidecarMetadata>, ConversationError> {
+        fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
             if *self.sidecars_unreadable.lock().expect("readable") {
                 return Err(std::io::Error::other("meta/ is not readable").into());
             }
             let mut archived = self.archived.lock().expect("archived").clone();
             archived.sort();
-            let listed: Vec<SidecarMetadata> = archived
-                .iter()
-                .map(|(id, modified)| SidecarMetadata {
-                    session_id: id.clone(),
-                    modified_at: at(*modified),
-                    // An archived sidecar is empty: its existence is the bit.
-                    size_bytes: 0,
-                })
-                .collect();
             if let Some(interleave) = self.during_archived_listing.lock().expect("hook").take() {
                 interleave();
             }
-            Ok(listed)
+            Ok(archived)
         }
     }
 
@@ -954,37 +867,15 @@ mod tests {
                 .cloned()
         }
 
-        fn sidecar(&self, id: &str) -> Option<FakeSidecar> {
-            self.sidecars
-                .lock()
-                .expect("sidecars")
-                .iter()
-                .find(|sidecar| sidecar.id == id)
-                .cloned()
-        }
-
-        /// Label `id` at sidecar modification time `modified`, as a tag
-        /// command's atomic rewrite would.
-        fn tag(&self, id: &str, tag: &str, modified: i64) {
-            self.write_sidecar(FakeSidecar {
+        /// Label `id` in the store.
+        fn tag(&self, id: &str, tag: &str) {
+            self.write_sidecar(FakeTag {
                 id: id.to_string(),
-                modified,
-                tag: Some(tag.to_string()),
-                readable: true,
+                tag: tag.to_string(),
             });
         }
 
-        /// Whether `id`'s sidecar can be read.
-        fn sidecar_readable(&self, id: &str, readable: bool) {
-            let mut sidecars = self.sidecars.lock().expect("sidecars");
-            let sidecar = sidecars
-                .iter_mut()
-                .find(|sidecar| sidecar.id == id)
-                .expect("a sidecar to edit");
-            sidecar.readable = readable;
-        }
-
-        fn write_sidecar(&self, sidecar: FakeSidecar) {
+        fn write_sidecar(&self, sidecar: FakeTag) {
             let mut sidecars = self.sidecars.lock().expect("sidecars");
             sidecars.retain(|held| held.id != sidecar.id);
             sidecars.push(sidecar);
@@ -1027,23 +918,20 @@ mod tests {
             *self.during_session_listing.lock().expect("hook") = Some(Box::new(interleave));
         }
 
-        fn during_tag_read(&self, interleave: impl FnOnce() + Send + 'static) {
-            *self.during_tag_read.lock().expect("hook") = Some(Box::new(interleave));
+        fn during_tag_listing(&self, interleave: impl FnOnce() + Send + 'static) {
+            *self.during_tag_listing.lock().expect("hook") = Some(Box::new(interleave));
         }
 
         fn during_archived_listing(&self, interleave: impl FnOnce() + Send + 'static) {
             *self.during_archived_listing.lock().expect("hook") = Some(Box::new(interleave));
         }
 
-        /// Archive `id` at sidecar modification time `modified`, as the
-        /// archive command's create does.
-        fn archive(&self, id: &str, modified: i64) {
+        fn archive(&self, id: &str) {
             let mut archived = self.archived.lock().expect("archived");
-            archived.retain(|(held, _)| held != id);
-            archived.push((id.to_string(), modified));
+            archived.retain(|held| held != id);
+            archived.push(id.to_string());
         }
 
-        /// Unarchive `id`, which removes its sidecar.
         /// Put a lock file in the store: `record` is what a `stat` shows and
         /// `held` is what a probe answers, which are independent in the field.
         fn lock(&self, id: &str, record: bool, held: bool) {
@@ -1078,7 +966,7 @@ mod tests {
             self.archived
                 .lock()
                 .expect("archived")
-                .retain(|(held, _)| held != id);
+                .retain(|held| held != id);
         }
 
         fn remove(&self, id: &str) {
@@ -1388,39 +1276,82 @@ mod tests {
         );
     }
 
-    /// A store where nothing is labelled never opens a sidecar, however often
-    /// it is enumerated. Untagged is the common case, and an implementation
-    /// that asked per session would turn it into a read per row.
+    /// A listed label reaches its row and follows the listing. A live
+    /// session keeps the label its driver released.
     #[test]
-    fn an_untagged_store_reads_no_sidecar() {
+    fn a_listed_label_reaches_its_row_and_follows_the_listing() {
         let store = FakeStore::default();
-        for id in ["a", "b", "c"] {
+        for id in ["listed", "live"] {
             store.put(id, 5);
         }
+        store.tag("listed", "from listing");
+        store.tag("live", "stale");
         let cold = ColdSessions::new(store);
-        cold.store
-            .during_tag_read(|| panic!("an untagged store read a sidecar"));
+        cold.note_released(&ReleasedRow {
+            tag: Some("driver label".to_string()),
+            ..released("live", 5, 100)
+        });
 
-        for _ in 0..5 {
+        cold.enumerate(|id| id == "live").expect("enumerate");
+        assert_eq!(
+            labelled(cold.rows()),
+            [
+                ("listed".to_string(), Some("from listing".to_string())),
+                ("live".to_string(), Some("driver label".to_string())),
+            ]
+        );
+        assert_eq!(
+            (cold.directory_reads(), cold.sidecar_directory_reads()),
+            (1, 2)
+        );
+
+        cold.store.tag("listed", "updated listing");
+        cold.enumerate(|id| id == "live").expect("enumerate");
+        assert_eq!(cold.label("listed").as_deref(), Some("updated listing"));
+        cold.store.untag("listed");
+        cold.enumerate(|id| id == "live").expect("enumerate");
+        assert_eq!(cold.label("listed"), None);
+    }
+
+    #[test]
+    fn a_release_outranks_a_listed_label() {
+        for tag in [Some("same label"), None] {
+            let store = FakeStore::default();
+            store.put("a", 5);
+            let cold = Arc::new(ColdSessions::new(store));
+            cold.note_released(&ReleasedRow {
+                tag: tag.map(str::to_string),
+                ..released("a", 5, 100)
+            });
+            cold.store.tag("a", "stale");
+            let releasing = Arc::downgrade(&cold);
+            cold.store.during_tag_listing(move || {
+                let cold = releasing.upgrade().expect("the cache outlives the scan");
+                cold.note_released(&ReleasedRow {
+                    tag: tag.map(str::to_string),
+                    ..released("a", 5, 100)
+                });
+                if tag.is_none() {
+                    cold.store.untag("a");
+                    cold.enumerate(|_| false).expect("overlapping scan");
+                }
+            });
+
             cold.enumerate(|_| false).expect("enumerate");
             assert_eq!(
                 labelled(cold.rows()),
-                [
-                    ("a".to_string(), None),
-                    ("b".to_string(), None),
-                    ("c".to_string(), None),
-                ],
+                [("a".to_string(), tag.map(str::to_string))]
             );
         }
     }
 
-    /// A label follows its sidecar, not its log: clearing a tag removes the
-    /// file, and the row stays in the directory having lost only its label.
+    /// A label follows the label listing, not the session listing: a cleared
+    /// tag leaves the row in the directory having lost only its label.
     #[test]
     fn a_cleared_label_leaves_the_row_behind() {
         let store = FakeStore::default();
         store.put("a", 5);
-        store.tag("a", "fix-auth", 6);
+        store.tag("a", "fix-auth");
         let cold = ColdSessions::new(store);
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
@@ -1439,23 +1370,23 @@ mod tests {
     }
 
     /// A session the host holds live answers its own label out of memory, so
-    /// an enumeration does not read its sidecar. The file can only be staler
-    /// than what the driver holds, and its release hands the label over.
+    /// an enumeration does not take the one the listing has for it. That
+    /// can only be staler than what the driver holds, and its release hands
+    /// the label over.
     #[test]
-    fn a_live_sessions_sidecar_is_not_read() {
+    fn a_live_sessions_listed_label_is_not_taken() {
         let store = FakeStore::default();
         store.put("live", 5);
-        store.tag("live", "on disk", 6);
+        store.tag("live", "stored");
         let cold = ColdSessions::new(store);
 
-        cold.store
-            .during_tag_read(|| panic!("a live label was read from disk"));
         for _ in 0..3 {
             cold.enumerate(|id| id == "live").expect("enumerate");
         }
+        assert_eq!(cold.label("live"), None);
 
         // Released with the label the driver held, which is what the row
-        // carries: no enumeration has read the file at all.
+        // carries.
         cold.note_released(&ReleasedRow {
             file: SessionMetadata::new("live".to_string(), at(5), 100),
             last_activity: at(9),
@@ -1466,12 +1397,11 @@ mod tests {
             labelled(cold.rows()),
             [("live".to_string(), Some("in memory".to_string()))],
         );
-        // A cold label is read from disk at the next enumeration point.
-        cold.store.during_tag_read(|| {});
+        // A cold label is the listing's at the next enumeration point.
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
             labelled(cold.rows()),
-            [("live".to_string(), Some("on disk".to_string()))],
+            [("live".to_string(), Some("stored".to_string()))],
         );
     }
 
@@ -1482,7 +1412,7 @@ mod tests {
     fn a_release_without_a_label_clears_the_cached_one() {
         let store = FakeStore::default();
         store.put("a", 5);
-        store.tag("a", "fix-auth", 6);
+        store.tag("a", "fix-auth");
         let cold = ColdSessions::new(store);
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
@@ -1490,8 +1420,8 @@ mod tests {
             [("a".to_string(), Some("fix-auth".to_string()))],
         );
 
-        // Held live, cleared, and released. The sidecar is gone with the
-        // clear, as the tag command's write leaves it.
+        // Held live, cleared, and released. The stored label is gone with
+        // the clear, as the tag command's write leaves it.
         cold.store.untag("a");
         cold.note_released(&released("a", 5, 100));
         assert_eq!(labelled(cold.rows()), [("a".to_string(), None)]);
@@ -1508,21 +1438,19 @@ mod tests {
         let store = FakeStore::default();
         store.put("a", 5);
         store.put("held", 5);
-        store.tag("a", "fix-auth", 6);
+        store.tag("a", "fix-auth");
         let cold = Arc::new(ColdSessions::new(store));
         // A first scan, so both sessions have rows and "a" has a label.
         cold.enumerate(|_| false).expect("enumerate");
 
-        // "a" is relabelled, which is what gives the next scan a sidecar to
-        // read and so a window for the release below to land in.
-        cold.store.tag("a", "fix-auth-again", 7);
+        cold.store.tag("a", "fix-auth-again");
         let releasing = Arc::downgrade(&cold);
-        cold.store.during_tag_read(move || {
+        cold.store.during_tag_listing(move || {
             let cold = releasing.upgrade().expect("the cache outlives the scan");
             // "held" was labelled while it was live and released with the
-            // label its driver held. Its sidecar is on disk too, but the scan
-            // took its listing before the file existed.
-            cold.store.tag("held", "live label", 9);
+            // label its driver held. The label is stored too, but the scan
+            // took its listing before that.
+            cold.store.tag("held", "live label");
             cold.note_released(&ReleasedRow {
                 tag: Some("live label".to_string()),
                 ..released("held", 5, 100)
@@ -1535,8 +1463,8 @@ mod tests {
         assert_eq!(
             labelled(cold.rows()),
             [
-                // Also what says the scan really did read a sidecar, which is
-                // the window the release had to land in.
+                // Also what says the scan published the listing it took
+                // before the release landed.
                 ("a".to_string(), Some("fix-auth-again".to_string())),
                 ("held".to_string(), Some("live label".to_string())),
             ],
@@ -1552,21 +1480,20 @@ mod tests {
         let store = FakeStore::default();
         store.put("a", 5);
         store.put("b", 5);
-        store.tag("a", "old", 6);
-        store.tag("b", "b-label", 6);
+        store.tag("a", "old");
+        store.tag("b", "b-label");
         let cold = Arc::new(ColdSessions::new(store));
         cold.enumerate(|_| false).expect("enumerate");
 
-        // "a" is cleared, so the next scan's listing will not carry it, and
-        // "b" is relabelled, which gives that scan a sidecar to read.
+        // "a" is cleared, so the next scan's listing will not carry it.
         cold.store.untag("a");
-        cold.store.tag("b", "b-again", 7);
+        cold.store.tag("b", "b-again");
         let releasing = Arc::downgrade(&cold);
-        cold.store.during_tag_read(move || {
+        cold.store.during_tag_listing(move || {
             let cold = releasing.upgrade().expect("the cache outlives the scan");
             // "a" was materialized and relabelled after the listing was
             // taken, then released with the label its driver held.
-            cold.store.tag("a", "re-tagged", 9);
+            cold.store.tag("a", "re-tagged");
             cold.note_released(&ReleasedRow {
                 tag: Some("re-tagged".to_string()),
                 ..released("a", 5, 100)
@@ -1584,10 +1511,10 @@ mod tests {
         );
     }
 
-    /// A release outranks an in-flight read, including a repeated label or
-    /// clear. Comparing only text would miss those publications.
+    /// A release outranks a listing taken before it, including a repeated
+    /// label or clear. Comparing only text would miss those publications.
     #[test]
-    fn a_release_during_a_sidecar_read_outranks_what_the_scan_read() {
+    fn a_release_during_a_scan_outranks_what_the_scan_listed() {
         for (initial, tag) in [
             (None, Some("new")),
             (Some("old"), Some("old")),
@@ -1596,18 +1523,18 @@ mod tests {
             let store = FakeStore::default();
             store.put("a", 5);
             if let Some(initial) = initial {
-                store.tag("a", initial, 6);
+                store.tag("a", initial);
             }
             let cold = Arc::new(ColdSessions::new(store));
             cold.enumerate(|_| false).expect("enumerate");
             assert_eq!(cold.label("a").as_deref(), initial);
-            cold.store.tag("a", "stale", 7);
+            cold.store.tag("a", "stale");
 
             let releasing = Arc::downgrade(&cold);
-            cold.store.during_tag_read(move || {
+            cold.store.during_tag_listing(move || {
                 let cold = releasing.upgrade().expect("the cache outlives the scan");
                 match tag {
-                    Some(tag) => cold.store.tag("a", tag, 8),
+                    Some(tag) => cold.store.tag("a", tag),
                     None => cold.store.untag("a"),
                 }
                 cold.note_released(&ReleasedRow {
@@ -1615,9 +1542,9 @@ mod tests {
                     ..released("a", 5, 100)
                 });
                 if tag.is_none() {
-                    // A second scan sees the missing sidecar before the
-                    // in-flight read returns. It must preserve the clear's
-                    // precedence over that read, not turn it into absence.
+                    // A second scan finds no label before the first one
+                    // publishes its listing. It must preserve the clear's
+                    // precedence over that listing, not turn it into absence.
                     cold.enumerate(|_| false).expect("overlapping scan");
                 }
             });
@@ -1633,42 +1560,6 @@ mod tests {
         }
     }
 
-    /// A sidecar the store cannot read leaves the cache alone rather than
-    /// recording "untagged". Once the file can be read again, enumeration
-    /// picks up its current label.
-    #[test]
-    fn an_unreadable_sidecar_leaves_the_cached_label_alone() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.tag("a", "fix-auth", 6);
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [("a".to_string(), Some("fix-auth".to_string()))],
-        );
-
-        // An unreadable replacement does not erase the known label.
-        cold.store.tag("a", "relabelled", 7);
-        cold.store.sidecar_readable("a", false);
-        for _ in 0..3 {
-            cold.enumerate(|_| false).expect("enumerate");
-            assert_eq!(
-                labelled(cold.rows()),
-                [("a".to_string(), Some("fix-auth".to_string()))],
-                "the label we had stands over a read that failed",
-            );
-        }
-
-        cold.store.sidecar_readable("a", true);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [("a".to_string(), Some("relabelled".to_string()))],
-            "and the file answers again once it can be read",
-        );
-    }
-
     /// A refresh reads neither directory, the sidecar listings included. All
     /// three are enumeration work, and none transfers bytes a read budget
     /// could see, so the counts are the only seam that catches a refresh going
@@ -1677,14 +1568,12 @@ mod tests {
     fn a_refresh_reads_neither_directory() {
         let store = FakeStore::default();
         store.put("a", 2);
-        store.tag("a", "fix-auth", 3);
-        store.archive("a", 3);
+        store.tag("a", "fix-auth");
+        store.archive("a");
         let cold = ColdSessions::new(store);
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(cold.directory_reads(), 1);
         assert_eq!(cold.sidecar_directory_reads(), 2);
-        cold.store
-            .during_tag_read(|| panic!("a refresh read a tag sidecar"));
 
         for _ in 0..10 {
             assert_eq!(
@@ -1700,7 +1589,6 @@ mod tests {
             "and listed no sidecars either",
         );
 
-        cold.store.during_tag_read(|| {});
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
             (cold.directory_reads(), cold.sidecar_directory_reads()),
@@ -1720,7 +1608,7 @@ mod tests {
         let store = FakeStore::default();
         store.put("a", 5);
         store.put("b", 5);
-        store.tag("a", "fix-auth", 6);
+        store.tag("a", "fix-auth");
         let cold = ColdSessions::new(store);
         cold.enumerate(|_| false).expect("enumerate");
 
@@ -1756,10 +1644,8 @@ mod tests {
         let store = FakeStore::default();
         store.put("a", 5);
         store.put("b", 5);
-        store.archive("a", 6);
+        store.archive("a");
         let cold = ColdSessions::new(store);
-        cold.store
-            .during_tag_read(|| panic!("an archived bit read a tag sidecar"));
 
         cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
@@ -1788,9 +1674,9 @@ mod tests {
         cold.enumerate(|id| id == "live").expect("enumerate");
         assert_eq!(filed(cold.rows()), [], "held live, so no cold row yet");
 
-        // Archived while live: the driver wrote the sidecar under the
+        // Archived while live: the driver stored the marker under the
         // session's lock and carried the bit in its status.
-        cold.store.archive("live", 9);
+        cold.store.archive("live");
         cold.note_released(&ReleasedRow {
             archived: true,
             ..released("live", 5, 100)
@@ -1836,7 +1722,7 @@ mod tests {
             // Materialized, archived and released while this scan runs: the
             // sidecar is on disk, but the scan listed the directory before it
             // was written.
-            cold.store.archive("held", 9);
+            cold.store.archive("held");
             cold.note_released(&ReleasedRow {
                 archived: true,
                 ..released("held", 5, 100)
@@ -1866,7 +1752,7 @@ mod tests {
     fn a_scan_does_not_re_archive_a_session_a_release_freed() {
         let store = FakeStore::default();
         store.put("held", 5);
-        store.archive("held", 6);
+        store.archive("held");
         let cold = Arc::new(ColdSessions::new(store));
         // A first scan, so the cache holds the bit pinned to the sidecar.
         cold.enumerate(|_| false).expect("enumerate");

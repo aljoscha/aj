@@ -1,9 +1,7 @@
 //! [`clap`]-derived argument parsing for the `aj` binary.
 //!
-//! The `--print` / `--json` toggles select the non-interactive
-//! print mode; otherwise the binary runs the interactive
-//! TUI. Subcommands (`list-sessions`, `version`, `continue`,
-//! `update-models`) short-circuit before mode dispatch.
+//! The binary runs the interactive TUI unless a one-shot subcommand
+//! (`list-sessions`, `version`, `update-models`) is given.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -12,7 +10,7 @@ use std::path::PathBuf;
 use aj_conf::ConfigThinkingLevel;
 use aj_session::{SessionEnvError, TagError, normalize_tag, validate_session_env};
 use aj_wire::{HostNameError, normalize_host_name};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use thiserror::Error;
 
 /// Why repeated `--env KEY=VALUE` launch arguments are invalid.
@@ -73,34 +71,22 @@ pub struct Args {
     /// New-session Main thinking effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
     /// or `max`.
     ///
-    /// Local, print, and `connect --new` runs share one spelling and
+    /// Local and `connect --new` runs share one spelling and
     /// the same CLI > env > config precedence. Explicit session-setting flags
     /// require a new session. Remote creation requires `connect --new`.
     #[arg(long, env = "AJ_THINKING", value_name = "LEVEL")]
     pub thinking: Option<ConfigThinkingLevel>,
 
-    /// Run in non-interactive print mode: stream events to stdout
-    /// and exit when the agent reports `AgentEnd`. The trailing
-    /// positional `prompt` is required in this mode.
-    #[arg(long)]
-    pub print: bool,
-
-    /// Output format for print mode. `text` (default) renders
-    /// human-readable lines; `json` writes one JSONL event per
-    /// line. Requires `--print` when set explicitly.
-    #[arg(long, value_enum, default_value_t = PrintFormat::Text, requires = "print")]
-    pub format: PrintFormat,
-
     /// Free-form launch input. Each positional argument is either a
     /// `@file` attachment (its contents are wrapped in a `<file>` block
     /// and images are attached inline) or a message; the messages are
     /// joined and combined with the file content into a single launch
-    /// turn, which both print and interactive mode auto-submit.
+    /// turn, which is submitted at launch.
     pub prompt: Vec<String>,
 
     /// Replace the live model with a scripted fake that replays a canned
-    /// assistant-event sequence. Useful for eyeballing how the TUI / print
-    /// mode renders thinking blocks, tool calls, errors, and the like,
+    /// assistant-event sequence. Useful for eyeballing how the TUI
+    /// renders thinking blocks, tool calls, errors, and the like,
     /// without spending a real API round-trip.
     ///
     /// The argument is the demo name. Pass `--scripted help` (or any
@@ -185,7 +171,7 @@ pub struct Args {
     #[arg(long, env = "AJ_NAME")]
     pub name: Option<String>,
 
-    /// Subcommand selector for the non-conversational utilities
+    /// Subcommand selector for the utilities
     /// (`list-sessions`, `version`, `continue`, `update-models`) and the
     /// remote-control modes (`serve`, `connect`).
     #[command(subcommand)]
@@ -634,28 +620,17 @@ pub const ENV_WITHOUT_A_CREATE: &str = "--env applies only to sessions this run 
 /// trusts nothing else.
 pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:6161";
 
-/// Output formats supported by print mode.
-#[derive(ValueEnum, Copy, Clone, Eq, PartialEq, Debug, Default)]
-#[value(rename_all = "lowercase")]
-pub enum PrintFormat {
-    /// Human-readable text — same look as the interactive mode's
-    /// scrollback, minus colour and progressive updates.
-    #[default]
-    Text,
-    /// One JSONL agent event per line. Stable shape suitable for piping
-    /// into another process.
-    Json,
-}
-
-/// Non-conversational subcommands.
+/// Subcommands.
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// List existing conversation sessions for this project.
+    /// List existing sessions for this project.
     ListSessions,
     /// Rewrite stored JSONL sessions into the smaller form this build
     /// writes: tool output stored once, edits as diffs, and one goal record
     /// where a goal's usage was recorded every second. Reports what it would
     /// save unless `--write` is given. A session that is open is skipped.
+    /// Sessions already imported into SQLite are not touched, so run this
+    /// before `migrate-session`.
     CompactSessions {
         /// Rewrite the sessions instead of only reporting.
         #[arg(long)]
@@ -667,7 +642,40 @@ pub enum Command {
     /// Print the version: the cargo version and the git revision this
     /// binary was built from. Same output as `--version`.
     Version,
-    /// Continue a conversation session (latest unarchived one if no id
+    /// Import JSONL sessions into the global SQLite store. The original
+    /// file is retained, and a successful import becomes authoritative.
+    MigrateSession {
+        /// Session ID from `aj list-sessions`. The session must not be open
+        /// in another host. Repeating a completed migration is safe.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        session_id: Option<String>,
+        /// Import all projects under ~/.aj/sessions, reporting each result.
+        #[arg(long)]
+        all: bool,
+        /// Validate without importing or creating session lock files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Write a session of this project as a JSONL file, with its label and
+    /// archive sidecars, into a directory. Existing files are not replaced.
+    ExportSession {
+        /// Session ID from `aj list-sessions`.
+        session_id: String,
+        /// Directory to write `ID.jsonl` and `meta/` into.
+        directory: PathBuf,
+    },
+    /// Import a JSONL session file into this project's SQLite store, keeping
+    /// the session ID in its file name. The file is left unchanged.
+    ImportSession {
+        /// Path to an `ID.jsonl` file. Sidecars are read from `meta/` beside it.
+        file: PathBuf,
+    },
+    /// Check the SQLite session store: schema version, SQLite integrity and
+    /// foreign keys. Then list the commands it records as running, in every
+    /// session, and whether each one's process is still alive. Read-only.
+    /// Nothing is repaired.
+    Doctor,
+    /// Continue a session (latest unarchived one if no id
     /// given). Fails if there is no session to resume.
     ///
     /// Accepts optional positional launch input after the session id:
@@ -678,7 +686,7 @@ pub enum Command {
     /// id is ambiguous, so callers wanting "latest + prompt" should pass
     /// the session id explicitly (e.g. via `aj list-sessions`).
     Continue {
-        /// Conversation ID to continue. If absent, the latest session for
+        /// Session ID to continue. If absent, the latest session for
         /// this project that is not archived is resumed. Naming one works
         /// whatever its archived bit says, and `aj list-sessions` shows
         /// archived rows, so its first row can differ from the unnamed
@@ -848,25 +856,6 @@ mod tests {
         assert_eq!(args.auth, "tailscale");
     }
 
-    #[test]
-    fn explicit_format_requires_print_mode() {
-        let error = Args::try_parse_from(["aj", "--format", "json", "hello"])
-            .expect_err("--format without --print must be rejected");
-
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
-
-    #[test]
-    fn default_format_does_not_require_print_mode() {
-        let args = Args::try_parse_from(["aj", "hello"]).expect("interactive arguments parse");
-
-        assert!(!args.print);
-        assert_eq!(args.format, PrintFormat::Text);
-    }
-
     fn parse(argv: &[&str]) -> Args {
         Args::try_parse_from(argv).unwrap_or_else(|err| panic!("{argv:?} should parse: {err}"))
     }
@@ -885,19 +874,17 @@ mod tests {
         ] {
             for command in [
                 vec![],
-                vec!["--print", "hello"],
                 vec!["connect", "http://host", "--new"],
                 vec!["connect", "http://host"],
                 vec!["connect", "http://host", "id"],
                 vec!["continue"],
-                vec!["--print", "continue", "id", "prompt"],
                 vec!["serve"],
                 vec!["gateway"],
                 vec!["list-sessions"],
+                vec!["migrate-session", "id"],
                 vec!["update-models"],
             ] {
                 let allowed = command.is_empty()
-                    || command == ["--print", "hello"]
                     || (command.contains(&"--new") && !flag.starts_with("--api-key"));
                 for before in [true, false] {
                     let mut argv = vec!["aj"];
@@ -1417,9 +1404,8 @@ mod tests {
     /// acquire a terminal or dial a host.
     #[test]
     fn an_unknown_thinking_level_is_refused_before_frontend_dispatch() {
-        let invocations: [&[&str]; 3] = [
+        let invocations: [&[&str]; 2] = [
             &["aj", "--thinking", "ludicrous"],
-            &["aj", "--print", "--thinking", "ludicrous", "hello"],
             &[
                 "aj",
                 "connect",

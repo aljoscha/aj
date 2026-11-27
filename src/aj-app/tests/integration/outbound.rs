@@ -10,7 +10,7 @@ use aj_agent::tool::ToolDetails;
 use aj_app::outbound::{Offered, OutboundFrame, Receiver, Sender, channel};
 use aj_models::streaming::AssistantMessageEvent;
 use aj_models::types::{AssistantMessage, Message};
-use aj_wire::{DecodedFrame, DurableEvent, Frame};
+use aj_wire::{DecodedFrame, Frame};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -22,7 +22,7 @@ fn queue<T: OutboundFrame>(capacity: usize) -> (Sender<T>, Receiver<T>, Cancella
 }
 
 fn decoded(frame: Frame) -> DecodedFrame {
-    DecodedFrame::try_from(frame).unwrap()
+    DecodedFrame::from(frame)
 }
 
 fn value(frame: impl Serialize) -> Value {
@@ -72,7 +72,6 @@ fn event(event: AgentEvent) -> Frame {
     Frame::Event {
         session: "left:s-1".into(),
         epoch: "epoch-1".into(),
-        durability: None,
         event: event.into(),
     }
 }
@@ -84,25 +83,17 @@ fn reliable(text: &str) -> Frame {
     })
 }
 
+/// The frame of one commit, at position `seq`.
 fn durable(seq: u64) -> Frame {
-    let mut frame = event(AgentEvent::Notice {
-        agent_id: AgentId::Main,
-        text: format!("entry {seq}"),
-    });
-    if let Frame::Event { durability, .. } = &mut frame {
-        *durability = Some(DurableEvent {
-            seq,
-            entry_id: format!("entry-{seq}"),
-            branch_settings: None,
-        });
-    }
-    frame
+    let text = format!("entry {seq}");
+    aj_app::test_support::notice_entry("left:s-1", "epoch-1", seq, &format!("entry-{seq}"), &text)
 }
 
 /// A `state` snapshot, told apart from its neighbours by `revision`, which it
 /// carries as the context window.
 fn state(revision: u64) -> Frame {
     Frame::State {
+        turn_interrupted: false,
         session: "left:s-1".into(),
         epoch: "epoch-1".into(),
         opens_block: false,
@@ -120,6 +111,8 @@ fn state(revision: u64) -> Frame {
         goal: None,
         turn_outcome: None,
         credential_warning: None,
+        sub_agents: aj_wire::LiveSubAgents::default(),
+        draft_context: None,
     }
 }
 
@@ -134,17 +127,6 @@ fn snapshots() -> Vec<Frame> {
                 content_index: 0,
                 delta: "tick".into(),
                 partial,
-            },
-        }));
-    }
-    for task_id in [7, 8] {
-        frames.push(event(AgentEvent::TaskOutput {
-            agent_id: AgentId::Main,
-            task_id,
-            call_id: "call-a".into(),
-            partial: ToolDetails::Text {
-                summary: "running".into(),
-                body: String::new(),
             },
         }));
     }

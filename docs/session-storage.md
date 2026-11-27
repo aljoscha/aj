@@ -1,0 +1,141 @@
+# Session storage
+
+[Principles](principles.md) states the rules. This page says where sessions
+are stored and what an operator needs to know.
+
+Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`, scoped by
+project. Listings, previews and resume see the current project only.
+
+## JSONL import and export
+
+JSONL is the import and export format. A JSONL session under
+`~/.aj/sessions/` that is not imported yet is listed with its ID and the
+file's modification time, and nothing else. It has no preview, size or label,
+it is not searched, and its prompts are in no prompt history. An archive
+marker beside it still hides it. Opening it imports it in one transaction,
+with the label and archive marker of its sidecars. From then on the database
+is the session.
+
+AJ never writes a session file or its sidecars. A session is labelled or
+archived in the database, so opening comes first. The one exception is
+`aj compact-sessions --write`, which rewrites files before they are imported.
+Do not continue an imported session's file with an older AJ binary.
+
+```sh
+aj migrate-session SESSION_ID [--dry-run]   # import without opening
+aj migrate-session --all [--dry-run]        # every project
+aj export-session SESSION_ID exported/
+aj import-session exported/SESSION_ID.jsonl
+```
+
+`migrate-session` refuses a session a running host holds. `--all` continues
+past failures and exits nonzero if there was one.
+
+An import keeps a final line without its newline when it is a complete
+entry and drops it when it is not, and a resume says so. Of a duplicated
+entry ID the first is kept. A malformed line, a parent link that names no
+earlier entry or an unreadable sidecar refuses the import. `import-session`
+also refuses an interrupted final line and an ID the project already uses.
+
+Export writes `ID.jsonl` and its `meta/` sidecars and replaces no existing
+file. It writes every entry in append order, as this build reads it, so an
+export need not equal the file the session was imported from. Each entry
+names the entry before it in its thread (`parent_id`). An export keeps the
+values of environment entries. It is history, not a backup: task output
+files are not copied.
+
+## Schema changes
+
+The schema version is counted in `PRAGMA user_version`. The first process to
+open the database applies the migrations it lacks.
+
+These databases are refused:
+
+- One from a newer build.
+- One whose applied migrations differ in text from this build's. A build of
+  another branch, or a development build of this one, wrote it.
+- A `-wal` or `-shm` file without its database, because SQLite would replay
+  it into a new one.
+
+To recover, stop every `aj` process, then move the database aside together
+with its `-wal` and `-shm` files. `aj doctor` reports these conditions,
+`integrity_check` findings and foreign-key violations, and lists every
+task record with whether its process still runs. It changes nothing.
+
+## Commit strength
+
+SQLite runs in WAL mode with `synchronous=NORMAL`. A commit survives a crash
+of the host. The newest commits can be lost when the machine loses power.
+
+A write that finds the database locked by another connection has changed
+nothing. A host waits 50 ms for the lock and then makes the write again, for
+up to five seconds: an entry, an input, a label change, a turn's end, a task
+record. A write still refused then fails the action it was for: the turn ends
+with an error, and the session goes on. Any other failed write of an entry
+ends the session, which must be opened again.
+
+The end of a task is tried four times over seven seconds. A task whose end is
+still not saved is left to the next open.
+
+Between tries nothing is held: not the session's connection and, where the
+caller can wait without one, not a thread. A task's record, its ID and the
+announced loss of a Code Mode cell are written where the host cannot wait
+that way, so those hold their thread for up to the five seconds.
+
+An import and what an open settles wait up to five seconds in place and then
+fail with nothing changed.
+
+## Task output
+
+Output files are not in the database. They live in `spill_dir` when it is
+configured and in `~/.aj/tasks` otherwise.
+
+A task's output file stays when the task ends, because the task notification
+tells the model to read it. Its exit file is removed once the end is saved.
+
+Every open and every create of a session deletes the output and exit files
+in that directory that were last written more than 30 days ago. The files of
+a task that still has a record, in any session of the database, stay
+whatever their age. Only files named `aj-bash-XXXXXX.log`, `.exit` and
+`.exit.tmp` are deleted, so anything else kept in `spill_dir` is safe. A
+failed sweep is logged and changes nothing else.
+
+AJ has no command that deletes a session, so no output is deleted with one.
+The directory has no size cap, and what a running task writes is not limited.
+
+## What a host holds and reads
+
+A host keeps no copy of a session's entries. Each agent holds its transcript.
+Everything else is read from the store when it is wanted.
+
+An open reads what the main agent continues from: the branch from where its
+model context starts, and the settings, goal and environment in force there.
+A session that was never compacted has its whole branch as model context. A
+client is sent the same range, or the recent tail when the range is long, and
+fetches earlier history in pages
+([remote control](remote-control-spec.md), section 5).
+
+Nothing stores which branch a session is on. An open lands on the main
+thread that holds an input or an undelivered task notification, and
+otherwise on the one last appended to. A head switch that is followed by no
+action is not remembered.
+
+## What an open settles
+
+Every exit of a host looks the same to the store, so there is one way back
+in. An open writes what settles the session, in this order:
+
+1. The main agent's tool calls without a result are answered as interrupted.
+2. A sub-agent's run that was left with its turn open is closed, and the
+   open tool calls of every sub-agent that was left work are answered
+   ([sub-agent steering](subagent-steering-spec.md), section 4).
+3. A recorded task whose command ended unwatched has its task notification
+   saved and its record removed
+   ([background tasks](background-tasks-spec.md), section 7).
+4. A goal that was being pursued is paused.
+
+Each write is safe to repeat and to stop after, so a host that dies during
+an open leaves a session the next open settles to the same result. An open
+starts no turn. Inputs and undelivered task notifications stay stored, and
+their agent takes them at its next turn. An interrupted turn of the main
+agent waits for the user's `continue`.

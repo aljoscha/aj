@@ -1,15 +1,13 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use aj_agent::bus::EventBus;
-use aj_agent::events::{AgentEvent, AgentId};
+use aj_agent::events::AgentId;
 use aj_agent::message::AgentMessage;
+use aj_agent::store::SessionStore;
 use aj_agent::tool::{ErasedToolDefinition, ToolDetails, ToolOutcome};
 use aj_app::export::render_session_html;
 use aj_models::types::{Message, ToolResultMessage, UserContent};
-use aj_session::{
-    ConversationLog, ConversationPersistence, ThreadFilter, persistence_listener, replay,
-};
+use aj_session::{Journal, ProjectSessions, SessionLog};
 use aj_tools::ReadFileTool;
 use aj_tools::testing::DummyToolContext;
 use base64::Engine;
@@ -60,35 +58,24 @@ fn wire_body<'a>(messages: &'a [Message], call_id: &str) -> &'a str {
         .unwrap_or_else(|| panic!("wire result {call_id:?}"))
 }
 
-fn replayed_body<'a>(events: &'a [AgentEvent], call_id: &str) -> &'a str {
-    events
-        .iter()
-        .find_map(|event| match event {
-            AgentEvent::ToolExecutionEnd {
-                call_id: found,
-                result: ToolDetails::Text { body, .. },
-                ..
-            } if found == call_id => Some(body.as_str()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("replayed result {call_id:?}"))
+/// The details the cell of `call_id` shows.
+fn shown_details<'a>(shown: &'a aj_app::test_support::View, call_id: &str) -> &'a ToolDetails {
+    let rows = shown.rows(AgentId::Main).iter();
+    let details = rows.filter_map(|row| match &row.kind {
+        aj_app::chat::EntryKind::Tool(cell) if cell.call_id == call_id => cell.details.as_ref(),
+        _ => None,
+    });
+    let mut details = details;
+    details
+        .next()
+        .unwrap_or_else(|| panic!("shown result {call_id:?}"))
 }
 
-fn replayed_message_bodies<'a>(events: &'a [AgentEvent], call_id: &str) -> Vec<&'a str> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            AgentEvent::MessageStart { message, .. } | AgentEvent::MessageEnd { message, .. } => {
-                match message.as_stored_wire() {
-                    Some(Message::ToolResult(result)) if result.tool_call_id == call_id => {
-                        result.details.as_ref().map(text_body)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect()
+fn shown_body<'a>(shown: &'a aj_app::test_support::View, call_id: &str) -> &'a str {
+    match shown_details(shown, call_id) {
+        ToolDetails::Text { body, .. } => body,
+        other => panic!("text details for {call_id:?}: {other:?}"),
+    }
 }
 
 fn count_string(value: &Value, target: &str) -> usize {
@@ -129,7 +116,7 @@ fn exported_details<'a>(export: &'a Value, call_id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("exported result {call_id:?}"))
 }
 
-/// Crosses the real erased producer, persistence subscriber, JSONL codec,
+/// Crosses the real erased producer, persistence subscriber, storage codec,
 /// resume projections, replay, print JSON, and HTML export. The second result
 /// replaces only the display body at the post-hook boundary, proving that old
 /// local-gutter bytes remain inline and are never reinterpreted by readers.
@@ -179,30 +166,33 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
         "body": legacy_local_body,
     }));
 
-    let persistence = ConversationPersistence::new(dir.path().join("sessions"));
-    let mut created = ConversationLog::create(&persistence).expect("create log");
+    let persistence = ProjectSessions::new(dir.path().join("sessions"));
+    let mut created = SessionLog::create(&persistence).expect("create log");
     created
         .set_system_prompt("test prompt".to_string())
         .expect("set prompt");
     let session_id = created.session_id().to_string();
-    let log_path = created.path().to_path_buf();
     let log = Arc::new(Mutex::new(created));
-    let bus = EventBus::new();
-    let listener = bus.subscribe(persistence_listener(Arc::clone(&log)));
+    let journal = Journal::new(Arc::clone(&log));
     for result in [canonical, hooked] {
-        bus.emit(AgentEvent::MessageEnd {
-            agent_id: AgentId::Main,
-            message: AgentMessage::wire(Message::ToolResult(result)),
-        })
-        .await
-        .expect("persist tool result");
+        journal
+            .message(
+                AgentId::Main,
+                &AgentMessage::wire(Message::ToolResult(result)),
+            )
+            .await
+            .expect("persist tool result");
     }
 
-    let raw = std::fs::read_to_string(&log_path).expect("read JSONL");
-    let entries = raw
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid JSONL entry"))
-        .collect::<Vec<Value>>();
+    let stored = || {
+        persistence
+            .read_entries(&session_id)
+            .expect("read the stored session")
+            .iter()
+            .map(|entry| serde_json::to_value(entry).expect("record JSON"))
+            .collect::<Vec<Value>>()
+    };
+    let entries = stored();
     let canonical = persisted_result(&entries, CANONICAL_ID);
     let canonical_details = &canonical["message"]["details"];
     assert_eq!(canonical_details["body_ref"]["source"], "content_text");
@@ -224,45 +214,31 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
     assert_eq!(hooked_details["body"], legacy_local_body);
     assert!(hooked_details.get("body_ref").is_none());
 
-    drop(listener);
-    drop(bus);
+    drop(journal);
     drop(log);
-    let resumed = ConversationLog::resume(&persistence, &session_id).expect("resume log");
-    let head = resumed.latest_leaf(ThreadFilter::USER).expect("user head");
-    let conversation = resumed.linearize(&head, ThreadFilter::USER);
-    let projected = conversation.agent_messages();
+    let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+    let head = resumed.latest_leaf(AgentId::Main).expect("user head");
+    let branch = resumed.all().linearize(&head, AgentId::Main);
+    let projected = branch.agent_messages();
     assert_eq!(projected_body(&projected, CANONICAL_ID), expected_body);
     assert_eq!(projected_body(&projected, HOOKED_ID), legacy_local_body);
-    let wire = conversation.messages();
+    let wire = branch.messages();
     assert_eq!(wire_body(&wire, CANONICAL_ID), expected_body);
     assert_eq!(wire_body(&wire, HOOKED_ID), legacy_local_body);
     assert_eq!(
-        wire_body(
-            &[conversation.last_message().expect("last message")],
-            HOOKED_ID
-        ),
+        wire_body(&[branch.messages().pop().expect("last message")], HOOKED_ID),
         legacy_local_body,
     );
 
-    let replayed = replay(&resumed).collect::<Vec<_>>();
-    assert_eq!(replayed_body(&replayed, CANONICAL_ID), expected_body);
-    assert_eq!(replayed_body(&replayed, HOOKED_ID), legacy_local_body);
-    assert_eq!(
-        replayed_message_bodies(&replayed, CANONICAL_ID),
-        [expected_body.as_str(), expected_body.as_str()],
-    );
-    assert_eq!(
-        replayed_message_bodies(&replayed, HOOKED_ID),
-        [legacy_local_body.as_str(), legacy_local_body.as_str()],
-    );
-    let print_json = replayed
-        .iter()
-        .map(|event| serde_json::to_string(event).expect("event serializes"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(!print_json.contains("body_ref"), "{print_json}");
+    let shown = aj_app::test_support::View::attaching(&resumed);
+    assert_eq!(shown_body(&shown, CANONICAL_ID), expected_body);
+    assert_eq!(shown_body(&shown, HOOKED_ID), legacy_local_body);
+    for call in [CANONICAL_ID, HOOKED_ID] {
+        let details = serde_json::to_string(shown_details(&shown, call)).unwrap();
+        assert!(!details.contains("body_ref"), "{details}");
+    }
 
-    let export = decoded_export(&render_session_html(&resumed));
+    let export = decoded_export(&render_session_html(&resumed.all()));
     let exported_canonical = exported_details(&export, CANONICAL_ID);
     assert_eq!(text_body(exported_canonical), expected_body);
     assert!(exported_canonical.get("body_ref").is_none());
@@ -271,8 +247,8 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
         legacy_local_body,
     );
     assert_eq!(
-        std::fs::read_to_string(log_path).expect("reread JSONL"),
-        raw,
-        "resume, replay, and export leave the append-only source unchanged",
+        stored(),
+        entries,
+        "resume, replay, and export leave the stored entries unchanged",
     );
 }
