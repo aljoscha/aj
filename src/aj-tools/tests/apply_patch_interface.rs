@@ -113,6 +113,8 @@ fn setup_with_interface(
         Arc::new(model),
         StreamOptions::default(),
         None,
+        Arc::new(aj_agent::store::MemoryStore::default()),
+        aj_agent::TaskRegistry::default(),
     );
     agent.set_code_mode(code_mode);
     (directory, agent, provider)

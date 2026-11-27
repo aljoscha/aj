@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 /// public field if a test needs a fixed directory.
 /// `spawn_agent` returns an error; `emit_update` discards
 /// snapshots; `cancellation` returns a fresh token that never fires.
-/// Background tasks register against the (default) `task_registry`
-/// and emit on a bus with no subscribers, owned by `agent_id`, which
+/// Background tasks register against the (default) `task_registry`,
+/// which records them in a memory store of its own, and emit on a bus with no subscribers, owned by `agent_id`, which
 /// defaults to [`AgentId::Main`]. Every call is `dummy-call`.
 pub struct DummyToolContext {
     /// Working directory returned by [`ToolContext::working_directory`].

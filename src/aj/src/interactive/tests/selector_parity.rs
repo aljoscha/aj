@@ -106,6 +106,8 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
             Arc::clone(&model.model_info),
             model.stream_options.clone(),
             model.thinking.clone(),
+            Arc::new(aj_agent::store::MemoryStore::default()),
+            aj_agent::TaskRegistry::default(),
         );
         agent.set_agent_id(AgentId::Sub(sub));
         opening

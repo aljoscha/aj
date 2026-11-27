@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::{Agent, AgentSeed};
+use aj_agent::store::SessionStore;
+use aj_agent::tool::ErasedToolDefinition;
+use aj_agent::{Agent, TaskRegistry};
 use aj_conf::{AgentEnv, Config, ConfigSpeed, ConfigThinkingDisplay, ConfigThinkingLevel};
 use aj_models::auth::AuthStorage;
 use aj_models::provider::Provider;
@@ -31,7 +33,7 @@ use crate::SYSTEM_PROMPT;
 use crate::cli::args::Args;
 use crate::host::{HostSetup, SessionHost};
 use crate::model::{ModelSelection, ResolvedModel};
-use crate::recovery::{Recovered, RecoveredAgent};
+use crate::recovery::Recovered;
 use crate::settings::ConfigLayers;
 
 /// Loop-side snapshot of the agent's run configuration.
@@ -682,12 +684,12 @@ pub(crate) fn sweep_task_files(config: &Config, persistence: &ProjectSessions) {
     }
 }
 
-/// An agent plus the host context the caller needs after construction:
-/// the [`AgentEnv`] it was built against (for a startup context
-/// notice, the footer, and editor autocomplete) and whether the active
-/// tool set gates in the skills listing.
-pub struct BuiltAgent {
-    pub agent: Agent,
+/// What a fresh agent is built from, read before the agent exists: the
+/// system prompt of a new log is assembled from it, and the agent is built
+/// on the journal of that log ([`build_agent`]). The [`AgentEnv`] also
+/// serves a startup context notice, the footer, and editor autocomplete.
+pub struct AgentParts {
+    pub tools: Vec<ErasedToolDefinition>,
     pub env: AgentEnv,
     /// Whether the active tools include `read_file`. Skills are
     /// progressive disclosure reachable only with that tool, so this
@@ -695,16 +697,14 @@ pub struct BuiltAgent {
     pub include_skills: bool,
 }
 
-/// Construct a fresh, not-yet-shared [`Agent`] from the persisted
+/// Resolve the tools and environment of a fresh agent from the persisted
 /// config and a resolved provider bundle.
 ///
-/// `thinking`/`speed` come from the caller's run-config snapshot
-/// rather than from `config`, so the agent uses the session's runtime
-/// settings. The [`AgentEnv`] is read fresh, so a new session picks up
+/// The [`AgentEnv`] is read fresh, so a new session picks up
 /// edits to AGENTS.md files, a system prompt override, and the current date.
 /// Skill-discovery diagnostics ride on the returned `env`. The caller
 /// decides how to surface them.
-pub fn build_agent(config: &Config, run: &RunConfigSnapshot) -> BuiltAgent {
+pub fn agent_parts(config: &Config, run: &RunConfigSnapshot) -> AgentParts {
     let mut tools = builtin_tools_for_model(
         &builtin_tool_options(config, run.tasks_dir.as_deref()),
         &config.disabled_tools,
@@ -713,8 +713,30 @@ pub fn build_agent(config: &Config, run: &RunConfigSnapshot) -> BuiltAgent {
     crate::oracle::configure_tool(&mut tools, config, run);
     let include_skills = tools.iter().any(|tool| tool.name == "read_file");
     let env = AgentEnv::new(SYSTEM_PROMPT, &config.disabled_skills);
+    AgentParts {
+        tools,
+        env,
+        include_skills,
+    }
+}
+
+/// Construct a fresh, not-yet-shared [`Agent`] with `tools`, rooted at
+/// `working_directory` (see [`agent_parts`]). It stores through `store`
+/// and keeps its tasks in `task_registry`, the session's.
+///
+/// `thinking`/`speed` come from the caller's run-config snapshot
+/// rather than from `config`, so the agent uses the session's runtime
+/// settings.
+pub fn build_agent(
+    config: &Config,
+    run: &RunConfigSnapshot,
+    tools: Vec<ErasedToolDefinition>,
+    working_directory: PathBuf,
+    store: Arc<dyn SessionStore>,
+    task_registry: TaskRegistry,
+) -> Agent {
     let mut agent = Agent::with_provider(
-        env.working_directory.clone(),
+        working_directory,
         tools,
         config.disabled_tools.clone(),
         Arc::clone(&run.main.provider),
@@ -723,16 +745,14 @@ pub fn build_agent(config: &Config, run: &RunConfigSnapshot) -> BuiltAgent {
         // Set below from the resolved snapshot value rather than
         // passed through here, so it stays in lockstep with `speed`.
         None,
+        store,
+        task_registry,
     );
     agent.set_block_images(config.image_block);
     agent.set_default_thinking(run.main.thinking.clone());
     agent.set_speed(run.main.speed.clone());
     agent.set_code_mode(config.code_mode);
-    BuiltAgent {
-        agent,
-        env,
-        include_skills,
-    }
+    agent
 }
 
 /// Whether a session is freshly created or resumed from disk. The
@@ -765,7 +785,7 @@ impl SessionSource {
 pub struct PreparedLog {
     /// The opened log, not yet shared behind an `Arc<Mutex<_>>`. The
     /// caller still mutates it (system-prompt freeze via
-    /// [`freeze_and_seed`]) before it is given to a journal.
+    /// [`freeze_system_prompt`]) before it is given to a journal.
     pub log: SessionLog,
     /// The settled session: what the last host left, as a live session
     /// holds it (see [`crate::recovery::recover`]). Empty for a fresh log.
@@ -882,26 +902,20 @@ pub fn prepare_log(
 
 pub use crate::recovery::TURN_INTERRUPTED_NOTICE;
 
-/// Resolve the session's system prompt and seed the agent.
+/// Resolve the session's system prompt, which its agent is seeded with.
 ///
 /// A brand-new log gets the freshly-assembled prompt frozen as its
 /// root entry, followed by the initial settings entry so a later
 /// resume can restore the model/thinking/speed even if the defaults
 /// change in between. A resume reuses the persisted prompt verbatim
-/// (cache-warm) and leaves the log untouched. Either way the agent is
-/// seeded with the transcript, the prompt, and the sub-agent counter
-/// floor (so freshly minted sub-agent ids don't collide with subtrees
-/// already on disk). `main` is the settled main agent, whose transcript and
-/// Code Mode values the agent takes.
-pub fn freeze_and_seed(
+/// (cache-warm) and leaves the log untouched.
+pub fn freeze_system_prompt(
     log: &mut SessionLog,
-    agent: &mut Agent,
-    main: &mut RecoveredAgent,
     env: &AgentEnv,
     include_skills: bool,
     creation_env: Option<&BTreeMap<String, String>>,
     run: &RunConfigSnapshot,
-) -> Result<()> {
+) -> Result<String> {
     let system_prompt = if let Some(persisted) = log.system_prompt()? {
         persisted
     } else {
@@ -974,15 +988,7 @@ pub fn freeze_and_seed(
         }
         assembled
     };
-
-    agent.seed_session(AgentSeed {
-        transcript: std::mem::take(&mut main.transcript),
-        assembled_system_prompt: Some(system_prompt),
-        sub_agent_counter: log.max_agent_id().unwrap_or(0),
-        code_mode_store: std::mem::take(&mut main.code_mode_store),
-    });
-    agent.seed_usage(std::mem::take(&mut main.usage));
-    Ok(())
+    Ok(system_prompt)
 }
 
 #[cfg(test)]

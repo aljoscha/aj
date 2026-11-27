@@ -9,7 +9,7 @@ use aj_agent::{Agent, AgentSeed};
 use aj_app::host::{AttachRequest, Command, HostSetup, SessionHost, SettingsAxis, SettingsChange};
 use aj_app::model::{ModelSelection, apply_thinking_display, resolve};
 use aj_app::session_setup::{
-    ModelConfig, RestoreContext, RunConfigDefaults, RunConfigSnapshot, build_agent,
+    ModelConfig, RestoreContext, RunConfigDefaults, RunConfigSnapshot, agent_parts, build_agent,
 };
 use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{finalized_text_message, scripted_model_info, scripted_run_config};
@@ -199,7 +199,16 @@ fn snapshot(main: Arc<RecordingProvider>, oracle: Arc<RecordingProvider>) -> Run
 }
 
 fn build(config: &Config, run: &RunConfigSnapshot) -> Agent {
-    let mut agent = build_agent(config, run).agent;
+    let parts = agent_parts(config, run);
+    let store = aj_agent::store::MemoryStore::default();
+    let mut agent = build_agent(
+        config,
+        run,
+        parts.tools,
+        parts.env.working_directory,
+        Arc::new(store.clone()),
+        aj_agent::TaskRegistry::new(Arc::new(store)),
+    );
     agent.seed_session(AgentSeed {
         transcript: vec![],
         assembled_system_prompt: Some("Shared engineering instructions.".into()),

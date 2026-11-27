@@ -635,10 +635,7 @@ impl protocol::CodeModeSessionDelegate for Delegate {
             // through this await. Only writes the session's store has
             // committed become live state.
             let ctx = &runner.context;
-            let stored = match &ctx.store {
-                Some(store) => store.code_mode_store(ctx.agent_id, &writes).await,
-                None => Ok(0),
-            };
+            let stored = ctx.store.code_mode_store(ctx.agent_id, &writes).await;
             if let Err(error) = stored {
                 let error = format!("Code Mode store persistence failed: {error}");
                 self.shared
@@ -692,13 +689,8 @@ impl protocol::CodeModeSessionDelegate for Delegate {
             // Each message of the nested call is stored. The model's
             // transcript holds neither.
             let record = async |message: AgentMessage| {
-                if let Some(store) = &runner.context.store {
-                    store
-                        .message(agent_id, &message)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok::<_, String>(())
+                let stored = runner.context.store.message(agent_id, &message).await;
+                stored.map(drop).map_err(|e| e.to_string())
             };
             record(AgentMessage::tool_activity(
                 cell_id.clone(),

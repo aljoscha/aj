@@ -8,12 +8,10 @@
 //! The wrapper waits for a line on its stdin before it starts the command,
 //! so a process that dies right after the spawn leaves no command running.
 //!
-//! A background command ([`launch`]) is a task with a driver. A session
-//! with a [`aj_agent::TaskStore`] records it before it runs: the line is
-//! sent once the record is saved, and a launch that cannot be recorded
-//! runs nothing. From then on the command outlives this process. Without a
-//! store nothing could find the command again, so it ends with its
-//! registry.
+//! A background command ([`launch`]) is a task with a driver. The
+//! session's [`aj_agent::TaskStore`] records it before it runs: the line
+//! is sent once the record is saved, and a launch that cannot be recorded
+//! runs nothing. From then on the command outlives this process.
 //!
 //! A running background command costs its host nothing: the driver waits
 //! for the command's end or a stop, and nothing reads the output file
@@ -908,27 +906,21 @@ pub(super) fn launch(
         events,
         driver,
     } = ctx.start_background_task(kind, command.clone(), output);
-    let recorded = match ctx.task_registry().record(id, spawned.state.clone()) {
-        Ok(recorded) => recorded,
-        Err(error) => {
-            driver.abandon();
-            spawned.abandon();
-            return Err(format!(
-                "Could not record background task #{id}, so the command was not run: {error}"
-            )
-            .into());
-        }
-    };
+    if let Err(error) = ctx.task_registry().record(id, spawned.state.clone()) {
+        driver.abandon();
+        spawned.abandon();
+        return Err(format!(
+            "Could not record background task #{id}, so the command was not run: {error}"
+        )
+        .into());
+    }
 
     let (process, watch) = spawned.go();
-    let unrecorded = Unrecorded((!recorded).then(|| process.clone()));
     driver.spawn(drive(Detached {
         task_id: id,
         command: command.clone(),
         process,
         watch,
-        recorded,
-        unrecorded,
         cancel,
         events,
     }));
@@ -1247,8 +1239,6 @@ pub fn watch_background_bash(agent: &aj_agent::Agent, task: SavedBashTask) {
             command,
             process,
             watch: Watch::Pid(Exit::default()),
-            recorded: true,
-            unrecorded: Unrecorded(None),
             cancel,
             events,
         }));
@@ -1339,29 +1329,8 @@ struct Detached {
     command: String,
     process: DetachedProcess,
     watch: Watch,
-    /// Whether the session recorded the task. A recorded task is left
-    /// running when the registry lets go of it.
-    recorded: bool,
-    /// Armed for a task that is not recorded, from before the driver is
-    /// spawned: a runtime can drop a spawned driver it never polled.
-    unrecorded: Unrecorded,
     cancel: CancellationToken,
     events: TaskEventSink,
-}
-
-/// Kills a command nobody recorded when its driver is dropped before the
-/// command ended, as when the runtime shuts down under it. Nothing else
-/// could reach the command afterwards.
-struct Unrecorded(Option<DetachedProcess>);
-
-impl Drop for Unrecorded {
-    fn drop(&mut self) {
-        if let Some(process) = &self.0
-            && process.alive()
-        {
-            process.signal(true);
-        }
-    }
 }
 
 /// Drive a detached command until it ends or the registry lets go of it:
@@ -1373,15 +1342,15 @@ impl Drop for Unrecorded {
 /// a running task costs nothing however long it runs and whatever it
 /// writes. The output is read once, for the notification.
 ///
-/// Returning without `TaskEnd` leaves a recorded task to a later driver.
+/// The session recorded the task before its command ran, so the command
+/// belongs to its record: the registry letting go of the driver leaves it
+/// running, and returning without `TaskEnd` leaves it to a later driver.
 async fn drive(task: Detached) {
     let Detached {
         task_id,
         command,
         process,
         mut watch,
-        recorded,
-        mut unrecorded,
         cancel,
         events,
     } = task;
@@ -1398,7 +1367,7 @@ async fn drive(task: Detached) {
         // background task. The originating turn's token is not wired
         // in: outliving the turn is the point.
         _ = cancel.cancelled() => {
-            if recorded && !events.kill_requested() {
+            if !events.kill_requested() {
                 return;
             }
             process.stop().await;
@@ -1411,8 +1380,6 @@ async fn drive(task: Detached) {
         },
     };
 
-    // The command has ended, or was stopped as far as it can be.
-    unrecorded.0 = None;
     let tail = Tail::end_of(&process.output_path);
     let (status, notice) = end.notice(events.owner(), task_id, &command, &tail);
     if !events.finished(status, notice).await {
@@ -1929,11 +1896,10 @@ mod tests {
         assert!(!exit.exists(), "the wrapper wrote a status for no command");
     }
 
-    /// A recorded task belongs to its record: the registry shutting down
-    /// lets go of it and the command keeps running. One that nobody
-    /// recorded ends with its registry.
+    /// A task belongs to its record: the registry shutting down lets go of
+    /// it and the command keeps running.
     #[tokio::test]
-    async fn only_a_recorded_task_outlives_its_registry() {
+    async fn a_task_outlives_its_registry() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::default());
         let mut recorded = DummyToolContext::default();
@@ -1952,20 +1918,6 @@ mod tests {
         assert_eq!(registry.pending_notices(AgentId::Main), 0);
         assert!(store.finished.lock().unwrap().is_empty());
         assert!(process.alive(), "the command keeps running");
-
-        let pid_file = dir.path().join("child.pid");
-        let mut unrecorded = DummyToolContext::default();
-        let command = format!("echo $$ > '{}'; sleep 300", pid_file.display());
-        launch_in(&mut unrecorded, &dir, &command)
-            .await
-            .expect("launch");
-        wait_for(|| pid_in(&pid_file).is_some(), "the command's pid").await;
-        let pid = pid_in(&pid_file).unwrap();
-        let registry = unrecorded.task_registry();
-        registry.shutdown();
-        assert!(registry.quiesce(Duration::from_secs(5)).await);
-        assert_eq!(registry.status(1), Some(TaskStatus::Killed));
-        wait_for(|| !running(pid), "the command to be gone").await;
     }
 
     /// A running task's driver is never woken: it sets no timer and so
@@ -2009,8 +1961,6 @@ mod tests {
                 exit_path: exit_path.clone(),
             },
             watch: Watch::Child(reaped),
-            recorded: true,
-            unrecorded: Unrecorded(None),
             cancel,
             events,
         }));

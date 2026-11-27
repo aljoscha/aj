@@ -90,6 +90,8 @@ fn agent_with(
         Arc::new(model_info()),
         StreamOptions::default(),
         None,
+        Arc::new(aj_agent::store::MemoryStore::default()),
+        aj_agent::TaskRegistry::default(),
     );
     agent.seed_session(AgentSeed {
         assembled_system_prompt: Some("test system prompt".to_string()),

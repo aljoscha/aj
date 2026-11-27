@@ -296,8 +296,7 @@ pub struct Agent {
     /// nothing that is stored is announced.
     bus: EventBus,
     /// Where this agent stores what is durable, before it holds it.
-    /// `None` stores nothing.
-    store: Option<Arc<dyn SessionStore>>,
+    store: Arc<dyn SessionStore>,
     /// Cancellation token for the in-flight turn. The agent does not
     /// fire it: the binary installs a fresh token per turn (via
     /// [`Agent::prompt`] and friends) and calls `cancel()` from a
@@ -348,11 +347,9 @@ pub struct Agent {
     sub_agent_registry: SubAgentRegistry,
     /// Present only while this child's foreground caller owns its assignment.
     assignment: Option<Arc<ForegroundAssignment>>,
-    /// Shared registry of background tasks this agent (and its
-    /// sub-agents) started. Default; the binary injects a shared
-    /// instance via [`Agent::set_task_registry`] so it can observe
-    /// and kill tasks. Tasks in a default registry die with the
-    /// process — same caveats as [`SubAgentRegistry`].
+    /// The session's registry of background tasks, which this agent and
+    /// its sub-agents start theirs in. The host holds a clone to observe
+    /// and kill tasks.
     task_registry: TaskRegistry,
     /// Main-only application capability, absent in standalone/print execution.
     goal_control: Option<goal::GoalControl>,
@@ -398,6 +395,13 @@ impl Agent {
     /// the only piece of host environment the runtime keeps. The
     /// host assembles the system prompt and seeds it via
     /// [`Agent::seed_session`].
+    ///
+    /// `store` is the session's store. The agent, and every sub-agent it
+    /// spawns, holds a message only after the store has committed it.
+    /// `task_registry` is the session's: the agent threads a clone into
+    /// every tool call and every sub-agent, so the tasks they start land
+    /// in the one map the host observes.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_provider(
         working_directory: PathBuf,
         tools: Vec<ErasedToolDefinition>,
@@ -406,6 +410,8 @@ impl Agent {
         model_info: Arc<ModelInfo>,
         stream_options: StreamOptions,
         default_thinking: Option<ThinkingConfig>,
+        store: Arc<dyn SessionStore>,
+        task_registry: TaskRegistry,
     ) -> Self {
         // Project the runtime tool definitions onto the wire-level
         // shape the provider consumes (the runtime type carries the
@@ -438,7 +444,7 @@ impl Agent {
             speed: None,
             agent_id: AgentId::Main,
             bus: EventBus::new(),
-            store: None,
+            store,
             cancellation: CancellationToken::new(),
             transcript: Vec::new(),
             before_tool_call: None,
@@ -448,7 +454,7 @@ impl Agent {
             block_images: false,
             sub_agent_registry: SubAgentRegistry::default(),
             assignment: None,
-            task_registry: TaskRegistry::default(),
+            task_registry,
             goal_control: None,
             goal_admission: None,
             inference_goal_revision: 0,
@@ -527,13 +533,12 @@ impl Agent {
     }
 
     /// What this agent's sub-agents are built with (see
-    /// [`SubAgentBuilder`]). Take it once the store and the task registry
-    /// are injected: it shares the ones the agent holds then.
+    /// [`SubAgentBuilder`]).
     pub fn sub_agent_builder(&self) -> SubAgentBuilder {
         SubAgentBuilder {
             session_state: self.session_state.clone(),
             bus: self.bus.clone(),
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             task_registry: self.task_registry.clone(),
         }
     }
@@ -549,13 +554,9 @@ impl Agent {
         self.sub_agent_registry = registry;
     }
 
-    /// Inject the shared background-task registry.
-    ///
-    /// The binary calls this on the main agent so the agent and the
-    /// binary share one map; the agent threads a clone into every tool
-    /// call and every spawned sub-agent (so sub-agent-owned tasks land
-    /// in the same map the binary observes). Callers that never inject
-    /// one get the default registry, whose tasks die with the process.
+    /// Replace the task registry the agent was built with. For a test
+    /// that builds its agent through a shared fixture.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_task_registry(&mut self, registry: TaskRegistry) {
         self.task_registry = registry;
     }
@@ -565,11 +566,12 @@ impl Agent {
         self.context.clone()
     }
 
-    /// Give the agent the session's store. The agent, and every sub-agent
-    /// spawned from here on, then holds a message only after the store
-    /// has committed it. Call this before any turn runs.
+    /// Replace the store the agent was built with, for it and every
+    /// sub-agent spawned from here on. For a test that builds its agent
+    /// through a shared fixture.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_store(&mut self, store: Arc<dyn SessionStore>) {
-        self.store = Some(store);
+        self.store = store;
     }
 
     /// Subscribe an async listener to the agent's internal event
@@ -1141,11 +1143,7 @@ impl Agent {
         // Only this agent takes what waits for it, and every drain point
         // holds `&mut self`. A host can still withdraw an input between
         // this check and the drain, and the turn then runs without it.
-        let waiting = self
-            .store
-            .as_ref()
-            .map(|store| store.waiting(self.agent_id));
-        if waiting.is_none_or(|waiting| waiting.is_empty()) {
+        if self.store.waiting(self.agent_id).is_empty() {
             return Ok(WakeOutcome::Empty);
         }
         self.cancellation = cancel;
@@ -1204,12 +1202,10 @@ impl Agent {
     ) -> Result<(), TurnError> {
         let mut assignment_guard =
             assignment::AssignmentTurnGuard(self.assignment.clone().filter(|a| a.is_pending()));
-        if let Some(store) = &self.store {
-            store
-                .turn_started(self.agent_id)
-                .await
-                .map_err(TurnError::Fatal)?;
-        }
+        self.store
+            .turn_started(self.agent_id)
+            .await
+            .map_err(TurnError::Fatal)?;
         // Announce the turn as `AgentStart` / `AgentEnd` on the bus.
         // Neither carries a message: what the turn stored is read from
         // the session's store.
@@ -1237,7 +1233,7 @@ impl Agent {
         // passing through its runner's cancel path (a call beside one that
         // failed, a call inside a Code Mode cell) left its run for here.
         // A store that refuses is the turn's failure, unless it has one.
-        let ended = end_abandoned_runs(&self.sub_agent_registry, &self.store, self.agent_id);
+        let ended = end_abandoned_runs(&self.sub_agent_registry, &*self.store, self.agent_id);
         if let Err(error) = ended.await
             && outcome.is_ok()
         {
@@ -1914,12 +1910,9 @@ impl Agent {
     /// A refused commit fails this with the item still waiting in the
     /// store, so the next turn takes it.
     async fn take_waiting(&mut self, kind: WaitingKind) -> Result<bool, TurnError> {
-        let Some(store) = self.store.clone() else {
-            return Ok(false);
-        };
         let mut taken = false;
         loop {
-            let stored = store.take_waiting(self.agent_id, kind).await;
+            let stored = self.store.take_waiting(self.agent_id, kind).await;
             let Some(message) = stored.map_err(TurnError::Fatal)? else {
                 return Ok(taken);
             };
@@ -1951,12 +1944,10 @@ impl Agent {
     /// commit landed. On an error nothing was stored, and the caller must
     /// not hold the message.
     async fn store_message(&self, message: &AgentMessage) -> Result<(), TurnError> {
-        if let Some(store) = &self.store {
-            store
-                .message(self.agent_id, message)
-                .await
-                .map_err(TurnError::Fatal)?;
-        }
+        self.store
+            .message(self.agent_id, message)
+            .await
+            .map_err(TurnError::Fatal)?;
         Ok(())
     }
 
@@ -1971,11 +1962,7 @@ impl Agent {
         if !self.take_waiting(WaitingKind::Input(kind)).await? {
             return Ok(false);
         }
-        let waiting = self
-            .store
-            .as_ref()
-            .map(|store| store.waiting(self.agent_id));
-        let (steering, follow_up) = waiting.unwrap_or_default().queued();
+        let (steering, follow_up) = self.store.waiting(self.agent_id).queued();
         self.bus
             .emit(AgentEvent::QueueUpdate {
                 agent_id: self.agent_id,
@@ -2142,7 +2129,7 @@ impl Agent {
             stream_options: self.stream_options.clone(),
             sub_agent_tools: self.tool_definitions.values().cloned().collect(),
             parent_bus: self.bus.clone(),
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             agent_id: self.agent_id,
             cancellation: self.cancellation.child_token(),
             block_images: self.block_images,
@@ -2246,7 +2233,7 @@ pub struct SubAgentBuilder {
     /// environment overlay, and keeps bookkeeping of its own.
     session_state: SessionState,
     bus: EventBus,
-    store: Option<Arc<dyn SessionStore>>,
+    store: Arc<dyn SessionStore>,
     task_registry: TaskRegistry,
 }
 
@@ -2316,6 +2303,11 @@ impl SubAgentBuilder {
             bundle.model_info,
             stream_options,
             None,
+            // It stores through the session's store, on its own thread.
+            Arc::clone(&self.store),
+            // Tasks the sub-agent starts land in the map the host
+            // observes, with notifications scoped to its own id.
+            self.task_registry.clone(),
         );
         agent.allowed_tool_names = allowed_tool_names;
         agent.set_agent_id(AgentId::Sub(agent_id));
@@ -2336,14 +2328,9 @@ impl SubAgentBuilder {
         agent.set_default_thinking(bundle.thinking);
         agent.set_speed(bundle.speed);
         agent.set_code_mode(code_mode);
-        // Tasks the sub-agent starts land in the map the host observes,
-        // with notifications scoped to its own id.
-        agent.set_task_registry(self.task_registry.clone());
         // Every event the sub-agent emits reaches the listeners registered
-        // on its parent, tagged with `Sub(n)`. It stores through the
-        // session's store, on its own thread.
+        // on its parent, tagged with `Sub(n)`.
         agent.set_bus(self.bus.clone());
-        agent.store = self.store.clone();
         agent
     }
 }
@@ -2553,12 +2540,11 @@ pub trait TaskStore: Send + Sync {
     fn undelivered(&self, owner: AgentId) -> usize;
 }
 
-#[derive(Default)]
 struct TaskRegistryInner {
     entries: BTreeMap<TaskId, TaskEntry>,
     /// Where tasks are recorded and where the notification of an ended
-    /// task waits for its owner. A registry without one tells no owner.
-    store: Option<Arc<dyn TaskStore>>,
+    /// task waits for its owner.
+    store: Arc<dyn TaskStore>,
     /// Last minted task id; ids start at 1 and are monotonic per
     /// session.
     last_id: TaskId,
@@ -2596,7 +2582,7 @@ struct TaskDriver {
 /// task survives turn end and its driver does not survive the session.
 /// A task the session's [`TaskStore`] recorded keeps running without its
 /// driver (see [`TaskRegistry::record`]). Every other task ends with it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TaskRegistry {
     inner: Arc<StdMutex<TaskRegistryInner>>,
     root_cancel: CancellationToken,
@@ -2606,6 +2592,15 @@ pub struct TaskRegistry {
     /// simple — status flips happen once per task lifetime, so the
     /// herd of re-checking waiters is tiny.
     status_changed: Arc<tokio::sync::Notify>,
+}
+
+/// A registry on a [`store::MemoryStore`] of its own, for a test that
+/// reads nothing back from the store.
+#[cfg(any(test, feature = "test-support"))]
+impl Default for TaskRegistry {
+    fn default() -> Self {
+        Self::new(Arc::new(store::MemoryStore::default()))
+    }
 }
 
 /// Owns one detached task driver from registration through completion.
@@ -2679,6 +2674,23 @@ impl Drop for TaskCleanupGuard {
 }
 
 impl TaskRegistry {
+    /// An empty registry that records its tasks in `store`, the
+    /// session's, and has the notification of an ended task wait there.
+    pub fn new(store: Arc<dyn TaskStore>) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(TaskRegistryInner {
+                entries: BTreeMap::new(),
+                store,
+                last_id: 0,
+                drivers: HashMap::new(),
+                cleanups: 0,
+                drivers_aborted: false,
+            })),
+            root_cancel: CancellationToken::new(),
+            status_changed: Arc::default(),
+        }
+    }
+
     /// Retain the session writer lifetime for work outside the displayed
     /// background-task driver map.
     pub fn track_cleanup(&self) -> TaskCleanupGuard {
@@ -2722,14 +2734,12 @@ impl TaskRegistry {
                     notice_id: None,
                 },
             );
-            (id, inner.store.clone())
+            (id, Arc::clone(&inner.store))
         };
         // A task that is recorded saves its id with its record. For the
         // others this is the only save, and a later process could mint the
         // id again if it fails.
-        if let Some(store) = store
-            && let Err(error) = store.minted(id)
-        {
+        if let Err(error) = store.minted(id) {
             tracing::warn!(task_id = id, "could not save a minted task id: {error}");
         }
         (id, cancel)
@@ -2743,17 +2753,14 @@ impl TaskRegistry {
     }
 
     /// Save task `id` in the session's [`TaskStore`], with the `state` its
-    /// tool needs to find the work again. `Ok(true)` means the task is
-    /// recorded. From then on it belongs to its record: only
-    /// [`Self::kill`] stops it, and [`Self::shutdown`] ends its driver and
-    /// leaves the work running. `Ok(false)` means the session has no store, and the task
-    /// ends with this registry. On an error nothing is recorded.
-    pub fn record(&self, id: TaskId, state: serde_json::Value) -> Result<bool, BoxError> {
+    /// tool needs to find the work again. From then on the task belongs
+    /// to its record: only [`Self::kill`] stops it, and [`Self::shutdown`]
+    /// ends its driver and leaves the work running. On an error nothing
+    /// is recorded.
+    pub fn record(&self, id: TaskId, state: serde_json::Value) -> Result<(), BoxError> {
         let (store, task) = {
             let inner = self.inner.lock().expect("task registry mutex poisoned");
-            let Some(store) = inner.store.clone() else {
-                return Ok(false);
-            };
+            let store = Arc::clone(&inner.store);
             let entry = inner.entries.get(&id).ok_or("no such background task")?;
             let task = RecordedTask {
                 id,
@@ -2769,7 +2776,7 @@ impl TaskRegistry {
         if let Some(entry) = inner.entries.get_mut(&id) {
             entry.recorded = true;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Register the driver of a task an earlier registry recorded, under
@@ -3005,17 +3012,14 @@ impl TaskRegistry {
     /// host finds whichever is stored among the owner's pending work.
     ///
     /// On an error nothing is saved, and the caller does not start or
-    /// keep the work. A registry without a store saves nothing and
-    /// succeeds: its session is not one a later host opens.
+    /// keep the work.
     pub fn announce_loss(&self, id: TaskId, lost: AgentMessage) -> Result<(), BoxError> {
         let (store, owner) = {
             let inner = self.inner.lock().expect("task registry mutex poisoned");
             let entry = inner.entries.get(&id).ok_or("no such background task")?;
-            (inner.store.clone(), entry.owner)
+            (Arc::clone(&inner.store), entry.owner)
         };
-        if let Some(store) = store {
-            store.announce_loss(id, owner, &lost)?;
-        }
+        store.announce_loss(id, owner, &lost)?;
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
         if let Some(entry) = inner.entries.get_mut(&id) {
             entry.notice_id = Some(lost.id().to_owned());
@@ -3038,8 +3042,7 @@ impl TaskRegistry {
     ///
     /// On an error nothing has changed: the task still runs as far as the
     /// store and this registry can tell, so the caller tries again or
-    /// leaves the task to a later host. Without a store nothing holds the
-    /// notification and its owner is not told.
+    /// leaves the task to a later host.
     pub fn save_end(&self, id: TaskId, notice: &TaskNotice) -> Result<(), BoxError> {
         let mut message = notice.to_message();
         let store = {
@@ -3047,11 +3050,9 @@ impl TaskRegistry {
             if let Some(notice_id) = inner.entries.get(&id).and_then(|e| e.notice_id.clone()) {
                 message.set_id(notice_id);
             }
-            inner.store.clone()
+            Arc::clone(&inner.store)
         };
-        if let Some(store) = store {
-            store.finish(id, notice.owner, &message)?;
-        }
+        store.finish(id, notice.owner, &message)?;
         Ok(())
     }
 
@@ -3178,10 +3179,12 @@ impl TaskRegistry {
             .expect("the store takes the notification");
     }
 
-    /// Install the session's [`TaskStore`].
+    /// Replace the store the registry was built with. For a test that
+    /// builds its registry through a shared fixture.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_store(&self, store: Arc<dyn TaskStore>) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.store = Some(store);
+        inner.store = store;
     }
 
     /// How many of `owner`'s ended tasks its agent has not been told of,
@@ -3190,9 +3193,9 @@ impl TaskRegistry {
     pub fn pending_notices(&self, owner: AgentId) -> usize {
         let store = {
             let inner = self.inner.lock().expect("task registry mutex poisoned");
-            inner.store.clone()
+            Arc::clone(&inner.store)
         };
-        store.map_or(0, |store| store.undelivered(owner))
+        store.undelivered(owner)
     }
 
     /// Cancel the session-scoped root token, which cancels every
@@ -3675,7 +3678,7 @@ mod task_registry_tests {
         registry.set_store(Arc::<RecordingStore>::clone(&store));
         let (id, _) = register(&registry, AgentId::Main, "sleep 5");
         assert_eq!(*store.minted.lock().unwrap(), vec![id]);
-        assert!(registry.record(id, serde_json::json!({})).expect("record"));
+        registry.record(id, serde_json::json!({})).expect("record");
 
         store
             .refuse
@@ -3704,24 +3707,17 @@ mod task_registry_tests {
         assert!(store.recorded.lock().unwrap().is_empty());
     }
 
-    /// A registry without a store records nothing. A refused record leaves
-    /// the task unrecorded. Its end is not accepted either while the store
-    /// refuses it: nothing waits for an owner that the store did not save.
+    /// A refused record leaves the task unrecorded. Its end is not accepted
+    /// either while the store refuses it: nothing waits for an owner that
+    /// the store did not save.
     #[test]
     fn a_task_is_recorded_only_by_a_store_that_accepts_it() {
-        let registry = TaskRegistry::default();
-        let (id, _) = register(&registry, AgentId::Main, "a");
-        assert!(
-            !registry
-                .record(id, serde_json::json!({}))
-                .expect("no store")
-        );
-
         let store = Arc::new(RecordingStore::default());
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
+        let (id, _) = register(&registry, AgentId::Main, "a");
         store
             .refuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        registry.set_store(Arc::<RecordingStore>::clone(&store));
         assert!(registry.record(id, serde_json::json!({})).is_err());
         let ended = TaskStatus::Exited(Some(0));
         let finished = registry.finish(id, ended, notice(AgentId::Main, id, "x"));
@@ -3794,7 +3790,7 @@ mod task_registry_tests {
                 "sleep 5".into(),
                 Arc::new(StubOutput),
             );
-            assert!(registry.record(id, serde_json::json!({})).expect("record"));
+            registry.record(id, serde_json::json!({})).expect("record");
             let (probe, tx) = (registry.clone(), tokio::sync::oneshot::channel());
             let (tx, rx) = tx;
             driver.spawn(async move {
@@ -4074,7 +4070,7 @@ struct SessionContextWrapper {
     /// The parent agent's store. The wrapper stores the start and the end
     /// of a sub-agent run through it, and a sub-agent it spawns stores
     /// through it too.
-    store: Option<Arc<dyn SessionStore>>,
+    store: Arc<dyn SessionStore>,
     /// Identity of the agent whose tool call this wrapper serves.
     /// Surfaced through [`ToolContext::agent_id`], recorded as the
     /// owner of the background tasks this agent starts, and stored as
@@ -4128,7 +4124,7 @@ impl SessionContextWrapper {
         SubAgentBuilder {
             session_state: self.session_state.clone(),
             bus: self.parent_bus.clone(),
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             task_registry: self.task_registry.clone(),
         }
     }
@@ -4183,9 +4179,7 @@ impl SessionContextWrapper {
                         .to_string(),
                 },
             };
-            if let Some(store) = &self.store {
-                store.sub_agent_start(&start).await?;
-            }
+            self.store.sub_agent_start(&start).await?;
 
             // The child's transcript starts empty: the prompt the tool
             // invoked us with is appended as the first user message inside
@@ -4287,7 +4281,7 @@ impl SessionContextWrapper {
                     agent_id,
                     task_id: id,
                     parent: self.agent_id,
-                    store: self.store.clone(),
+                    store: Arc::clone(&self.store),
                     cancel,
                     events,
                     output,
@@ -4318,7 +4312,9 @@ impl SessionContextWrapper {
                     SubAgentConclusion::Failed,
                 ),
             };
-            end_sub_agent(&self.store, self.agent_id, agent_id, report, conclusion).await?;
+            self.store
+                .sub_agent_end(self.agent_id, agent_id, conclusion, &report)
+                .await?;
             if let Some(guard) = &mut assignment_guard {
                 guard.end_stored = true;
             }
@@ -4500,7 +4496,7 @@ struct BackgroundAgentRun {
     agent_id: usize,
     task_id: TaskId,
     parent: AgentId,
-    store: Option<Arc<dyn SessionStore>>,
+    store: Arc<dyn SessionStore>,
     cancel: CancellationToken,
     events: TaskEventSink,
     output: Arc<AgentTaskOutput>,
@@ -4521,27 +4517,13 @@ const DROPPED_RUN: &str = "sub-agent cancelled: the call that waited for it was 
 /// closed when the session is opened again.
 async fn end_abandoned_runs(
     registry: &SubAgentRegistry,
-    store: &Option<Arc<dyn SessionStore>>,
+    store: &dyn SessionStore,
     parent: AgentId,
 ) -> Result<(), BoxError> {
     for child in registry.take_abandoned(parent) {
         let conclusion = SubAgentConclusion::Failed;
-        end_sub_agent(store, parent, child, DROPPED_RUN.to_owned(), conclusion).await?;
-    }
-    Ok(())
-}
-
-/// Store the end of sub-agent `child`'s run.
-async fn end_sub_agent(
-    store: &Option<Arc<dyn SessionStore>>,
-    parent: AgentId,
-    child: usize,
-    report: String,
-    conclusion: SubAgentConclusion,
-) -> Result<(), BoxError> {
-    if let Some(store) = store {
         store
-            .sub_agent_end(parent, child, conclusion, &report)
+            .sub_agent_end(parent, child, conclusion, DROPPED_RUN)
             .await?;
     }
     Ok(())
@@ -4641,7 +4623,9 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
     // the end record. Benign: the pump's running set keys off the
     // `Agent*` pair, and the store accepts entries of a run after its
     // end.
-    let ended = end_sub_agent(&store, parent, agent_id, report, conclusion).await;
+    let ended = store
+        .sub_agent_end(parent, agent_id, conclusion, &report)
+        .await;
     if let Err(err) = ended {
         tracing::warn!(task_id, "could not end the sub-agent's run: {err:#}");
     }
@@ -5418,6 +5402,7 @@ mod event_protocol_tests {
         let provider: Arc<dyn Provider> =
             Arc::new(ScriptedProvider::new(scripts).on_exhausted(ExhaustedBehavior::Panic));
         let model_info = Arc::new(scripted_model_info());
+        let store = MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             tools,
@@ -5426,6 +5411,8 @@ mod event_protocol_tests {
             model_info,
             StreamOptions::default(),
             None,
+            Arc::new(store.clone()),
+            TaskRegistry::new(Arc::new(store)),
         );
         agent.seed_session(AgentSeed {
             transcript,
@@ -6158,6 +6145,7 @@ mod event_protocol_tests {
             ))])
             .on_exhausted(ExhaustedBehavior::Panic),
         );
+        let store = MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             Vec::new(),
@@ -6166,6 +6154,8 @@ mod event_protocol_tests {
             Arc::new(scripted_model_info()),
             StreamOptions::default(),
             None,
+            Arc::new(store.clone()),
+            TaskRegistry::new(Arc::new(store)),
         );
         // Deliberately not seeded.
         assert_eq!(agent.assembled_system_prompt(), "");
@@ -6432,6 +6422,7 @@ mod event_protocol_tests {
                 .on_exhausted(ExhaustedBehavior::Panic),
         );
         let model_info = Arc::new(scripted_model_info());
+        let store = MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             Vec::new(),
@@ -6440,6 +6431,8 @@ mod event_protocol_tests {
             model_info,
             StreamOptions::default(),
             None,
+            Arc::new(store.clone()),
+            TaskRegistry::new(Arc::new(store)),
         );
         agent.seed_session(AgentSeed {
             assembled_system_prompt: Some("test system prompt".to_string()),
@@ -6537,6 +6530,7 @@ mod event_protocol_tests {
             },
             ..scripted_model_info()
         });
+        let store = MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             Vec::new(),
@@ -6545,6 +6539,8 @@ mod event_protocol_tests {
             model_info,
             StreamOptions::default(),
             None,
+            Arc::new(store.clone()),
+            TaskRegistry::new(Arc::new(store)),
         );
         agent.seed_session(AgentSeed {
             assembled_system_prompt: Some("test system prompt".to_string()),

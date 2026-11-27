@@ -13,8 +13,7 @@
 //! waits, and gets back the message each item became, already stored.
 //!
 //! A session implements the trait and hands it to its main agent, which
-//! shares it with every sub-agent it spawns. An agent without a store
-//! stores nothing and is given nothing that waited.
+//! shares it with every sub-agent it spawns.
 
 use std::collections::BTreeMap;
 use std::future::Future;

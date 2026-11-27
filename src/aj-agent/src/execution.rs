@@ -122,7 +122,7 @@ impl ToolRunner {
             let context = &self.context;
             let ended = end_abandoned_runs(
                 &context.sub_agent_registry,
-                &context.store,
+                &*context.store,
                 context.agent_id,
             );
             ended.await.map_err(TurnError::Fatal)?;

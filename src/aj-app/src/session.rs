@@ -19,8 +19,8 @@ use aj_agent::message::AgentMessage;
 use aj_agent::queue::ContextHint;
 use aj_agent::tool::TaskId;
 use aj_agent::{
-    Agent, BoxError, RecordedTask, SharedAgent, SubAgentBuilder, SubAgentConfig, SubAgentRegistry,
-    TaskRegistry, TaskStore,
+    Agent, AgentSeed, BoxError, RecordedTask, SharedAgent, SubAgentBuilder, SubAgentConfig,
+    SubAgentRegistry, TaskRegistry, TaskStore,
 };
 use aj_conf::{AgentEnv, Config};
 use aj_models::ThinkingConfig;
@@ -38,8 +38,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::host::HeadTarget;
 use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
-    BuiltAgent, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, build_agent,
-    freeze_and_seed, prepare_log, restore_model_settings, sweep_task_files,
+    AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts,
+    build_agent, freeze_system_prompt, prepare_log, restore_model_settings, sweep_task_files,
 };
 
 /// Terminal window title: `"<app title> - <session id> - <cwd basename>"`,
@@ -420,30 +420,26 @@ impl SessionCore {
             session_env,
         } = prepare_log(persistence, &source, &run_config, restore)?;
 
-        // Build a fresh agent off the run-config snapshot, which at this
+        // The agent is built off the run-config snapshot, which at this
         // point reflects both runtime model and thinking-effort choices and
         // any settings just restored from the resumed log.
         let settings = {
             let cfg = run_config.lock().expect("run config mutex poisoned");
             cfg.settings()
         };
-        let BuiltAgent {
-            mut agent,
+        let AgentParts {
+            tools,
             env,
             include_skills,
-        } = build_agent(
+        } = agent_parts(
             config,
             &run_config.lock().expect("run config mutex poisoned"),
         );
-        agent.set_session_env(session_env.unwrap_or_default());
 
         // Freeze the system prompt (fresh log) or reuse the persisted
-        // one (resume), then seed the agent's transcript, prompt, and
-        // sub-agent counter floor.
-        freeze_and_seed(
+        // one (resume).
+        let frozen_prompt = freeze_system_prompt(
             &mut log,
-            &mut agent,
-            &mut recovered.main,
             &env,
             include_skills,
             source.creation_env(),
@@ -466,21 +462,48 @@ impl SessionCore {
             }
         }
 
+        let session_id = log.session_id().to_string();
+        let system_prompt = log.system_prompt()?.unwrap_or_default();
+        // The floor of the sub-agent counter, so that a freshly minted
+        // sub-agent id does not collide with a thread already stored.
+        let sub_agent_counter = log.max_agent_id().unwrap_or(0);
+
+        // The log is written through its journal from here on. The agent,
+        // and each sub-agent built from the builder below, stores through
+        // it. What they announce without storing reaches the journal's
+        // stream from their bus.
+        let log = Arc::new(TokioMutex::new(log));
+        let journal = Journal::new(Arc::clone(&log));
+
+        // Fresh task registry, shared with the main loop's wake
+        // triggers; its session-scoped cancellation root is fired when
+        // the session winds down.
+        let task_registry = TaskRegistry::new(Arc::new(SessionTaskStore(journal.clone())));
+
+        let mut agent = build_agent(
+            config,
+            &run_config.lock().expect("run config mutex poisoned"),
+            tools,
+            env.working_directory.clone(),
+            journal.store(),
+            task_registry.clone(),
+        );
+        agent.set_session_env(session_env.unwrap_or_default());
+        // The settled main agent's transcript and Code Mode values.
+        agent.seed_session(AgentSeed {
+            transcript: std::mem::take(&mut recovered.main.transcript),
+            assembled_system_prompt: Some(frozen_prompt),
+            sub_agent_counter,
+            code_mode_store: std::mem::take(&mut recovered.main.code_mode_store),
+        });
+        agent.seed_usage(std::mem::take(&mut recovered.main.usage));
+
         // Fresh, empty registry. A sub-agent of an earlier process enters
         // it when its stored run is picked up.
         let registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(registry.clone());
 
-        // Fresh task registry, shared with the main loop's wake
-        // triggers; its session-scoped cancellation root is fired when
-        // the session winds down.
-        let task_registry = TaskRegistry::default();
-        agent.set_task_registry(task_registry.clone());
-
         let context = agent.context_hint();
-
-        let session_id = log.session_id().to_string();
-        let system_prompt = log.system_prompt()?.unwrap_or_default();
 
         // Read the Main agent's footer seed off the owned agent before
         // it is shared: a synchronous caller can't read `model_info`
@@ -490,14 +513,6 @@ impl SessionCore {
             context_window: agent.model_info().context_window,
         };
 
-        let log = Arc::new(TokioMutex::new(log));
-        // The agent, and each sub-agent built from the builder below,
-        // stores through the journal. What they announce without storing
-        // reaches the journal's stream from their bus. Seeding announced
-        // nothing.
-        let journal = Journal::new(Arc::clone(&log));
-        task_registry.set_store(Arc::new(SessionTaskStore(journal.clone())));
-        agent.set_store(journal.store());
         journal.forward(&agent.event_subscriptions());
         let sub_agents = agent.sub_agent_builder();
 

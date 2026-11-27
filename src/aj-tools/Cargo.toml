@@ -8,8 +8,9 @@ slow-tests = []
 # Exposes the `testing` module (no-op `ToolContext` doubles) to downstream
 # test code. Off by default so the doubles never ship in production builds.
 # `tempfile` stays a normal dependency regardless: `tools::bash` uses it for
-# the spill file on the live path.
-testing = []
+# the spill file on the live path. The doubles keep their tasks in the
+# in-memory store of `aj-agent`.
+testing = ["aj-agent/test-support"]
 
 [dependencies]
 aj-agent = { path = "../aj-agent/" }

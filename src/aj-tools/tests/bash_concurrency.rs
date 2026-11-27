@@ -82,6 +82,7 @@ async fn concurrent_commands(code_mode: bool) {
         context_window: 100_000,
         max_tokens: 1000,
     };
+    let store = aj_agent::store::MemoryStore::default();
     let mut agent = Agent::with_provider(
         directory.path().into(),
         vec![BashTool::new(false, Some(directory.path().into())).into()],
@@ -90,10 +91,10 @@ async fn concurrent_commands(code_mode: bool) {
         Arc::new(model),
         StreamOptions::default(),
         None,
+        Arc::new(store.clone()),
+        aj_agent::TaskRegistry::new(Arc::new(store.clone())),
     );
     agent.set_code_mode(code_mode);
-    let store = aj_agent::store::MemoryStore::default();
-    agent.set_store(Arc::new(store.clone()));
     agent
         .prompt("run both commands".into(), CancellationToken::new())
         .await

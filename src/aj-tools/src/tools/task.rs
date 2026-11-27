@@ -455,6 +455,16 @@ mod tests {
         }
     }
 
+    /// Kill background command `id` and wait until it is gone. A command
+    /// belongs to its record, so nothing else ends one a test leaves
+    /// running.
+    async fn stop_command(registry: &aj_agent::TaskRegistry, id: TaskId) {
+        assert!(registry.kill(id));
+        tokio::time::timeout(Duration::from_secs(10), registry.wait_terminal(id))
+            .await
+            .expect("the command stops");
+    }
+
     async fn read_task(
         ctx: &mut DummyToolContext,
         id: TaskId,
@@ -702,7 +712,7 @@ mod tests {
             .expect("task_stop executes");
         assert!(stop.is_error);
 
-        ctx.task_registry().kill(id);
+        stop_command(&ctx.task_registry(), id).await;
     }
 
     /// `task_stop` kills the whole process group: a grandchild
@@ -919,7 +929,7 @@ mod tests {
         );
         assert!(!wire.contains(&format!("#{foreign_id}")), "wire: {wire:?}");
 
-        registry.kill(own_id);
+        stop_command(&registry, own_id).await;
     }
 
     /// Output source standing in for an agent-backed task: no
@@ -1169,6 +1179,7 @@ mod production_identity_tests {
 
         // The child's task leaves its files here.
         let dir = tempfile::TempDir::new().expect("create temp dir");
+        let store = aj_agent::store::MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             vec![
@@ -1181,16 +1192,13 @@ mod production_identity_tests {
             Arc::new(model_info()),
             StreamOptions::default(),
             None,
+            Arc::new(store.clone()),
+            registry.clone(),
         );
         agent.seed_session(AgentSeed {
             assembled_system_prompt: Some("test system prompt".to_string()),
             ..AgentSeed::default()
         });
-        agent.set_task_registry(registry.clone());
-
-        let store = aj_agent::store::MemoryStore::default();
-        agent.set_store(Arc::new(store.clone()));
-
         agent
             .run_single_turn("delegate".to_string())
             .await
@@ -1221,12 +1229,12 @@ mod production_identity_tests {
             "wire: {main_wire}"
         );
 
-        // The child's command dies with the registry root. Main's
-        // stand-in entry has no driver, so only the real task is worth
-        // waiting on.
-        registry.shutdown();
+        // Main's stand-in entry has no driver, so only the real task is
+        // worth stopping. A command belongs to its record, so nothing
+        // else ends it.
+        assert!(registry.kill(2));
         tokio::time::timeout(Duration::from_secs(5), registry.wait_terminal(2))
             .await
-            .expect("the child's command exits on shutdown");
+            .expect("the child's command stops");
     }
 }

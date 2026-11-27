@@ -142,6 +142,8 @@ impl Harness {
 
     fn with_model(model: ModelInfo, tools: Vec<ErasedToolDefinition>) -> Self {
         let provider = Arc::new(RecordingProvider::default());
+        let waiting = aj_agent::store::MemoryStore::default();
+        let registry = TaskRegistry::new(Arc::new(waiting.clone()));
         let mut agent = Agent::with_provider(
             std::env::current_dir().unwrap(),
             tools,
@@ -150,13 +152,10 @@ impl Harness {
             Arc::new(model),
             StreamOptions::default(),
             None,
+            Arc::new(waiting.clone()),
+            registry.clone(),
         );
         agent.set_code_mode(true);
-        let registry = TaskRegistry::default();
-        let waiting = aj_agent::store::MemoryStore::default();
-        registry.set_store(Arc::new(waiting.clone()));
-        agent.set_task_registry(registry.clone());
-        agent.set_store(Arc::new(waiting.clone()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let subscription = agent.subscribe(Arc::new(move |event| {
