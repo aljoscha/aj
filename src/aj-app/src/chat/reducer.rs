@@ -686,8 +686,8 @@ mod tests {
         )
     }
 
-    /// A `MessageEnd { TaskNotification }` for a bash task with `label`
-    /// and `outcome`, the shape `Agent::drain_task_notices` emits.
+    /// The stored task notification of a bash task with `label` and
+    /// `outcome`, as its entry reaches a client.
     fn task_notification(label: &str, outcome: TaskOutcome) -> Sent {
         let body = match outcome {
             TaskOutcome::Succeeded => "exit code 0".to_string(),
@@ -794,8 +794,8 @@ mod tests {
         found
     }
 
-    /// A sub-agent assistant `MessageEnd` carrying a single text block, the
-    /// shape a sub-agent's concluding report takes on the live path.
+    /// A sub-agent's stored response carrying a single text block, the
+    /// shape its concluding report takes.
     fn sub_response(n: usize, text: &str) -> Sent {
         message(
             AgentId::Sub(n),

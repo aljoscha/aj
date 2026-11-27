@@ -49,8 +49,8 @@ pub(crate) enum Request {
     /// writing, abort its turns, let its task drivers go. The driver
     /// returns afterwards, which is what releases the session lock.
     Shutdown,
-    /// Wind down and return, but only if the session is [`releasable`] and has
-    /// a log on disk to be handed back to.
+    /// Wind down and return, but only if the session is [`releasable`] and
+    /// the store holds it, so there is something to open again.
     ///
     /// The driver answers this rather than the caller deciding, because it
     /// answers at its own position in the request queue: a command enqueued
@@ -72,23 +72,24 @@ pub(crate) enum ReleaseOutcome {
 
 /// What a released session leaves for the host's directory to report.
 ///
-/// Read after the release flush and while the driver still holds the
-/// session's lock, so it describes the file state the release actually left
-/// and no rival writer can have moved it in between. A release the driver
+/// Read while the driver still holds the session's lock, so it describes
+/// the stored state the release leaves and no rival writer can have moved
+/// it in between. A release writes nothing. A release the driver
 /// cannot produce one for does not happen at all: the host would have no row
 /// to serve the session with (see [`ReleaseOutcome`]).
 pub(crate) struct ReleasedRow {
-    /// The file the release left behind, which is the fingerprint the
-    /// directory caches its format verdict under.
+    /// The stored session as the release leaves it: its last position and
+    /// when it was last written. The directory serves the session's cold
+    /// row from it.
     pub(crate) file: SessionMetadata,
     /// The activity stamp the session's cold row carries: when this
     /// driver last saw the session do something.
     ///
-    /// Not [`Self::file`]'s modification time, which answers a different
-    /// question, when the bytes landed. The two disagree in both directions.
-    /// An append moves the mtime a moment before the driver observes it, and
-    /// the release flush moves it a whole idle grace after the work that
-    /// buffered the entry. The host's own answer is the one about the session.
+    /// Not the time [`Self::file`] says the store was last written, which
+    /// answers a different question, when a commit landed. A commit lands
+    /// a moment before the driver observes it, and a write that is not
+    /// activity moves it too. The host's own answer is the one about the
+    /// session.
     pub(crate) last_activity: DateTime<Utc>,
     /// The session's label as the driver held it, so the cold row keeps it
     /// without waiting for an enumeration. A tag set while the session was
@@ -357,7 +358,7 @@ impl LiveSession {
 /// host's sweeper and the session's driver can both ask it. The driver's
 /// answer is the one that decides, not because it knows more but because of
 /// when it asks (see [`Request::Release`]). The driver also adds the one
-/// condition this cannot see, that the log has a file to come back to.
+/// condition this cannot see, that the store holds the session.
 pub(crate) fn releasable(session: &LiveSession, fanout: &Fanout) -> bool {
     {
         let status = session.status();

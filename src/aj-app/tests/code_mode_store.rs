@@ -385,7 +385,6 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         .expect_err("unspawned child cannot write");
     journal
         .sub_agent_start(&SubAgentStart {
-            parent: AgentId::Main,
             child: 1,
             task: "child".into(),
             tool_name: "agent".into(),

@@ -31,7 +31,6 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> +
 /// The start of sub-agent `child`'s run, as it is stored.
 #[derive(Debug, Clone)]
 pub struct SubAgentStart {
-    pub parent: AgentId,
     pub child: usize,
     pub task: String,
     pub tool_name: String,

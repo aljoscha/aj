@@ -68,8 +68,10 @@
 //! The log names the thread each entry goes to: the one the main agent
 //! is on, a sub-agent's run, or one it creates in the same transaction.
 //! The store assigns the position and the log moves the thread's end
-//! from that answer. An entry's `parent_id` is written for the JSONL
-//! export and decides nothing.
+//! from that answer. An entry's `parent_id` names the entry before it in
+//! its thread. It does not decide where an entry is filed or read. It is
+//! what "branch before this message" resolves the earlier entry by (see
+//! [`Found::parent_id`]), and the JSONL export carries it.
 //!
 //! A write that finds the database busy has changed nothing. It returns an
 //! error [`SessionError::is_busy`] recognizes and leaves the log
@@ -125,10 +127,10 @@ pub enum SessionError {
     /// could not name a log in this store and is never turned into a path.
     #[error("{0:?} is not a session id")]
     InvalidSessionId(String),
-    /// The log's final physical entry is damaged in a way that has no
-    /// unique safe repair. Resume left every byte exactly as it found them.
-    /// The message is the user-facing refusal; `reason` names the specific
-    /// shape for diagnostics.
+    /// The final line of a JSONL session file is damaged in a way that
+    /// has no unique safe repair, so the file was not imported and every
+    /// byte of it is as it was. The message is the user-facing refusal.
+    /// `reason` names the specific shape for diagnostics.
     #[error(
         "AJ could not safely recover this session automatically ({reason}). \
          The session log was left unchanged."
@@ -172,19 +174,15 @@ impl SessionError {
     }
 }
 
-/// The first I/O failure that made one live session log unsafe to write.
+/// The first failed write that made one live session log unsafe to write.
+/// The store held the session before it: a write that would have created
+/// the session fails its action and fuses nothing.
 ///
 /// Clones share the original `std::io::Error`, so the caller of the failed
 /// write and the session's driver can report the same failure without
 /// reopening or retrying the write.
 #[derive(Clone, Debug)]
-pub struct PersistenceFailure(Arc<PersistenceFailureInner>);
-
-#[derive(Debug)]
-struct PersistenceFailureInner {
-    error: std::io::Error,
-    durable_log: bool,
-}
+pub struct PersistenceFailure(Arc<std::io::Error>);
 
 impl PartialEq for PersistenceFailure {
     fn eq(&self, other: &Self) -> bool {
@@ -195,30 +193,24 @@ impl PartialEq for PersistenceFailure {
 impl Eq for PersistenceFailure {}
 
 impl PersistenceFailure {
-    fn new(error: std::io::Error, durable_log: bool) -> Self {
-        Self(Arc::new(PersistenceFailureInner { error, durable_log }))
+    fn new(error: std::io::Error) -> Self {
+        Self(Arc::new(error))
     }
 
     pub fn kind(&self) -> std::io::ErrorKind {
-        self.0.error.kind()
-    }
-
-    /// Whether the store held the session before the failure, so that a
-    /// reopen finds it.
-    pub fn can_reopen(&self) -> bool {
-        self.0.durable_log
+        self.0.kind()
     }
 }
 
 impl std::fmt::Display for PersistenceFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.error.fmt(f)
+        self.0.fmt(f)
     }
 }
 
 impl std::error::Error for PersistenceFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0.error)
+        Some(&*self.0)
     }
 }
 
@@ -503,7 +495,7 @@ impl SessionSettings {
 }
 
 /// A linearized, read-only view of (a slice of) a session log. Produced
-/// by [SessionLog::linearize] and passed to the model for inference.
+/// by [`LogSnapshot::linearize`] and passed to the model for inference.
 ///
 /// The view carries both the underlying [`LogEntry`] sequence
 /// (for callers that need entry-level provenance, e.g. resume-time
@@ -519,7 +511,7 @@ pub struct BranchView {
 impl BranchView {
     /// Construct a read-only view from a session id and a linear list
     /// of entries. Crate-internal: external callers obtain a `BranchView`
-    /// from [`SessionLog::linearize`], never by hand.
+    /// from [`LogSnapshot::linearize`], never by hand.
     pub(crate) fn from_entries(session_id: String, entries: Vec<LogEntry>) -> Self {
         Self {
             session_id,
@@ -1529,6 +1521,8 @@ pub struct LeftSubAgent {
 
 /// Where [`SessionLog::find`] found an entry.
 pub struct Found {
+    /// The entry before it in its thread, as the entry was stored with.
+    /// A host moves the head here to branch before the entry.
     pub parent_id: Option<EntryId>,
     /// Whether the main agent can be moved to it (see
     /// [`SessionLog::set_head`]).
@@ -2596,8 +2590,9 @@ impl SessionLog {
             }
         }
         // The thread the entry goes to, and the entry before it there.
-        // That one is written as the entry's `parent_id`, which the JSONL
-        // export carries, and decides nothing. The `thread` and `agent_id`
+        // That one is written as the entry's `parent_id`: a host finds
+        // the entry before a message by it (see [`Found::parent_id`]),
+        // and the JSONL export carries it. The `thread` and `agent_id`
         // the entry is stored with say whose it is (see
         // [`LogEntry::agent`]).
         let (thread, agent_id, parent_id, target) = match (agent, start_at) {
@@ -3537,7 +3532,7 @@ impl SessionLog {
     }
 
     fn fuse(&mut self, error: std::io::Error) -> SessionError {
-        let failure = PersistenceFailure::new(error, self.is_durable());
+        let failure = PersistenceFailure::new(error);
         self.write_state = WriteState::WriteFailed(failure.clone());
         if let Some(signal) = self.failure_signal.take() {
             let _ = signal.send(failure.clone());
@@ -3547,15 +3542,14 @@ impl SessionLog {
 
     /// Mint a fresh entry id: a random 128-bit value as 32 hex digits.
     ///
-    /// Ids are random rather than a per-process counter so two processes
-    /// appending to the same session (resumed in two
-    /// terminals) practically can't mint the same id. A collision is
-    /// possible at ~1/2^128 per mint, and the store refuses an id the
-    /// session holds.
+    /// Ids are random rather than a per-process counter, so a later host
+    /// of the session practically can't mint an id an earlier one used. A
+    /// collision is possible at ~1/2^128 per mint, and the store refuses
+    /// an id the session holds.
     ///
     /// The 32-hex format matches the ids `AgentMessage` mints for itself,
-    /// so all ids written by current code are uniform. Old 8-hex ids
-    /// coexist in the same session: parent links copy strings verbatim.
+    /// so all ids written by current code are uniform. An imported
+    /// session may hold older 8-hex ids, which are kept as they are.
     fn mint_id(&self) -> EntryId {
         loop {
             let id = format!("{:032x}", rand::random::<u128>());

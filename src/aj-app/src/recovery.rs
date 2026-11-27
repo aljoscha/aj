@@ -13,9 +13,8 @@
 //! before anything was installed, leaves a session the next open recovers
 //! to the same result.
 //!
-//! What a host does with a turn that was interrupted is not decided here.
-//! [`recover`] reports those turns and [`RESUME`] is the policy applied to
-//! them.
+//! An interrupted turn is not continued here or by the host. [`recover`]
+//! reports those turns, and they wait for the user's `continue`.
 
 use std::collections::BTreeMap;
 
@@ -32,29 +31,6 @@ use aj_tools::tools::bash::{
     DetachedProcess, SavedBashTask, ended_background_bash, still_running_outcome,
 };
 use anyhow::Result;
-
-/// What a host does with an interrupted turn once the session is settled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resume {
-    /// The turn waits for the user's `continue`.
-    WaitForUser,
-    /// The host continues the turn by itself.
-    Continue,
-}
-
-/// The resume policy, for every agent alike. This is the one place it is
-/// decided: [`Recovered::interrupted`] lists the turns it applies to, of
-/// the main agent and of sub-agents, and the host's driver applies it to
-/// each when it starts. Under [`Resume::WaitForUser`] the `continue`
-/// action resumes them all.
-///
-/// A sub-agent's run that was cut short is not such a turn. The open
-/// closes it and tells its parent once that it can be continued by
-/// sending the sub-agent a message. Resuming it instead would need the
-/// run kept open across hosts, with its report still owed to the parent:
-/// a task or an assignment taken up again for an agent built from its
-/// stored run.
-pub const RESUME: Resume = Resume::WaitForUser;
 
 /// What a user is told about an interrupted turn that waits for them.
 pub const TURN_INTERRUPTED_NOTICE: &str = "The last turn did not finish. Run \"continue\" \
@@ -89,10 +65,11 @@ pub struct Recovered {
     /// The highest task id the session minted.
     pub last_task_id: usize,
     /// The agents whose turn the last host left unfinished and that wait
-    /// for [`RESUME`]: the main agent, and a sub-agent that was in a turn
-    /// after its run. Their turns stay stored as working, which is what
-    /// the next open reads this from. A sub-agent's run that was cut short
-    /// is not among them: it was closed, and its parent told.
+    /// for the user's `continue`: the main agent, and a sub-agent that was
+    /// in a turn after its run. Their turns stay stored as working, which
+    /// is what the next open reads this from. A sub-agent's run that was
+    /// cut short is not among them. The open closed it and told its parent
+    /// once that it can be continued by sending the sub-agent a message.
     pub interrupted: Vec<AgentId>,
     /// What the user is told once, by the first client of this open.
     pub notices: Vec<String>,
@@ -128,7 +105,7 @@ pub struct RecoveredSubAgent {
 ///
 /// The steps, in order. Each is safe to repeat and to stop after:
 ///
-/// 1. The main agent's tool calls without a result are answered (rule 6).
+/// 1. The main agent's tool calls without a result are answered (rule 5).
 /// 2. Each sub-agent run left with its turn working is closed, and each
 ///    sub-agent the last host left work for has its open calls answered.
 /// 3. Each task record that ended unwatched has its notification saved and
@@ -216,20 +193,18 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
             )
         })
         .collect();
-    if RESUME == Resume::WaitForUser {
-        let waiting = recovered
-            .interrupted
-            .iter()
-            .filter_map(|agent| match agent {
-                AgentId::Sub(n) => Some(format!(
-                    "Sub-agent {n}'s last turn did not finish. Run \"continue\" from the command \
+    let waiting = recovered
+        .interrupted
+        .iter()
+        .filter_map(|agent| match agent {
+            AgentId::Sub(n) => Some(format!(
+                "Sub-agent {n}'s last turn did not finish. Run \"continue\" from the command \
                  palette to resume it, or send it a message."
-                )),
-                // A client shows the main agent's from the session's state.
-                AgentId::Main => None,
-            });
-        recovered.notices.extend(waiting);
-    }
+            )),
+            // A client shows the main agent's from the session's state.
+            AgentId::Main => None,
+        });
+    recovered.notices.extend(waiting);
     Ok(recovered)
 }
 

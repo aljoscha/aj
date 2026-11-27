@@ -67,9 +67,8 @@ pub enum EntryKind {
 #[derive(Debug)]
 pub struct UserEntry {
     /// Id of the originating user `AgentMessage`, which is also its log
-    /// entry id, used to anchor branch operations. `Some` within the
-    /// TUI: live messages mint it, replayed messages are backfilled on
-    /// resume.
+    /// entry id, used to anchor branch operations. `Some` for a row
+    /// shown from an entry, which every stored message is.
     pub message_id: Option<String>,
     /// The authoritative wire content blocks.
     pub content: Vec<UserContent>,
@@ -611,7 +610,7 @@ impl ChatState {
 
     /// Put a page of `agent`'s earlier history in front of its transcript.
     ///
-    /// `page` is a fresh model that the page's events were reduced into, and
+    /// `page` is a fresh model that the page's entries were shown in, and
     /// `start` the log position the page begins at. Its entries get ids
     /// below the ones already minted, in order, so ids held outside stay
     /// valid and ids stay ordered by position. Only positions shift.
@@ -1149,8 +1148,7 @@ mod tests {
 
     /// Build a TokenUsage carrying the supplied per-response deltas and
     /// the running accumulator state observed before this turn was
-    /// folded in (`already`), matching the wire semantic on
-    /// `AgentEvent::UsageUpdate`.
+    /// folded in (`already`), as a usage row carries them.
     fn token_usage(turn: [u64; 4], already: [u64; 4]) -> TokenUsage {
         TokenUsage {
             accumulated_input: already[0],

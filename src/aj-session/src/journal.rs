@@ -553,8 +553,8 @@ impl SessionStore for Journal {
                 .record(|log| {
                     let parent_head = log.head().cloned().ok_or_else(|| {
                         SessionError::InvalidAppend(format!(
-                            "the thread of {:?} has no head entry to start sub-agent {} at",
-                            start.parent, start.child
+                            "the main thread has no head entry to start sub-agent {} at",
+                            start.child
                         ))
                     })?;
                     let entry = log.append_subagent_spawn(
@@ -1033,7 +1033,6 @@ mod tests {
     /// identity.
     fn sub_start(n: usize, task: &str) -> SubAgentStart {
         SubAgentStart {
-            parent: AgentId::Main,
             child: n,
             task: task.to_string(),
             tool_name: "agent".into(),

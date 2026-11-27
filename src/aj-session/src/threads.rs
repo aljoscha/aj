@@ -85,7 +85,7 @@ pub(crate) const TOOL_OUTPUT_TYPES: &[&str] = &["tool_result", "tool_activity"];
 /// The row types of [`Class::State`]: the serialized name of every
 /// [`LogEntryKind`] but `Message`. The store selects state entries
 /// by this list and refuses to file one it does not name, so a new kind is
-/// added here with its variant. The order is that of the `messages_state`
+/// added here with its variant. The order is that of the `entries_state`
 /// index, which serves a query only while the two lists are the same.
 pub(crate) const STATE_TYPES: &[&str] = &[
     "system_prompt",

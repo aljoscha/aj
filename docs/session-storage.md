@@ -37,8 +37,9 @@ entry ID the first is kept. A malformed line, a parent link that names no
 earlier entry or an unreadable sidecar refuses the import. `import-session`
 also refuses an interrupted final line and an ID the project already uses.
 
-Export writes `ID.jsonl` and its `meta/` sidecars and replaces no existing
-file. It writes every entry in append order, as this build reads it, so an
+Export writes `ID.jsonl` and its `meta/` sidecars. It fails when `ID.jsonl`
+exists, and replaces a label sidecar left under the same ID. It writes every
+entry in append order, as this build reads it, so an
 export need not equal the file the session was imported from. Each entry
 names the entry before it in its thread (`parent_id`). An export keeps the
 values of environment entries. It is history, not a backup: task output
@@ -71,8 +72,11 @@ A write that finds the database locked by another connection has changed
 nothing. A host waits 50 ms for the lock and then makes the write again, for
 up to five seconds: an entry, an input, a label change, a turn's end, a task
 record. A write still refused then fails the action it was for: the turn ends
-with an error, and the session goes on. Any other failed write of an entry
-ends the session, which must be opened again.
+with an error, and the session goes on. A turn's end is the exception: when
+it is still refused, the session ends. Any other failed write of an entry
+ends the session too. A session that ended must be opened again. A failed
+write that would have created the session ends nothing: it fails its action,
+and the session is still there to prompt.
 
 The end of a task is tried four times over seven seconds. A task whose end is
 still not saved is left to the next open.
@@ -113,8 +117,9 @@ Everything else is read from the store when it is wanted.
 An open reads what the main agent continues from: the branch from where its
 model context starts, and the settings, goal and environment in force there.
 A session that was never compacted has its whole branch as model context. A
-client is sent the same range, or the recent tail when the range is long, and
-fetches earlier history in pages
+client is sent the same range, however long it is, and the recent tail as
+well when that starts earlier. It shows the recent tail and fetches history
+from before what it was sent in pages
 ([remote control](remote-control-spec.md), section 5).
 
 Nothing stores which branch a session is on. An open lands on the main

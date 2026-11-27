@@ -147,10 +147,10 @@ interface and the same commands.
   streams, and releases it. The streams stay open. A later attach or
   command opens the session again from the store, with every commit that
   landed. The message tells the user to reopen the session and that the
-  interrupted action may need to be retried. When the failed write was
-  the one that would have created the session, the store holds nothing:
-  the message says the prompt was not recorded and directs the user to
-  start a new session, and the ID answers `unknown_session`. A turn
+  interrupted action may need to be retried. A failed write that would
+  have created the session is not such a failure either: it refuses the
+  action it was for, the store holds nothing, and the session is still
+  there to prompt. A turn
   failure that is not a failed write stays scoped to the turn. A failed
   write of a turn's end ends the session the same way, after the busy
   wait: the stored turn state is what says whether a sub-agent is busy,

@@ -3244,8 +3244,8 @@ async fn handle_submit(world: &mut World, text: String) -> bool {
         return false;
     }
     let target = world.chat.borrow().active_view();
-    // The user's message row arrives back as a `MessageEnd { User }` frame,
-    // so nothing is inserted into the model here.
+    // The user's message row arrives back as its entry, so nothing is
+    // inserted into the model here.
     prompt_host(
         world,
         Command::Prompt {
@@ -7772,8 +7772,7 @@ struct Resume {
     /// Pacing for the whole recovery rather than for one step of it: a stream
     /// that keeps dying inside its attach block has to back off exactly like
     /// one that cannot be opened at all, because every attempt costs the host
-    /// a full projection and a client's cursor does not move until the block
-    /// completes.
+    /// the read of the block it sends.
     retry: Retry,
     /// Failed steps so far, which is the retry an outage row names.
     failures: u32,

@@ -1,9 +1,9 @@
 //! Frontend-agnostic per-session state.
 //!
-//! A [`SessionCore`] owns everything whose lifetime is one session
-//! session and that does not depend on a rendering backend: the agent,
-//! its sub-agent registry, the session log, the bus
-//! subscriptions, the staged settings, and the agent-lifecycle sets. A
+//! A [`SessionCore`] owns everything whose lifetime is one session and
+//! that does not depend on a rendering backend: the agent, its sub-agent
+//! registry, the session log and its journal, the bus subscriptions, the
+//! staged settings, and the agent-lifecycle sets. A
 //! frontend wraps a `SessionCore` in its own view type (the `aj` binary
 //! adds an event pump plus the install/reconcile view work). Session
 //! changes (new session, resume) build a fresh core and replace the old

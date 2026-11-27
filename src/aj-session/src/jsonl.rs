@@ -246,7 +246,9 @@ pub(crate) fn import_entries(
 
 impl ProjectSessions {
     /// Write a session as a JSONL file: `directory/ID.jsonl` plus its
-    /// `meta/` label and archive sidecars. Never replaces an existing file.
+    /// `meta/` label and archive sidecars. An existing `ID.jsonl` is never
+    /// replaced: the export fails. A label sidecar already in `meta/` under
+    /// the same id is replaced.
     /// This is history interchange, not a backup: external tool-output
     /// files are not copied.
     ///

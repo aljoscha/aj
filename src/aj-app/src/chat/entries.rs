@@ -537,7 +537,7 @@ impl Fold {
             | LogEntryKind::SubAgentEnd { .. } => {}
             LogEntryKind::CompactionFailed { error, .. } => {
                 if out.shows(keep, agent) {
-                    let entry = Some(&entry.id);
+                    let entry = &entry.id;
                     show_compaction_failed(out.chat, out.lifecycle, agent, entry, error.clone());
                 }
             }
@@ -558,10 +558,10 @@ impl Fold {
                         out.chat,
                         out.lifecycle,
                         agent,
-                        Some(&entry.id),
+                        &entry.id,
                         tokens,
                         summary.clone(),
-                        Some(usage),
+                        usage,
                     );
                 }
             }
@@ -590,13 +590,13 @@ impl Fold {
                     let prompt = matches!(message.as_stored_wire(), Some(Message::User(_)));
                     let settings = (agent == AgentId::Main && prompt)
                         .then(|| branch_settings(self.branch_settings.clone()));
-                    let _ = show_message(out.chat, agent, message.clone(), settings);
+                    show_message(out.chat, agent, message.clone(), settings);
                 }
             }
             AgentMessageKind::Wire(Message::Assistant(response)) => {
                 let shows = out.shows(keep, agent);
                 if shows {
-                    let _ = show_message(out.chat, agent, message.clone(), None);
+                    show_message(out.chat, agent, message.clone(), None);
                 }
                 self.capture_sub_report(agent, response);
                 // Only an inference that completed reports usage. One that
@@ -873,29 +873,25 @@ fn show_message(
     agent_id: AgentId,
     message: AgentMessage,
     branch_settings: Option<aj_wire::BranchSettings>,
-) -> Redraw {
+) {
     // A message's id is its entry's.
     let message_id = durable_id(message.id());
     match message.kind {
         AgentMessageKind::InternalContext(context) => {
-            let Some(notice) = context.notice else {
-                return Redraw(false);
-            };
-            let (level, origin) = (NoticeLevel::Info, message_id.as_deref());
-            record_notice(state, agent_id, level, notice, origin);
-            Redraw(true)
+            if let Some(notice) = context.notice {
+                let (level, origin) = (NoticeLevel::Info, message_id.as_deref());
+                record_notice(state, agent_id, level, notice, origin);
+            }
         }
         AgentMessageKind::Wire(Message::User(user)) => {
-            show_user(state, agent_id, user, message_id, branch_settings)
+            show_user(state, agent_id, user, message_id, branch_settings);
         }
         AgentMessageKind::Wire(Message::Assistant(assistant)) => {
-            show_assistant(state, agent_id, assistant, message_id)
+            show_assistant(state, agent_id, assistant, message_id);
         }
-        AgentMessageKind::Wire(Message::ToolResult(_)) | AgentMessageKind::ToolActivity(_) => {
-            Redraw(false)
-        }
+        AgentMessageKind::Wire(Message::ToolResult(_)) | AgentMessageKind::ToolActivity(_) => {}
         AgentMessageKind::TaskNotification(notification) => {
-            show_task_notification(state, agent_id, notification, message_id)
+            show_task_notification(state, agent_id, notification, message_id);
         }
     }
 }
@@ -973,14 +969,13 @@ fn show_compaction_failed(
     state: &mut ChatState,
     lifecycle: &mut AgentLifecycle,
     agent_id: AgentId,
-    entry: Option<&String>,
+    entry: &str,
     error: String,
 ) {
     lifecycle.clear_compacting(agent_id);
     state.compaction_phase.remove(&agent_id);
     let text = format!("Compaction failed: {error}");
-    let origin = entry.map(String::as_str);
-    record_notice(state, agent_id, NoticeLevel::Warning, text, origin);
+    record_notice(state, agent_id, NoticeLevel::Warning, text, Some(entry));
 }
 
 /// A compaction's checkpoint: it ends the compaction in flight and shows
@@ -990,10 +985,10 @@ fn show_compaction(
     state: &mut ChatState,
     lifecycle: &mut AgentLifecycle,
     agent_id: AgentId,
-    entry: Option<&String>,
+    entry: &str,
     (tokens_before, tokens_after): (u64, u64),
     summary: String,
-    usage: Option<TokenUsage>,
+    usage: TokenUsage,
 ) {
     lifecycle.clear_compacting(agent_id);
     state.compaction_phase.remove(&agent_id);
@@ -1001,13 +996,11 @@ fn show_compaction(
         tokens_before,
         tokens_after,
         summary,
-        entry: entry.cloned(),
+        entry: Some(entry.to_owned()),
     };
     let transcript = state.transcripts.entry(agent_id).or_default();
     transcript.append(EntryKind::Compaction(row));
-    if let Some(usage) = usage {
-        append_usage_row(state, agent_id, usage, entry.cloned());
-    }
+    append_usage_row(state, agent_id, usage, Some(entry.to_owned()));
     // Summarizer spend does not describe the retained model context.
     state.footers.set_context_tokens(agent_id, tokens_after);
 }
@@ -1019,10 +1012,10 @@ fn show_user(
     user: UserMessage,
     message_id: Option<String>,
     branch_settings: Option<aj_wire::BranchSettings>,
-) -> Redraw {
+) {
     let text = joined_user_text(&user.content);
     if text.is_empty() {
-        return Redraw(false);
+        return;
     }
     state
         .transcripts
@@ -1033,7 +1026,6 @@ fn show_user(
             content: user.content,
             branch_settings,
         }));
-    Redraw(true)
 }
 
 /// A task notification: its typed row, which a view renders as an
@@ -1043,7 +1035,7 @@ fn show_task_notification(
     agent_id: AgentId,
     notification: TaskNotification,
     message_id: Option<String>,
-) -> Redraw {
+) {
     state
         .transcripts
         .entry(agent_id)
@@ -1055,7 +1047,6 @@ fn show_task_notification(
             outcome: notification.outcome,
             body: notification.body,
         }));
-    Redraw(true)
 }
 
 /// The durable identity of a wire id, or `None` when it has none.
@@ -1090,7 +1081,7 @@ fn show_assistant(
     agent_id: AgentId,
     assistant: AssistantMessage,
     message_id: Option<String>,
-) -> Redraw {
+) {
     // A failed turn carries its error in-band on the stored response.
     // It is rendered here, so it lands in transcript order right after
     // the turn's partial content rather than out-of-band from the turn's
@@ -1152,14 +1143,12 @@ fn show_assistant(
             Some(entry) if matches!(entry.kind, EntryKind::Assistant(_))
         )
     });
-    let mut changed = false;
     match target {
         Some(id) => {
             if let Some(EntryKind::Assistant(entry)) = entry_kind_mut(state, agent_id, id) {
                 entry.message = assistant;
                 entry.finalized = true;
                 entry.message_id = message_id.clone();
-                changed = true;
             }
         }
         None if has_renderable => {
@@ -1172,7 +1161,6 @@ fn show_assistant(
                     message: assistant,
                     finalized: true,
                 }));
-            changed = true;
         }
         None => {}
     }
@@ -1198,7 +1186,6 @@ fn show_assistant(
             b.latest_activity = Some(one_line(&conclusion));
         }
         b.report = Some(conclusion);
-        changed = true;
     }
     if let Some(line) = error_line {
         // The row names the response it is the error of. Nothing else
@@ -1210,9 +1197,7 @@ fn show_assistant(
         };
         let transcript = state.transcripts.entry(agent_id).or_default();
         transcript.append(EntryKind::Notice(row));
-        changed = true;
     }
-    Redraw(changed)
 }
 
 /// Collapse `s`'s runs of whitespace into single spaces, yielding one line.

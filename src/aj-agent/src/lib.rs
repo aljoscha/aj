@@ -1353,9 +1353,10 @@ impl Agent {
         // NOTE: a returned `Ok` always carries a `Stop` or `Length` terminal.
         // `ToolUse` would only surface as an `Ok` terminal via the
         // `should_stop_after_round` hook, which no sub-agent installs. If one
-        // ever did, this `_ => Completed` and replay's `ToolUse -> Failed`
-        // (which reads a `ToolUse` terminal as an interrupted run) would
-        // disagree, so a sub-agent must not install that hook.
+        // ever did, this `_ => Completed` would disagree with a client,
+        // which shows a run without an end record whose last response
+        // stopped on `ToolUse` as interrupted and failed. So a sub-agent
+        // must not install that hook.
         let conclusion = match last_assistant.stop_reason {
             StopReason::Length => SubAgentConclusion::Truncated,
             _ => SubAgentConclusion::Completed,
@@ -4166,7 +4167,6 @@ impl SessionContextWrapper {
             // The bundle identity it carries mirrors the selected bundle,
             // which is exactly what the child is built from below.
             let start = store::SubAgentStart {
-                parent: self.agent_id,
                 child: agent_id,
                 task: task.clone(),
                 tool_name: self.tool_name.clone(),
@@ -4552,11 +4552,12 @@ async fn end_sub_agent(
 /// store the run's end, and finish the task. A run the session ends under
 /// stores neither the end nor a notification.
 ///
-/// The notification is committed before the end record, and it replaces the
-/// loss announced when the run started. So a host that ends anywhere in
-/// here leaves the parent exactly one notification: the announcement before the
-/// save, the report after it. A save that keeps failing leaves the
-/// announcement and no end record, as a host that ended does.
+/// The notification is committed before the end record. Nothing is stored
+/// for the run before that, so a host that ends earlier leaves a run
+/// without an end, which the next open closes and tells the parent of
+/// once. A host that ends later leaves the report. Either way the parent
+/// gets one notification. A save that keeps failing stores no end record
+/// either, and leaves the run as a host that ended does.
 async fn drive_background_agent(run: BackgroundAgentRun) {
     let BackgroundAgentRun {
         shared,
@@ -4577,8 +4578,8 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
 
     // A token that fired without a kill is the session ending under the
     // run. The run is then left as a host that died leaves it: without an
-    // end record, with its loss announced. A run that completed before the
-    // token fired still ends as completed below.
+    // end record, for the next open to close. A run that completed before
+    // the token fired still ends as completed below.
     if result.is_err() && cancel.is_cancelled() && !events.kill_requested() {
         return;
     }
@@ -4748,11 +4749,10 @@ fn thinking_config_to_level(level: Option<&ThinkingConfig>) -> ThinkingLevel {
 
 /// Build the canonical `is_error: true` [`ToolOutcome`] used when a
 /// tool's `execute()` future is cancelled mid-flight, or when a
-/// later tool in the same batch never got a chance to start. The
-/// text body matches `bash`'s "Command cancelled" line so renderers
-/// don't have to special-case the agent's synth vs a tool's own
-/// cancel report; the structured `details` carry the same string
-/// for persistence.
+/// later tool in the same batch never got a chance to start. It is
+/// the only result a cancelled call gets: the call's future is dropped,
+/// so no tool reports its own cancel. The structured `details` carry
+/// the same string as the text body.
 fn cancelled_tool_outcome(tool_name: &str) -> ToolOutcome {
     let body = format!("{tool_name}: cancelled by user");
     ToolOutcome {
@@ -5158,7 +5158,6 @@ mod event_protocol_tests {
             is_error: bool,
         },
         SubAgentStart {
-            parent: AgentId,
             child: AgentId,
             task: String,
         },
@@ -5195,7 +5194,6 @@ mod event_protocol_tests {
                 kind: agent_message_kind_label(message),
             },
             Stored::SubAgentStart(start) => EventLabel::SubAgentStart {
-                parent: start.parent,
                 child: AgentId::Sub(start.child),
                 task: start.task.clone(),
             },
@@ -6709,11 +6707,11 @@ mod event_protocol_tests {
         );
     }
 
-    /// The load-bearing premise of resume fidelity: a failing sub-agent turn
-    /// still stores its error terminal, carrying `stop_reason == Error`,
-    /// even though that message is kept out of the in-memory transcript.
-    /// Replay reconstructs `Failed` from this terminal. If this stopped
-    /// holding, resume would silently report a failed sub as `Completed`.
+    /// A failing sub-agent turn still stores its error terminal, carrying
+    /// `stop_reason == Error`, even though that message is kept out of the
+    /// in-memory transcript. A client shows a run without an end record as
+    /// failed from this terminal. If this stopped holding, it would show a
+    /// failed sub-agent as completed.
     #[tokio::test]
     async fn a_failed_turn_stores_an_error_stop_reason_terminal() {
         let mut agent = build_agent(vec![overflow_error_script()], Vec::new());
@@ -6731,7 +6729,7 @@ mod event_protocol_tests {
             .collect();
         assert!(
             stop_reasons.contains(&StopReason::Error),
-            "the error terminal must be stored so replay can reconstruct Failed"
+            "the error terminal must be stored so a client can show the run as failed"
         );
     }
 
@@ -7325,7 +7323,7 @@ mod event_protocol_tests {
         let events = events.lock().unwrap();
         let stored = store.stored();
         assert!(stored.iter().any(|stored| matches!(stored,
-            Stored::SubAgentStart(crate::store::SubAgentStart { parent: AgentId::Main, child: 1, tool_name, settings, background: false, .. })
+            Stored::SubAgentStart(crate::store::SubAgentStart { child: 1, tool_name, settings, background: false, .. })
                 if tool_name == "consult" && settings.model_id == "selected-model" && settings.provider == "selected-provider"
                 && settings.thinking == "high" && settings.thinking_display == "visible" && settings.speed == "fast"
         )));

@@ -428,10 +428,10 @@ impl Attachment {
     ///
     /// The channel is made here, with capacity one, because that capacity is
     /// part of what an attachment is rather than a choice its caller makes:
-    /// the read that fills the block gets to run exactly one frame ahead of
-    /// the client reading it, so a slow client paces the read instead of
-    /// letting it build the whole block in memory. A caller that passed its
-    /// own channel could pick any depth and lose that.
+    /// the producer builds one frame ahead of the client reading them, so a
+    /// slow client paces the sending. It does not pace the read: a block's
+    /// entries are read from the store whole before the first is sent. A
+    /// caller that passed its own channel could pick any depth.
     pub(crate) fn new(
         id: SubscriberId,
         live: LiveReceiver,

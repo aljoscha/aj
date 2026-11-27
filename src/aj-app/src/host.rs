@@ -108,24 +108,17 @@ pub const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
 
 /// The `error` frame code a session's stream carries when its session
 /// log refused a write and the materialization ended over it. A client
-/// re-asks for the session at once: the host rebuilds it from disk.
+/// re-asks for the session at once: the host opens it again from the store.
 pub const PERSISTENCE_FAILED_CODE: &str = "persistence_failed";
 
-/// Direct the client to reopen whatever reached disk, or start a new session
-/// if saving failed before this log could open its file.
+/// Direct the client to reopen the session. The store holds it: a write
+/// that would have created the session fails its action and ends nothing.
 pub(crate) fn persistence_failure_message(failure: &PersistenceFailure) -> String {
-    if failure.can_reopen() {
-        format!(
-            "Saving this session failed: {failure}. To protect its history, AJ stopped the \
-             session and will not save more work to it. Fix the storage problem, then reopen the \
-             session. The interrupted action may need to be retried."
-        )
-    } else {
-        format!(
-            "Saving this session failed: {failure}. The message you just sent was not \
-             recorded. Fix the storage problem, then start a new session and resend it."
-        )
-    }
+    format!(
+        "Saving this session failed: {failure}. To protect its history, AJ stopped the \
+         session and will not save more work to it. Fix the storage problem, then reopen the \
+         session. The interrupted action may need to be retried."
+    )
 }
 
 /// How often the host re-probes the sessions it publishes as locked.
@@ -1376,14 +1369,12 @@ impl SessionHost {
     /// opens would claim it just did something and the unseen-output glyph
     /// would read off it.
     ///
-    /// A row this host already holds wins outright, because it is an answer
-    /// about the session and the file's modification time is an answer about
-    /// its bytes (see `ReleasedRow`). Taking the later of the two instead
-    /// would let a release's own teardown flush, which moves the mtime long
-    /// after the work it wrote, come back as activity. The file stands in when
-    /// the host has no row, which is every session on a host that just
-    /// started. A created session has neither, and being created is the
-    /// activity.
+    /// A row this host already holds wins outright, because it says when
+    /// this host last saw the session do something, and the time the store
+    /// was last written says when a commit landed (see `ReleasedRow`). The
+    /// store's time stands in when the host has no row, which is every
+    /// session on a host that just started. A created session has neither,
+    /// and being created is the activity.
     fn opening_stamp(&self, log: &SessionLog, session_id: &str) -> DateTime<Utc> {
         self.inner
             .cold
@@ -1770,9 +1761,8 @@ impl SessionHost {
 
     /// The session's branch tree, for a tree view and head switching.
     ///
-    /// This read materializes: the tree is derived from
-    /// the log's parent chains, so answering it means parsing the log, which
-    /// is what a materialization does anyway.
+    /// This read materializes the session: the tree spans every branch,
+    /// and it is read from the store through the session's log.
     pub async fn tree(&self, session: &str) -> Result<SessionTree, HostError> {
         let live = self.live(session).await?;
         // The tree spans every branch, which the log may have to read, so
@@ -2168,9 +2158,11 @@ impl SessionHost {
         // The build does blocking I/O: a resume reads the session, imports
         // it first when it is still a JSONL file, and the agent environment
         // reads the context files and skills. It runs on the blocking pool
-        // so the sessions already live keep being served meanwhile. This
-        // task holds the session map throughout, so another
-        // materialization still waits behind it.
+        // so the drivers of the sessions already live keep running
+        // meanwhile. This task holds the session map throughout, so
+        // whatever takes the map waits behind it: another materialization,
+        // and a `command`, `attach`, `history` or `tree` for a session
+        // that is already live.
         let (persistence, restore) = (
             self.inner.persistence.clone(),
             self.inner.shared.restore.clone(),
@@ -2188,7 +2180,7 @@ impl SessionHost {
             None => self.acquire(&session_id)?,
         };
 
-        // One small read, on a path that has just read the whole log. From
+        // One small read, on a path that has just opened the session. From
         // here the session answers its own label out of memory, so no
         // directory refresh ever asks the store for it. A
         // label we cannot read is not worth failing a materialization over.
@@ -2890,8 +2882,7 @@ fn validate_model_selection(selection: &ModelSelection) -> Result<(), HostError>
 }
 
 /// When the stored session was last written, or `None` for a log the store
-/// does not hold yet (a created session defers its first commit to the first
-/// punctuating append).
+/// does not hold yet (a created session is stored with its first input).
 fn log_modified_at(log: &SessionLog) -> Option<DateTime<Utc>> {
     Some(log.storage_metadata().ok()??.modified_at)
 }
@@ -2953,9 +2944,9 @@ fn wall_clock(anchor: (DateTime<Utc>, Instant), at: Instant) -> DateTime<Utc> {
 
 /// Mint a fresh epoch token.
 ///
-/// Opaque and never persisted: a host restart must invalidate
-/// every cursor, because the log tail is not crash-stable and a
-/// post-restart position may not mean what it meant before.
+/// Opaque and never persisted, so a host that opens the session again
+/// starts a new epoch and every cursor of the old one is refused. A client
+/// is then sent a block that starts afresh, with what the open settled.
 pub(crate) fn mint_epoch() -> String {
     format!("{:032x}", rand::random::<u128>())
 }

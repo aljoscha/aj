@@ -8222,11 +8222,11 @@ async fn a_turn_end_that_cannot_be_stored_ends_the_session() {
     harness.host.shutdown().await;
 }
 
-/// A session-log write failure ends the materialization (spec section
-/// 5): the attached client receives one `persistence_failed` error and re-asks
+/// A failed write of an entry ends the materialization (spec section
+/// 4): the attached client receives one `persistence_failed` error and re-asks
 /// for the session, the failed owner releases the session lock, and the re-ask
-/// rebuilds the session from disk with a fresh log, which repairs the torn
-/// tail, tells the opening client so, and saves later work durably.
+/// opens the session from the store with a fresh log. The failed commit
+/// stored nothing, and later work is saved.
 ///
 /// The fault fails the real commit, so this exercises the production path
 /// rather than a helper that reports failure without first fusing the shared

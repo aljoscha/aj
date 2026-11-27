@@ -131,8 +131,8 @@ pub(crate) struct Driver {
     goal_resume_pending: bool,
     goal: goal::GoalRun,
     /// The agents whose turn the open found interrupted and that still
-    /// wait to be resumed (see [`crate::recovery::RESUME`]). An agent
-    /// leaves when a turn starts on it.
+    /// wait for [`Self::continue_turn`]. An agent leaves when a turn
+    /// starts on it.
     interrupted: Vec<AgentId>,
     /// Set once this materialization was ended from inside a request (see
     /// [`Self::stop_with`]). The driver loop returns when it sees it.
@@ -173,7 +173,6 @@ impl Driver {
     }
 
     pub(crate) async fn run(mut self) {
-        self.apply_resume_policy().await;
         loop {
             tokio::select! {
                 biased;
@@ -978,21 +977,6 @@ impl Driver {
         })
     }
 
-    /// Apply the resume policy to the turns the open found interrupted,
-    /// once, as the session goes live. Under
-    /// [`Resume::WaitForUser`](crate::recovery::Resume::WaitForUser) they
-    /// wait for [`Self::continue_turn`].
-    async fn apply_resume_policy(&mut self) {
-        match crate::recovery::RESUME {
-            crate::recovery::Resume::WaitForUser => {}
-            crate::recovery::Resume::Continue => {
-                if let Err(error) = self.resume_interrupted().await {
-                    tracing::warn!("could not continue an interrupted turn: {error}");
-                }
-            }
-        }
-    }
-
     /// Continue every interrupted turn that still waits, for the main
     /// agent and for sub-agents alike. Returns whether any turn started.
     async fn resume_interrupted(&mut self) -> Result<bool, HostError> {
@@ -1758,9 +1742,8 @@ impl Driver {
     ///
     /// A session switch in the local frontend replaces the whole
     /// `SessionCore`, so it cannot carry state across a branch. A head
-    /// switch keeps the core (its handles are held by an in-process client
-    /// and by the log's open file), so what would otherwise leak is dropped
-    /// here. Only valid on a quiesced session, which the refusal in
+    /// switch keeps the core (its handles are held by an in-process
+    /// client), so what would otherwise leak is dropped here. Only valid on a quiesced session, which the refusal in
     /// [`Self::head_switch`] establishes.
     ///
     /// What deliberately survives: the agent's sub-agent counter, so ids
@@ -1841,8 +1824,9 @@ impl Driver {
     ///    are fired first, for what runs outside a turn's task and only
     ///    watches the token, a provider request for example.
     /// 3. The task drivers are let go. A task record keeps running
-    ///    under its row. An agent run and a Code Mode cell end, and the
-    ///    loss each announced when it started stays stored.
+    ///    under its row. An agent run and a Code Mode cell end. The loss
+    ///    a cell announced when it started stays stored, and the next
+    ///    open closes an agent's run and tells its parent.
     ///
     /// Nothing is recorded about any of it: not that a turn ended, not a
     /// sub-agent's end, not a goal's pause. The next open settles what is
@@ -1865,7 +1849,7 @@ impl Driver {
     /// not go after all.
     ///
     /// Read under the log lock, which this task holds along with the session's
-    /// advisory lock, so the row and the file state it describes cannot
+    /// advisory lock, so the row and the stored state it describes cannot
     /// disagree and no rival writer can be between them. Nothing can append
     /// between here and the teardown either: a releasable session has no turn,
     /// no live task and nothing queued, and this task is its only appender.
