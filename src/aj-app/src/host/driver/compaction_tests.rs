@@ -196,7 +196,6 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
                             completed.send(()).unwrap();
                             proceed.await.unwrap();
                         }
-                        Ok(())
                     })
                 }));
             prompt(&host, &id, "read the evidence").await;
@@ -351,7 +350,6 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
                         started.send(()).unwrap();
                         proceed.await.unwrap();
                     }
-                    Ok(())
                 })
             }));
         prompt(&host, &id, "start background work").await;

@@ -1724,8 +1724,7 @@ mod tests {
                 .emit(AgentEvent::MessageStart {
                     agent_id: AgentId::Main,
                 })
-                .await
-                .unwrap();
+                .await;
             agent.message(AgentId::Main, second.clone()).await.unwrap();
             let mut expected_second = initial.clone();
             expected_second.model = Some(("provider".into(), "actually-used".into()));
@@ -1821,8 +1820,7 @@ mod tests {
                 agent_id: AgentId::Main,
                 text: "nothing durable here".into(),
             })
-            .await
-            .expect("emit notice");
+            .await;
         agent
             .start(sub_start(1, "do thing"))
             .await
@@ -2029,11 +2027,7 @@ mod tests {
             assert_eq!(*seq, u64::try_from(count).unwrap() + 1);
             let identity = (*seq, failure.id.clone());
 
-            agent
-                .bus
-                .emit(AgentEvent::CompactionEnd { agent_id })
-                .await
-                .unwrap();
+            agent.bus.emit(AgentEvent::CompactionEnd { agent_id }).await;
             let canceled = drain(&mut rx);
             assert!(
                 matches!(
@@ -2230,8 +2224,8 @@ mod tests {
         let rx = agent.journal.stream();
         drop(rx);
 
-        // A failed store call and a listener error both end the turn, so
-        // an absent consumer must not surface as either.
+        // A failed store call ends the turn, so an absent consumer must
+        // not surface as one.
         agent
             .message(AgentId::Main, user_msg("hi"))
             .await

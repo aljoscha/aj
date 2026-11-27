@@ -11,9 +11,9 @@
 //! what order, therefore has no bearing on what is stored.
 //!
 //! Subscribers register an async listener via [`EventBus::subscribe`]. The
-//! bus awaits each listener inline in registration order, and a listener
-//! that returns `Err` makes [`EventBus::emit`] return that error, which
-//! the agent surfaces as [`crate::TurnError::Fatal`].
+//! bus awaits each listener inline in registration order. A listener
+//! cannot fail an emit, so an announcement is never a reason for a turn
+//! to end.
 //!
 //! Channel-style subscribers (where the listener forwards events into
 //! a `tokio::sync::mpsc` queue) compose on top of [`EventBus::subscribe`]
@@ -24,7 +24,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::error::BoxError;
 use crate::events::AgentEvent;
 
 /// Async listener invoked for every event on the bus.
@@ -36,11 +35,7 @@ use crate::events::AgentEvent;
 /// on a `tokio` task and the bus is cloned into both the agent and
 /// any future helpers (e.g. sub-agent spawn paths).
 pub type Listener = Arc<
-    dyn for<'a> Fn(
-            &'a AgentEvent,
-        ) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send + 'a>>
-        + Send
-        + Sync,
+    dyn for<'a> Fn(&'a AgentEvent) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send + Sync,
 >;
 
 /// One registered subscription.
@@ -98,9 +93,7 @@ impl EventBus {
 
     /// Register a listener and return a handle whose drop removes it.
     ///
-    /// Listeners are invoked in registration order; if an earlier
-    /// listener returns `Err`, later listeners do not run for that
-    /// event and the error is returned from [`EventBus::emit`].
+    /// Listeners are invoked in registration order.
     pub fn subscribe(&self, listener: Listener) -> SubscriptionHandle {
         subscribe(&self.inner, listener)
     }
@@ -116,13 +109,11 @@ impl EventBus {
     ///
     /// Listeners are awaited inline: the future returned by this
     /// method only resolves once every subscribed listener has
-    /// observed (or rejected) the event. If a listener returns
-    /// `Err`, that error is propagated and remaining listeners are
-    /// not invoked for this event.
+    /// observed the event.
     /// Registrations and removals during delivery affect only subsequent emits.
     /// The listener list is cloned without holding its lock across listener code
     /// or an await. Concurrent emits are not globally serialized by the bus.
-    pub async fn emit(&self, event: AgentEvent) -> Result<(), BoxError> {
+    pub async fn emit(&self, event: AgentEvent) {
         let listeners: Vec<Listener> = self
             .inner
             .listeners
@@ -132,9 +123,8 @@ impl EventBus {
             .map(|slot| Arc::clone(&slot.listener))
             .collect();
         for listener in listeners {
-            listener(&event).await?;
+            listener(&event).await;
         }
-        Ok(())
     }
 
     /// Number of currently-registered listeners. Test helper.
@@ -196,7 +186,7 @@ impl Drop for SubscriptionHandle {
 /// Convenience for subscribers that don't need async work — most
 /// listeners (and every test listener) just push the event into a
 /// `Mutex<Vec<...>>` or a channel. Without this helper every call
-/// site spells out the same `Box::pin(async move { ... Ok(()) })`
+/// site spells out the same `Box::pin(async move { ... })`
 /// boilerplate.
 pub fn listener_from_sync<F>(mut f: F) -> Listener
 where
@@ -209,7 +199,7 @@ where
         // that observe events purely for their side effects do not
         // need to schedule themselves on the runtime.
         f.lock().expect("listener_from_sync mutex poisoned")(event);
-        Box::pin(async { Ok(()) })
+        Box::pin(async {})
     })
 }
 
@@ -254,8 +244,7 @@ mod tests {
             agent_id: AgentId::Main,
             text: "hi".into(),
         })
-        .await
-        .expect("emit should succeed");
+        .await;
 
         assert_eq!(order.lock().unwrap().clone(), vec![1, 2]);
     }
@@ -281,8 +270,7 @@ mod tests {
             agent_id: AgentId::Main,
             text: "first".into(),
         })
-        .await
-        .expect("emit event");
+        .await;
         assert!(
             late_events.lock().unwrap().is_empty(),
             "listener added during delivery received the in-flight event"
@@ -291,8 +279,7 @@ mod tests {
             agent_id: AgentId::Main,
             text: "later".into(),
         })
-        .await
-        .expect("emit subsequent event");
+        .await;
         assert_eq!(late_events.lock().unwrap().as_slice(), ["error"]);
     }
 
@@ -315,8 +302,7 @@ mod tests {
             agent_id: AgentId::Main,
             text: "first".into(),
         })
-        .await
-        .expect("emit");
+        .await;
 
         drop(handle);
         assert_eq!(bus.listener_count(), 0);
@@ -325,36 +311,9 @@ mod tests {
             agent_id: AgentId::Main,
             text: "second".into(),
         })
-        .await
-        .expect("emit");
+        .await;
 
         assert_eq!(log.lock().unwrap().clone(), vec!["first".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn listener_error_propagates_and_short_circuits() {
-        let bus = EventBus::new();
-
-        let later_called: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-
-        let _h1 = bus.subscribe(Arc::new(|_event| Box::pin(async { Err("boom".into()) })));
-        let later = Arc::clone(&later_called);
-        let _h2 = bus.subscribe(listener_from_sync(move |_| {
-            *later.lock().unwrap() = true;
-        }));
-
-        let err = bus
-            .emit(AgentEvent::Notice {
-                agent_id: AgentId::Main,
-                text: "x".into(),
-            })
-            .await
-            .expect_err("listener error should bubble");
-        assert!(err.to_string().contains("boom"));
-        assert!(
-            !*later_called.lock().unwrap(),
-            "subsequent listener should not run after an earlier listener errored"
-        );
     }
 
     #[tokio::test]

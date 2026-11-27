@@ -996,10 +996,8 @@ pub struct TaskNotice {
 /// How a detached task driver reaches the bus and the task registry
 /// without holding the whole agent.
 ///
-/// Drivers are plain tokio tasks, so emits are properly awaited. Bus
-/// listener errors are logged and swallowed: a task finishing outside
-/// any turn has no turn to abort, and nothing is stored for a task
-/// event.
+/// Drivers are plain tokio tasks, so emits are properly awaited.
+/// Nothing is stored for a task event.
 #[derive(Clone)]
 pub struct TaskEventSink {
     bus: EventBus,
@@ -1048,8 +1046,7 @@ impl TaskEventSink {
 
     /// Emit [`AgentEvent::TaskStart`] announcing the task to the bus.
     pub async fn started(&self, kind: TaskKind) {
-        let result = self
-            .bus
+        self.bus
             .emit(AgentEvent::TaskStart {
                 agent_id: self.owner,
                 task_id: self.task_id,
@@ -1058,12 +1055,6 @@ impl TaskEventSink {
                 label: self.label.clone(),
             })
             .await;
-        if let Err(err) = result {
-            tracing::warn!(
-                task_id = self.task_id,
-                "task start listener failed: {err:#}"
-            );
-        }
     }
 
     /// Commit the task's end (see [`TaskRegistry::save_end`]), trying
@@ -1104,8 +1095,7 @@ impl TaskEventSink {
         self.registry.set_status(self.task_id, status);
         // TaskEnd comes last: the binary's wake trigger fires off it,
         // and the woken agent must find the notification waiting.
-        let result = self
-            .bus
+        self.bus
             .emit(AgentEvent::TaskEnd {
                 agent_id: self.owner,
                 task_id: self.task_id,
@@ -1114,9 +1104,6 @@ impl TaskEventSink {
                 label: self.label.clone(),
             })
             .await;
-        if let Err(err) = result {
-            tracing::warn!(task_id = self.task_id, "task end listener failed: {err:#}");
-        }
     }
 
     /// End the task: [`Self::save_end`], then [`Self::publish_end`].

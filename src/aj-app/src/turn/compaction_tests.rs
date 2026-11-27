@@ -237,7 +237,6 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
                 if steered {
                     queue_follow_up(&journal, AgentId::Main, "FOLLOW_UP_LATER").await;
                 }
-                Ok(())
             })
         }
     }));

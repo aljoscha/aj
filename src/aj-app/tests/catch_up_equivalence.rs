@@ -302,7 +302,7 @@ async fn recorded(
             if cancel_at(event) {
                 reached.notify_one();
             }
-            Box::pin(async { Ok(()) })
+            Box::pin(async {})
         }))
     });
     let turn = agent.prompt(prompt.to_string(), cancel.clone());

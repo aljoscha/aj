@@ -267,7 +267,6 @@ async fn prompt_at_interrupted_continuation_end_runs_after_teardown() {
                     entered.notify_one();
                     release.notified().await;
                 }
-                Ok(())
             })
         })
     });

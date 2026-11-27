@@ -53,8 +53,7 @@ impl ToolRunner {
                 tool: tool_name.clone(),
                 args: tool_input.clone(),
             })
-            .await
-            .map_err(TurnError::Fatal)?;
+            .await;
 
         // The before-tool-call hook can rewrite the input or
         // short-circuit the call with a pre-baked outcome (permission

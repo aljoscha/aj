@@ -6899,8 +6899,7 @@ async fn a_terminal_agent_task_closes_the_completion_race() {
             agent_id: AgentId::Sub(1),
             assignment_pending: false,
         })
-        .await
-        .expect("the sub's bus takes the event");
+        .await;
     frames_until(&mut client.stream, "the terminal run's start mark", |frame| {
         matches!(
             frame,

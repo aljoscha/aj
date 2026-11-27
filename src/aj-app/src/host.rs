@@ -18,9 +18,8 @@
 //! `entries` frames reach a stream in strictly increasing seq order" a
 //! property of the code. What agents announce reaches the driver through
 //! the journal's stream, an unbounded channel, and not through a bus
-//! listener of the fan-out's own: an inline listener's stall or error
-//! becomes a fatal turn error, and network activity must never be able to
-//! fail a turn.
+//! listener of the fan-out's own: an inline listener's stall stalls the
+//! turn, and network activity must never be able to hold one up.
 //!
 //! **Locks.** The order is log, then session status, then the subscriber
 //! registry. The log's is an async mutex and is the only one a caller may

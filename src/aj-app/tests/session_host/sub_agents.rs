@@ -1071,7 +1071,7 @@ async fn a_wake_with_nothing_to_deliver_writes_nothing() {
                 status: TaskStatus::Exited(Some(0)),
                 label: "nothing".into(),
             };
-            agent.lock().await.emit_event(ended).await.expect("emit");
+            agent.lock().await.emit_event(ended).await;
             // A command is answered after the events before it are folded.
             let folded = host.command(session, Command::Queue(QueueOp::Clear)).await;
             folded.expect("a command");

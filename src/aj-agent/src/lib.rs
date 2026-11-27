@@ -579,9 +579,7 @@ impl Agent {
     ///
     /// Returns a [`SubscriptionHandle`] whose drop removes the
     /// listener. Listeners are awaited inline in registration
-    /// order; a listener returning `Err` aborts the in-flight
-    /// operation with a fatal error. See [`EventBus::subscribe`]
-    /// for the full protocol.
+    /// order. See [`EventBus::subscribe`] for the full protocol.
     pub fn subscribe(&self, listener: Listener) -> SubscriptionHandle {
         self.bus.subscribe(listener)
     }
@@ -591,12 +589,11 @@ impl Agent {
     /// Lets the host drive out-of-band lifecycle events that the agent
     /// loop itself doesn't produce, such as compaction progress and the
     /// end of a compaction that wrote nothing. The event is announced and
-    /// nothing is stored for it. Listeners are awaited inline (a
-    /// failing listener maps to [`TurnError::Fatal`]), exactly like the
-    /// agent's own emits, so the event reaches the session's stream in
-    /// order.
-    pub async fn emit_event(&self, event: AgentEvent) -> Result<(), TurnError> {
-        self.bus.emit(event).await.map_err(TurnError::Fatal)
+    /// nothing is stored for it. Listeners are awaited inline, exactly
+    /// like the agent's own emits, so the event reaches the session's
+    /// stream in order.
+    pub async fn emit_event(&self, event: AgentEvent) {
+        self.bus.emit(event).await;
     }
 
     /// Take up a task an earlier process of this session recorded, under
@@ -1009,8 +1006,7 @@ impl Agent {
                         agent_id: self.agent_id,
                         text: "Code Mode disabled. Its open cells were cancelled.".into(),
                     })
-                    .await
-                    .map_err(TurnError::Fatal)?;
+                    .await;
             }
             self.tools = self
                 .tool_definitions
@@ -1214,8 +1210,7 @@ impl Agent {
                 agent_id: self.agent_id,
                 assignment_pending: self.assignment.as_ref().is_some_and(|a| a.is_pending()),
             })
-            .await
-            .map_err(TurnError::Fatal)?;
+            .await;
 
         let mut outcome = match self.prepare_code_mode().await {
             Ok(()) => self.run_top_level_turn_inner(prompt, stored).await,
@@ -1253,8 +1248,7 @@ impl Agent {
                 waiting,
                 assignment_pending: self.assignment.as_ref().is_some_and(|a| a.is_pending()),
             })
-            .await
-            .map_err(TurnError::Fatal)?;
+            .await;
 
         if let Some(reply) = reply {
             let _ = reply.send(match &outcome {
@@ -1424,8 +1418,7 @@ impl Agent {
                     .emit(AgentEvent::RoundStart {
                         agent_id: self.agent_id,
                     })
-                    .await
-                    .map_err(TurnError::Fatal)?;
+                    .await;
             }
             retrying = false;
 
@@ -1442,8 +1435,7 @@ impl Agent {
                 .emit(AgentEvent::MessageStart {
                     agent_id: self.agent_id,
                 })
-                .await
-                .map_err(TurnError::Fatal)?;
+                .await;
 
             // A background commit can fail while admission or a listener awaits.
             // Recheck at the provider boundary, not only at the loop's start.
@@ -1493,8 +1485,7 @@ impl Agent {
                                     message: AgentMessage::wire(Message::Assistant(partial)),
                                     event,
                                 })
-                                .await
-                                .map_err(TurnError::Fatal)?;
+                                .await;
                         }
                         break;
                     }
@@ -1534,8 +1525,7 @@ impl Agent {
                                 message: AgentMessage::wire(Message::Assistant(partial)),
                                 event,
                             })
-                            .await
-                            .map_err(TurnError::Fatal)?;
+                            .await;
 
                         if is_terminal {
                             break;
@@ -1566,8 +1556,7 @@ impl Agent {
                         message: AgentMessage::wire(Message::Assistant(aborted_message.clone())),
                         event: aborted_event,
                     })
-                    .await
-                    .map_err(TurnError::Fatal)?;
+                    .await;
                 aborted_message
             } else {
                 match final_message {
@@ -1667,8 +1656,7 @@ impl Agent {
                                 delay: retry_sleep,
                                 error: err_text,
                             })
-                            .await
-                            .map_err(TurnError::Fatal)?;
+                            .await;
                         // Retry sleep is `select!`-ed against cancel
                         // so a Ctrl+C during the backoff window
                         // doesn't have to wait out the timer.
@@ -1756,8 +1744,7 @@ impl Agent {
                                     tool: tool_name.clone(),
                                     args,
                                 })
-                                .await
-                                .map_err(TurnError::Fatal)?;
+                                .await;
                             let cancelled = cancelled_tool_outcome(&tool_name);
                             self.finalize_tool_result(&call_id, &tool_name, cancelled)
                                 .await?;
@@ -1969,8 +1956,7 @@ impl Agent {
                 steering,
                 follow_up,
             })
-            .await
-            .map_err(TurnError::Fatal)?;
+            .await;
         Ok(true)
     }
 
@@ -2023,8 +2009,7 @@ impl Agent {
                 tool: tool_name.to_string(),
                 is_error: outcome.is_error,
             })
-            .await
-            .map_err(TurnError::Fatal)?;
+            .await;
         Ok(message)
     }
 
@@ -4399,12 +4384,7 @@ impl ToolContext for SessionContextWrapper {
             content: Arc::from(Vec::<UserContent>::new()),
         };
         let bus = self.parent_bus.clone();
-        Box::pin(async move {
-            // Progress is best-effort: a listener error here is dropped
-            // rather than aborting the turn. The durable record is the
-            // tool result's stored message.
-            let _ = bus.emit(event).await;
-        })
+        Box::pin(async move { bus.emit(event).await })
     }
 
     fn cancellation(&self) -> CancellationToken {
@@ -4675,10 +4655,8 @@ fn scan_dangling_tool_uses(transcript: &[AgentMessage]) -> std::collections::Has
 ///
 /// `Recoverable` errors (model API failures, malformed streaming
 /// responses, etc.) are surfaced to the user so they can retry or
-/// rephrase, rather than aborting the program. `Fatal` errors (a
-/// refused store write, a failed bus listener, internal invariant
-/// violations) bubble out so the user gets a clean exit instead of
-/// silently looping.
+/// rephrase, rather than aborting the program. `Fatal` errors bubble
+/// out so the user gets a clean exit instead of silently looping.
 /// `Aborted` mirrors `Recoverable` from the binary's perspective —
 /// the session stays alive and the user can re-prompt — but
 /// distinguishes "the user cancelled this turn" from "the model
@@ -4690,8 +4668,10 @@ pub enum TurnError {
     /// retry by submitting another message.
     #[error("{0}")]
     Recoverable(BoxError),
-    /// A persistent failure (e.g. the session's store refused or failed
-    /// a write) or an internal invariant violation.
+    /// A persistent failure: the session's store refused or failed a
+    /// write, the goal's admission of an inference failed, the Code Mode
+    /// runtime could not be stopped, or an internal invariant was
+    /// violated. Announcing an event is never one: the bus cannot fail.
     /// Bubble out to the top level.
     #[error(transparent)]
     Fatal(BoxError),

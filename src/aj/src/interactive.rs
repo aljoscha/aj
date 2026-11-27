@@ -33509,8 +33509,7 @@ mod tests {
                 agent_id: AgentId::Sub(1),
                 assignment_pending: false,
             })
-            .await
-            .expect("the sub's bus takes the event");
+            .await;
         let deadline = Instant::now() + SETTLE_DEADLINE;
         loop {
             fold_ready_frames(&mut world);

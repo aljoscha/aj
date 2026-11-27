@@ -618,7 +618,7 @@ pub async fn drive_turn(
                     agent_id: agent.agent_id(),
                     text: OVERFLOW_GIVEUP.to_string(),
                 };
-                let _ = agent.emit_event(warning).await;
+                agent.emit_event(warning).await;
                 return result.map_err(wrap_overflow_giveup);
             }
             overflow_recovered = true;

@@ -139,15 +139,11 @@ pub async fn run_compaction(
         }
     }
 
-    // Best-effort UI signal; a failed emit must not abort the compaction.
-    if let Err(err) = agent
+    agent
         .emit_event(AgentEvent::CompactionStart {
             agent_id: AgentId::Main,
         })
-        .await
-    {
-        tracing::warn!("failed to emit CompactionStart: {err}");
-    }
+        .await;
 
     // Output budgets are clamped against the model's own cap; a model
     // that reports 0 (unknown) keeps the desired budget unclamped.
@@ -326,18 +322,14 @@ fn trim_trailing_failed_assistant(messages: &mut Vec<AgentMessage>) {
     }
 }
 
-/// Emit a best-effort [`AgentEvent::CompactionProgress`]; a failed emit
-/// only loses a UI label, so it must not abort the compaction.
+/// Emit an [`AgentEvent::CompactionProgress`].
 async fn emit_progress(agent: &Agent, phase: CompactionPhase) {
-    if let Err(err) = agent
+    agent
         .emit_event(AgentEvent::CompactionProgress {
             agent_id: AgentId::Main,
             phase,
         })
-        .await
-    {
-        tracing::warn!("failed to emit CompactionProgress: {err}");
-    }
+        .await;
 }
 
 /// Clamp a desired output budget against the model's `max_tokens`. A
@@ -386,15 +378,12 @@ async fn finish_nothing(
             "Nothing to compact: the branch already fits within the \
              recent-context budget (~{keep_recent_tokens} tokens)."
         );
-        if let Err(err) = agent
+        agent
             .emit_event(AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text,
             })
-            .await
-        {
-            tracing::warn!("failed to emit nothing-to-compact notice: {err}");
-        }
+            .await;
     }
     CompactionOutcome::NothingToDo
 }
@@ -420,14 +409,11 @@ async fn finish_failed(
 /// Announce the end of a cancelled compaction, which wrote nothing, so a
 /// renderer stops the in-progress indicator and shows a neutral notice.
 async fn finish_canceled(agent: &Agent) -> CompactionOutcome {
-    if let Err(err) = agent
+    agent
         .emit_event(AgentEvent::CompactionEnd {
             agent_id: AgentId::Main,
         })
-        .await
-    {
-        tracing::warn!("failed to emit CompactionEnd (canceled): {err}");
-    }
+        .await;
     CompactionOutcome::Canceled
 }
 
@@ -519,7 +505,6 @@ mod tests {
                     let edit = QueueEdit::Steer("STEERING_CONSTRAINT");
                     queue_input(&journal, AgentId::Main, edit).await;
                 }
-                Ok(())
             })
         }));
         agent
@@ -1014,7 +999,7 @@ mod tests {
             let slot = Arc::clone(&racer_slot);
             Box::pin(async move {
                 if !saving {
-                    return Ok(());
+                    return;
                 }
                 let held = log.lock_owned().await;
                 tokio::spawn(async move {
@@ -1040,7 +1025,6 @@ mod tests {
                         .expect("the racing append")
                 });
                 *slot.lock().expect("racer slot poisoned") = Some(racing);
-                Ok(())
             })
         }));
 

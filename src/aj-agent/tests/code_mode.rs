@@ -160,7 +160,7 @@ impl Harness {
         let sink = Arc::clone(&events);
         let subscription = agent.subscribe(Arc::new(move |event| {
             sink.lock().unwrap().push(event.clone());
-            Box::pin(async { Ok(()) })
+            Box::pin(async {})
         }));
         Self {
             agent,
@@ -934,7 +934,6 @@ async fn background_store_failure_during_admission_prevents_the_next_inference()
                 // failed acknowledgment settled before admission can continue.
                 registry.wait_terminal(task.id).await;
             }
-            Ok(())
         })
     }));
     h.provider

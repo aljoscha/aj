@@ -722,8 +722,7 @@ impl protocol::CodeModeSessionDelegate for Delegate {
                 tool: name,
                 is_error: outcome.is_error,
             })
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
             value
         })
     }
@@ -755,8 +754,8 @@ impl protocol::CodeModeSessionDelegate for Delegate {
                     agent_id: runner.context.agent_id,
                     text,
                 })
-                .await
-                .map_err(|e| e.to_string())
+                .await;
+            Ok(())
         })
     }
 
