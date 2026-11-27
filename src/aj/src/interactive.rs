@@ -9031,7 +9031,7 @@ mod tests {
     mod settings_parity;
 
     use std::io::{PipeWriter, Write};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     use aj_agent::queue::QueueEdit;
     use aj_app::chat::{EntryKind, SubAgentStatus, ToolStatus};
@@ -15879,12 +15879,9 @@ mod tests {
     /// persisted state. Keeping both guards for the process lifetime prevents
     /// late work from escaping a lexical `TempDir` cleanup.
     fn process_lifetime_test_dir() -> &'static TempDir {
-        static ROOT: OnceLock<TempDir> = OnceLock::new();
-        let root = ROOT.get_or_init(|| {
-            TempDir::with_prefix("aj-task-lifetime-").expect("create process test root")
-        });
+        let root = aj_agent::test_scratch::process_lifetime_root();
         Box::leak(Box::new(
-            TempDir::new_in(root.path()).expect("create process-lifetime test directory"),
+            TempDir::new_in(root).expect("create process-lifetime test directory"),
         ))
     }
 

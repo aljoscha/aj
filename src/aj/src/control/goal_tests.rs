@@ -42,9 +42,8 @@ async fn limited(control: &Control, session: &str) -> Goal {
 #[tokio::test]
 async fn goal_reads_and_mutations_match_local_and_remote() {
     // Host tasks can outlive a failed assertion, so their directory lives until exit.
-    static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let root = ROOT.get_or_init(|| tempfile::TempDir::with_prefix("aj-task-lifetime-").unwrap());
-    let dir = Box::leak(Box::new(tempfile::TempDir::new_in(root.path()).unwrap()));
+    let root = aj_agent::test_scratch::process_lifetime_root();
+    let dir = Box::leak(Box::new(tempfile::TempDir::new_in(root).unwrap()));
     let provider = scripted(
         vec![finalized_text_message_with_usage("done", 100); 6],
         0,

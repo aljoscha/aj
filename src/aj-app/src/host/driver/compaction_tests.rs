@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId};
@@ -52,9 +52,8 @@ impl Provider for RecordingProvider {
 // A panic can leave host teardown writing after the test future is dropped.
 // Both guards outlive those tasks, under the scratch runner's owned root.
 fn task_lifetime_dir() -> &'static TempDir {
-    static ROOT: OnceLock<TempDir> = OnceLock::new();
-    let root = ROOT.get_or_init(|| TempDir::with_prefix("aj-task-lifetime-").unwrap());
-    Box::leak(Box::new(TempDir::new_in(root.path()).unwrap()))
+    let root = aj_agent::test_scratch::process_lifetime_root();
+    Box::leak(Box::new(TempDir::new_in(root).unwrap()))
 }
 
 fn test_host(

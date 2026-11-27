@@ -22,20 +22,18 @@ case "${SCRATCH_FIXTURE:-clean}" in
     clean) ;;
     test-failure) exit 73 ;;
     allowed)
-        mkdir -p \
-            "$TMPDIR/aj-usage-A1b2C3" \
-            "$TMPDIR/aj-task-lifetime-D4e5F6"
+        mkdir -p "$TMPDIR/aj-task-lifetime-D4e5F6"
         ;;
     lexical)
         mkdir -p \
-            "$TMPDIR/aj-usage-collect-leak" \
-            "$TMPDIR/aj-usage-test-A-leak"
+            "$TMPDIR/aj-task-lifetime-collect-leak" \
+            "$TMPDIR/aj-task-lifetime-test-A-leak"
         ;;
     punctuation)
-        mkdir -p "$TMPDIR/aj-usage-A1b2!3"
+        mkdir -p "$TMPDIR/aj-task-lifetime-A1b2!3"
         ;;
     newline)
-        mkdir -p "$TMPDIR/"$'aj-usage-A1b2C3\n'
+        mkdir -p "$TMPDIR/"$'aj-task-lifetime-A1b2C3\n'
         ;;
     *)
         echo "error: unknown scratch fixture ${SCRATCH_FIXTURE}" >&2
@@ -144,37 +142,37 @@ reject_residue_case() {
     local stderr="$fixture/$case_name-stderr"
     if SCRATCH_FIXTURE="$case_name" PATH="$fixture/cargo-bin:$PATH" \
         "$repo/scripts/check-test-scratch.sh" >"$stdout" 2>"$stderr"; then
-        echo "error: scratch guard accepted $case_name usage residue" >&2
+        echo "error: scratch guard accepted $case_name residue" >&2
         exit 1
     fi
     if ! grep -Fqx "error: the test suite left scratch space behind:" "$stderr"; then
-        echo "error: $case_name usage root was not classified as residue" >&2
+        echo "error: $case_name root was not classified as residue" >&2
         exit 1
     fi
     if grep -Fq "could not scan test scratch space" "$stderr"; then
-        echo "error: $case_name usage residue was misreported as a scan failure" >&2
+        echo "error: $case_name residue was misreported as a scan failure" >&2
         exit 1
     fi
     if grep -Fq "ok: the suite left no scratch residue" "$stdout" "$stderr"; then
-        echo "error: scratch guard reported clean after $case_name usage residue" >&2
+        echo "error: scratch guard reported clean after $case_name residue" >&2
         exit 1
     fi
 }
 
 reject_residue_case lexical
-for name in aj-usage-collect-leak aj-usage-test-A-leak; do
+for name in aj-task-lifetime-collect-leak aj-task-lifetime-test-A-leak; do
     if ! grep -Fqx "  $name" "$fixture/lexical-stderr"; then
         echo "error: scratch guard did not name lexical residue $name" >&2
         exit 1
     fi
 done
 reject_residue_case punctuation
-if ! grep -Fqx "  aj-usage-A1b2!3" "$fixture/punctuation-stderr"; then
+if ! grep -Fqx "  aj-task-lifetime-A1b2!3" "$fixture/punctuation-stderr"; then
     echo "error: scratch guard did not name same-length punctuation residue" >&2
     exit 1
 fi
 reject_residue_case newline
-if ! grep -Fqx "  aj-usage-A1b2C3" "$fixture/newline-stderr"; then
+if ! grep -Fqx "  aj-task-lifetime-A1b2C3" "$fixture/newline-stderr"; then
     echo "error: scratch guard did not preserve trailing-newline residue" >&2
     exit 1
 fi

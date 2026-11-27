@@ -132,7 +132,9 @@ watchers, lock exclusion, socket timeouts.
 
 Scratch ownership must match task lifetime. Lexical test state uses an owning
 guard. Work that may outlive a test uses a process-lifetime root with per-test
-subdirectories so late tasks cannot recreate residue after cleanup.
+subdirectories so late tasks cannot recreate residue after cleanup. Take that
+root from `aj_agent::test_scratch::process_lifetime_root`, which also removes
+the roots of test processes that have ended.
 
 ## Commits
 

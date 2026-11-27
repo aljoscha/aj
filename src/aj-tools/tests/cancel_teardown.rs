@@ -219,10 +219,7 @@ fn holding_command(dir: &Path, shell_pid: &Path, descendant_pid: &Path) -> Strin
 /// directory is being removed leaves it behind, and under this root that
 /// is not residue in the temp directory itself.
 fn scratch() -> TempDir {
-    static ROOT: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
-    let root =
-        ROOT.get_or_init(|| TempDir::with_prefix("aj-task-lifetime-").expect("scratch root"));
-    TempDir::new_in(root.path()).expect("create temp dir")
+    TempDir::new_in(aj_agent::test_scratch::process_lifetime_root()).expect("create temp dir")
 }
 
 struct Fixture {

@@ -20,9 +20,8 @@ const CHANGED_WINDOW: u64 = 64_000;
 // Host tasks may outlive a failed assertion. Keep their scratch under the
 // process-lifetime root, as in the other composed Control fixtures.
 fn task_directory() -> &'static tempfile::TempDir {
-    static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let root = ROOT.get_or_init(|| tempfile::TempDir::with_prefix("aj-task-lifetime-").unwrap());
-    Box::leak(Box::new(tempfile::TempDir::new_in(root.path()).unwrap()))
+    let root = aj_agent::test_scratch::process_lifetime_root();
+    Box::leak(Box::new(tempfile::TempDir::new_in(root).unwrap()))
 }
 
 struct Fixture {

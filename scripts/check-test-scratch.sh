@@ -19,23 +19,20 @@
 set -euo pipefail
 
 # State that legitimately outlives a test lives under one named per-process
-# root, which nothing is left to remove: the process is gone. Each entry here
-# needs that justification, and the pattern must be specific enough that a new
-# leak cannot hide behind it.
+# root, which the test process itself cannot remove: it is gone. The pattern
+# must be specific enough that a new leak cannot hide behind it.
 #
-#   aj-usage-XXXXXX  the usage overlay spawns its fetch onto a deliberately
-#                    leaked runtime, so a task holding a clone of its credential
-#                    store outlives the test that built it and writes afterwards.
-#                    TempDir adds exactly six random alphanumeric characters to
-#                    the prefix; stores use per-test subdirectories below it.
 #   aj-task-lifetime-XXXXXX
-#                    fixtures whose owner tasks can survive a panic use this
-#                    process-lifetime root. This includes the OAuth cancellation
-#                    race's non-yielding poll and composed host tests whose
-#                    detached tasks can still reach persisted session state.
-#                    Each fixture uses a distinct subdirectory below this root.
+#                    fixtures whose work can outlive their test use this
+#                    process-lifetime root: composed host tests whose detached
+#                    tasks can still reach persisted session state, the OAuth
+#                    cancellation race's non-yielding poll, and the usage
+#                    overlay's fetch on a deliberately leaked runtime, which
+#                    writes its credential store afterwards. Each fixture uses
+#                    a distinct subdirectory below this root. The name ends in
+#                    six alphanumeric characters, and the next test process
+#                    removes the root (`aj_agent::test_scratch`).
 allowed=(
-    'aj-usage-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]'
     'aj-task-lifetime-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]'
 )
 

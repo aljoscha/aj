@@ -1006,14 +1006,9 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         AuthStorage::with_providers(
-            usage_root().path().join(format!("{n}/auth.json")),
+            aj_agent::test_scratch::process_lifetime_root().join(format!("usage-{n}/auth.json")),
             HashMap::new(),
         )
-    }
-
-    fn usage_root() -> &'static TempDir {
-        static ROOT: OnceLock<TempDir> = OnceLock::new();
-        ROOT.get_or_init(|| TempDir::with_prefix("aj-usage-").expect("create temp dir"))
     }
 
     fn local_usage_control(
@@ -1022,7 +1017,7 @@ mod tests {
     ) -> (Control, String) {
         // Host background tasks share the fixture's process lifetime.
         static DIRS: OnceLock<Mutex<Vec<TempDir>>> = OnceLock::new();
-        let dir = TempDir::new_in(usage_root().path()).unwrap();
+        let dir = TempDir::new_in(aj_agent::test_scratch::process_lifetime_root()).unwrap();
         let provider = crate::remote::tests::scripted(vec![], 0, std::time::Duration::ZERO);
         let mut setup = crate::remote::tests::host_setup(
             &dir,
