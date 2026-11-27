@@ -24,6 +24,6 @@ including normal exit and render errors.
 
 Reports use one root record with `app=aj`. AJ does not send model text, titles,
 percentages, child records, or OSC 9;4 fallback reports. It does not infer
-permission requests or questions from model prose. Print mode and headless
-hosts send no status escapes. Known VTE versions older than 0.54 are excluded
+permission requests or questions from model prose. Headless hosts
+send no status escapes. Known VTE versions older than 0.54 are excluded
 because they cannot safely ignore unknown OSC sequences.

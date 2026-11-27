@@ -17,7 +17,7 @@ and its `host_id` names that store. Two checkouts means
 two units and two ports.
 
 A gateway aggregates hosts behind one address and namespaces their
-sessions as `<host_id>:<session_id>`. It holds no logs and no cursors, so
+sessions as `<host_id>:<session_id>`. It holds no entries and no cursors, so
 losing it costs the clients their connection and nothing else.
 
 ## Why user units, and why repos under home
@@ -162,12 +162,12 @@ with the candidates listed rather than resolved to a guess.
 
 ## What a restart costs
 
-Restarting a **host** ends its clients' streams and drops sessions that
-were never persisted. A session with no content has no log, so it does
-not survive. Clients re-attach with their cursors and resume
-incrementally where the epoch survived. The `host_id` is stable across a
-restart, since it lives in the session store rather than in the process,
-so namespaced ids clients are holding keep resolving.
+Restarting a **host** ends its clients' streams and drops drafts: a
+session that stores nothing yet does not survive. Every epoch ends with
+the host, so each client attaches again and is sent a block that starts
+afresh. Background `bash` tasks keep running and are taken up again when
+their session is next opened. The `host_id` is stable across a restart,
+so namespaced ids that clients hold keep resolving.
 
 Restarting the **gateway** ends every client stream and drops its
 knowledge of what each host holds. It relearns on reconnect. Learned host

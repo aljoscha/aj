@@ -10,25 +10,39 @@ The workspace is split into focused crates under `src/`:
 
 - `aj-models` owns provider adapters, unified messages, streaming types, and
   the model registry.
-- `aj-agent` owns the agent runtime, event bus, tool contract, message queues,
-  and background task registry.
+- `aj-agent` owns the agent runtime, event bus, tool contract, background task
+  registry, and the store contract an agent writes through (`SessionStore`,
+  `TaskStore`). An agent holds no queue: what waits for it is in the store.
+- `aj-session-format` owns the session entry format and the envelope a host sends
+  entries in. It has no store and no I/O, so the wire and the store share it.
 - `aj-wire` owns remote-control models and compatibility codecs. It contains no
-  HTTP or other I/O types.
-- `aj-session` owns the on-disk session format, conversation log, and replay.
-  User-facing surfaces say "session". A `ConversationLog` contains threads and
-  branches internally, so both terms are intentional.
+  HTTP or other I/O types and does not depend on `aj-session`: an entry crosses
+  the wire as the JSON the store holds, in the format `aj-session-format` defines.
+- `aj-session` owns the SQLite store, JSONL import and
+  export, the session log and journal, and the cache a client keeps of the
+  entries it is given (`LogSnapshot`). A `SessionLog` holds threads, not
+  entries, and a branch is a thread plus the ones it continues from.
+  `docs/principles.md` defines the words.
 - `aj-tools` owns builtin tool implementations.
 - `aj-app` owns frontend-independent application behavior, session composition,
-  the turn driver, state reduction, print mode, and settings. It has no TUI
+  the turn driver, state reduction, and settings. It has no TUI
   dependency or direct HTTP transport dependency.
 - `aj-conf` owns configuration loading and path helpers.
 - `vaxis`, `vaxis-derive`, and `vaxis-ucd` form the terminal UI framework.
 - `aj` owns the binary, interactive UI, and wiring between `aj-app` and vaxis.
 - `anthropic-sdk` and `openai-sdk` are thin clients used by provider adapters.
 
-Frontends subscribe to the typed `AgentEvent` bus. Persistence is another
-subscriber owned with the `ConversationLog` by `aj_app::session::SessionCore`.
-The lower-level agent runtime does not own the log.
+An agent stores what is durable by calling the session's store
+(`aj_agent::store::SessionStore`, implemented by the `Journal`), and holds or
+announces it only after that call returned. Its typed `AgentEvent` bus carries
+announcements and stores nothing. The journal publishes each commit's entries
+on one ordered stream, which also carries what is announced of work in flight.
+A client's chat model has two inputs: the entries it is sent, which
+`aj_app::chat::ClientView` holds and shows in the model, and the
+announcements, which `aj_app::chat::reduce` folds on top. Both sit behind
+`aj_app::client::SessionClient`. `aj_app::session::SessionCore` owns the
+journal and the `SessionLog`. The lower-level agent runtime does not own the
+log.
 
 Keep behavior at its natural boundary. A library exposes a typed error when a
 caller branches on failure. Render-only seams use the named opaque `BoxError`.
@@ -63,6 +77,12 @@ Clients try a feature and show a clear notice if the server lacks it, rather
 than hiding or disabling features up front. We keep every deployment current,
 so that is enough.
 
+## Principles
+
+`docs/principles.md` states what state is durable, who owns it and what a
+client sees. Read it before changing how state is stored, recovered or shown.
+A change that breaks one of its rules changes that page first.
+
 ## Runtime contracts
 
 Persistent state lives under `~/.aj/`, or under `$AJ_HOME` when that is set.
@@ -90,6 +110,7 @@ not per commit:
 - `cargo build --all-targets`
 - `./scripts/check-no-tui-dep.sh`
 - `./scripts/check-no-http-dep.sh`
+- `./scripts/check-wire-deps.sh`
 - `./scripts/test-check-test-scratch.sh`
 
 Scale targeted checks while iterating, but verify the final range against the
