@@ -118,7 +118,12 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
     append(&mut log, "one prompt");
     assert!(!one.in_database(&abandoned_id).unwrap());
     assert!(
-        one.enumerate_tags().unwrap().len() == 1
+        one.listing()
+            .unwrap()
+            .iter()
+            .filter(|session| session.tag.is_some())
+            .count()
+            == 1
             && one.enumerate_archived().unwrap() == [id.clone()]
     );
     // Once stored, a label is committed as it is set.

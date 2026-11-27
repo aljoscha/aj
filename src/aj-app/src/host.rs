@@ -640,11 +640,10 @@ struct HostInner {
     /// Read once per host rather than per call, so the same task's start
     /// time does not move between two reads of the table.
     clock_anchor: (DateTime<Utc>, Instant),
-    /// The store's own sessions, with the per-file facts a directory entry
-    /// needs cached against the files they came from. A `list` refresh runs on
-    /// a coalescing tick that session events drive, so it must not rescan the
-    /// store's contents.
-    cold: ColdSessions<ProjectSessions>,
+    /// The store's own sessions as the host last read them. A `list` refresh
+    /// runs on a coalescing tick that session events drive, so it must not
+    /// read the store. Shared with the blocking task an enumeration runs on.
+    cold: Arc<ColdSessions>,
     idle_grace: Duration,
     list_coalesce: Duration,
     /// How many directories the list publisher has composed, see
@@ -733,7 +732,7 @@ impl SessionHost {
                 restore,
                 fanout: Arc::new(Fanout::new(live_capacity)),
             }),
-            cold: ColdSessions::new(persistence.clone()),
+            cold: Arc::new(ColdSessions::new(persistence.clone())),
             persistence,
             run_config_defaults: defaults,
             host_id,
@@ -753,10 +752,9 @@ impl SessionHost {
         // store that cannot be read is not fatal: the next enumeration point
         // tries again.
         //
-        // Synchronous, which it can afford to be because a row costs a
-        // `readdir` entry and a `stat`. Reading logs to build rows would put
-        // the whole store's bytes in front of the first frame, which on a real
-        // store is gigabytes.
+        // Synchronous, because this constructor is: one query, a `readdir`
+        // of the sessions and lock directories, and a `stat` per lock file
+        // and per session file that was never imported. No entry is read.
         if let Err(err) = inner.cold.enumerate(|_| false) {
             tracing::warn!("could not read the session store at startup: {err}");
         }
@@ -1127,14 +1125,16 @@ impl SessionHost {
                 }
             }
         }
-        // A stream attach is an enumeration point, placed after the
-        // materializations so their sessions are already out of the per-file
-        // work. A store that cannot be read does not fail an attach whose
-        // sessions all resolved.
-        if let Err(err) = self.enumerate().await {
-            tracing::warn!("could not re-read the session store for an attach: {err}");
-        }
         if list == ListFrames::Included {
+            // A stream that takes `list` frames is an enumeration point, so
+            // its first directory shows what the store holds now. Placed
+            // after the materializations, whose sessions are then live and
+            // need no row. A store that cannot be read does not fail an
+            // attach whose sessions all resolved. A stream without `list`
+            // frames shows no directory, and reads none.
+            if let Err(err) = self.enumerate().await {
+                tracing::warn!("could not re-read the session store for an attach: {err}");
+            }
             let sessions = self.directory().await.sessions;
             // Teardown can drain the live map while the directory is being
             // composed. Its cold rows must not replace clients' live positions.
@@ -1285,24 +1285,15 @@ impl SessionHost {
         self.inner.list_builds.load(Ordering::Relaxed)
     }
 
-    /// How many times the host has read its session store's directory.
+    /// How many times the host has read its session store's listing: once
+    /// per enumeration point.
     ///
-    /// The refresh contract is about the filesystem work a refresh does *not*
+    /// The refresh contract is about the store reads a refresh does *not*
     /// do, which the frames it produces cannot show, so this is the
     /// seam the tests assert on.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn store_directory_reads(&self) -> u64 {
-        self.inner.cold.directory_reads()
-    }
-
-    /// How many times the host has read its session store's `meta/` directory.
-    ///
-    /// The other half of the enumeration's directory cost. A sidecar listing
-    /// transfers no bytes, so a byte budget cannot see it: this seam catches
-    /// a refresh that went looking for labels.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn store_sidecar_directory_reads(&self) -> u64 {
-        self.inner.cold.sidecar_directory_reads()
+    pub fn store_listings(&self) -> u64 {
+        self.inner.cold.listings()
     }
 
     /// The directory as the host publishes it, without enumerating.
@@ -1331,9 +1322,8 @@ impl SessionHost {
     /// How many times the host has read its session store's `locks/`
     /// directory.
     ///
-    /// The third of the enumeration's directory reads, for the axis
-    /// whose fact belongs to another writer. Like the sidecar listings it
-    /// transfers no bytes, so no byte budget can see it.
+    /// The enumeration's second read, for the axis whose fact belongs to
+    /// another writer. It transfers no bytes, so no byte budget can see it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn store_lock_directory_reads(&self) -> u64 {
         self.inner.cold.lock_directory_reads()
@@ -1384,18 +1374,22 @@ impl SessionHost {
 
     /// Re-read the store into the cold cache. The enumeration point.
     async fn enumerate(&self) -> Result<(), HostError> {
-        // The live set keeps the scan from replacing a live session's status
-        // with file metadata, which is both staler and less complete.
+        // The live set keeps the read from replacing a live session's row,
+        // and its own locks from reading as a rival's.
         let live: HashSet<String> = self.inner.sessions.lock().await.keys().cloned().collect();
-        // The scan is blocking IO, so it runs with the session map's lock
-        // already released.
-        let scanned = self.inner.cold.enumerate(|id| live.contains(id));
+        // The read blocks on the database and the filesystem, so it runs off
+        // the runtime's threads, with the session map's lock released.
+        let cold = Arc::clone(&self.inner.cold);
+        let scanned =
+            tokio::task::spawn_blocking(move || cold.enumerate(|id| live.contains(id))).await;
         // Marked whatever the scan found, and whether or not it succeeded. What
         // it discovered has to reach the next published frame, and an
         // enumeration point is also where a subscriber that has seen no
         // directory yet gets one, which suppression leaves to the mark.
         self.inner.shared.fanout.mark_list_dirty();
-        scanned.map_err(|err| HostError::Internal(Box::new(err)))
+        scanned
+            .map_err(|err| HostError::Internal(Box::new(err)))?
+            .map_err(|err| HostError::Internal(Box::new(err)))
     }
 
     /// Read at most `TASK_OUTPUT_CHUNK_BYTES` raw bytes from a retained task's

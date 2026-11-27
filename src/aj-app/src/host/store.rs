@@ -4,105 +4,56 @@
 //! A `list` frame is produced on a coalescing tick whose frequent trigger is
 //! session events, so producing one may touch neither the database nor the
 //! filesystem. It does not: a refresh reads [`ColdSessions::rows`], which
-//! is memory. The rows
-//! are brought up to date at enumeration points, which are rare and externally
-//! paced (host startup, an explicit session listing, a stream attach), and by
-//! the host recording its own structural changes.
+//! is memory. The rows are brought up to date at enumeration points, which
+//! are rare and externally paced (host startup, an explicit session listing,
+//! a stream attach that takes `list` frames), and by the host recording the
+//! sessions it releases.
 //!
 //! The host is the single writer of its working directory's store, so this
 //! is not a staleness the design has to chase. A
 //! concurrent writer's sessions cannot be served by this host anyway, and its
 //! activity becomes visible at the next enumeration point. That cuts both ways:
-//! a row whose log another process deleted is offered until then, and an attach
-//! to it is refused, since membership is answered off the store rather than off
-//! these rows.
+//! a row whose session another process deleted is offered until then, and an
+//! attach to it is refused, since membership is answered off the store rather
+//! than off these rows.
 //!
-//! An enumeration asks the store for its listing, its labels, its archived
-//! ids and its locks, one question each, and never reads a session's
-//! records. Labels are read afresh at each enumeration point. A session
-//! file that was never imported is a row like any other, with the file's
-//! modification time as its stamp and no label until it is opened. A row
-//! keeps the fingerprint its listing gave it, and an activity stamp in
-//! place of a durable position: the position of a cold session is not
-//! worth a query per row.
+//! An enumeration is one read of the store ([`ProjectSessions::listing`]):
+//! every session with its stamp, last position, label and archived bit, the
+//! stored ones from one query. It replaces the rows, and never reads a
+//! session's entries. A session file that was never imported is a row like
+//! any other, with the file's modification time as its stamp and no label
+//! until it is opened. Enumerations run one at a time, so each reads the
+//! store after the one before it published.
+//!
+//! One writer is not ordered against an enumeration: a release. It records
+//! its session's row from memory while an enumeration may hold a read taken
+//! before the session's last writes. Each release is numbered for that, and
+//! an enumeration leaves alone the rows released after its read (see
+//! [`Row::released`]).
+//!
+//! The locks are a second read, of `locks/`, for the one fact that belongs
+//! to another writer.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
 use aj_session::{
-    LockMetadata, ProjectSessions, SessionError, SessionLock, SessionMetadata, TagListing,
+    LockMetadata, ProjectSessions, SessionError, SessionListing, SessionLock, SessionMetadata,
 };
 
 use crate::host::live::ReleasedRow;
 use chrono::{DateTime, Utc};
 
-/// What a directory refresh needs from the session store.
-///
-/// Behind a trait because what this module exists for is the reads it does
-/// *not* perform, which the values it returns cannot show. The tests drive it
-/// with a store that counts them.
-pub(crate) trait SessionStore {
-    /// Every stored session with its fingerprint, without reading transcripts.
-    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError>;
-
-    /// The listing's row for one session, `Ok(None)` when the store holds
-    /// no session under that id. One query, and one `stat` when the
-    /// database does not hold the session. No directory read.
-    fn session_metadata(&self, session_id: &str) -> Result<Option<SessionMetadata>, SessionError>;
-
-    /// The label of every labelled session. The listing is the whole
-    /// answer for this axis.
-    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError>;
-
-    /// Archived session IDs. The listing is the whole answer for this axis.
-    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError>;
-
-    /// Every session lock in the store, with whether it carries a holder
-    /// record. One directory read plus a `stat` each, and no lock is asked
-    /// about.
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError>;
-
-    /// Whether a writer holds this session's lock right now. One non-blocking
-    /// shared probe, which writes nothing.
-    fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError>;
-}
-
-impl SessionStore for ProjectSessions {
-    fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
-        ProjectSessions::list_sessions(self)
-    }
-
-    fn session_metadata(&self, session_id: &str) -> Result<Option<SessionMetadata>, SessionError> {
-        ProjectSessions::session_metadata(self, session_id)
-    }
-
-    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
-        ProjectSessions::enumerate_tags(self)
-    }
-
-    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
-        ProjectSessions::enumerate_archived(self)
-    }
-
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
-        SessionLock::enumerate_locks(self)
-    }
-
-    fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
-        SessionLock::is_held(self, session_id)
-    }
-}
-
 /// One session the store holds that the host is not holding live.
 ///
-/// No durable position: a cold row carries an activity stamp instead, and
-/// deriving the position would cost a read of the log.
+/// No durable position: a cold row carries an activity stamp instead, since
+/// a position seen in a list is never a cursor.
 #[derive(Clone)]
 pub(crate) struct ColdSession {
     pub(crate) id: String,
     pub(crate) last_activity: DateTime<Utc>,
-    /// The session's label, `None` when it has none this host could read.
+    /// The session's label, `None` when it has none.
     pub(crate) tag: Option<String>,
     /// Whether the user has put the session away.
     pub(crate) archived: bool,
@@ -111,81 +62,60 @@ pub(crate) struct ColdSession {
 }
 
 /// The store's sessions as the host last saw them.
-pub(crate) struct ColdSessions<S> {
-    store: S,
+pub(crate) struct ColdSessions {
+    store: ProjectSessions,
     cache: StdMutex<Cache>,
-    directory_reads: AtomicU64,
-    sidecar_directory_reads: AtomicU64,
+    /// Held by an enumeration from its read to its publication. Two
+    /// enumerations that overlapped could publish the older read last.
+    enumerating: StdMutex<()>,
+    listings: AtomicU64,
     membership_lookups: AtomicU64,
     lock_directory_reads: AtomicU64,
     lock_probes: AtomicU64,
 }
 
-/// A session's identity for caching: one whose modification time and last
-/// position (see [`SessionMetadata::last_seq`]) have not moved cannot have
-/// changed shape. A session file that was never imported has no position,
-/// and gets one when it is opened.
+/// A stored session's identity for caching: one whose modification time and
+/// last position (see [`SessionMetadata::last_seq`]) have not moved has had
+/// no entry appended. A session file that was never imported has no
+/// position, and gets one when it is opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
     modified: DateTime<Utc>,
     last_seq: Option<u64>,
 }
 
-/// A cold row's activity stamp, plus the file state it describes.
-///
-/// The fingerprint is what lets the host's own knowledge outrank a `stat`. A
-/// release records what its driver last saw the session do, against the file
-/// it left behind, and an enumeration that finds that same file keeps it. The
-/// modification time answers a different question, when the bytes landed, and
-/// the release flush can land buffered entries a whole idle grace after the
-/// work that wrote them (see [`ReleasedRow`]). Once the file moves under a
-/// writer this host is not, the `stat` is all there is.
-///
-/// NOTE(aljoscha): that last rule is what a scan whose directory read has gone
-/// stale falls foul of. A session that was cold when the scan started, then
-/// went live, was appended to and released while it ran, has a row at a newer
-/// file than the scan holds, and the scan overwrites it with its own older
-/// `stat`. [`ColdSessions::evict`] refuses the same move for the same reason
-/// and can, because it has the ids it read the directory after taking. Doing
-/// it here would need a generation per row, for a window that takes a scan
-/// outlasting the idle grace to open.
+/// What the host holds of one cold session.
 struct Row {
+    /// The stored state `last_activity` describes.
+    ///
+    /// A release records what its driver last saw the session do, which is
+    /// not when its last commit landed (see [`ReleasedRow`]). An enumeration
+    /// that finds the session where the release left it keeps that stamp.
+    /// Once the session moved under a writer this host is not, the store's
+    /// time is all there is.
     at: Fingerprint,
     last_activity: DateTime<Utc>,
+    tag: Option<String>,
+    archived: bool,
+    /// The number of the release that recorded this row, zero when an
+    /// enumeration did.
+    ///
+    /// A release reads its row under the session's lock, after everything
+    /// its host wrote. An enumeration whose read was taken before that
+    /// release holds an older state of the session, or none, and neither
+    /// replaces nor drops the row: it compares this number with the count
+    /// it took before reading (see [`Cache::releases`]). A value comparison
+    /// could not tell a session that changed and changed back.
+    released: u64,
 }
 
-/// The maps are keyed by session id. [`ColdSessions::enumerate`] drops the
-/// entries of sessions that have left the store, so on a host that ever
-/// enumerates (every host does, at startup) none of them outgrows it. Entries
-/// that [`ColdSessions::contains`] adds in between are not evicted until the
-/// next enumeration.
-///
-/// Metadata can outlive its log. Labels also retain cleared publications
-/// while the session exists, so overlapping scans cannot resurrect a label
-/// after its stored label has been removed.
 #[derive(Default)]
 struct Cache {
-    /// The answer a refresh serves. What an enumeration point last found, plus
-    /// what the host has recorded about its own sessions since.
+    /// The answer a refresh serves, by session id: what the last
+    /// enumeration found, plus the sessions released since.
     rows: HashMap<String, Row>,
-    /// Labels remembered for memory-only publication. Each update has its own
-    /// identity so a scan cannot overwrite or evict a newer publication, even
-    /// when its text is unchanged. A release records clears as `None` for the
-    /// same reason. A cleared publication stays while its session exists.
-    tags: HashMap<String, Arc<Option<String>>>,
-    /// One entry per session this host knows the archived bit of: those a
-    /// listing found archived, and those a release recorded. Absence is the
-    /// unarchived answer.
-    ///
-    /// The bit is held rather than implied by the entry's presence, because a
-    /// listing only ever reports archived sessions. An entry saying
-    /// `false` is what a release leaves behind to say the session was
-    /// unarchived under its own lock, and it is what makes that release
-    /// tellable from an id the cache never held (see
-    /// [`ColdSessions::record_archived`]).
-    ///
-    /// The listing's own report that a session is archived is the whole answer.
-    archived: HashMap<String, bool>,
+    /// How many releases this host has recorded.
+    releases: u64,
     /// The sessions a rival writer holds, as the host last established. Its
     /// members are the rows that read `locked`.
     ///
@@ -198,19 +128,26 @@ struct Cache {
     /// read held, since `flock` belongs to the open file description, so the
     /// sweep skips them and a won acquire clears the entry a refusal left.
     locked: HashSet<String>,
-    /// Identity of the current lock publication. A scan may publish only if
+    /// Identity of the current lock publication. A sweep may publish only if
     /// no acquire or probe updated the cache while it read the filesystem.
     /// One identity for the whole sweep is sufficient for this advisory axis.
     lock_publication: Arc<()>,
 }
 
-impl<S: SessionStore> ColdSessions<S> {
-    pub(crate) fn new(store: S) -> Self {
+/// One read of the store, with what orders it against the releases.
+struct Listed {
+    sessions: Vec<SessionListing>,
+    /// [`Cache::releases`] as it stood before the read.
+    releases: u64,
+}
+
+impl ColdSessions {
+    pub(crate) fn new(store: ProjectSessions) -> Self {
         Self {
             store,
             cache: StdMutex::new(Cache::default()),
-            directory_reads: AtomicU64::new(0),
-            sidecar_directory_reads: AtomicU64::new(0),
+            enumerating: StdMutex::new(()),
+            listings: AtomicU64::new(0),
             membership_lookups: AtomicU64::new(0),
             lock_directory_reads: AtomicU64::new(0),
             lock_probes: AtomicU64::new(0),
@@ -229,8 +166,8 @@ impl<S: SessionStore> ColdSessions<S> {
             .map(|(id, row)| ColdSession {
                 id: id.clone(),
                 last_activity: row.last_activity,
-                tag: cache.tags.get(id).and_then(|tag| tag.as_ref().clone()),
-                archived: cache.archived.get(id).copied().unwrap_or(false),
+                tag: row.tag.clone(),
+                archived: row.archived,
                 locked: cache.locked.contains(id),
             })
             .collect()
@@ -246,110 +183,95 @@ impl<S: SessionStore> ColdSessions<S> {
     /// The label this host holds for `id`, if it holds one.
     ///
     /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the stored metadata: a read that failed says nothing about
-    /// the label (see [`Self::tag`]), and what the last enumeration or release
-    /// recorded is the best answer left.
+    /// cannot read the stored label: a read that failed says nothing about
+    /// the label, and what the last enumeration or release recorded is the
+    /// best answer left.
     pub(crate) fn label(&self, id: &str) -> Option<String> {
-        self.cache()
-            .tags
-            .get(id)
-            .and_then(|tag| tag.as_ref().clone())
+        self.cache().rows.get(id).and_then(|row| row.tag.clone())
     }
 
     /// Whether this host last knew `id` to be archived.
     ///
     /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the stored metadata, on the reasoning [`Self::label`] gives.
+    /// cannot read the stored bit, on the reasoning [`Self::label`] gives.
     pub(crate) fn archived(&self, id: &str) -> bool {
-        self.cache().archived.get(id).copied().unwrap_or(false)
+        self.cache().rows.get(id).is_some_and(|row| row.archived)
     }
 
-    /// Re-read the store and bring the rows up to date. The enumeration point,
-    /// and the only path here that reads the directory.
+    /// Re-read the store and bring the rows up to date. The enumeration
+    /// point, and the only path here that lists the store. It blocks on the
+    /// database and the filesystem, so an async caller runs it where
+    /// blocking is allowed.
     ///
-    /// `live` names the sessions the host holds. Their logs are enumerated like
-    /// any other, but nothing is derived from them: the host answers a live
-    /// session off its own status, which is both cheaper and more current than
-    /// anything the file could say mid-append. Their rows are left as they
-    /// stand rather than dropped, so a session released while this runs keeps
-    /// the row its release recorded instead of falling out of the directory
-    /// until the next enumeration point.
+    /// `live` names the sessions the host holds. Nothing is derived from
+    /// the store for them: the host answers a live session off its own
+    /// status, and its release records its row.
+    ///
+    /// A store that cannot be read leaves the rows as they stood.
     pub(crate) fn enumerate(&self, live: impl Fn(&str) -> bool) -> Result<(), SessionError> {
-        // What this scan is entitled to evict, taken before the directory read
-        // so that everything in it predates this scan's view of the store.
-        //
-        // Rows and labels get their own set. A row can only arrive mid-scan
-        // under an id the cache never held, so the id alone tells this scan's
-        // rows from a newer one's, while a label arrives on a session the
-        // cache usually already holds a row for. The labels are therefore
-        // taken with their identities, which is what makes one published while
-        // the scan ran recognisable under an id the scan did see (see
-        // [`Self::clear_missing_tags`]). Archived bits use value comparisons (see
-        // [`Self::record_archived`]).
-        let (known, labelled, filed, locks_before) = {
-            let cache = self.cache();
-            let known: HashSet<String> = cache.rows.keys().cloned().collect();
-            (
-                known,
-                cache.tags.clone(),
-                cache.archived.clone(),
-                Arc::clone(&cache.lock_publication),
-            )
-        };
-        let enumerated = self.enumerate_store()?;
-        for metadata in &enumerated {
-            if live(&metadata.session_id) {
-                continue;
-            }
-            let at = fingerprint(metadata);
-            let mut cache = self.cache();
-            let row = cache.rows.get(&metadata.session_id);
-            if row.is_none_or(|row| row.at != at) {
-                cache.rows.insert(
-                    metadata.session_id.clone(),
-                    Row {
-                        at,
-                        last_activity: metadata.modified_at,
-                    },
-                );
-            }
-        }
-        // Labels refresh independently of rows. A failed enumeration says
-        // nothing about the labels, so cached publications stand until the
-        // store can be read again.
-        match self.enumerate_tags() {
-            Ok(tags) => {
-                for tag in &tags {
-                    // A live session answers from its driver's memory. Its
-                    // release hands that label to the cache.
-                    if live(&tag.session_id) {
-                        continue;
-                    }
-                    self.tag(tag, labelled.get(&tag.session_id));
-                }
-                self.clear_missing_tags(&tags, &enumerated, &labelled);
-            }
-            Err(err) => tracing::warn!("could not read the store's labels: {err}"),
-        }
-        // Archive metadata is a separate enumeration, with no per-session read.
-        match self.enumerate_archived() {
-            Ok(ids) => self.record_archived(&ids, &filed),
-            Err(err) => tracing::warn!("could not read the store's archived sessions: {err}"),
-        }
-        // The fourth, over `locks/`, for the one axis whose fact belongs to
-        // another writer. A stat per lock file, and a probe only of
-        // the ones a stat shows a holder record on.
+        let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
+        let listed = self.read()?;
+        self.publish(listed, &live);
+        // The second read, over `locks/`. A stat per lock file, and a probe
+        // only of the ones a stat shows a holder record on.
         //
         // A directory this host cannot read costs the axis its refresh and
-        // nothing else, on the same reasoning as the labels: the bit is a
-        // hint, and one that cannot be re-established must not take a row down
-        // with it.
+        // nothing else: the bit is a hint, and one that cannot be
+        // re-established must not take a row down with it.
+        let locks_before = Arc::clone(&self.cache().lock_publication);
         match self.enumerate_locks() {
             Ok(locks) => self.record_locked(&self.probe(&locks, &live), &locks_before),
             Err(err) => tracing::warn!("could not read the store's session locks: {err}"),
         }
-        self.evict(&enumerated, &known);
         Ok(())
+    }
+
+    /// Read the store's listing, once.
+    fn read(&self) -> Result<Listed, SessionError> {
+        // Taken before the read, so a release counted after it is one the
+        // read may have missed.
+        let releases = self.cache().releases;
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        Ok(Listed {
+            sessions: self.store.listing()?,
+            releases,
+        })
+    }
+
+    /// Replace the rows with what `listed` found. A session that is not in
+    /// it loses its row, so the cache stays a projection of the store.
+    ///
+    /// Two kinds of row are kept as they stand: one a release recorded after
+    /// the read was taken, listed or not, and a live session's.
+    fn publish(&self, listed: Listed, live: &impl Fn(&str) -> bool) {
+        let mut cache = self.cache();
+        let mut held = std::mem::take(&mut cache.rows);
+        for session in listed.sessions {
+            let SessionListing {
+                metadata,
+                tag,
+                archived,
+            } = session;
+            let at = fingerprint(&metadata);
+            let row = match held.remove(&metadata.session_id) {
+                Some(row) if row.released > listed.releases || live(&metadata.session_id) => row,
+                None if live(&metadata.session_id) => continue,
+                row => Row {
+                    last_activity: row
+                        .filter(|row| row.at == at)
+                        .map_or(metadata.modified_at, |row| row.last_activity),
+                    at,
+                    tag,
+                    archived,
+                    released: 0,
+                },
+            };
+            cache.rows.insert(metadata.session_id, row);
+        }
+        cache.rows.extend(
+            held.into_iter()
+                .filter(|(_, row)| row.released > listed.releases),
+        );
     }
 
     /// Ask which of `locks` a rival holds, probing as few of them as possible.
@@ -433,28 +355,16 @@ impl<S: SessionStore> ColdSessions<S> {
         self.cache().locked.iter().cloned().collect()
     }
 
-    /// How many times this has read the store's directory.
+    /// How many times this has read the store's listing.
     ///
-    /// The refresh contract is about the filesystem work a refresh does *not*
+    /// The refresh contract is about the store reads a refresh does *not*
     /// do, which its answers cannot show, so this is the seam the tests assert
-    /// on. Only [`Self::enumerate`] reads the directory: a membership question
-    /// is answered off a single `stat` (see [`Self::contains`]).
-    ///
-    /// Session enumeration. Label and archive enumeration have their own
-    /// counter, [`Self::sidecar_directory_reads`].
+    /// on. Only [`Self::enumerate`] lists the store, once each time: a
+    /// membership question is answered for its one id (see
+    /// [`Self::contains`]).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn directory_reads(&self) -> u64 {
-        self.directory_reads.load(Ordering::Relaxed)
-    }
-
-    /// How many label and archive enumerations reached the store.
-    ///
-    /// Counted once per axis, whether it is a database query or a read of
-    /// a JSONL sidecar directory. A refresh must perform neither, even when
-    /// no transcript bytes are read.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn sidecar_directory_reads(&self) -> u64 {
-        self.sidecar_directory_reads.load(Ordering::Relaxed)
+    pub(crate) fn listings(&self) -> u64 {
+        self.listings.load(Ordering::Relaxed)
     }
 
     /// How many membership questions reached the store.
@@ -470,9 +380,8 @@ impl<S: SessionStore> ColdSessions<S> {
 
     /// How many times this has read the store's lock directory.
     ///
-    /// One read per enumeration point, never one per session: the same shape
-    /// the metadata axes are swept with, and the number the `locked` axis's
-    /// cost budget is about.
+    /// One read per enumeration point, never one per session: the number
+    /// the `locked` axis's cost budget is about.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn lock_directory_reads(&self) -> u64 {
         self.lock_directory_reads.load(Ordering::Relaxed)
@@ -488,14 +397,14 @@ impl<S: SessionStore> ColdSessions<S> {
         self.lock_probes.load(Ordering::Relaxed)
     }
 
-    /// Whether the store holds a session log for `id`.
+    /// Whether the store holds a session under `id`.
     ///
-    /// The membership test materialization gates on. It costs one `stat`, so
-    /// it says nothing about how many sessions the store holds: that is what
-    /// the id grammar buys
-    /// ([`crate::host::validate_session_id`]).
+    /// The membership test materialization gates on. It costs one query, and
+    /// one `stat` when the database does not hold the session, so it says
+    /// nothing about how many sessions the store holds: that is what the id
+    /// grammar buys ([`crate::host::validate_session_id`]).
     ///
-    /// A log this store cannot stat is a failure rather than an absence, so
+    /// A session this store cannot read is a failure rather than an absence, so
     /// a store nothing can read refuses a request loudly instead of reporting
     /// every session in it as gone.
     ///
@@ -515,7 +424,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// refresh serves it without an enumeration.
     ///
     /// Touches no filesystem. The row carries its own consistency (see
-    /// [`ReleasedRow`]): the fingerprint is the file state the release left
+    /// [`ReleasedRow`]): the fingerprint is the stored state the release left
     /// behind. It is also the state the next enumeration finds, unless a rival
     /// writer took the freed lock and appended in between.
     pub(crate) fn note_released(&self, released: &ReleasedRow) {
@@ -525,150 +434,21 @@ impl<S: SessionStore> ColdSessions<S> {
             tag,
             archived,
         } = released;
-        let at = fingerprint(file);
         let mut cache = self.cache();
-        cache.rows.insert(
-            file.session_id.clone(),
-            Row {
-                at,
-                last_activity: *last_activity,
-            },
-        );
-        cache
-            .tags
-            .insert(file.session_id.clone(), Arc::new(tag.clone()));
-        // The bit the driver held, including a cleared bit: an entry saying
-        // the session is not archived is how a release states what it did
-        // under the session's lock, which a metadata listing taken before that
-        // write must not undo (see [`Self::record_archived`]).
-        cache.archived.insert(file.session_id.clone(), *archived);
-    }
-
-    /// Publish a listed label. Only replace the publication this scan
-    /// started with, so a concurrent release wins.
-    fn tag(&self, listing: &TagListing, before: Option<&Arc<Option<String>>>) {
-        let session_id = &listing.session_id;
-        let tag = Some(listing.tag.clone());
-        let mut cache = self.cache();
-        let unchanged = match (cache.tags.get(session_id), before) {
-            (Some(held), Some(before)) => Arc::ptr_eq(held, before),
-            (None, None) => true,
-            _ => false,
+        cache.releases += 1;
+        let row = Row {
+            at: fingerprint(file),
+            last_activity: *last_activity,
+            tag: tag.clone(),
+            archived: *archived,
+            released: cache.releases,
         };
-        if unchanged {
-            cache.tags.insert(session_id.to_string(), Arc::new(tag));
-        }
-    }
-
-    /// Drop what we hold for sessions the store no longer holds, so the cache
-    /// stays a projection of the directory rather than of its history.
-    ///
-    /// Only ids in `known`, which this scan read the directory after taking, are
-    /// eligible. An id that arrived while the scan ran was recorded by something
-    /// that knew more about it than this scan's directory read did: a newer
-    /// enumeration, or a release handing over the state it read under the
-    /// session's own lock. Evicting one of those would undo it.
-    fn evict(&self, enumerated: &[SessionMetadata], known: &HashSet<String>) {
-        let present: HashSet<&str> = enumerated
-            .iter()
-            .map(|metadata| metadata.session_id.as_str())
-            .collect();
-        let gone = |id: &String| known.contains(id) && !present.contains(id.as_str());
-        let mut cache = self.cache();
-        cache.rows.retain(|id, _| !gone(id));
-    }
-
-    /// Clear labels absent from the listing, without undoing publications that
-    /// arrived during the scan. Keep the clear while its session exists: an
-    /// older scan may have started with no label and still be reading one.
-    /// Removing the clear would let that scan mistake absence for permission
-    /// to publish its stale read.
-    fn clear_missing_tags(
-        &self,
-        tags: &[TagListing],
-        sessions: &[SessionMetadata],
-        labelled: &HashMap<String, Arc<Option<String>>>,
-    ) {
-        let present: HashSet<&str> = tags.iter().map(|tag| tag.session_id.as_str()).collect();
-        let sessions: HashSet<&str> = sessions
-            .iter()
-            .map(|session| session.session_id.as_str())
-            .collect();
-        self.cache().tags.retain(|id, held| {
-            if !present.contains(id.as_str())
-                && labelled
-                    .get(id)
-                    .is_some_and(|before| Arc::ptr_eq(before, held))
-            {
-                if !sessions.contains(id.as_str()) {
-                    return false;
-                }
-                *held = Arc::new(None);
-            }
-            true
-        });
-    }
-
-    /// Fold the archived listing into the cache: listed sessions are archived,
-    /// and entries absent from the listing leave.
-    ///
-    /// One pass under one guard, where the label needs two, because this axis
-    /// needs no per-session read: the listing is the entire answer, with no I/O to
-    /// keep out of the lock.
-    ///
-    /// `filed` is what the cache held before this scan read anything, and both
-    /// halves are eligibility rather than truth. An entry that is not what the
-    /// scan started with was published by something that knew more than the
-    /// listing does, a release recording the bit its driver held under the
-    /// session's own lock, and the scan neither overwrites nor evicts it. The
-    /// bit has to be compared, not just the entry's presence: a listing
-    /// reports only archived sessions, so without the release's own
-    /// `false` an unarchive that landed mid-scan would read as an id the cache
-    /// never held and be quietly re-archived until the next enumeration point.
-    ///
-    /// The comparison catches a republished entry, it does not prove one is
-    /// absent. A session archived and unarchived again while the scan ran
-    /// leaves the value it started at and is written from the listing, which
-    /// stands until the next enumeration point. Recording a generation per
-    /// entry would close this race between a scan and two commands on one session.
-    ///
-    /// A live session's entry is written like any other. Nothing reads it
-    /// while the session is live, a directory answers a live row from the
-    /// host's own status, and its release overwrites the entry with what its
-    /// driver held.
-    fn record_archived(&self, archived: &[String], filed: &HashMap<String, bool>) {
-        let present: HashSet<&str> = archived.iter().map(String::as_str).collect();
-        let mut cache = self.cache();
-        let gone = |id: &String, held: &bool| {
-            filed.get(id) == Some(held) && !present.contains(id.as_str())
-        };
-        cache.archived.retain(|id, held| !gone(id, held));
-        for id in archived {
-            if cache.archived.get(id) != filed.get(id) {
-                continue;
-            }
-            cache.archived.insert(id.clone(), true);
-        }
-    }
-
-    fn enumerate_store(&self) -> Result<Vec<SessionMetadata>, SessionError> {
-        self.directory_reads.fetch_add(1, Ordering::Relaxed);
-        self.store.list_sessions()
-    }
-
-    fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
-        self.sidecar_directory_reads.fetch_add(1, Ordering::Relaxed);
-        self.store.enumerate_tags()
-    }
-
-    fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
-        self.sidecar_directory_reads.fetch_add(1, Ordering::Relaxed);
-        self.store.enumerate_archived()
+        cache.rows.insert(file.session_id.clone(), row);
     }
 
     fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
         self.lock_directory_reads.fetch_add(1, Ordering::Relaxed);
-        self.store.enumerate_locks()
+        SessionLock::enumerate_locks(&self.store)
     }
 
     /// Ask the filesystem whether a rival holds one session's lock.
@@ -676,7 +456,7 @@ impl<S: SessionStore> ColdSessions<S> {
     /// Counted, because a probe transfers no bytes and no budget can see it.
     pub(crate) fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
         self.lock_probes.fetch_add(1, Ordering::Relaxed);
-        self.store.probe_lock(session_id)
+        SessionLock::is_held(&self.store, session_id)
     }
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
@@ -695,1316 +475,308 @@ fn fingerprint(metadata: &SessionMetadata) -> Fingerprint {
 mod tests {
     use super::*;
 
-    /// A store whose directory and metadata the tests can edit independently.
-    #[derive(Default)]
-    struct FakeStore {
-        files: StdMutex<Vec<FakeFile>>,
-        sidecars: StdMutex<Vec<FakeTag>>,
-        /// Archived session IDs. The listing is the whole answer.
-        archived: StdMutex<Vec<String>>,
-        /// Run after labels are captured, before the scan publishes them.
-        during_tag_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// Set to fail the read of the sidecar directory, as a permission
-        /// change on `meta/` does.
-        sidecars_unreadable: StdMutex<bool>,
-        /// Run once after a session listing has been captured, so a test can
-        /// act while a scan is between its directory read and its eviction.
-        during_session_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// The same, inside the archived listing and after it was taken, which
-        /// is the only window that axis has: it reads no file, so a release
-        /// landing here is one the scan's listing cannot know about.
-        during_archived_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// The store's lock files. The listing reports
-        /// [`FakeLock::has_holder_record`] and a probe answers
-        /// [`FakeLock::held`], so all four combinations are reachable: a rival
-        /// holding one, a record a crash left on a free lock, a holder that
-        /// never wrote its record, and a settled lock.
-        locks: StdMutex<Vec<FakeLock>>,
-        /// Set to fail the read of the lock directory, as a permission change
-        /// on `locks/` does.
-        locks_unreadable: StdMutex<bool>,
-        /// The ids a probe was asked about, in order.
-        probes: StdMutex<Vec<String>>,
-        /// Run once inside the lock listing and after it was taken, the window
-        /// a refusal can land in while a sweep is between its listing and its
-        /// probes.
-        during_lock_listing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    use aj_agent::events::AgentId;
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, UserMessage};
+    use aj_session::{LogEntryKind, SessionLog};
+    use tempfile::TempDir;
+
+    /// A real store in a temp dir, and the directory over it.
+    fn fixture() -> (TempDir, ProjectSessions, ColdSessions) {
+        let dir = TempDir::new().expect("temp dir");
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        let cold = ColdSessions::new(store.clone());
+        (dir, store, cold)
     }
 
-    #[derive(Clone)]
-    struct FakeLock {
-        id: String,
-        has_holder_record: bool,
-        held: bool,
+    /// Append one message to `log`, which stores the session if it was new.
+    fn append(log: &mut SessionLog) {
+        let message = AgentMessage::wire(Message::User(UserMessage::text("hello")));
+        log.append(AgentId::Main, LogEntryKind::Message { message })
+            .expect("append");
     }
 
-    /// One log in the fake store. `modified` and `size` are independent, as
-    /// they are on a real filesystem.
-    #[derive(Clone)]
-    struct FakeFile {
-        id: String,
-        /// Epoch seconds. Also the row's activity stamp, since that is the
-        /// file's modification time.
-        modified: i64,
-        size: u64,
+    /// A stored session nobody holds. Returns its id.
+    fn stored(store: &ProjectSessions) -> String {
+        let mut log = SessionLog::create(store).expect("create");
+        append(&mut log);
+        log.session_id().to_owned()
     }
 
-    /// One label the listing reports.
-    #[derive(Clone)]
-    struct FakeTag {
-        id: String,
-        tag: String,
+    /// A session file that was never imported. Returns its id.
+    fn unimported(store: &ProjectSessions) -> String {
+        aj_session::jsonl_session(store, append).0
     }
 
-    impl FakeFile {
-        fn new(id: &str, modified: i64) -> Self {
-            Self {
-                id: id.to_string(),
-                modified,
-                size: 100,
-            }
-        }
-    }
-
-    impl SessionStore for FakeStore {
-        fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
-            // `list` preserves the store's order, and the real one is
-            // latest-first. Ascending here, so assertions read in order.
-            let mut files = self.files.lock().expect("files").clone();
-            if let Some(interleave) = self.during_session_listing.lock().expect("hook").take() {
-                interleave();
-            }
-            files.sort_by(|left, right| left.id.cmp(&right.id));
-            Ok(files
-                .iter()
-                .map(|file| SessionMetadata::new(file.id.clone(), at(file.modified), file.size))
-                .collect())
-        }
-
-        fn session_metadata(
-            &self,
-            session_id: &str,
-        ) -> Result<Option<SessionMetadata>, SessionError> {
-            // A `stat` of one path: it does not touch the directory, which is
-            // what the `directory_reads` assertions rest on.
-            Ok(self
-                .file(session_id)
-                .map(|file| SessionMetadata::new(file.id, at(file.modified), file.size)))
-        }
-
-        fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
-            if *self.sidecars_unreadable.lock().expect("readable") {
-                return Err(std::io::Error::other("meta/ is not readable").into());
-            }
-            let mut sidecars = self.sidecars.lock().expect("sidecars").clone();
-            sidecars.sort_by(|left, right| left.id.cmp(&right.id));
-            let listed = sidecars
-                .iter()
-                .map(|sidecar| TagListing {
-                    session_id: sidecar.id.clone(),
-                    tag: sidecar.tag.clone(),
-                })
-                .collect();
-            let interleave = self.during_tag_listing.lock().expect("hook").take();
-            if let Some(interleave) = interleave {
-                interleave();
-            }
-            Ok(listed)
-        }
-
-        fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
-            if *self.locks_unreadable.lock().expect("readable") {
-                return Err(std::io::Error::other("locks/ is not readable").into());
-            }
-            let mut locks = self.locks.lock().expect("locks").clone();
-            locks.sort_by(|left, right| left.id.cmp(&right.id));
-            let listed: Vec<LockMetadata> = locks
-                .iter()
-                .map(|lock| LockMetadata {
-                    session_id: lock.id.clone(),
-                    has_holder_record: lock.has_holder_record,
-                })
-                .collect();
-            if let Some(interleave) = self.during_lock_listing.lock().expect("hook").take() {
-                interleave();
-            }
-            Ok(listed)
-        }
-
-        fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
-            self.probes
-                .lock()
-                .expect("probes")
-                .push(session_id.to_string());
-            Ok(self
-                .locks
-                .lock()
-                .expect("locks")
-                .iter()
-                .any(|lock| lock.id == session_id && lock.held))
-        }
-
-        fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
-            if *self.sidecars_unreadable.lock().expect("readable") {
-                return Err(std::io::Error::other("meta/ is not readable").into());
-            }
-            let mut archived = self.archived.lock().expect("archived").clone();
-            archived.sort();
-            if let Some(interleave) = self.during_archived_listing.lock().expect("hook").take() {
-                interleave();
-            }
-            Ok(archived)
-        }
-    }
-
-    impl FakeStore {
-        fn file(&self, id: &str) -> Option<FakeFile> {
-            self.files
-                .lock()
-                .expect("files")
-                .iter()
-                .find(|file| file.id == id)
-                .cloned()
-        }
-
-        /// Label `id` in the store.
-        fn tag(&self, id: &str, tag: &str) {
-            self.write_sidecar(FakeTag {
-                id: id.to_string(),
-                tag: tag.to_string(),
-            });
-        }
-
-        fn write_sidecar(&self, sidecar: FakeTag) {
-            let mut sidecars = self.sidecars.lock().expect("sidecars");
-            sidecars.retain(|held| held.id != sidecar.id);
-            sidecars.push(sidecar);
-        }
-
-        fn sidecars_unreadable(&self, unreadable: bool) {
-            *self.sidecars_unreadable.lock().expect("readable") = unreadable;
-        }
-
-        /// Clear `id`'s label, which removes its sidecar.
-        fn untag(&self, id: &str) {
-            self.sidecars
-                .lock()
-                .expect("sidecars")
-                .retain(|sidecar| sidecar.id != id);
-        }
-
-        /// Put a log last written at `modified` in the store.
-        fn put(&self, id: &str, modified: i64) {
-            self.write(FakeFile::new(id, modified));
-        }
-
-        fn write(&self, file: FakeFile) {
-            let mut files = self.files.lock().expect("files");
-            files.retain(|held| held.id != file.id);
-            files.push(file);
-        }
-
-        /// Change one log in place, leaving its fingerprint to the caller.
-        fn edit(&self, id: &str, edit: impl FnOnce(&mut FakeFile)) {
-            let mut files = self.files.lock().expect("files");
-            let file = files
-                .iter_mut()
-                .find(|file| file.id == id)
-                .expect("a file to edit");
-            edit(file);
-        }
-
-        fn during_session_listing(&self, interleave: impl FnOnce() + Send + 'static) {
-            *self.during_session_listing.lock().expect("hook") = Some(Box::new(interleave));
-        }
-
-        fn during_tag_listing(&self, interleave: impl FnOnce() + Send + 'static) {
-            *self.during_tag_listing.lock().expect("hook") = Some(Box::new(interleave));
-        }
-
-        fn during_archived_listing(&self, interleave: impl FnOnce() + Send + 'static) {
-            *self.during_archived_listing.lock().expect("hook") = Some(Box::new(interleave));
-        }
-
-        fn archive(&self, id: &str) {
-            let mut archived = self.archived.lock().expect("archived");
-            archived.retain(|held| held != id);
-            archived.push(id.to_string());
-        }
-
-        /// Put a lock file in the store: `record` is what a `stat` shows and
-        /// `held` is what a probe answers, which are independent in the field.
-        fn lock(&self, id: &str, record: bool, held: bool) {
-            let mut locks = self.locks.lock().expect("locks");
-            locks.retain(|lock| lock.id != id);
-            locks.push(FakeLock {
-                id: id.to_string(),
-                has_holder_record: record,
-                held,
-            });
-        }
-
-        /// A rival lets go cleanly: the record is truncated while the lock is
-        /// still held, and the lock frees.
-        fn release(&self, id: &str) {
-            self.lock(id, false, false);
-        }
-
-        fn locks_unreadable(&self, unreadable: bool) {
-            *self.locks_unreadable.lock().expect("readable") = unreadable;
-        }
-
-        fn during_lock_listing(&self, interleave: impl FnOnce() + Send + 'static) {
-            *self.during_lock_listing.lock().expect("hook") = Some(Box::new(interleave));
-        }
-
-        fn probes(&self) -> Vec<String> {
-            self.probes.lock().expect("probes").clone()
-        }
-
-        fn unarchive(&self, id: &str) {
-            self.archived
-                .lock()
-                .expect("archived")
-                .retain(|held| held != id);
-        }
-
-        fn remove(&self, id: &str) {
-            self.files
-                .lock()
-                .expect("files")
-                .retain(|file| file.id != id);
-        }
-    }
-
-    /// Epoch seconds as the wall clock a row reports.
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::UNIX_EPOCH + chrono::Duration::seconds(seconds)
-    }
-
-    /// The listed ids paired with their activity stamps, for compact
-    /// assertions. The stamp is the whole payload of a cold row, so every
-    /// assertion here is also an assertion about where it came from.
-    fn listed(cold: Vec<ColdSession>) -> Vec<(String, i64)> {
-        let mut rows: Vec<(String, i64)> = cold
-            .into_iter()
-            .map(|session| (session.id, session.last_activity.timestamp()))
-            .collect();
-        rows.sort();
-        rows
-    }
-
-    /// An enumeration point followed by a refresh, which is the pair every
-    /// assertion about what the store holds goes through.
-    fn refreshed(
-        cold: &ColdSessions<FakeStore>,
-        live: impl Fn(&str) -> bool,
-    ) -> Vec<(String, i64)> {
-        cold.enumerate(live).expect("enumerate");
-        listed(cold.rows())
-    }
-
-    /// A released session's row, as its driver would hand it over. The file
-    /// the release left behind, with the stamp the driver settled on.
-    fn released(id: &str, modified: i64, size: u64) -> ReleasedRow {
+    /// What a driver hands over when it releases `id`, read from the store
+    /// as a release reads it.
+    fn released(store: &ProjectSessions, id: &str, last_activity: DateTime<Utc>) -> ReleasedRow {
         ReleasedRow {
-            file: SessionMetadata::new(id.to_string(), at(modified), size),
-            last_activity: at(modified),
-            tag: None,
-            archived: false,
+            file: store
+                .session_metadata(id)
+                .expect("read the session's row")
+                .expect("the session is stored"),
+            last_activity,
+            tag: store.read_tag(id).expect("tag"),
+            archived: store.read_archived(id).expect("archived"),
         }
     }
 
-    /// The labels the rows carry, paired with their ids.
-    fn labelled(cold: Vec<ColdSession>) -> Vec<(String, Option<String>)> {
-        let mut rows: Vec<(String, Option<String>)> = cold
-            .into_iter()
-            .map(|session| (session.id, session.tag))
-            .collect();
-        rows.sort();
-        rows
+    fn row(cold: &ColdSessions, id: &str) -> Option<ColdSession> {
+        cold.rows().into_iter().find(|row| row.id == id)
     }
 
-    /// The locked bits the rows carry, paired with their ids.
-    fn barred(cold: Vec<ColdSession>) -> Vec<(String, bool)> {
-        let mut rows: Vec<(String, bool)> = cold
-            .into_iter()
-            .map(|session| (session.id, session.locked))
-            .collect();
-        rows.sort();
-        rows
+    fn modified(store: &ProjectSessions, id: &str) -> DateTime<Utc> {
+        let metadata = store.session_metadata(id).expect("read the row");
+        metadata.expect("the session exists").modified_at
     }
 
-    /// The archived bits the rows carry, paired with their ids.
-    fn filed(cold: Vec<ColdSession>) -> Vec<(String, bool)> {
-        let mut rows: Vec<(String, bool)> = cold
-            .into_iter()
-            .map(|session| (session.id, session.archived))
-            .collect();
-        rows.sort();
-        rows
-    }
-
-    /// A row's stamp is the log file's modification time, and it follows the
-    /// file: a log a sibling process appends to reports the append at the next
-    /// enumeration point, without the row being read.
+    /// A session appears at the next enumeration and not before: the rows
+    /// are memory, and an enumeration is one read of the store.
     #[test]
-    fn a_rows_stamp_is_the_files_modification_time() {
-        let store = FakeStore::default();
-        store.put("a", 1_700_000_000);
-        let cold = ColdSessions::new(store);
-        assert_eq!(
-            refreshed(&cold, |_| false),
-            [("a".to_string(), 1_700_000_000)],
-        );
+    fn a_new_session_is_listed_at_the_next_enumeration() {
+        let (_dir, store, cold) = fixture();
+        let first = stored(&store);
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(cold.listings(), 1);
 
-        cold.store.edit("a", |file| {
-            file.modified += 60;
-            file.size += 400;
-        });
+        let second = stored(&store);
+        assert!(row(&cold, &first).is_some());
+        assert!(row(&cold, &second).is_none(), "no refresh reads the store");
+        assert_eq!(cold.listings(), 1);
+
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(cold.listings(), 2, "one read per enumeration");
+        let listed = row(&cold, &second).expect("the new session's row");
+        assert_eq!(listed.last_activity, modified(&store, &second));
         assert_eq!(
-            refreshed(&cold, |_| false),
-            [("a".to_string(), 1_700_000_060)],
-            "the stamp moves with the file",
+            (listed.tag, listed.archived, listed.locked),
+            (None, false, false)
         );
+        assert_eq!(cold.stamp(&second), Some(modified(&store, &second)));
     }
 
-    /// A log that appears is picked up and one that vanishes drops out, both
-    /// at the next enumeration point.
+    /// A row follows the stored label and archived bit, set and cleared.
     #[test]
-    fn an_appearing_log_is_listed_and_a_vanished_one_is_forgotten() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        let cold = ColdSessions::new(store);
-        assert_eq!(refreshed(&cold, |_| false), [("a".to_string(), 2)]);
+    fn a_label_change_and_an_archive_reach_the_row() {
+        let (_dir, store, cold) = fixture();
+        let id = stored(&store);
+        let other = stored(&store);
+        let shown = |cold: &ColdSessions, id: &str| {
+            let row = row(cold, id).expect("a row");
+            (row.tag, row.archived)
+        };
 
-        cold.store.put("b", 4);
-        assert_eq!(
-            refreshed(&cold, |_| false),
-            [("a".to_string(), 2), ("b".to_string(), 4)],
-        );
+        store.write_tag(&id, Some("fix-auth")).expect("label");
+        store.write_archived(&id, true).expect("archive");
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(shown(&cold, &id), (Some("fix-auth".into()), true));
+        assert_eq!(shown(&cold, &other), (None, false));
+        assert_eq!(cold.label(&id).as_deref(), Some("fix-auth"));
+        assert!(cold.archived(&id));
 
-        cold.store.remove("a");
-        assert_eq!(refreshed(&cold, |_| false), [("b".to_string(), 4)]);
+        store.write_tag(&id, Some("renamed")).expect("relabel");
+        store.write_archived(&id, false).expect("unarchive");
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(shown(&cold, &id), (Some("renamed".into()), false));
+
+        store.write_tag(&id, None).expect("clear the label");
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(shown(&cold, &id), (None, false));
+        assert_eq!(cold.label(&id), None);
     }
 
-    /// A vanished log takes its row with it.
-    ///
-    /// A row is pinned against the fingerprint it describes, so one that
-    /// outlived its file would go on answering for whatever file takes the id
-    /// next, and a recycled id landing on the same `(mtime, size)` would never
-    /// dislodge it. The stamp here is deliberately one no `stat` could produce
-    /// for either file, which is the only way to tell a surviving row from a
-    /// freshly derived one.
+    /// A session file that was never imported is a row with the file's
+    /// modification time, no label, and the archived bit of its marker.
+    /// Imported, it is one row with what the database holds. Removed, it
+    /// leaves no row.
     #[test]
-    fn a_vanished_log_leaves_no_row_behind() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        let cold = ColdSessions::new(store);
-        // Materialized and released, so the host recorded a row of its own.
-        cold.note_released(&ReleasedRow {
-            file: SessionMetadata::new("a".to_string(), at(2), 100),
-            last_activity: at(99),
-            tag: None,
-            archived: false,
-        });
-        assert_eq!(listed(cold.rows()), [("a".to_string(), 99)]);
+    fn an_unimported_session_file_is_a_thin_row() {
+        let (_dir, store, cold) = fixture();
+        let id = unimported(&store);
+        let hidden = unimported(&store);
+        let meta = store.sessions_dir().join("meta");
+        std::fs::create_dir_all(&meta).expect("meta");
+        std::fs::write(meta.join(format!("{id}.tag")), "fix-auth\n").expect("label");
+        std::fs::write(meta.join(format!("{hidden}.archived")), "").expect("marker");
 
-        cold.store.remove("a");
-        assert_eq!(refreshed(&cold, |_| false), []);
+        cold.enumerate(|_| false).expect("enumerate");
+        let listed = row(&cold, &id).expect("the file's row");
+        assert_eq!(listed.last_activity, modified(&store, &id));
+        assert_eq!((listed.tag, listed.archived), (None, false));
+        assert!(row(&cold, &hidden).expect("the marked file's row").archived);
+        assert!(cold.contains(&id).expect("membership"));
 
-        // A different file, same id, and the fingerprint the old one had.
-        cold.store.put("a", 2);
+        store.migrate_jsonl(&id).expect("import");
+        std::fs::remove_file(store.sessions_dir().join(format!("{hidden}.jsonl")))
+            .expect("remove the other file");
+        cold.enumerate(|_| false).expect("enumerate");
         assert_eq!(
-            refreshed(&cold, |_| false),
-            [("a".to_string(), 2)],
-            "the row outlived the file that produced it",
-        );
-    }
-
-    /// A refresh serves what the last enumeration point found and goes nowhere
-    /// near the store, so a file a sibling process leaves in the directory is
-    /// invisible until something enumerates.
-    #[test]
-    fn a_refresh_serves_the_rows_without_reading_the_directory() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        let cold = ColdSessions::new(store);
-        assert_eq!(refreshed(&cold, |_| false), [("a".to_string(), 2)]);
-        assert_eq!(cold.directory_reads(), 1);
-
-        cold.store.put("sibling", 9);
-        for _ in 0..10 {
-            assert_eq!(
-                listed(cold.rows()),
-                [("a".to_string(), 2)],
-                "the refresh reports what the enumeration found",
-            );
-        }
-        assert_eq!(
-            cold.directory_reads(),
+            cold.rows().len(),
             1,
-            "and ten refreshes read the directory no times",
+            "the imported file is not a second row"
         );
-
-        assert_eq!(
-            refreshed(&cold, |_| false),
-            [("a".to_string(), 2), ("sibling".to_string(), 9)],
-            "the next enumeration point picks the file up",
-        );
+        let listed = row(&cold, &id).expect("the stored session's row");
+        assert_eq!(listed.tag.as_deref(), Some("fix-auth"));
+        assert!(!cold.contains(&hidden).expect("membership"));
+        assert_eq!(cold.membership_lookups(), 2);
+        assert_eq!(cold.listings(), 2, "membership lists nothing");
     }
 
-    /// A released session is served from what the host recorded, so its row
-    /// costs neither an enumeration nor a read of the log it just closed.
+    /// A release is served from what its driver handed over, without a read
+    /// of the store. The next enumeration finds the session where the
+    /// release left it and keeps the driver's stamp, which is not the time
+    /// of the last commit. Once another writer moved the session, the
+    /// store's time is the answer.
     #[test]
-    fn a_released_session_is_served_without_an_enumeration() {
-        let store = FakeStore::default();
-        store.put("held", 4);
-        let cold = ColdSessions::new(store);
-        // Held live, so the enumeration leaves it out.
-        assert_eq!(refreshed(&cold, |id| id == "held"), []);
+    fn a_released_session_is_served_from_its_release() {
+        let (_dir, store, cold) = fixture();
+        let id = stored(&store);
+        store.write_tag(&id, Some("fix-auth")).expect("label");
+        let seen = modified(&store, &id) - chrono::Duration::seconds(90);
 
-        cold.note_released(&released("held", 4, 400));
-        assert_eq!(listed(cold.rows()), [("held".to_string(), 4)]);
-        assert_eq!(cold.directory_reads(), 1, "the release read nothing");
+        cold.note_released(&released(&store, &id, seen));
+        let listed = row(&cold, &id).expect("the released session's row");
+        assert_eq!(listed.last_activity, seen);
+        assert_eq!(listed.tag.as_deref(), Some("fix-auth"));
+        assert_eq!(cold.listings(), 0, "a release reads nothing");
+
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(cold.stamp(&id), Some(seen), "the session has not moved");
+
+        append(&mut SessionLog::resume(&store, &id).expect("another writer opens it"));
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(cold.stamp(&id), Some(modified(&store, &id)));
     }
 
-    /// The row a release records carries what the driver saw, not what the
-    /// file says, and a later enumeration finding the same file leaves it
-    /// alone. Replacing it with the `stat` would undo the release one tick
-    /// later, and the two answer different questions (see [`ReleasedRow`]).
+    /// A release that lands between an enumeration's read and its
+    /// publication outranks the read, whatever the read held: an older state
+    /// of the session, the same values after a change and a change back, or
+    /// no session at all. The next enumeration reads after the release, and
+    /// the store is the answer again.
     #[test]
-    fn a_release_records_the_drivers_stamp_not_the_files() {
-        let store = FakeStore::default();
-        store.write(FakeFile {
-            size: 400,
-            ..FakeFile::new("held", 10)
-        });
-        let cold = ColdSessions::new(store);
-        cold.note_released(&ReleasedRow {
-            file: SessionMetadata::new("held".to_string(), at(10), 400),
-            last_activity: at(14),
-            tag: None,
-            archived: false,
-        });
-        assert_eq!(listed(cold.rows()), [("held".to_string(), 14)]);
+    fn a_release_during_an_enumeration_outranks_its_read() {
+        let (_dir, store, cold) = fixture();
+        let changed = stored(&store);
+        let reverted = stored(&store);
+        store.write_archived(&reverted, true).expect("archive");
+        cold.enumerate(|_| false).expect("enumerate");
 
+        let read = cold.read().expect("an enumeration's read");
+        // The host holds all three sessions live, writes, and releases them.
+        store.write_tag(&changed, Some("fix-auth")).expect("label");
+        store.write_archived(&reverted, false).expect("unarchive");
+        let created = stored(&store);
+        let seen = Utc::now() + chrono::Duration::seconds(90);
+        for id in [&changed, &reverted, &created] {
+            cold.note_released(&released(&store, id, seen));
+        }
+        // A rival then archives one again, so the stale read and the store
+        // agree and only the release says otherwise.
+        store
+            .write_archived(&reverted, true)
+            .expect("archive again");
+        cold.publish(read, &|_| false);
+
+        let shown = |id: &str| {
+            let row = row(&cold, id).expect("a row");
+            (row.last_activity, row.tag, row.archived)
+        };
+        assert_eq!(shown(&changed), (seen, Some("fix-auth".into()), false));
+        assert_eq!(shown(&reverted), (seen, None, false));
         assert_eq!(
-            refreshed(&cold, |_| false),
-            [("held".to_string(), 14)],
-            "an enumeration over the unmoved file keeps the release's stamp",
+            shown(&created),
+            (seen, None, false),
+            "not dropped as unlisted"
         );
 
-        // Once the file moves, the stat is the better answer again.
-        cold.store.edit("held", |file| file.modified = 20);
-        assert_eq!(refreshed(&cold, |_| false), [("held".to_string(), 20)]);
+        cold.enumerate(|_| false).expect("enumerate");
+        assert_eq!(shown(&changed), (seen, Some("fix-auth".into()), false));
+        assert_eq!(shown(&reverted), (seen, None, true), "the rival's write");
     }
 
-    /// A live session's row is left alone by an enumeration rather than
-    /// dropped or rebuilt. The host's live snapshot can predate a release, and
-    /// the row the release recorded must not be undone by a scan that still
-    /// believes the session is held.
+    /// Nothing is derived from the store for a live session: one without a
+    /// row gets none, and one with a row keeps it.
     #[test]
     fn an_enumeration_leaves_a_live_sessions_row_alone() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        let cold = ColdSessions::new(store);
-        assert_eq!(refreshed(&cold, |_| false), [("a".to_string(), 2)]);
+        let (_dir, store, cold) = fixture();
+        let rowed = stored(&store);
+        let fresh = stored(&store);
+        let seen = modified(&store, &rowed) - chrono::Duration::seconds(90);
+        cold.note_released(&released(&store, &rowed, seen));
+        store.write_tag(&rowed, Some("fix-auth")).expect("label");
 
-        // Materialized, appended to, and released, all while a scan that
-        // snapshotted the live set beforehand is still running. The store's
-        // own view of the file is deliberately left behind at 2, so the row
-        // can only read 5 if the release's record survived.
-        cold.note_released(&released("a", 5, 800));
-        assert_eq!(refreshed(&cold, |id| id == "a"), [("a".to_string(), 5)]);
+        cold.enumerate(|_| true).expect("enumerate");
+        let listed = row(&cold, &rowed).expect("the row it had");
+        assert_eq!((listed.last_activity, listed.tag), (seen, None));
+        assert!(row(&cold, &fresh).is_none());
     }
 
-    /// A scan may only evict rows it could have seen. A row that arrives while
-    /// a scan runs was recorded by something that knew more about that session
-    /// than the scan's directory read did, and a release recording the state it
-    /// read under the session's own lock is exactly that.
+    /// A store that cannot be read fails the enumeration and leaves the
+    /// rows as they stood.
     #[test]
-    fn a_scan_does_not_evict_a_row_that_arrived_while_it_ran() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        let cold = Arc::new(ColdSessions::new(store));
-        let releasing = Arc::downgrade(&cold);
-        cold.store.during_session_listing(move || {
-            let cold = releasing.upgrade().expect("the cache outlives the scan");
-            // A session whose log the scan's directory read never saw, because
-            // it was created after it.
-            cold.note_released(&ReleasedRow {
-                tag: Some("late label".to_string()),
-                ..released("late", 7, 400)
-            });
-        });
+    fn a_failed_read_leaves_the_rows_standing() {
+        let (_dir, store, cold) = fixture();
+        let id = stored(&store);
+        cold.enumerate(|_| false).expect("enumerate");
+
+        let database = store.sqlite_path();
+        let aside = database.with_extension("aside");
+        std::fs::rename(&database, &aside).expect("move the database aside");
+        std::fs::create_dir(&database).expect("a directory in its place");
+        assert!(cold.enumerate(|_| false).is_err());
+        assert!(row(&cold, &id).is_some());
+    }
+
+    /// The lock sweep finds a rival's hold with one probe, and reads a lock
+    /// nobody holds as free without probing it. A session this host holds is
+    /// never asked about.
+    #[test]
+    fn a_sweep_finds_a_rivals_hold_and_probes_nothing_else() {
+        let (_dir, store, cold) = fixture();
+        let held = stored(&store);
+        let free = stored(&store);
+        let rival = SessionLock::try_acquire(&store, &held, "rival")
+            .expect("take the lock")
+            .expect("nobody holds it");
 
         cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            listed(cold.rows()),
-            [("a".to_string(), 2), ("late".to_string(), 7)],
-            "the scan evicted a row it never had a view of",
-        );
-        assert_eq!(
-            labelled(cold.rows()),
-            [
-                ("a".to_string(), None),
-                ("late".to_string(), Some("late label".to_string())),
-            ],
-            "and the label that came with it, which no sidecar list can \
-             account for",
-        );
+        assert!(row(&cold, &held).expect("a row").locked);
+        assert!(!row(&cold, &free).expect("a row").locked);
+        assert_eq!(cold.locked(), vec![held.clone()]);
+        assert_eq!(cold.lock_probes(), 1, "only the lock with a holder record");
+        assert_eq!(cold.lock_directory_reads(), 1);
+
+        cold.enumerate(|id| id == held).expect("enumerate");
+        assert_eq!(cold.lock_probes(), 1, "its own lock is not probed");
+
+        drop(rival);
+        cold.enumerate(|_| false).expect("enumerate");
+        assert!(!row(&cold, &held).expect("a row").locked);
+        assert_eq!(cold.lock_probes(), 1, "a released lock carries no record");
     }
 
-    /// The membership test answers off one `stat`. It never reads the
-    /// directory, which is what makes it independent of how many sessions the
-    /// store holds.
+    /// An acquire's answer that lands while a sweep reads the locks outranks
+    /// what the sweep found, also when it repeats the bit the sweep started
+    /// from.
     #[test]
-    fn membership_answers_off_one_stat() {
-        let store = FakeStore::default();
-        store.put("a", 3);
-        let cold = ColdSessions::new(store);
-
-        for _ in 0..5 {
-            assert!(cold.contains("a").expect("the store answered"));
-            assert!(!cold.contains("nobody").expect("the store answered"));
+    fn a_sweep_does_not_override_a_newer_lock_publication() {
+        let (_dir, store, cold) = fixture();
+        let id = stored(&store);
+        for locked in [true, false] {
+            cold.note_locked(&id, locked);
+            let before = Arc::clone(&cold.cache().lock_publication);
+            cold.note_locked(&id, !locked);
+            cold.note_locked(&id, locked);
+            cold.record_locked(&[(id.clone(), !locked)], &before);
+            assert_eq!(cold.locked().contains(&id), locked);
         }
-        assert_eq!(
-            cold.directory_reads(),
-            0,
-            "ten membership questions and not one directory read",
-        );
-    }
-
-    /// A listed label reaches its row and follows the listing. A live
-    /// session keeps the label its driver released.
-    #[test]
-    fn a_listed_label_reaches_its_row_and_follows_the_listing() {
-        let store = FakeStore::default();
-        for id in ["listed", "live"] {
-            store.put(id, 5);
-        }
-        store.tag("listed", "from listing");
-        store.tag("live", "stale");
-        let cold = ColdSessions::new(store);
-        cold.note_released(&ReleasedRow {
-            tag: Some("driver label".to_string()),
-            ..released("live", 5, 100)
-        });
-
-        cold.enumerate(|id| id == "live").expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [
-                ("listed".to_string(), Some("from listing".to_string())),
-                ("live".to_string(), Some("driver label".to_string())),
-            ]
-        );
-        assert_eq!(
-            (cold.directory_reads(), cold.sidecar_directory_reads()),
-            (1, 2)
-        );
-
-        cold.store.tag("listed", "updated listing");
-        cold.enumerate(|id| id == "live").expect("enumerate");
-        assert_eq!(cold.label("listed").as_deref(), Some("updated listing"));
-        cold.store.untag("listed");
-        cold.enumerate(|id| id == "live").expect("enumerate");
-        assert_eq!(cold.label("listed"), None);
-    }
-
-    #[test]
-    fn a_release_outranks_a_listed_label() {
-        for tag in [Some("same label"), None] {
-            let store = FakeStore::default();
-            store.put("a", 5);
-            let cold = Arc::new(ColdSessions::new(store));
-            cold.note_released(&ReleasedRow {
-                tag: tag.map(str::to_string),
-                ..released("a", 5, 100)
-            });
-            cold.store.tag("a", "stale");
-            let releasing = Arc::downgrade(&cold);
-            cold.store.during_tag_listing(move || {
-                let cold = releasing.upgrade().expect("the cache outlives the scan");
-                cold.note_released(&ReleasedRow {
-                    tag: tag.map(str::to_string),
-                    ..released("a", 5, 100)
-                });
-                if tag.is_none() {
-                    cold.store.untag("a");
-                    cold.enumerate(|_| false).expect("overlapping scan");
-                }
-            });
-
-            cold.enumerate(|_| false).expect("enumerate");
-            assert_eq!(
-                labelled(cold.rows()),
-                [("a".to_string(), tag.map(str::to_string))]
-            );
-        }
-    }
-
-    /// A label follows the label listing, not the session listing: a cleared
-    /// tag leaves the row in the directory having lost only its label.
-    #[test]
-    fn a_cleared_label_leaves_the_row_behind() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.tag("a", "fix-auth");
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [("a".to_string(), Some("fix-auth".to_string()))],
-        );
-
-        cold.store.untag("a");
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(labelled(cold.rows()), [("a".to_string(), None)]);
-        assert_eq!(
-            listed(cold.rows()),
-            [("a".to_string(), 5)],
-            "the session is still in the directory",
-        );
-    }
-
-    /// A session the host holds live answers its own label out of memory, so
-    /// an enumeration does not take the one the listing has for it. That
-    /// can only be staler than what the driver holds, and its release hands
-    /// the label over.
-    #[test]
-    fn a_live_sessions_listed_label_is_not_taken() {
-        let store = FakeStore::default();
-        store.put("live", 5);
-        store.tag("live", "stored");
-        let cold = ColdSessions::new(store);
-
-        for _ in 0..3 {
-            cold.enumerate(|id| id == "live").expect("enumerate");
-        }
-        assert_eq!(cold.label("live"), None);
-
-        // Released with the label the driver held, which is what the row
-        // carries.
-        cold.note_released(&ReleasedRow {
-            file: SessionMetadata::new("live".to_string(), at(5), 100),
-            last_activity: at(9),
-            tag: Some("in memory".to_string()),
-            archived: false,
-        });
-        assert_eq!(
-            labelled(cold.rows()),
-            [("live".to_string(), Some("in memory".to_string()))],
-        );
-        // A cold label is the listing's at the next enumeration point.
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [("live".to_string(), Some("stored".to_string()))],
-        );
-    }
-
-    /// A release that hands over no label removes the one the cache held: the
-    /// driver's answer is the current one either way, and a cleared tag would
-    /// otherwise keep showing on the row until the next enumeration.
-    #[test]
-    fn a_release_without_a_label_clears_the_cached_one() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.tag("a", "fix-auth");
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [("a".to_string(), Some("fix-auth".to_string()))],
-        );
-
-        // Held live, cleared, and released. The stored label is gone with
-        // the clear, as the tag command's write leaves it.
-        cold.store.untag("a");
-        cold.note_released(&released("a", 5, 100));
-        assert_eq!(labelled(cold.rows()), [("a".to_string(), None)]);
-    }
-
-    /// A label a release published while a scan ran survives that scan.
-    ///
-    /// The rule [`ColdSessions::evict`] states for rows, on the map where the
-    /// id alone cannot state it: a label arrives on a session the cache
-    /// already holds, so the scan has to recognise the entry itself rather
-    /// than the id it sits under.
-    #[test]
-    fn a_scan_does_not_evict_a_label_that_arrived_while_it_ran() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.put("held", 5);
-        store.tag("a", "fix-auth");
-        let cold = Arc::new(ColdSessions::new(store));
-        // A first scan, so both sessions have rows and "a" has a label.
-        cold.enumerate(|_| false).expect("enumerate");
-
-        cold.store.tag("a", "fix-auth-again");
-        let releasing = Arc::downgrade(&cold);
-        cold.store.during_tag_listing(move || {
-            let cold = releasing.upgrade().expect("the cache outlives the scan");
-            // "held" was labelled while it was live and released with the
-            // label its driver held. The label is stored too, but the scan
-            // took its listing before that.
-            cold.store.tag("held", "live label");
-            cold.note_released(&ReleasedRow {
-                tag: Some("live label".to_string()),
-                ..released("held", 5, 100)
-            });
-        });
-
-        // The scan believes "held" is live, which is what it was when the
-        // live set was snapshotted.
-        cold.enumerate(|id| id == "held").expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [
-                // Also what says the scan published the listing it took
-                // before the release landed.
-                ("a".to_string(), Some("fix-auth-again".to_string())),
-                ("held".to_string(), Some("live label".to_string())),
-            ],
-            "the label the release handed over outlived the scan",
-        );
-    }
-
-    /// The same rule for a label the cache did hold when the scan started: a
-    /// release that replaced it while the scan ran is not the entry the scan
-    /// looked at, so the scan's listing does not get to evict it.
-    #[test]
-    fn a_scan_does_not_evict_a_label_a_release_replaced() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.put("b", 5);
-        store.tag("a", "old");
-        store.tag("b", "b-label");
-        let cold = Arc::new(ColdSessions::new(store));
-        cold.enumerate(|_| false).expect("enumerate");
-
-        // "a" is cleared, so the next scan's listing will not carry it.
-        cold.store.untag("a");
-        cold.store.tag("b", "b-again");
-        let releasing = Arc::downgrade(&cold);
-        cold.store.during_tag_listing(move || {
-            let cold = releasing.upgrade().expect("the cache outlives the scan");
-            // "a" was materialized and relabelled after the listing was
-            // taken, then released with the label its driver held.
-            cold.store.tag("a", "re-tagged");
-            cold.note_released(&ReleasedRow {
-                tag: Some("re-tagged".to_string()),
-                ..released("a", 5, 100)
-            });
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            labelled(cold.rows()),
-            [
-                ("a".to_string(), Some("re-tagged".to_string())),
-                ("b".to_string(), Some("b-again".to_string())),
-            ],
-            "the scan evicted a label that is not the one it looked at",
-        );
-    }
-
-    /// A release outranks a listing taken before it, including a repeated
-    /// label or clear. Comparing only text would miss those publications.
-    #[test]
-    fn a_release_during_a_scan_outranks_what_the_scan_listed() {
-        for (initial, tag) in [
-            (None, Some("new")),
-            (Some("old"), Some("old")),
-            (None, None),
-        ] {
-            let store = FakeStore::default();
-            store.put("a", 5);
-            if let Some(initial) = initial {
-                store.tag("a", initial);
-            }
-            let cold = Arc::new(ColdSessions::new(store));
-            cold.enumerate(|_| false).expect("enumerate");
-            assert_eq!(cold.label("a").as_deref(), initial);
-            cold.store.tag("a", "stale");
-
-            let releasing = Arc::downgrade(&cold);
-            cold.store.during_tag_listing(move || {
-                let cold = releasing.upgrade().expect("the cache outlives the scan");
-                match tag {
-                    Some(tag) => cold.store.tag("a", tag),
-                    None => cold.store.untag("a"),
-                }
-                cold.note_released(&ReleasedRow {
-                    tag: tag.map(str::to_string),
-                    ..released("a", 5, 100)
-                });
-                if tag.is_none() {
-                    // A second scan finds no label before the first one
-                    // publishes its listing. It must preserve the clear's
-                    // precedence over that listing, not turn it into absence.
-                    cold.enumerate(|_| false).expect("overlapping scan");
-                }
-            });
-
-            cold.enumerate(|_| false).expect("enumerate");
-            assert_eq!(
-                labelled(cold.rows()),
-                [("a".to_string(), tag.map(str::to_string))],
-                "the scan must not overwrite a release of {tag:?}",
-            );
-            cold.enumerate(|_| false).expect("enumerate again");
-            assert_eq!(cold.label("a").as_deref(), tag);
-        }
-    }
-
-    /// A refresh reads neither directory, the sidecar listings included. All
-    /// three are enumeration work, and none transfers bytes a read budget
-    /// could see, so the counts are the only seam that catches a refresh going
-    /// looking.
-    #[test]
-    fn a_refresh_reads_neither_directory() {
-        let store = FakeStore::default();
-        store.put("a", 2);
-        store.tag("a", "fix-auth");
-        store.archive("a");
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(cold.directory_reads(), 1);
-        assert_eq!(cold.sidecar_directory_reads(), 2);
-
-        for _ in 0..10 {
-            assert_eq!(
-                labelled(cold.rows()),
-                [("a".to_string(), Some("fix-auth".to_string()))],
-            );
-            assert_eq!(filed(cold.rows()), [("a".to_string(), true)]);
-        }
-        assert_eq!(cold.directory_reads(), 1, "ten refreshes read no directory");
-        assert_eq!(
-            cold.sidecar_directory_reads(),
-            2,
-            "and listed no sidecars either",
-        );
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            (cold.directory_reads(), cold.sidecar_directory_reads()),
-            (2, 4),
-            "an enumeration point reads the store once and lists the sidecar \
-             directory once per axis, never once per session",
-        );
-    }
-
-    /// A sidecar directory the store cannot read costs the labels their
-    /// refresh and nothing else. The scan still produces its rows, and the
-    /// labels it already holds stand: one unreadable label may not take a
-    /// session out of the directory, and it certainly may not blank the
-    /// others.
-    #[test]
-    fn an_unreadable_sidecar_directory_does_not_fail_a_scan() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.put("b", 5);
-        store.tag("a", "fix-auth");
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-
-        cold.store.sidecars_unreadable(true);
-        cold.store.put("c", 7);
-        cold.enumerate(|_| false)
-            .expect("a label the scan cannot reach does not fail it");
-        assert_eq!(
-            labelled(cold.rows()),
-            [
-                ("a".to_string(), Some("fix-auth".to_string())),
-                ("b".to_string(), None),
-                ("c".to_string(), None),
-            ],
-            "the rows are all there and the label we had stands",
-        );
-        assert_eq!(
-            filed(cold.rows()),
-            [
-                ("a".to_string(), false),
-                ("b".to_string(), false),
-                ("c".to_string(), false),
-            ],
-            "and the archived listing failing costs nothing either",
-        );
-    }
-
-    /// A cold row carries the archived bit the sidecar listing found, and
-    /// loses it when the sidecar goes. The listing is the whole answer for
-    /// this axis, so it costs no sidecar read at all.
-    #[test]
-    fn a_cold_row_carries_the_archived_bit_the_listing_found() {
-        let store = FakeStore::default();
-        store.put("a", 5);
-        store.put("b", 5);
-        store.archive("a");
-        let cold = ColdSessions::new(store);
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            filed(cold.rows()),
-            [("a".to_string(), true), ("b".to_string(), false)],
-        );
-
-        cold.store.unarchive("a");
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            filed(cold.rows()),
-            [("a".to_string(), false), ("b".to_string(), false)],
-            "unarchiving removes the sidecar, and the row follows the store",
-        );
-    }
-
-    /// A release hands the bit its driver held to the cold row, so a session
-    /// archived while it was live is archived the moment it goes cold, with no
-    /// enumeration in between. The next scan finds the same sidecar and keeps
-    /// the answer.
-    #[test]
-    fn a_release_hands_the_archived_bit_to_the_cold_row() {
-        let store = FakeStore::default();
-        store.put("live", 5);
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|id| id == "live").expect("enumerate");
-        assert_eq!(filed(cold.rows()), [], "held live, so no cold row yet");
-
-        // Archived while live: the driver stored the marker under the
-        // session's lock and carried the bit in its status.
-        cold.store.archive("live");
-        cold.note_released(&ReleasedRow {
-            archived: true,
-            ..released("live", 5, 100)
-        });
-        assert_eq!(
-            filed(cold.rows()),
-            [("live".to_string(), true)],
-            "the row the release recorded carries the bit",
-        );
-        assert_eq!(
-            cold.directory_reads(),
-            1,
-            "and it cost no enumeration to learn it",
-        );
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            filed(cold.rows()),
-            [("live".to_string(), true)],
-            "the scan finds the sidecar the release left and agrees",
-        );
-    }
-
-    /// A scan does not un-archive a session a release archived while it ran,
-    /// which is the direction that loses work: the bit would read as cleared
-    /// until the next enumeration point, and nothing but the archive command
-    /// may clear it.
-    ///
-    /// The scan's listing predates the sidecar, so only the entry the release
-    /// published says the session is archived. Recognising that entry as one
-    /// this scan did not look at is what spares it.
-    #[test]
-    fn a_scan_does_not_unarchive_a_session_a_release_filed() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        let cold = Arc::new(ColdSessions::new(store));
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(filed(cold.rows()), [("held".to_string(), false)]);
-
-        let releasing = Arc::downgrade(&cold);
-        cold.store.during_archived_listing(move || {
-            let cold = releasing.upgrade().expect("the cache outlives the scan");
-            // Materialized, archived and released while this scan runs: the
-            // sidecar is on disk, but the scan listed the directory before it
-            // was written.
-            cold.store.archive("held");
-            cold.note_released(&ReleasedRow {
-                archived: true,
-                ..released("held", 5, 100)
-            });
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            filed(cold.rows()),
-            [("held".to_string(), true)],
-            "the scan evicted a bit the release published under the lock",
-        );
-    }
-
-    /// A scan does not re-archive a session a release unarchived while the
-    /// scan ran. Its listing is older than the release, which acted under the
-    /// session's own lock, and the archived axis reads no file, so the listing
-    /// is the only thing the scan knows.
-    ///
-    /// The rule [`ColdSessions::evict`] states for rows, on the axis where
-    /// absence would otherwise be an answer: the release records the `false`
-    /// itself, which is what makes it tellable from an id the cache never
-    /// held. The scan is deliberately one that believes nothing is live, so
-    /// what spares the entry is that comparison and not the live check ahead
-    /// of it.
-    #[test]
-    fn a_scan_does_not_re_archive_a_session_a_release_freed() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        store.archive("held");
-        let cold = Arc::new(ColdSessions::new(store));
-        // A first scan, so the cache holds the bit pinned to the sidecar.
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(filed(cold.rows()), [("held".to_string(), true)]);
-
-        let releasing = Arc::downgrade(&cold);
-        cold.store.during_archived_listing(move || {
-            let cold = releasing.upgrade().expect("the cache outlives the scan");
-            // Materialized, unarchived and released while this scan runs: the
-            // sidecar is gone and the driver's own answer is `false`, but the
-            // scan listed the directory while the file was still there.
-            cold.store.unarchive("held");
-            cold.note_released(&ReleasedRow {
-                archived: false,
-                ..released("held", 5, 100)
-            });
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            filed(cold.rows()),
-            [("held".to_string(), false)],
-            "the bit the release handed over outlived the scan's listing",
-        );
-    }
-
-    /// The sweep's whole job: a rival's hold reaches the row, and the row
-    /// follows the rival letting go.
-    #[test]
-    fn a_cold_row_carries_the_hold_a_sweep_found() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        store.put("free", 5);
-        store.lock("held", true, true);
-        store.lock("free", true, false);
-        let cold = ColdSessions::new(store);
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("free".to_string(), false), ("held".to_string(), true)],
-            "a lock a rival holds reads locked, one whose record a crash left does not",
-        );
-
-        cold.store.release("held");
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("free".to_string(), false), ("held".to_string(), false)],
-            "the release cleared the advisory bit",
-        );
-    }
-
-    /// The record is the filter, not the answer. A settled store is swept
-    /// without a single probe, which is what keeps the axis's cost the readdir
-    /// and the stats.
-    #[test]
-    fn a_settled_store_is_swept_without_a_probe() {
-        let store = FakeStore::default();
-        for id in ["a", "b", "c"] {
-            store.put(id, 5);
-            // Every session ever minted has a lock file, and a released one
-            // carries no record.
-            store.lock(id, false, false);
-        }
-        let cold = ColdSessions::new(store);
-
-        for _ in 0..5 {
-            cold.enumerate(|_| false).expect("enumerate");
-        }
-
-        assert_eq!(
-            barred(cold.rows()),
-            [
-                ("a".to_string(), false),
-                ("b".to_string(), false),
-                ("c".to_string(), false)
-            ],
-        );
-        assert_eq!(cold.lock_probes(), 0, "a settled store was probed");
-        assert_eq!(
-            cold.lock_directory_reads(),
-            5,
-            "one directory read per enumeration, never one per session",
-        );
-    }
-
-    /// A holder that failed to write its record holds the lock all the same.
-    /// The filter misses it, which is the disclosed cost of the filter, and the
-    /// refusal that follows is what corrects the row.
-    #[test]
-    fn a_hold_with_no_record_reads_free_until_an_attempt_refuses() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        store.lock("held", false, true);
-        let cold = ColdSessions::new(store);
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), false)],
-            "an unrecorded holder is not probed, so the sweep cannot see it",
-        );
-        assert_eq!(cold.lock_probes(), 0);
-
-        cold.note_locked("held", true);
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), true)],
-            "the attempt is the authority the filter defers to",
-        );
-    }
-
-    /// A session this host holds is never locked on its own rows, and asking
-    /// would say held anyway: `flock` belongs to the open file description, so
-    /// this host's own lock refuses this host's probe.
-    #[test]
-    fn a_live_sessions_lock_is_not_probed() {
-        let store = FakeStore::default();
-        store.put("mine", 5);
-        store.put("theirs", 5);
-        // Both locks are held, and only one of them by a rival.
-        store.lock("mine", true, true);
-        store.lock("theirs", true, true);
-        let cold = ColdSessions::new(store);
-
-        cold.enumerate(|id| id == "mine").expect("enumerate");
-
-        assert_eq!(
-            cold.store.probes(),
-            ["theirs".to_string()],
-            "the host probed a lock it holds itself",
-        );
+        let before = Arc::clone(&cold.cache().lock_publication);
+        cold.record_locked(&[(id.clone(), true)], &before);
         assert!(
-            !cold.rows().iter().any(|row| row.id == "mine" && row.locked),
-            "the host's own session reads locked on its own row",
-        );
-    }
-
-    /// A refusal that lands while a sweep is between its listing and its
-    /// probes wins. The host asked for the session and was told no, which
-    /// outranks a probe taken before the attempt.
-    #[test]
-    fn a_sweep_does_not_clear_a_refusal_that_landed_while_it_ran() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        // Free as far as the sweep can tell, so without the guard the sweep
-        // writes `false` over the refusal below.
-        store.lock("held", false, false);
-        let cold = Arc::new(ColdSessions::new(store));
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), false)],
-            "the fixture must start unlocked, or the assertion below proves nothing",
-        );
-
-        let refusing = Arc::downgrade(&cold);
-        cold.store.during_lock_listing(move || {
-            let cold = refusing.upgrade().expect("the cache outlives the scan");
-            // A rival took it, and this host's own acquire has just been
-            // refused, after the listing was taken.
-            cold.store.lock("held", true, true);
-            cold.note_locked("held", true);
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), true)],
-            "the sweep's staler view undid a refusal",
-        );
-    }
-
-    /// A hold that falls and rises during a sweep returns the bit to its
-    /// starting value, but the newer refusal must still win.
-    #[test]
-    fn a_sweep_does_not_clear_a_hold_that_aba_changed_while_it_ran() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        store.lock("held", true, true);
-        let cold = Arc::new(ColdSessions::new(store));
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(barred(cold.rows()), [("held".to_string(), true)]);
-
-        // This listing is the stale free verdict. After it is captured, the
-        // prior hold falls and a host acquire is refused by a new hold.
-        cold.store.release("held");
-        let changing = Arc::downgrade(&cold);
-        cold.store.during_lock_listing(move || {
-            let cold = changing.upgrade().expect("the cache outlives the scan");
-            assert!(
-                cold.note_unlocked("held"),
-                "the old hold did not fall, so no ABA occurred",
-            );
-            cold.store.lock("held", true, true);
-            cold.note_locked("held", true);
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), true)],
-            "the stale free verdict cleared a new hold whose bit matched the \
-             sweep's starting bit",
-        );
-    }
-
-    /// A scan's live snapshot can predate an acquire. Its probe then sees this
-    /// host's own flock, which must not become a rival bit after release.
-    #[test]
-    fn a_sweep_does_not_publish_a_successful_acquire_as_a_rival() {
-        let store = FakeStore::default();
-        store.put("mine", 5);
-        store.lock("mine", true, false);
-        let cold = Arc::new(ColdSessions::new(store));
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(barred(cold.rows()), [("mine".to_string(), false)]);
-
-        let acquiring = Arc::downgrade(&cold);
-        cold.store.during_lock_listing(move || {
-            let cold = acquiring.upgrade().expect("the cache outlives the scan");
-            cold.store.lock("mine", true, true);
-            cold.note_locked("mine", false);
-        });
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(cold.store.probes(), ["mine", "mine"]);
-        assert_eq!(barred(cold.rows()), [("mine".to_string(), false)]);
-    }
-
-    /// A lock directory the host cannot read costs the axis its refresh and
-    /// nothing else. The bit is a hint, and one that cannot be re-established
-    /// must not take a row down with it.
-    #[test]
-    fn an_unreadable_lock_directory_does_not_fail_a_scan() {
-        let store = FakeStore::default();
-        store.put("held", 5);
-        store.lock("held", true, true);
-        let cold = ColdSessions::new(store);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(barred(cold.rows()), [("held".to_string(), true)]);
-
-        cold.store.locks_unreadable(true);
-        cold.store.put("new", 7);
-        cold.enumerate(|_| false)
-            .expect("a lock directory the scan cannot reach does not fail it");
-
-        assert_eq!(
-            barred(cold.rows()),
-            [("held".to_string(), true), ("new".to_string(), false)],
-            "the rows are all there and the bit we had stands",
+            cold.locked().contains(&id),
+            "an undisturbed sweep publishes"
         );
     }
 }

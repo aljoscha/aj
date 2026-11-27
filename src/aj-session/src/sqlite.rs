@@ -673,15 +673,28 @@ impl SqliteStore {
         Ok(stored_session(&self.connection, &self.project_id, session_id)?.map(|(_, m)| m))
     }
 
-    /// List metadata only, sorted by session identity. No entries are decoded.
-    pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SqliteError> {
+    /// Every session of this project as a listing shows it, sorted by
+    /// session identity. One statement, so each row and the rows together
+    /// are one snapshot. No entries are decoded.
+    pub fn list_sessions(&self) -> Result<Vec<(SessionMetadata, SessionAnnotations)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
-            "SELECT id, name, last_seq, updated_at FROM sessions
+            "SELECT id, name, last_seq, updated_at, label, archived FROM sessions
              WHERE project = ?1 ORDER BY name",
         )?;
-        Ok(stmt
-            .query_map([&self.project_id], |row| metadata_row(row).map(|(_, m)| m))?
-            .collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([&self.project_id], |row| {
+            let annotations = SessionAnnotations {
+                tag: row.get(4)?,
+                archived: row.get(5)?,
+            };
+            Ok((metadata_row(row)?.1, annotations))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (metadata, annotations) = row?;
+            validate_tag(annotations.tag.as_deref())?;
+            sessions.push((metadata, annotations));
+        }
+        Ok(sessions)
     }
 
     /// Explicit cross-project catalog discovery, without reading entries.

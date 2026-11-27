@@ -159,6 +159,13 @@ recent tail of the branch, a few hundred entries, with the state in force
 where the tail starts. It fetches history from before the tail in pages
 ([remote control](remote-control-spec.md), section 5).
 
+A host keeps the list of its project's sessions in memory. It reads the list
+from the store when it starts, when a client asks for it, and when a client
+opens a stream that carries it. That is one query for the stored sessions,
+with their labels and archive markers, plus the names of the session files
+that were never imported. A change another process made shows at the next of
+those reads.
+
 Nothing stores which branch a session is on. An open lands on the main
 thread last appended to. A task notification that waits on another branch
 does not change that. It is delivered when a turn next runs on its branch.

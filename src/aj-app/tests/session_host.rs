@@ -2257,7 +2257,7 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
 
     // Taken after construction's enumeration, so the assertions below measure
     // what these calls added.
-    let reads = harness.host.store_directory_reads();
+    let reads = harness.host.store_listings();
     let lookups = harness.host.store_membership_lookups();
 
     for id in [
@@ -2307,7 +2307,7 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
         "a refusal off the id's own shape put no question to the store",
     );
     assert_eq!(
-        harness.host.store_directory_reads(),
+        harness.host.store_listings(),
         reads,
         "and read no directory to reach it",
     );
@@ -3376,6 +3376,13 @@ async fn what_a_head_switch_appends_is_published_under_the_new_epoch() {
         .attach(&[attach_request(&session)])
         .await
         .expect("attach");
+    // Past the block first: it opens with a `state` frame that reads idle
+    // when it is served before the prompt, which `until_idle` would take
+    // for the turn's end.
+    frames_until(&mut stream, "caught_up", |frame| {
+        matches!(frame, Frame::CaughtUp { .. })
+    })
+    .await;
     harness.prompt(&session, "one").await;
     let left = epoch_of(&until_idle(&mut stream).await);
     let handles = harness.host.local_handles(&session).await.expect("live");
@@ -10101,7 +10108,7 @@ async fn a_turns_refreshes_never_read_the_directory() {
     })
     .await;
 
-    let before = harness.host.store_directory_reads();
+    let before = harness.host.store_listings();
     harness.prompt(&session, "hi").await;
     let mut frames = until_idle(&mut stream).await;
     frames.extend(list_publisher_windows(&mut stream).await);
@@ -10116,7 +10123,7 @@ async fn a_turns_refreshes_never_read_the_directory() {
         "and the directory was published while it ran",
     );
     assert_eq!(
-        harness.host.store_directory_reads(),
+        harness.host.store_listings(),
         before,
         "{event_count} events' worth of refreshes read the directory",
     );
@@ -10244,6 +10251,56 @@ async fn a_fresh_stream_enumerates_the_store() {
     harness.host.shutdown().await;
 }
 
+/// A stream that takes no `list` frames shows no directory, so opening it
+/// does not read the store's listing. Its sessions are served all the same.
+#[tokio::test]
+async fn a_stream_without_list_frames_does_not_enumerate_the_store() {
+    let harness = Harness::new(Vec::new());
+    let session = harness.create().await;
+    let listings = harness.host.store_listings();
+
+    let mut stream = harness
+        .host
+        .attach_with(
+            &[AttachRequest {
+                session: session.clone(),
+                cursor: None,
+            }],
+            aj_app::host::ListFrames::Omitted,
+        )
+        .await
+        .expect("attach");
+    let frames = frames_until(&mut stream, "caught_up", |frame| {
+        matches!(frame, Frame::CaughtUp { .. })
+    })
+    .await;
+    assert!(
+        frames.iter().any(|frame| matches!(frame,
+            Frame::State { session: served, opens_block: true, .. } if *served == session)),
+        "the session's block is served",
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::List { .. })),
+        "and no directory",
+    );
+    assert_eq!(harness.host.store_listings(), listings);
+
+    let mut listed = harness.host.attach(&[]).await.expect("a directory stream");
+    frames_until(&mut listed, "a directory", |frame| {
+        matches!(frame, Frame::List { .. })
+    })
+    .await;
+    assert_eq!(
+        harness.host.store_listings(),
+        listings + 1,
+        "a stream that takes `list` frames reads it once",
+    );
+    drop((stream, listed));
+    harness.host.shutdown().await;
+}
+
 /// The host's own structural changes reach the directory without an
 /// enumeration: it knows what it just did, and the answer is already in memory.
 #[tokio::test]
@@ -10267,7 +10324,7 @@ async fn the_hosts_own_changes_need_no_enumeration() {
     })
     .await;
 
-    let before = harness.host.store_directory_reads();
+    let before = harness.host.store_listings();
     let created = harness.host.create().await.expect("create");
     frames_until(&mut stream, "the new session to be published", |frame| {
         matches!(frame, Frame::List { sessions, .. }
@@ -10292,7 +10349,7 @@ async fn the_hosts_own_changes_need_no_enumeration() {
         .expect("the released session's row");
     assert_eq!(released.last_seq, None, "a cold row carries no position",);
     assert_eq!(
-        harness.host.store_directory_reads(),
+        harness.host.store_listings(),
         before,
         "a create and a release read the directory",
     );
@@ -10870,8 +10927,7 @@ async fn a_released_session_keeps_its_label_without_an_enumeration() {
         )
         .await
         .expect("the tag is accepted");
-    let directory_reads = harness.host.store_directory_reads();
-    let sidecar_directory_reads = harness.host.store_sidecar_directory_reads();
+    let listings = harness.host.store_listings();
     let lock_directory_reads = harness.host.store_lock_directory_reads();
 
     let frames = frames_until(&mut stream, "the release to be published", |frame| {
@@ -10891,14 +10947,10 @@ async fn a_released_session_keeps_its_label_without_an_enumeration() {
         "the cold row kept the label the driver held",
     );
     assert_eq!(
-        harness.host.store_directory_reads(),
-        directory_reads,
-        "release publication does not enumerate sessions",
-    );
-    assert_eq!(
-        harness.host.store_sidecar_directory_reads(),
-        sidecar_directory_reads,
-        "release publication does not enumerate metadata",
+        harness.host.store_listings(),
+        listings,
+        "release publication does not read the store's listing, which is \
+         where an enumeration gets its labels",
     );
     assert_eq!(
         harness.host.store_lock_directory_reads(),

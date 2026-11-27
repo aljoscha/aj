@@ -1,5 +1,5 @@
 //! The list refresh's I/O budget: a refresh touches no filesystem, and an
-//! enumeration reads directories and catalog metadata, not transcripts.
+//! enumeration is one read of the store's listing, not of transcripts.
 //!
 //! One test, in its own binary, because the oracle is this process's
 //! cumulative read counter and any other test running beside it would show up
@@ -14,9 +14,8 @@
 //! The read counter cannot see the other half of the contract. A directory
 //! read and a `stat` transfer no bytes, so a refresh that enumerates the store
 //! on every tick stays inside a byte budget, which is why the enumeration
-//! counts are asserted beside it. Both of them: an enumeration point reads the
-//! store's directory and the `meta/` one holding the tag sidecars, and a
-//! refresh that went looking for labels would transfer no bytes either.
+//! counts are asserted beside it: an enumeration point reads the store's
+//! listing once and its lock directory once, and a refresh reads neither.
 
 #![cfg(target_os = "linux")]
 
@@ -53,12 +52,6 @@ const BUDGET: u64 = 16 * 1024;
 /// What composing a host over `COLD_LOGS` logs may read. Listing is a
 /// names-and-stats operation, so startup has the same byte budget as a refresh.
 const STARTUP_BUDGET: u64 = BUDGET;
-
-/// The sidecar axes an enumeration lists: labels and archived bits, one
-/// `readdir` of `meta/` each. What the assertions below are about is that the
-/// count is per axis and never per session, so it moves when an
-/// axis is added and not otherwise.
-const SIDECAR_AXES: u64 = 2;
 
 /// This process's cumulative read bytes, `rchar` from `/proc/self/io`. Counts
 /// every read that reached a file descriptor, page cache or not.
@@ -184,14 +177,10 @@ async fn jsonl_directory_io() {
     // none: a startup that enumerated once per session, rather than once, would
     // sit inside the budget below.
     assert_eq!(
-        host.store_directory_reads(),
+        host.store_listings(),
         1,
-        "composing a host is one enumeration point",
-    );
-    assert_eq!(
-        host.store_sidecar_directory_reads(),
-        SIDECAR_AXES,
-        "which lists the sidecar directory once per axis and no more",
+        "composing a host is one enumeration point, which reads the store's \
+         listing once: stamps, labels and archived bits come from that read",
     );
     assert_eq!(
         host.store_lock_directory_reads(),
@@ -232,8 +221,7 @@ async fn jsonl_directory_io() {
     tokio::time::pause();
     let before = read_bytes();
     let builds = host.list_builds();
-    let enumerations = host.store_directory_reads();
-    let sidecar_enumerations = host.store_sidecar_directory_reads();
+    let enumerations = host.store_listings();
     let lock_enumerations = host.store_lock_directory_reads();
     let lock_probes = host.store_lock_probes();
     // Every explicit listing below is an enumeration point, so the count is
@@ -270,8 +258,7 @@ async fn jsonl_directory_io() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let read = read_bytes() - before;
-    let enumerated = host.store_directory_reads() - enumerations;
-    let sidecars_enumerated = host.store_sidecar_directory_reads() - sidecar_enumerations;
+    let enumerated = host.store_listings() - enumerations;
     let locks_enumerated = host.store_lock_directory_reads() - lock_enumerations;
     let probed = host.store_lock_probes() - lock_probes;
     assert!(polls > 1, "the measurement spans multiple live refreshes");
@@ -294,15 +281,8 @@ async fn jsonl_directory_io() {
     );
     assert_eq!(
         enumerated, polls,
-        "the host read its directory {enumerated} times over {polls} explicit \
-         listings: the refresh is enumerating the store",
-    );
-    assert_eq!(
-        sidecars_enumerated,
-        polls * SIDECAR_AXES,
-        "the host listed the sidecar directory {sidecars_enumerated} times over \
-         {polls} explicit listings of {SIDECAR_AXES} axes: the refresh is going \
-         after the sidecars",
+        "the host read its store's listing {enumerated} times over {polls} \
+         explicit listings: an enumeration is one read, and a refresh is none",
     );
     assert_eq!(
         locks_enumerated, polls,
@@ -385,8 +365,7 @@ async fn sqlite_directory_io() {
             .any(|row| row.id == session && row.working)
     );
     let builds = host.list_builds();
-    let directories = host.store_directory_reads();
-    let sidecars = host.store_sidecar_directory_reads();
+    let listings = host.store_listings();
     let locks = host.store_lock_directory_reads();
     let before = read_bytes();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -395,8 +374,7 @@ async fn sqlite_directory_io() {
         host.list_builds() > builds,
         "the publisher ran in the measured window"
     );
-    assert_eq!(host.store_directory_reads(), directories);
-    assert_eq!(host.store_sidecar_directory_reads(), sidecars);
+    assert_eq!(host.store_listings(), listings);
     assert_eq!(host.store_lock_directory_reads(), locks);
     assert!(
         refreshed < BUDGET,

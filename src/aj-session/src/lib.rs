@@ -73,7 +73,7 @@ pub use log::{
     SessionError, SessionLog, SessionSettings, ThreadInfo, ThreadKind, UnknownThread, ViewStart,
     validate_session_env,
 };
-pub use persistence::{ProjectSessions, SessionMetadata, SessionPreview, TagListing};
+pub use persistence::{ProjectSessions, SessionListing, SessionMetadata, SessionPreview};
 pub use prompt_history::{PromptEntry, workspace_history, workspace_history_streaming};
 pub use repair::{
     answer_tool_call, repair_interrupted_tool_uses, turn_unanswered, unanswered_spawns,

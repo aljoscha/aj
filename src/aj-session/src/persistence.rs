@@ -326,7 +326,7 @@ impl ProjectSessions {
     /// The tag of a stored session, `Ok(None)` when it has none or the
     /// database does not hold the session.
     ///
-    /// Callers listing a whole store use [`Self::enumerate_tags`].
+    /// Callers listing a whole store use [`Self::listing`].
     pub fn read_tag(&self, session_id: &str) -> Result<Option<String>, SessionError> {
         Ok(self.annotations(session_id)?.tag)
     }
@@ -384,23 +384,6 @@ impl ProjectSessions {
             return Err(SessionError::NotStored(session_id.to_string()));
         }
         Ok(self.sqlite_writer()?.set_archived(session_id, archived)?)
-    }
-
-    /// The label of every labelled session in the database, without
-    /// reading transcript entries. A session file that was never imported
-    /// has no label until it is opened.
-    pub fn enumerate_tags(&self) -> Result<Vec<TagListing>, SessionError> {
-        let Some(store) = self.sqlite_reader()? else {
-            return Ok(Vec::new());
-        };
-        let labelled = store.annotation_snapshot(std::iter::empty())?;
-        Ok(labelled
-            .into_iter()
-            .filter_map(|(session_id, annotations)| {
-                let tag = annotations.tag?;
-                Some(TagListing { session_id, tag })
-            })
-            .collect())
     }
 
     /// The id of every archived session: the ones the database marks, and
@@ -509,21 +492,68 @@ impl ProjectSessions {
     /// imported comes with its modification time only (see
     /// [`SessionMetadata::last_seq`]). No entry of a session is read.
     pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
-        let mut sessions = legacy::sessions(self)?;
-
-        if let Some(store) = self.sqlite_reader()? {
-            let stored = store.list_sessions()?;
-            let imported: HashSet<_> = stored.iter().map(|m| m.id.as_str()).collect();
-            sessions.retain(|m| !imported.contains(m.session_id.as_str()));
-            sessions.extend(
-                stored
-                    .into_iter()
-                    .map(|m| SessionMetadata::new(m.id, m.updated_at, m.last_seq)),
-            );
-        }
+        let (mut sessions, stored) = self.files_and_stored()?;
+        sessions.extend(stored.into_iter().map(|session| session.metadata));
         // Ids are timestamps, so reverse-lexicographic is latest first.
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
+    }
+
+    /// Every session of the project with its label and archived bit, in no
+    /// particular order. No entry of a session is read.
+    ///
+    /// The stored sessions come from one query, so no row mixes two states
+    /// of its session and the rows together are one state of the database.
+    /// A session file that was never imported has no label, and is archived
+    /// when a marker beside it says so.
+    ///
+    /// A store that cannot be read is an error, the markers included: a
+    /// caller keeps what it knew rather than taking a part for the whole.
+    pub fn listing(&self) -> Result<Vec<SessionListing>, SessionError> {
+        let (files, mut sessions) = self.files_and_stored()?;
+        // The markers say something about unimported files only, so a
+        // project without any does not read their directory.
+        let marked: HashSet<String> = if files.is_empty() {
+            HashSet::new()
+        } else {
+            legacy::archived(self)?.into_iter().collect()
+        };
+        sessions.extend(files.into_iter().map(|metadata| SessionListing {
+            archived: marked.contains(&metadata.session_id),
+            tag: None,
+            metadata,
+        }));
+        Ok(sessions)
+    }
+
+    /// The session files the database does not hold, and the sessions it
+    /// holds.
+    ///
+    /// The files are listed before the database is read. An import that
+    /// commits in between is then a stored session whose file is left out.
+    /// The other order would list it as a file that was never imported.
+    fn files_and_stored(
+        &self,
+    ) -> Result<(Vec<SessionMetadata>, Vec<SessionListing>), SessionError> {
+        let mut files = legacy::sessions(self)?;
+        let Some(store) = self.sqlite_reader()? else {
+            return Ok((files, Vec::new()));
+        };
+        let stored: Vec<SessionListing> = store
+            .list_sessions()?
+            .into_iter()
+            .map(|(m, annotations)| SessionListing {
+                metadata: SessionMetadata::new(m.id, m.updated_at, m.last_seq),
+                tag: annotations.tag,
+                archived: annotations.archived,
+            })
+            .collect();
+        let imported: HashSet<&str> = stored
+            .iter()
+            .map(|session| session.metadata.session_id.as_str())
+            .collect();
+        files.retain(|m| !imported.contains(m.session_id.as_str()));
+        Ok((files, stored))
     }
 
     /// The row [`Self::list_sessions`] has for one session, `Ok(None)` when
@@ -635,11 +665,15 @@ impl ProjectSessions {
     }
 }
 
-/// The label of a stored session, found without reading the transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TagListing {
-    pub session_id: String,
-    pub tag: String,
+/// One session as a listing shows it: its row, its label and whether the
+/// user put it away.
+#[derive(Clone, Debug)]
+pub struct SessionListing {
+    pub metadata: SessionMetadata,
+    /// `None` when the session has no label, and for a session file that
+    /// was never imported.
+    pub tag: Option<String>,
+    pub archived: bool,
 }
 
 /// Read connections no reader is using, kept for the next one.
@@ -1069,7 +1103,11 @@ mod tests {
                 .is_none()
         );
         assert_eq!(persistence.read_tag(&id).expect("tag"), None);
-        assert!(persistence.enumerate_tags().expect("tags").is_empty());
+        let listed = persistence.listing().expect("listing");
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].metadata.is_stored());
+        assert_eq!(listed[0].tag, None, "the label sidecar is not read");
+        assert!(listed[0].archived, "the marker is");
         assert!(crate::workspace_history(&persistence, 10, &|| false).is_empty());
         assert!(persistence.read_entries(&id).is_err());
         assert_eq!(
@@ -1109,13 +1147,11 @@ mod tests {
         assert_eq!(preview.message_count, 2);
         assert_eq!(preview.tag.as_deref(), Some("fix-auth"));
         assert!(preview.archived);
-        assert_eq!(
-            persistence.enumerate_tags().expect("tags"),
-            vec![TagListing {
-                session_id: id.clone(),
-                tag: "fix-auth".into(),
-            }],
-        );
+        let listed = persistence.listing().expect("listing");
+        assert_eq!(listed.len(), 1, "the file is not a second row");
+        assert!(listed[0].metadata.is_stored());
+        assert_eq!(listed[0].tag.as_deref(), Some("fix-auth"));
+        assert!(listed[0].archived);
         assert_eq!(
             crate::workspace_history(&persistence, 10, &|| false).len(),
             1
@@ -1189,13 +1225,14 @@ mod tests {
         };
         assert_eq!(
             ids(persistence
-                .enumerate_tags()
-                .expect("enumerate")
+                .listing()
+                .expect("listing")
                 .into_iter()
-                .map(|tag| tag.session_id)
+                .filter(|session| session.tag.is_some())
+                .map(|session| session.metadata.session_id)
                 .collect()),
             vec![tagged.to_string()],
-            "the label listing reports the tag sidecars and nothing else",
+            "the listing reports a label for the labelled session only",
         );
         assert_eq!(
             ids(persistence.enumerate_archived().expect("enumerate")),
@@ -1244,6 +1281,51 @@ mod tests {
             vec!["2024-01-02-00-00-00"],
             "a marker without its session file is not a session",
         );
+    }
+
+    /// A listing never shows a row that mixes two states of its session.
+    /// An import commits a session's entries, label and archived bit in
+    /// one transaction, so while imports run every row is either the file
+    /// as it was, with no label, or the whole stored session.
+    #[test]
+    fn a_listing_row_is_one_state_of_its_session() {
+        let (dir, persistence) = fixture();
+        let meta = dir.path().join("meta");
+        std::fs::create_dir_all(&meta).expect("meta");
+        let ids: Vec<String> = (0..40)
+            .map(|_| {
+                let (id, _) = legacy_session(&persistence, "hello", "hi");
+                std::fs::write(meta.join(format!("{id}.tag")), "fix-auth\n").expect("label");
+                mark_archived(&persistence, &id);
+                id
+            })
+            .collect();
+        let whole = |listed: &[SessionListing]| {
+            assert_eq!(listed.len(), ids.len(), "every session is one row");
+            for session in listed {
+                let stored = session.metadata.is_stored();
+                assert_eq!(
+                    (session.tag.as_deref(), session.archived),
+                    (stored.then_some("fix-auth"), true),
+                    "{} is stored: {stored}",
+                    session.metadata.session_id,
+                );
+            }
+            listed.iter().all(|session| session.metadata.is_stored())
+        };
+        assert!(!whole(&persistence.listing().expect("listing")));
+
+        std::thread::scope(|scope| {
+            let importer = scope.spawn(|| {
+                for id in &ids {
+                    persistence.migrate_jsonl(id).expect("import");
+                }
+            });
+            while !importer.is_finished() {
+                whole(&persistence.listing().expect("listing"));
+            }
+        });
+        assert!(whole(&persistence.listing().expect("listing")));
     }
 
     /// Give the session file of `id` an archive marker, as a build from
