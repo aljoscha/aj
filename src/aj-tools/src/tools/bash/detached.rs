@@ -76,9 +76,9 @@ use super::{
 ///
 /// The watcher ignores the polite termination signals, so a `SIGTERM` to
 /// the group does not disarm the lifeline for a command that ignores the
-/// signal too. The signals are set to ignored before the watcher is forked
-/// and trapped again after, so there is no moment at which one could end
-/// it. The wrapper ends the watcher with `SIGKILL` and waits for it before
+/// signal too. The signals are set to ignored before the watcher is
+/// forked, so there is no moment at which one could end it. The wrapper
+/// ends the watcher with `SIGKILL` and waits for it before
 /// it writes the status: a command that has ended leaves no process of the
 /// wrapper's in its group.
 ///
@@ -89,21 +89,29 @@ use super::{
 /// signal to the process group stops the command, which gets the default
 /// dispositions back, and leaves the wrapper to record the status.
 ///
+/// The trap is set as the last thing before the command starts. Until
+/// then such a signal ends the wrapper, as it would end the command, and
+/// the process that started it records the status (see [`reap`]). A trap
+/// set earlier would swallow a stop that arrives before the command
+/// exists: no process would be left to take the signal, the command
+/// would then start and run until the `SIGKILL` that follows
+/// [`KILL_GRACE`] later. What is left of that window is the step from the
+/// trap to the fork, which a shell cannot close.
+///
 /// The wrapper's own stderr is discarded and the command gets the original.
 /// Otherwise the shell's report that its child was terminated would land in
 /// the command's output.
-pub(crate) const WRAPPER: &str = r#"trap : HUP INT TERM
-IFS= read -r go || exit 125
+pub(crate) const WRAPPER: &str = r#"IFS= read -r go || exit 125
 exec 3>&2 2>/dev/null
 case $go in
 go) w= ;;
 hold)
   trap '' HUP INT TERM
   { IFS= read -r _; kill -s KILL 0; } <&0 3>&- &
-  w=$!
-  trap : HUP INT TERM ;;
+  w=$! ;;
 *) exit 125 ;;
 esac
+trap : HUP INT TERM
 "$BASH" -c "$1" </dev/null 2>&3 3>&-
 s=$?
 [ -z "$w" ] || { kill -s KILL "$w"; wait "$w"; }
@@ -588,10 +596,22 @@ impl Watch {
 /// Wait for the wrapper this process started, and write the exit file
 /// itself when the wrapper could not, having been killed outright.
 ///
+/// A wrapper that was killed alone leaves its command running with nothing
+/// to record how it ends. So what is left of its process group is killed
+/// first, and the status written is then true of the whole task. The group
+/// is the wrapper's own: its id is the pid this process just reaped, which
+/// no other process can hold while a member of the group lives.
+///
 /// A wrapper that exited by itself is never written for. It wrote its own
 /// status, and a driver that re-attached by pid may already have reported
 /// the end and discarded the file by the time this runs.
 async fn reap(mut child: Child, exit_path: PathBuf, reaped: tokio::sync::oneshot::Sender<()>) {
+    #[cfg(unix)]
+    let group = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+        .map(nix::unistd::Pid::from_raw);
     #[cfg(unix)]
     let signal = child
         .wait()
@@ -600,12 +620,16 @@ async fn reap(mut child: Child, exit_path: PathBuf, reaped: tokio::sync::oneshot
         .and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status));
     #[cfg(not(unix))]
     let signal: Option<i32> = child.wait().await.ok().and(None);
-    if let Some(signal) = signal
-        && exit_code_in(&exit_path).is_none()
-    {
-        let tmp = exit_tmp_path(&exit_path);
-        if std::fs::write(&tmp, format!("{}\n", 128 + signal)).is_ok() {
-            let _ = std::fs::rename(&tmp, &exit_path);
+    if let Some(signal) = signal {
+        #[cfg(unix)]
+        if let Some(group) = group {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+        if exit_code_in(&exit_path).is_none() {
+            let tmp = exit_tmp_path(&exit_path);
+            if std::fs::write(&tmp, format!("{}\n", 128 + signal)).is_ok() {
+                let _ = std::fs::rename(&tmp, &exit_path);
+            }
         }
     }
     let _ = reaped.send(());
@@ -1551,6 +1575,35 @@ mod tests {
         .await;
     }
 
+    /// A wrapper killed alone takes its command with it, so the reported
+    /// end is true of the whole task and nothing runs on unrecorded.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn killing_the_wrapper_alone_ends_the_command_too() {
+        let dir = scratch();
+        let pid_file = dir.path().join("pid");
+        let mut ctx = DummyToolContext::default();
+        let command = format!("echo $$ > '{}'; sleep 300", pid_file.display());
+        launch_in(&mut ctx, &dir, &command).await.expect("launch");
+        wait_for(|| pid_in(&pid_file).is_some(), "the command to start").await;
+        let command_pid = pid_in(&pid_file).unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{command_pid}/stat")).unwrap();
+        let wrapper: i32 = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse().ok())
+            .expect("the command's parent");
+
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(wrapper),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .expect("kill the wrapper");
+
+        assert_eq!(terminal(&ctx, 1).await, TaskStatus::Exited(Some(137)));
+        wait_for(|| !running(command_pid), "the command to be killed").await;
+    }
+
     /// The status is the shell's, so a signal death is `128 + N`, whether
     /// the command or the wrapper itself was killed.
     #[tokio::test]
@@ -1781,6 +1834,49 @@ mod tests {
         assert!(marker.exists());
         assert_eq!(std::fs::read_to_string(&exit).unwrap(), "3\n");
         assert!(!exit_tmp_path(&exit).exists());
+    }
+
+    /// A stop that reaches the wrapper before it has started its command
+    /// ends the wrapper, and the command never runs. A wrapper that
+    /// swallowed the signal would start the command afterwards, with no
+    /// signal left for it.
+    #[tokio::test]
+    async fn a_stop_before_the_command_starts_ends_the_wrapper() {
+        use nix::sys::signal::{Signal, kill};
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = TempDir::new().unwrap();
+        let (marker, exit) = (dir.path().join("ran"), dir.path().join("exit"));
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(WRAPPER)
+            .arg("aj-task")
+            .arg(format!("touch '{}'; exit 3", marker.display()))
+            .arg(&exit)
+            .stdin(Stdio::piped());
+        let mut wrapper = cmd.spawn().expect("spawn the wrapper");
+        let pid = i32::try_from(wrapper.id().expect("a running wrapper")).unwrap();
+        // Signalled once the wrapper sleeps, which is in the read of its
+        // line: a shell that has not run its first line yet dies of the
+        // signal whatever the script says.
+        let asleep = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat.rsplit_once(") ").map(|(_, rest)| rest.chars().next());
+            state != Some(Some('R'))
+        };
+        while !asleep() {
+            tokio::task::yield_now().await;
+        }
+        kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM).expect("signal the wrapper");
+        // Told to go all the same, as a host that had not seen the stop
+        // yet would tell it. The pipe may have closed already.
+        let mut gate = wrapper.stdin.take().unwrap();
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut gate, b"go\n").await;
+
+        let status = wrapper.wait().await.unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGTERM), "{status:?}");
+        assert!(!marker.exists(), "the command ran after the stop");
+        assert!(!exit.exists(), "the wrapper wrote a status for no command");
     }
 
     /// A recorded task belongs to its record: the registry shutting down

@@ -12208,7 +12208,7 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
                 "call-bash",
                 "bash",
                 serde_json::json!({
-                    "command": "sleep 30",
+                    "command": "echo started; sleep 30",
                     "run_in_background": true,
                     "description": "sleep"
                 }),
@@ -12237,6 +12237,18 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
         })
         .expect("the fixture has a live detached bash task")
         .id;
+    // The kill below is for a command that runs. One that lands before
+    // the command has started is another case: the stop then takes as long
+    // as the grace before `SIGKILL`. So the command's first output is seen
+    // before it is killed.
+    let (_, output) = handles.task_registry.read(task).expect("the task's output");
+    let output = output.spill_path.expect("a bash task writes to a file");
+    bounded("the command to start", async {
+        while std::fs::metadata(&output).map_or(0, |file| file.len()) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let held = handles.log.lock().await;
     assert!(
         handles.log.try_lock().is_err(),
