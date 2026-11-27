@@ -931,9 +931,18 @@ impl Block {
         } else if abandons {
             self.settle(world.stall_attach(AttachStall::Reset));
         } else if applying && world.client().attach_phase() == Attach::Live {
-            // Only the block's own `caught_up` leaves the block phase without a
-            // refusal, and it commits the cursor.
-            self.settle(CatchUp::Caught);
+            // The block's own `caught_up` leaves the block phase with the
+            // attachment held, and commits the cursor. The client leaves a
+            // block it cannot use as it leaves a refused one, and says why.
+            let client = world.client();
+            let unusable = client.withheld().zip(client.refusal_message());
+            self.settle(match unusable {
+                Some((refusal, reason)) => CatchUp::Refused {
+                    reason: reason.to_string(),
+                    refusal,
+                },
+                None => CatchUp::Caught,
+            });
         }
         redraw
     }
@@ -31752,6 +31761,53 @@ mod tests {
         remote.shutdown().await;
     }
 
+    /// A block the client cannot use ends the catch-up as a refusal does.
+    ///
+    /// A later build's host can send an entry this build cannot read. The
+    /// client ends the attach itself then. The block's fold has to settle on
+    /// that, with the reason, or the catch-up never ends: the transcript
+    /// stays blank and nothing attaches until the stream is lost. Nothing is
+    /// owed a re-attach afterwards, which the same block would answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_the_client_cannot_use_settles_as_refused_and_says_why() {
+        let dir = TempDir::new().expect("tempdir");
+        let remote = RemoteHost::start(&dir, "streaming-text").await;
+        let (mut world, _shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
+        let session = world.session().to_string();
+        let epoch = "epoch-of-a-later-build";
+
+        let mut unreadable: serde_json::Value =
+            serde_json::from_str(&block_note(&session, epoch, 1, "one")).expect("a frame");
+        unreadable["entries"][0]["entry"]["type"] = serde_json::json!("kind_from_the_future");
+        let mut block = Block {
+            session: session.clone(),
+            settled: None,
+        };
+        for frame in [
+            block_opening(&session, epoch),
+            block_fresh(&session, epoch),
+            unreadable.to_string(),
+            block_end(&session, epoch, 1),
+        ] {
+            block.fold(&mut world, serde_json::from_str(&frame).expect("a frame"));
+        }
+        let Some(CatchUp::Refused { reason, refusal }) = block.settled() else {
+            panic!("the block did not end as refused: {:?}", block.settled());
+        };
+        assert_eq!(refusal, Refusal::Other);
+        assert!(reason.contains("cannot read"), "{reason}");
+        assert!(
+            main_notices(&world).contains(&reason),
+            "the transcript does not say why: {:?}",
+            main_notices(&world),
+        );
+        assert!(
+            !world.directory.needs_reattach(),
+            "the client asks for the same block again",
+        );
+        remote.shutdown().await;
+    }
+
     /// A session change during a catch-up leaves nothing of the recovery behind:
     /// no connection state that outlives it, and no block nobody is folding.
     ///
@@ -31774,6 +31830,7 @@ mod tests {
         // block is what tells from outside that it is arriving.
         let mut script = vec![list_of(&[&session, "other-session"])];
         script.push(block_opening(&session, epoch));
+        script.push(block_fresh(&session, epoch));
         script.push(block_note(&session, epoch, 1, "backfill 1"));
         let arriving = aj_wire::Frame::Event {
             session: session.clone(),

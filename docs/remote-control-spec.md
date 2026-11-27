@@ -244,8 +244,8 @@ internally tagged with `kind`:
   protocol does not define what is in `entry`: the session format does
   ([session storage](session-storage.md)), and a client reads the
   entry with it. A gateway forwards an entry as it came, without
-  reading it. A client that is sent an entry it cannot read lets go of
-  what it holds of the session and attaches again. An `env_change` entry carries its values: a client is trusted with
+  reading it. A client that is sent an entry it cannot read cannot show
+  the session (section 5.5, "A block a client cannot use"). An `env_change` entry carries its values: a client is trusted with
   them. `threads`
   is `[{id, sub_agent?, parent?}]`: every thread the entries name and
   the ones those continue from, each after the one it continues from.
@@ -537,8 +537,17 @@ reader of a window needs and cannot derive from it:
 
 A block that continues from the cursor carries no `start`. A client that holds
 nothing of the branch has nothing to continue, so for it a block without
-`start` is a protocol error: it shows none of the block, takes no cursor
-from it, and attaches again without one.
+`start` is a protocol error.
+
+**A block a client cannot use.** A client cannot use a block that holds
+an entry its build cannot read, names a thread no frame announced, or has
+no `start` while the client holds nothing. It shows none of the block and
+takes no cursor from it. The attach ends as it does on an `error` of a
+code the client does not know: the client drops its epoch, shows that the
+session cannot be shown and why, and does not attach again by itself,
+because the host would answer with the same block. A commit with an entry
+the client cannot read ends the attachment the same way, and what the
+client showed stays.
 
 The host serves a block from the store. A block holds nothing committed
 after the position its `caught_up` names, and a commit after that
@@ -663,8 +672,10 @@ Client application rules:
   abandons the block. A re-attach that fails because the session no
   longer exists fails as a session-scoped `error` frame, never as the
   stream.
-- A client that is given an entry of a thread it was never told of no
-  longer follows its session. It drops its cursor and re-attaches.
+- A client that is given a commit of a thread it was never told of no
+  longer follows its session. It drops its cursor and re-attaches, and
+  the block that starts afresh tells it every thread. An attach block
+  that names such a thread is one the client cannot use (see above).
 - **Re-asking after a refusal.** An attach refusal ends the attempt, never
   starting a timer or a retry loop. Recovery depends on its code:
   - `locked`: keep the session selected and its cached transcript available,

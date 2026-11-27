@@ -42,6 +42,10 @@ use crate::session::AgentLifecycle;
 /// reach. Transient: the host's return is announced with `reset`.
 pub const HOST_UNREACHABLE_CODE: &str = "host_unreachable";
 
+/// Why a block without `start` cannot be used by a client that holds
+/// nothing of the branch.
+const NO_START: &str = "the host's block does not say where it starts";
+
 /// Why a session is withheld and what can ask for it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -70,8 +74,9 @@ impl Refusal {
 pub enum Attach {
     /// Outside any block. Every frame is a live one.
     ///
-    /// Where a block ends, whether its `caught_up` committed it or a refusal
-    /// answered instead, and where a client starts. So this says nothing on its
+    /// Where a block ends, whether its `caught_up` committed it, a refusal
+    /// answered instead or the client could not use it, and where a
+    /// client starts. So this says nothing on its
     /// own about whether the client holds an attachment.
     Live,
     /// Inside a block, from the `state` frame that opens it. Its entries
@@ -268,8 +273,7 @@ impl SessionClient {
                         // An entry this build cannot read. Showing the
                         // rest would show a session with a hole.
                         tracing::warn!(%session, "an entry could not be read: {error}");
-                        self.lose_track();
-                        return Redraw(true);
+                        return self.give_up(chat, "this version of aj cannot read an entry of it");
                     }
                 };
                 if self.attach == Attach::Applying {
@@ -284,10 +288,10 @@ impl SessionClient {
                         self.block.shown_from = Some(start.shown_from);
                         self.view = Some(ClientView::new(self.session.clone(), &start));
                     }
-                    if !self.hold(entries) {
-                        return Redraw(true);
-                    }
-                    return Redraw(false);
+                    return match self.hold(entries) {
+                        Ok(()) => Redraw(false),
+                        Err(why) => self.give_up(chat, why),
+                    };
                 }
                 // A commit. Its entries show at once.
                 let messaged: std::collections::HashSet<AgentId> = entries
@@ -298,10 +302,13 @@ impl SessionClient {
                     })
                     .map(|placed| placed.entry.agent_id.map_or(AgentId::Main, AgentId::Sub))
                     .collect();
-                if !self.hold(entries) {
+                if self.hold(entries).is_err() {
+                    // The client no longer follows its session. A block
+                    // that starts afresh tells it every thread again.
+                    self.lose_track();
                     return Redraw(true);
                 }
-                let view = self.view.as_mut().expect("checked above");
+                let view = self.view.as_mut().expect("held above");
                 let redraw = view.show(chat, &mut self.lifecycle, &self.live_subs);
                 if let Some(last) = last {
                     self.position = Some(self.position.map_or(last, |at| at.max(last)));
@@ -410,9 +417,7 @@ impl SessionClient {
                     // The block neither started afresh nor continued
                     // something this client holds, so it says nothing of
                     // where its entries belong. Its position is not taken.
-                    self.position = None;
-                    self.owe_reattach();
-                    return Redraw(true);
+                    return self.give_up(chat, NO_START);
                 }
                 let _ = self.show_block(chat);
                 // The block was applied whole, so the client holds every
@@ -523,22 +528,37 @@ impl SessionClient {
         }
     }
 
-    /// Hold `entries` in the view. Returns whether they were taken. They
-    /// are not when the client has no view to hold them in or was never
-    /// told of a thread they name. Either way it no longer follows its
-    /// session, so it lets go of what it holds and asks for a block that
-    /// starts afresh.
-    fn hold(&mut self, entries: aj_session::Entries) -> bool {
-        let held = self.view.as_mut().map(|view| view.hold(entries));
-        if matches!(held, Some(Ok(()))) {
-            return true;
-        }
-        self.lose_track();
-        false
+    /// Hold `entries` in the view. An error says why they were not
+    /// taken: the client has no view to hold them in, or was never told
+    /// of a thread they name.
+    fn hold(&mut self, entries: aj_session::Entries) -> Result<(), &'static str> {
+        let view = self.view.as_mut().ok_or(NO_START)?;
+        let held = view.hold(entries);
+        held.map_err(|_| "the host sent an entry of a thread it did not announce")
     }
 
-    /// Stop following the session's entries: let go of what is held and
-    /// ask for a block that starts afresh.
+    /// End the attachment over a block or a commit this client cannot
+    /// use, as a refusal from the host ends it: the client is out of the
+    /// block, follows nothing and shows `why`.
+    ///
+    /// Nothing is owed a re-attach. The host would answer with the same
+    /// entries, so asking again by itself would never end. What asks again
+    /// is what asks after any refusal that names no edge of its own
+    /// ([`Refusal::Other`]).
+    fn give_up(&mut self, chat: &mut ChatState, why: &str) -> Redraw {
+        let message = format!("This session cannot be shown: {why}.");
+        self.attach = Attach::Live;
+        self.drop_attachment(Refusal::Other, message.clone());
+        let error = AgentEvent::Error {
+            agent_id: AgentId::Main,
+            text: message,
+        };
+        reduce(chat, &mut self.lifecycle, error)
+    }
+
+    /// Stop following the session's entries after a commit that could
+    /// not be placed: let go of what is held and ask for a block that
+    /// starts afresh.
     fn lose_track(&mut self) {
         self.view = None;
         self.position = None;
@@ -690,6 +710,13 @@ impl SessionClient {
     /// attachment (see [`Self::apply`]).
     pub fn holds_attachment(&self) -> bool {
         self.epoch.is_some()
+    }
+
+    /// The message of the refusal that dropped the attachment, as the
+    /// transcript shows it: the host's, or this client's own for a block
+    /// it could not use. `None` once a block has opened since.
+    pub fn refusal_message(&self) -> Option<&str> {
+        self.refusal_error.as_deref()
     }
 
     /// Why this session was refused, `None` once something is asking again.
@@ -1056,6 +1083,7 @@ mod tests {
             *slot = Some(goal.clone());
         }
         let _ = client.apply(&mut chat, snapshot.clone());
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert_eq!(chat.goal, Some(goal));
         let mut foreign = state_with(EPOCH, false, settings());
@@ -1097,6 +1125,7 @@ mod tests {
             frame
         };
         let _ = client.apply(&mut chat, state(true, GoalStatus::Active, true, 90));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         let now = Instant::now();
         assert_eq!(
@@ -1159,6 +1188,7 @@ mod tests {
         }))
         .unwrap();
         let _ = client.apply(&mut chat, opening_with(EPOCH, false, host_settings));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert_eq!(
             chat.footers().context_usage(AgentId::Main).context_window,
@@ -1188,6 +1218,7 @@ mod tests {
         }))
         .unwrap();
         let _ = client.apply(&mut chat, opening_with("new-epoch", false, legacy));
+        let _ = client.apply(&mut chat, fresh("new-epoch"));
         let _ = client.apply(&mut chat, caught_up("new-epoch", 0));
         assert!(
             display(&chat).is_none(),
@@ -1220,6 +1251,7 @@ mod tests {
         let opening = |session, epoch, oracle| frame(session, epoch, true, oracle);
         let state = |session, epoch, oracle| frame(session, epoch, false, oracle);
         let _ = client.apply(&mut chat, opening(SESSION, EPOCH, Some(oracle.clone())));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert_eq!(client.oracle_settings(), Some(&oracle));
         assert_eq!(client.settings(), Some(&settings()));
@@ -1765,8 +1797,11 @@ mod tests {
 
     /// A block for a client that holds nothing has to say where it starts.
     /// One that does not is not followed: its entries are not shown, its
-    /// position is not taken as a cursor, and the client asks again. Taking
+    /// position is not taken as a cursor, and the attach ends there. Taking
     /// it for the whole branch would show a tail as the session's start.
+    /// The client does not ask again by itself, as a host that sent one
+    /// such block sends another. A later block that starts afresh is
+    /// followed.
     #[test]
     fn a_block_without_a_start_is_not_followed_by_a_client_that_holds_nothing() {
         for with_entry in [false, true] {
@@ -1779,9 +1814,10 @@ mod tests {
             let _ = client.apply(&mut chat, caught_up(EPOCH, 9));
             assert!(notices(&chat).is_empty(), "nothing of the block is shown");
             assert_eq!(client.cursor(), None, "the block's position is not taken");
-            assert!(client.needs_reattach(), "the client asks for a block again");
+            assert!(!client.needs_reattach(), "the client does not ask again");
+            assert_eq!(client.attach_phase(), Attach::Live, "the attach ended");
 
-            // The block that answers starts afresh and is followed.
+            // A block that starts afresh is followed.
             let _ = client.apply(&mut chat, opening(EPOCH, false));
             let _ = client.apply(&mut chat, fresh(EPOCH));
             let _ = client.apply(&mut chat, durable(EPOCH, 9, "entry-9", notice("nine")));
@@ -1789,6 +1825,104 @@ mod tests {
             assert_eq!(notices(&chat), ["nine"]);
             assert_eq!(client.cursor().map(|cursor| cursor.seq), Some(9));
         }
+    }
+
+    /// `frame`, an entries frame, as a host of a later build sends it:
+    /// its first entry is of a kind this build cannot read.
+    fn unreadable(frame: Frame) -> Frame {
+        let mut frame = serde_json::to_value(&frame).expect("a frame");
+        frame["entries"][0]["entry"]["type"] = serde_json::json!("kind_from_the_future");
+        serde_json::from_value(frame).expect("the envelope still reads")
+    }
+
+    /// `frame`, an entries frame, with its first entry filed in a thread
+    /// that no frame announced.
+    fn of_an_unknown_thread(frame: Frame) -> Frame {
+        let mut frame = serde_json::to_value(&frame).expect("a frame");
+        frame["entries"][0]["thread"] = serde_json::json!(99);
+        serde_json::from_value(frame).expect("the envelope still reads")
+    }
+
+    /// A block this client cannot use ends the attach, as a refusal does:
+    /// the client is out of the block, follows nothing, says why, and
+    /// does not ask again. Asking again would be answered with the same
+    /// block.
+    #[test]
+    fn a_block_the_client_cannot_use_ends_the_attach_and_says_why() {
+        let nine = || durable(EPOCH, 9, "entry-9", notice("nine"));
+        let cases: [(&str, Vec<Frame>, &str); 3] = [
+            (
+                "an entry this build cannot read",
+                vec![fresh(EPOCH), unreadable(nine())],
+                "cannot read",
+            ),
+            (
+                "an entry of a thread never announced",
+                vec![fresh(EPOCH), of_an_unknown_thread(nine())],
+                "thread",
+            ),
+            ("no start for a client that holds nothing", vec![], "start"),
+        ];
+        for (what, block, reason) in cases {
+            let mut client = SessionClient::new(SESSION.into());
+            let mut chat = chat();
+            let _ = client.apply(&mut chat, opening(EPOCH, false));
+            for frame in block {
+                let _ = client.apply(&mut chat, frame);
+            }
+            let _ = client.apply(&mut chat, caught_up(EPOCH, 9));
+            assert_eq!(
+                client.attach_phase(),
+                Attach::Live,
+                "{what}: the block ended"
+            );
+            assert!(!client.holds_attachment(), "{what}");
+            assert_eq!(client.cursor(), None, "{what}");
+            assert!(!client.needs_reattach(), "{what}: nothing asks again");
+            assert_eq!(client.withheld(), Some(Refusal::Other), "{what}");
+            assert!(
+                notices(&chat).is_empty(),
+                "{what}: nothing of the block shows"
+            );
+            let said = errors(&chat);
+            assert_eq!(said.len(), 1, "{what}: {said:?}");
+            assert!(
+                said[0].contains("cannot be shown") && said[0].contains(reason),
+                "{what}: {said:?}"
+            );
+        }
+    }
+
+    /// A commit with an entry this build cannot read ends the attachment
+    /// too. What the client showed stays, with the reason under it.
+    #[test]
+    fn a_commit_the_client_cannot_read_ends_the_attachment_and_keeps_what_it_showed() {
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, durable(EPOCH, 1, "entry-1", notice("one")));
+        let two = unreadable(durable(EPOCH, 2, "entry-2", notice("two")));
+        let _ = client.apply(&mut chat, two);
+        assert_eq!(notices(&chat), ["one"]);
+        assert!(!client.holds_attachment());
+        assert!(!client.needs_reattach(), "nothing asks again");
+        let said = errors(&chat);
+        assert!(
+            said.len() == 1 && said[0].contains("cannot read"),
+            "{said:?}"
+        );
+    }
+
+    /// A commit that names a thread the client was never told of is
+    /// different: the client lost track, and a block that starts afresh
+    /// tells it every thread. So it asks for one.
+    #[test]
+    fn a_commit_of_an_unknown_thread_asks_for_a_block_that_starts_afresh() {
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, durable(EPOCH, 1, "entry-1", notice("one")));
+        let two = of_an_unknown_thread(durable(EPOCH, 2, "entry-2", notice("two")));
+        let _ = client.apply(&mut chat, two);
+        assert!(client.needs_reattach());
+        assert_eq!(client.cursor(), None, "it offers no position");
+        assert!(errors(&chat).is_empty());
     }
 
     /// A block's entries are held until the block ends and shown together,
@@ -2350,6 +2484,7 @@ mod tests {
         let mut chat = chat();
 
         let _ = client.apply(&mut chat, opening(EPOCH, true));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 3));
 
         assert!(client.lifecycle().is_running(AgentId::Main));
@@ -2422,6 +2557,7 @@ mod tests {
             &mut chat,
             opening_with_warning(EPOCH, false, current, Some("current warning")),
         );
+        let _ = client.apply(&mut chat, fresh(EPOCH));
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
 
         assert_eq!(
