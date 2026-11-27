@@ -111,6 +111,23 @@ impl ProjectSessions {
         self.database_path.clone()
     }
 
+    /// Where the background tasks this database records write their
+    /// output and exit files: `tasks` beside the database, `~/.aj/tasks`
+    /// for the user's own. The files belong to the database that names
+    /// them, so a store somewhere else never reads or deletes these.
+    /// Resolving it creates nothing.
+    ///
+    /// A background task can outlive the process that started it, and a
+    /// later process finds it by these files, so they are kept out of the
+    /// temp directory, which the system cleans.
+    pub fn tasks_dir(&self) -> PathBuf {
+        let beside = self
+            .database_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        beside.join("tasks")
+    }
+
     pub(crate) fn sqlite_writer(&self) -> Result<crate::sqlite::SqliteStore, SessionError> {
         Ok(crate::sqlite::SqliteStore::open_project(
             &self.database_path,

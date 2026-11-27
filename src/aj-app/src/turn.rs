@@ -58,6 +58,7 @@ pub(crate) fn sub_agent_config(
     config: &Config,
     model: &crate::session_setup::ModelConfig,
     session_id: Option<String>,
+    tasks_dir: Option<&std::path::Path>,
 ) -> aj_agent::tool::SpawnAgentConfig {
     let mut stream_options = model.stream_options.clone();
     stream_options.session_id = session_id;
@@ -69,7 +70,7 @@ pub(crate) fn sub_agent_config(
         speed: model.speed.clone(),
         thinking_display: String::new(),
         tools: tools_for_turn(
-            &builtin_tool_options(config),
+            &builtin_tool_options(config, tasks_dir),
             &config.disabled_tools,
             model.model_info.family.as_deref(),
             false,
@@ -179,7 +180,11 @@ pub(crate) fn apply_turn_config(
         let c = config.lock().expect("config mutex poisoned");
         c.clone()
     };
-    let tool_options = builtin_tool_options(&config);
+    let tasks_dir = {
+        let run = run_config.lock().expect("run config mutex poisoned");
+        run.tasks_dir.clone()
+    };
+    let tool_options = builtin_tool_options(&config, tasks_dir.as_deref());
     agent.set_code_mode(config.code_mode);
     let disabled_tools = &config.disabled_tools;
     match target {

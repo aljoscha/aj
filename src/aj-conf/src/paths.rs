@@ -208,18 +208,6 @@ impl Config {
             .join("sessions.sqlite3"))
     }
 
-    /// Where background tasks write their output and exit files,
-    /// `~/.aj/tasks`. Resolving it creates no directories or files.
-    ///
-    /// A background task can outlive the process that started it, and a
-    /// later process finds it by these files, so they are kept out of the
-    /// temp directory, which the system cleans.
-    pub fn tasks_dir_path() -> Result<PathBuf, ConfigError> {
-        Ok(home_dir()
-            .ok_or(ConfigError::HomeNotFound)?
-            .join(".aj/tasks"))
-    }
-
     /// Get the legacy session and writer-lock directory for the current project.
     /// New SQLite sessions share [`Self::session_database_path`]. Legacy sessions
     /// are stored in subdirectories based on the git root directory. For

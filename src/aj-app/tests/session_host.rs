@@ -718,6 +718,7 @@ fn snapshot(provider: Arc<ScriptedProvider>) -> RunConfigSnapshot {
             main,
             accounts: Default::default(),
             session_id: None,
+            tasks_dir: None,
         }
     }
 }
@@ -13730,6 +13731,7 @@ async fn branch_restore_harness() -> (Harness, String, String, String) {
                 main,
                 accounts: Default::default(),
                 session_id: None,
+                tasks_dir: None,
             }
         }),
         restore: Some(aj_app::session_setup::RestoreContext {

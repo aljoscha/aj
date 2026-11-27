@@ -114,6 +114,7 @@ pub fn scripted_run_config(messages: Vec<AssistantMessage>) -> Arc<StdMutex<RunC
         main,
         accounts: Default::default(),
         session_id: None,
+        tasks_dir: None,
     }))
 }
 
@@ -143,6 +144,7 @@ pub fn scripted_run_config_with_window(
         main,
         accounts: Default::default(),
         session_id: None,
+        tasks_dir: None,
     }))
 }
 

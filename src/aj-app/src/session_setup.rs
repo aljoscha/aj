@@ -76,6 +76,10 @@ pub struct RunConfigSnapshot {
     /// Stable prompt-cache key, stamped when the session log is opened and
     /// restored to each turn's stream options after any model-bundle rebuild.
     pub session_id: Option<String>,
+    /// Where the session's background tasks write their files, stamped
+    /// with `session_id` from the session's store. `None` before that:
+    /// commands then write to the temp directory.
+    pub tasks_dir: Option<PathBuf>,
 }
 
 /// A resolved model and the inference settings staged for its next turn.
@@ -296,6 +300,7 @@ impl RunConfigDefaults {
             oracle,
             accounts: Default::default(),
             session_id: None,
+            tasks_dir: None,
         };
         run.set_speed(speed);
         run.bind_accounts(session_auth);
@@ -444,6 +449,7 @@ pub fn build_initial_run_config(
         oracle,
         accounts: Default::default(),
         session_id: None,
+        tasks_dir: None,
     };
     run.set_speed(speed);
     run.bind_accounts(auth);
@@ -617,18 +623,62 @@ pub(crate) fn restore_model_settings(
 }
 
 /// The builtin-tool construction options `config` selects.
-pub(crate) fn builtin_tool_options(config: &Config) -> BuiltinToolOptions {
+pub(crate) fn builtin_tool_options(
+    config: &Config,
+    tasks_dir: Option<&std::path::Path>,
+) -> BuiltinToolOptions {
     BuiltinToolOptions {
         image_auto_resize: config.image_auto_resize,
         bash_rtk: config.bash_rtk,
         spill_dir: config.spill_dir.as_ref().map(PathBuf::from),
         // A configured spill directory holds background tasks' files too.
-        // Otherwise they go under `~/.aj`, not into the temp directory: a
-        // task can outlive this process.
+        // Otherwise they go beside the session's database
+        // (`ProjectSessions::tasks_dir`), not into the temp directory: a
+        // task can outlive this process. The directory comes from the
+        // store and never from the home directory, so a host on another
+        // store, a test's for example, leaves the user's files alone.
         task_dir: match config.spill_dir {
             Some(_) => None,
-            None => Config::tasks_dir_path().ok(),
+            None => tasks_dir.map(PathBuf::from),
         },
+    }
+}
+
+/// Delete the output and exit files of commands that are older than 30
+/// days, in the directory `config` has commands write them to. The files
+/// of a task with a record in any session of the database stay. Every
+/// open and every create calls this, so the directory needs no timer.
+///
+/// Returns at once: the sweep runs on a thread of its own, so an open does
+/// not wait for a large directory. Nothing depends on the outcome. A
+/// failure is logged, and the next open tries again.
+pub(crate) fn sweep_task_files(config: &Config, persistence: &ProjectSessions) {
+    let options = builtin_tool_options(config, Some(&persistence.tasks_dir()));
+    let Some(dir) = options.task_dir.or(options.spill_dir) else {
+        return;
+    };
+    let persistence = persistence.clone();
+    let sweep = move || {
+        // Without the records nothing says which files are still needed.
+        let swept = persistence
+            .task_records()
+            .map_err(anyhow::Error::from)
+            .and_then(|tasks| {
+                let recorded: Vec<_> = tasks
+                    .into_iter()
+                    .map(|(_, _, task)| task.output_path)
+                    .collect();
+                Ok(aj_tools::tools::bash::sweep_task_files(&dir, &recorded)?)
+            });
+        if let Err(error) = swept {
+            tracing::warn!("could not remove old task output in {dir:?}: {error:#}");
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("aj-task-sweep".into())
+        .spawn(sweep);
+    if let Err(error) = spawned {
+        tracing::warn!("could not start the sweep of old task output: {error}");
     }
 }
 
@@ -656,7 +706,7 @@ pub struct BuiltAgent {
 /// decides how to surface them.
 pub fn build_agent(config: &Config, run: &RunConfigSnapshot) -> BuiltAgent {
     let mut tools = builtin_tools_for_model(
-        &builtin_tool_options(config),
+        &builtin_tool_options(config, run.tasks_dir.as_deref()),
         &config.disabled_tools,
         run.main.model_info.family.as_deref(),
     );
@@ -809,6 +859,7 @@ pub fn prepare_log(
         cfg.main.stream_options.session_id = Some(session_id.clone());
         cfg.oracle.stream_options.session_id = Some(session_id.clone());
         cfg.session_id = Some(session_id);
+        cfg.tasks_dir = Some(persistence.tasks_dir());
     }
 
     if !source.is_resume() {
@@ -962,7 +1013,7 @@ mod tests {
     #[test]
     fn the_spill_directory_reaches_tool_construction() {
         assert_eq!(
-            builtin_tool_options(&Config::default()).spill_dir,
+            builtin_tool_options(&Config::default(), None).spill_dir,
             None,
             "unset means the ambient temp directory, not a path of our choosing",
         );
@@ -972,9 +1023,29 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            builtin_tool_options(&config).spill_dir,
+            builtin_tool_options(&config, None).spill_dir,
             Some(PathBuf::from("/var/tmp/aj-spill")),
         );
+    }
+
+    /// Background tasks write where the session's store says, or into a
+    /// configured spill directory. Nothing is ever taken from the home
+    /// directory: a host on a store of its own leaves the user's files
+    /// alone.
+    #[test]
+    fn the_task_directory_comes_from_the_store_and_never_from_home() {
+        let store = std::path::Path::new("/somewhere/else/tasks");
+        let plain = Config::default();
+        assert_eq!(builtin_tool_options(&plain, None).task_dir, None);
+        assert_eq!(
+            builtin_tool_options(&plain, Some(store)).task_dir,
+            Some(store.to_path_buf()),
+        );
+        let spilling = Config {
+            spill_dir: Some("/var/tmp/aj-spill".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(builtin_tool_options(&spilling, Some(store)).task_dir, None);
     }
 
     /// `--name` reaches the host a run composes, which is the only path it

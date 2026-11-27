@@ -48,9 +48,12 @@ trap 'rm -rf "$scratch" "$scan"' EXIT
 # The tests run with an empty home directory. Code under test reads user state
 # from `~/.aj`, such as the model catalog, custom models, and skills, and a
 # test that reaches it would otherwise pass or fail by what the developer
-# happens to keep there. `AJ_HOME` is emptied so that state stays under this
-# home. The toolchain is found through the real home, so its locations are
-# pinned before `HOME` moves.
+# happens to keep there. A test must also write nothing there: under a plain
+# `cargo test` the home is the developer's own, with their sessions and the
+# output of their background tasks. So the home must hold nothing afterwards
+# but an empty `~/.aj`, which resolving a config path creates. `AJ_HOME` is
+# emptied so that state stays under this home. The toolchain is
+# found through the real home, so its locations are pinned before `HOME` moves.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 home="$(mktemp -d)"
@@ -89,6 +92,16 @@ if [ ${#residue[@]} -ne 0 ]; then
     echo "A test helper must return an owning guard (tempfile::TempDir), not a" >&2
     echo "bare path, and the guard has to outlive every use of the directory." >&2
     echo "Manual teardown is not cleanup: a failing assertion skips it." >&2
+    exit 1
+fi
+
+written="$(find "$home" -mindepth 1 ! -path "$home/.aj" -print | head -n 20)"
+if [ -n "$written" ]; then
+    echo "error: the test suite wrote into the home directory:" >&2
+    printf '%s\n' "$written" | sed "s|^$home|  ~|" >&2
+    echo >&2
+    echo "A test's state belongs under a directory the test owns. A host under" >&2
+    echo "test takes every path from its store or its config, never from HOME." >&2
     exit 1
 fi
 

@@ -30,7 +30,13 @@ pub(crate) fn configure_tool(
     let Some(tool) = tools.iter_mut().find(|tool| tool.name == "oracle") else {
         return;
     };
-    *tool = OracleTool::new(child_config(config, &run.oracle, run.session_id.clone())).into();
+    let child = child_config(
+        config,
+        &run.oracle,
+        run.session_id.clone(),
+        run.tasks_dir.as_deref(),
+    );
+    *tool = OracleTool::new(child).into();
 }
 
 /// What an Oracle child running `model` is built from: its read-only tools
@@ -39,9 +45,10 @@ pub(crate) fn child_config(
     config: &Config,
     model: &ModelConfig,
     session_id: Option<String>,
+    tasks_dir: Option<&std::path::Path>,
 ) -> SpawnAgentConfig {
     let mut child_tools = builtin_tools_for_model(
-        &builtin_tool_options(config),
+        &builtin_tool_options(config, tasks_dir),
         &config.disabled_tools,
         model.model_info.family.as_deref(),
     );

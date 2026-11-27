@@ -644,6 +644,7 @@ pub(crate) fn snapshot(provider: Arc<dyn Provider>) -> RunConfigSnapshot {
             main,
             accounts: Default::default(),
             session_id: None,
+            tasks_dir: None,
         }
     }
 }

@@ -184,6 +184,7 @@ impl Store {
                     main,
                     accounts: Default::default(),
                     session_id: None,
+                    tasks_dir: None,
                 }
             }),
             restore: None,

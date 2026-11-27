@@ -58,10 +58,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BashResult, BashTool, ChildExit, KILL_GRACE, ROLLING_CAP_BYTES, StreamState, UPDATE_DEBOUNCE,
-    apply_environment, background_terminal_status, build_wire_content, decode_stream_output,
-    finalize_stream, push_marker, render_stream_block, skipped_stream_marker, snapshot_partial,
-    spawn_error_outcome, task_status_text,
+    BashResult, BashTool, ChildExit, KILL_GRACE, ROLLING_CAP_BYTES, StreamState, TASK_FILE_PREFIX,
+    UPDATE_DEBOUNCE, apply_environment, background_terminal_status, build_wire_content,
+    decode_stream_output, finalize_stream, push_marker, render_stream_block, skipped_stream_marker,
+    snapshot_partial, spawn_error_outcome, task_status_text,
 };
 
 /// Runs `$1` once a line arrives on stdin, and then writes its exit status
@@ -273,6 +273,58 @@ fn exit_tmp_path(exit_path: &Path) -> PathBuf {
     let mut name = exit_path.as_os_str().to_owned();
     name.push(".tmp");
     name.into()
+}
+
+/// How long a command's files are kept after they were last written.
+const TASK_FILE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The name without its extension, when `name` is one this module gives a
+/// command's output file, its exit file or the exit file while it is
+/// written.
+fn task_file_stem(name: &str) -> Option<&str> {
+    let stem = [".log", ".exit.tmp", ".exit"]
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))?;
+    let random = stem.strip_prefix(TASK_FILE_PREFIX)?;
+    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(stem)
+}
+
+/// Delete the files commands left in `dir` that were last written more
+/// than 30 days ago. `recorded` holds the output paths of the tasks that
+/// have a record: their files stay whatever their age, because a later
+/// process finds the task by them.
+///
+/// Only regular files named as this module names them are deleted.
+/// Anything else in `dir` is left alone, and so is a file that cannot be
+/// looked at or removed. A `dir` that does not exist holds nothing.
+///
+/// Does blocking I/O: one directory listing and one `stat` per file.
+pub fn sweep_task_files(dir: &Path, recorded: &[PathBuf]) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let recorded: std::collections::HashSet<&str> = recorded
+        .iter()
+        .filter_map(|path| path.file_stem()?.to_str())
+        .collect();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(task_file_stem) else {
+            continue;
+        };
+        // `DirEntry::metadata` does not follow a symlink.
+        let old = entry.metadata().is_ok_and(|file| {
+            let age = file.modified().ok().and_then(|at| at.elapsed().ok());
+            file.is_file() && age.is_some_and(|age| age > TASK_FILE_MAX_AGE)
+        });
+        if old && !recorded.contains(stem) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// When the process group leader `pid` started, in a unit that only

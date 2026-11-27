@@ -88,7 +88,8 @@ fail with nothing changed.
 ## Task output
 
 Output files are not in the database. They live in `spill_dir` when it is
-configured and in `~/.aj/tasks` otherwise.
+configured, and otherwise in `tasks` beside the database, which is
+`~/.aj/tasks`. A host on another database uses the directory beside that one.
 
 A task's output file stays when the task ends, because the task notification
 tells the model to read it. Its exit file is removed once the end is saved.
@@ -97,8 +98,9 @@ Every open and every create of a session deletes the output and exit files
 in that directory that were last written more than 30 days ago. The files of
 a task that still has a record, in any session of the database, stay
 whatever their age. Only files named `aj-bash-XXXXXX.log`, `.exit` and
-`.exit.tmp` are deleted, so anything else kept in `spill_dir` is safe. A
-failed sweep is logged and changes nothing else.
+`.exit.tmp` are deleted, so anything else kept in `spill_dir` is safe. The
+sweep runs beside the open, which does not wait for it. A failed sweep is
+logged and changes nothing else.
 
 AJ has no command that deletes a session, so no output is deleted with one.
 The directory has no size cap, and what a running task writes is not limited.

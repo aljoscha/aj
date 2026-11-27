@@ -260,9 +260,11 @@ async fn a_task_that_finished_with_no_host_up_is_reported_on_reopen() {
     let gate = scratch.path().join("gate");
     let (harness, session, recorded) = started(&[gated(&gate)]).await;
     let (task, pid) = recorded[0];
+    let exit = output_path(&registry(&harness, &session).await, task).with_extension("exit");
     harness.host.shutdown().await;
     std::fs::write(&gate, "").unwrap();
     eventually("the command to finish", || !process_running(pid)).await;
+    assert!(exit.exists(), "the command left its status");
     assert_eq!(
         harness.persistence.recorded_tasks(&session),
         recorded,
@@ -275,6 +277,8 @@ async fn a_task_that_finished_with_no_host_up_is_reported_on_reopen() {
     assert_eq!(tasks.pending_notices(AgentId::Main), 1);
     assert_eq!(tasks.summary(task).map(|task| task.status), None);
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
+    // The end is saved, so the exit file has no reader left.
+    assert!(!exit.exists());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(delivered(&revived, &session).await.is_empty());
     revived.host.shutdown().await;
@@ -703,4 +707,63 @@ async fn doctor_lists_a_recorded_command_and_whether_it_still_runs() {
         recorded,
         "the report changed nothing"
     );
+}
+
+/// Opening a session deletes the files commands left more than 30 days
+/// ago. The files of a task that still has a record stay, and so does
+/// everything that is not named as a command's file.
+#[tokio::test]
+async fn an_open_deletes_old_task_files_and_nothing_else() {
+    let scratch = TempDir::new().unwrap();
+    let (harness, session, recorded) = started(&[gated(&scratch.path().join("never"))]).await;
+    let (task, _) = recorded[0];
+    let tasks = registry(&harness, &session).await;
+    // Its only write until the gate opens, so the age set below holds.
+    eventually("the first output", || tail(&tasks, task).contains("first")).await;
+    let running = output_path(&tasks, task);
+    harness.host.shutdown().await;
+
+    let dir = running.parent().unwrap().to_path_buf();
+    let file = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, "").unwrap();
+        path
+    };
+    let old = [
+        file("aj-bash-old000.log"),
+        file("aj-bash-old000.exit"),
+        file("aj-bash-old000.exit.tmp"),
+    ];
+    let young = file("aj-bash-new000.log");
+    let foreign = [
+        file("notes.log"),
+        file("aj-bash-old000.txt"),
+        file("aj-bash-mine.log"),
+    ];
+    let days = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 24 * 60 * 60);
+    let age = |path: &PathBuf, at| {
+        let file = std::fs::File::options().append(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    for path in old.iter().chain(&foreign).chain([&running]) {
+        age(path, days(31));
+    }
+    age(&young, days(29));
+
+    let revived = harness.revive(Vec::new());
+    revived.config.lock().unwrap().spill_dir = Some(dir.to_string_lossy().into_owned());
+    let tasks = registry(&revived, &session).await;
+
+    // The open does not wait for the sweep.
+    eventually("the files older than 30 days are removed", || {
+        old.iter().all(|path| !path.exists())
+    })
+    .await;
+    assert!(young.exists());
+    for path in &foreign {
+        assert!(path.exists(), "{path:?} is not a command's file");
+    }
+    assert!(running.exists(), "its task has a record");
+    assert_eq!(tasks.summary(task).unwrap().status, TaskStatus::Running);
+    revived.host.shutdown().await;
 }

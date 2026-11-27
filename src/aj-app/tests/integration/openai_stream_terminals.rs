@@ -191,6 +191,7 @@ fn run_config(provider: Arc<dyn Provider>, model: ModelInfo) -> Arc<Mutex<RunCon
             main,
             accounts: Default::default(),
             session_id: None,
+            tasks_dir: None,
         }
     }))
 }

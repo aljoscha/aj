@@ -39,7 +39,7 @@ use crate::host::HeadTarget;
 use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
     BuiltAgent, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, build_agent,
-    freeze_and_seed, prepare_log, restore_model_settings,
+    freeze_and_seed, prepare_log, restore_model_settings, sweep_task_files,
 };
 
 /// Terminal window title: `"<app title> - <session id> - <cwd basename>"`,
@@ -407,6 +407,9 @@ impl SessionCore {
         // driver reads it at every turn start.
         let run_config = Arc::new(StdMutex::new(run_config));
 
+        // The one point every open and create passes.
+        sweep_task_files(config, persistence);
+
         // Resolve and settle the log and, on a resume with restoration
         // enabled, write its recorded settings back into the shared run
         // config before the agent is built off it.
@@ -648,14 +651,15 @@ impl SessionCore {
         restore: Option<&RestoreContext>,
     ) -> SharedAgent {
         let oracle = run.spawned_by_oracle;
-        let (mut model, session_id) = {
+        let (mut model, session_id, tasks_dir) = {
             let run_config = self.run_config.lock().expect("run config mutex poisoned");
             let model = if oracle {
                 run_config.oracle.clone()
             } else {
                 run_config.main.clone()
             };
-            (model, run_config.session_id.clone())
+            let tasks_dir = run_config.tasks_dir.clone();
+            (model, run_config.session_id.clone(), tasks_dir)
         };
         // A scripted host resolves no models, as for the main agent.
         if let Some(restore) = restore {
@@ -670,9 +674,9 @@ impl SessionCore {
             accounts.install(&mut model.stream_options, &restore.auth, &provider);
         }
         let bundle = if oracle {
-            crate::oracle::child_config(config, &model, session_id)
+            crate::oracle::child_config(config, &model, session_id, tasks_dir.as_deref())
         } else {
-            crate::turn::sub_agent_config(config, &model, session_id)
+            crate::turn::sub_agent_config(config, &model, session_id, tasks_dir.as_deref())
         };
         let usage = run.usage;
         let mut agent = self.sub_agents.build(SubAgentConfig {

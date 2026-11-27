@@ -64,9 +64,15 @@ use crate::truncate::{BASH_MAX_BYTES, BASH_MAX_LINES, TruncatedBy, format_size, 
 
 mod detached;
 pub use detached::{
-    DetachedProcess, SavedBashTask, ended_background_bash, still_running_outcome,
+    DetachedProcess, SavedBashTask, ended_background_bash, still_running_outcome, sweep_task_files,
     watch_background_bash,
 };
+
+/// What the name of every command's output file starts with. Six random
+/// alphanumeric characters and `.log` follow. The exit file has the same
+/// name with `.exit` (see [`sweep_task_files`], which deletes by this
+/// naming).
+const TASK_FILE_PREFIX: &str = "aj-bash-";
 
 const DESCRIPTION: &str = r#"
 Execute a command in the system shell (bash). The command will be run in the
@@ -173,7 +179,7 @@ impl BashTool {
     fn create_task_log(&self) -> std::io::Result<(std::fs::File, PathBuf)> {
         let dir = self.task_dir.as_deref().or(self.spill_dir.as_deref());
         let mut builder = tempfile::Builder::new();
-        builder.prefix("aj-bash-").suffix(".log");
+        builder.prefix(TASK_FILE_PREFIX).suffix(".log");
         let file = match dir {
             Some(dir) => {
                 std::fs::create_dir_all(dir)?;

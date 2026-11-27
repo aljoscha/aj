@@ -132,6 +132,7 @@ fn setup(dir: &TempDir, persistence: &ProjectSessions) -> HostSetup {
                 main,
                 accounts: Default::default(),
                 session_id: None,
+                tasks_dir: None,
             }
         }),
         restore: None,
