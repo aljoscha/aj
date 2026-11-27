@@ -210,7 +210,10 @@ was opened again does not wake such an agent either
 A user's cancel (Ctrl+C on a turn, `task_stop`, the picker's kill) writes
 its results: the aborted message, the cancelled tool results, the `killed`
 task notification. Cancelling a turn cancels a blocking `task_output` and
-leaves the task running.
+leaves the task running. It also cancels a sub-agent that one of the turn's
+tool calls waits for, which writes its own results first
+([sub-agent steering](subagent-steering-spec.md), section 2). A background
+sub-agent is a task and runs on.
 
 Shutdown is not a cancel. It writes nothing, so it leaves what a host that
 died leaves:
@@ -270,8 +273,8 @@ A task found at an open is read and reported like one this host started
 
 A background agent run that was cut short is closed
 ([sub-agent steering](subagent-steering-spec.md), section 4). Its parent
-gets a task notification that says the run was interrupted and can be
-continued by sending the sub-agent a message.
+gets a task notification that says the run was interrupted and that the
+user can continue it by sending the sub-agent a message.
 
 A Code Mode cell that yielded and was open when the host ended is reported
 to its owner once:

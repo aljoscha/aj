@@ -8,37 +8,30 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{AgentId, BoxError, SubAgentOutcome};
+use crate::{BoxError, SubAgentOutcome};
 
 type Report = Result<SubAgentOutcome, BoxError>;
 
 /// Live ownership of a foreground child by its parent's tool call.
 pub struct ForegroundAssignment {
-    /// The agent whose tool call waits for the child.
-    parent: AgentId,
-    /// Whether the caller was dropped before it stored the run's end. The
-    /// parent then stores it ([`ForegroundAssignment::take_abandoned`]).
-    abandoned: AtomicBool,
     lifetime: CancellationToken,
     initial_turn: CancellationToken,
     reply: Mutex<Option<oneshot::Sender<Report>>>,
+    /// Set when the caller's tool call is gone (see [`AssignmentGuard`]).
+    caller_gone: AtomicBool,
 }
 
 impl ForegroundAssignment {
-    pub(crate) fn new(
-        parent: AgentId,
-        cancel: &CancellationToken,
-    ) -> (Arc<Self>, oneshot::Receiver<Report>) {
+    pub(crate) fn new(cancel: &CancellationToken) -> (Arc<Self>, oneshot::Receiver<Report>) {
         let lifetime = cancel.child_token();
         let initial_turn = lifetime.child_token();
         let (tx, rx) = oneshot::channel();
         (
             Arc::new(Self {
-                parent,
-                abandoned: AtomicBool::new(false),
                 lifetime,
                 initial_turn,
                 reply: Mutex::new(Some(tx)),
+                caller_gone: AtomicBool::new(false),
             }),
             rx,
         )
@@ -52,6 +45,18 @@ impl ForegroundAssignment {
                 .lock()
                 .expect("assignment mutex poisoned")
                 .is_some()
+    }
+
+    /// Whether the tool call that owned the child is gone: it returned, or
+    /// it was dropped. The call stores the end of the child's run before
+    /// it returns, so a run without one whose caller is gone was dropped
+    /// and nothing of this assignment will end it.
+    ///
+    /// This is not the negation of [`Self::is_pending`]: a call that was
+    /// cancelled or that took its report is no longer pending, and still
+    /// has the run's end to store.
+    pub fn caller_gone(&self) -> bool {
+        self.caller_gone.load(Ordering::Acquire)
     }
 
     /// Interrupt only the initial turn. Host-driven continuations have their
@@ -71,10 +76,10 @@ impl ForegroundAssignment {
         self.lifetime.child_token()
     }
 
-    /// Whether `parent`'s call was dropped with the run's end not stored.
-    /// True once: the one who is told stores the end.
-    pub(crate) fn take_abandoned(&self, parent: AgentId) -> bool {
-        self.parent == parent && self.abandoned.swap(false, Ordering::SeqCst)
+    /// Whether the assignment was ended: by a cancel of the caller's turn
+    /// or by a kill of the child.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.lifetime.is_cancelled()
     }
 
     pub(crate) fn initial_token(&self) -> CancellationToken {
@@ -98,25 +103,19 @@ impl ForegroundAssignment {
 }
 
 /// The parent tool future owns this guard. Its drop also reaches a child
-/// continuation that the host is driving outside that future. A drop
-/// before the run's end was stored leaves the assignment abandoned.
-pub(crate) struct AssignmentGuard {
-    pub assignment: Arc<ForegroundAssignment>,
-    pub end_stored: bool,
-}
+/// continuation that the host is driving outside that future.
+pub(crate) struct AssignmentGuard(pub Arc<ForegroundAssignment>);
 
 impl Drop for AssignmentGuard {
     fn drop(&mut self) {
-        let assignment = &self.assignment;
-        if !self.end_stored {
-            assignment.abandoned.store(true, Ordering::SeqCst);
-        }
+        let assignment = &self.0;
         assignment.cancel();
         assignment
             .reply
             .lock()
             .expect("assignment mutex poisoned")
             .take();
+        assignment.caller_gone.store(true, Ordering::Release);
     }
 }
 

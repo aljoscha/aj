@@ -96,6 +96,10 @@ impl ToolDefinition for AgentTool {
         "agent"
     }
 
+    fn runs_child_agent(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         DESCRIPTION
     }

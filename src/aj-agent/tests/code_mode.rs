@@ -725,6 +725,41 @@ async fn control_call_can_stop_a_cell_holding_a_sequential_resource_permit() {
     bounded(h.registry.wait_for_quiescence()).await;
 }
 
+/// A call that runs a child agent is awaited through a cancel, not
+/// dropped. One that still waits for its permits has started nothing, so
+/// stopping its cell does not wait for the calls of other cells that hold
+/// them.
+#[tokio::test]
+async fn stopping_a_cell_does_not_wait_for_permits_its_child_call_never_got() {
+    let holder = Gate::default();
+    let mut exclusive: ErasedToolDefinition = holder.clone().into();
+    exclusive.execution_mode = aj_agent::tool::ExecutionMode::Sequential;
+    let child = Gate::default();
+    let mut delegate: ErasedToolDefinition = child.clone().into();
+    delegate.name = "delegate".into();
+    delegate.runs_child_agent = true;
+    let mut h = Harness::new(true, vec![exclusive, delegate]);
+    h.exec("yield_control(); await tools.gate({});").await;
+    bounded(holder.entered.cancelled()).await;
+    h.exec("yield_control(); await tools.delegate({});").await;
+    let called = |event: &AgentEvent| matches!(event, AgentEvent::ToolExecutionStart { tool, .. } if tool == "delegate");
+    bounded(async {
+        while !h.events.lock().unwrap().iter().any(called) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let waiting = h.registry.snapshot().last().expect("the second cell").id;
+
+    assert!(h.registry.kill(waiting));
+    assert_eq!(
+        bounded(h.registry.wait_terminal(waiting)).await,
+        Some(TaskStatus::Killed)
+    );
+    assert!(!child.entered.is_cancelled(), "the call never started");
+    assert!(!holder.dropped.is_cancelled(), "the other cell goes on");
+}
+
 #[tokio::test]
 async fn disabling_code_mode_cancels_open_cells_before_ordinary_calls_resume() {
     let gate = Gate::default();

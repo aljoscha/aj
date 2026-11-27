@@ -1172,6 +1172,19 @@ pub trait ToolDefinition: Send + Sync {
         ExecutionMode::default()
     }
 
+    /// Whether a call of this tool runs a child agent. Default `false`.
+    ///
+    /// A cancelled turn drops the calls of its other tools. It awaits a
+    /// call of this kind instead, because the child sees the same cancel
+    /// and has entries of its own to store before the call returns: a
+    /// result for each of its open tool calls, its stopped turn, and the
+    /// end of its run. So the tool must return promptly once its context
+    /// is cancelled. A sub-agent spawned with the default bundle is given
+    /// no such tool.
+    fn runs_child_agent(&self) -> bool {
+        false
+    }
+
     /// How this tool is advertised and dispatched when Code Mode is active.
     /// Ordinary tool mode is unaffected.
     fn code_mode_exposure(&self) -> CodeModeExposure {
@@ -1217,6 +1230,8 @@ pub struct ErasedToolDefinition {
     pub input_schema: Value,
     pub output_schema: Option<Value>,
     pub execution_mode: ExecutionMode,
+    /// See [`ToolDefinition::runs_child_agent`].
+    pub runs_child_agent: bool,
     pub code_mode_exposure: CodeModeExposure,
     pub freeform: Option<FreeformTool>,
     pub func: ErasedToolFn,
@@ -1255,6 +1270,7 @@ where
         let input_schema = tool.input_schema();
         let output_schema = tool.output_schema();
         let execution_mode = tool.execution_mode();
+        let runs_child_agent = tool.runs_child_agent();
         let code_mode_exposure = tool.code_mode_exposure();
         let freeform = tool.freeform();
         ErasedToolDefinition {
@@ -1263,6 +1279,7 @@ where
             input_schema,
             output_schema,
             execution_mode,
+            runs_child_agent,
             code_mode_exposure,
             freeform,
             func: Arc::new(move |ctx, raw_input| {

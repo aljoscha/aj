@@ -2708,6 +2708,11 @@ impl SessionLog {
         match self.write(Some((&entry, target)), None) {
             Ok(()) => {}
             Err(SqliteError::EntryExists { .. }) => return Err(duplicate()),
+            // Whoever asked ended a run that had ended. Nothing was
+            // written, and the log is as good as before.
+            Err(error @ SqliteError::RunEnded { .. }) => {
+                return Err(SessionError::InvalidAppend(error.to_string()));
+            }
             // Nothing was written, so the log stays as it was. A
             // creation the store refused also left the draft as it
             // was, so it fails the action it was for and the log
@@ -2888,6 +2893,9 @@ impl SessionLog {
                     Target::Draft => created.as_ref().expect("the draft is created").0,
                     Target::Run { agent, at, .. } => write.start_run(*agent, stored(at.0), at.1)?,
                 };
+                if matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) {
+                    write.expect_open_run(thread)?;
+                }
                 let landed = write.append(thread, &[entry.as_ref()])?;
                 Some((thread, landed[0]))
             }
@@ -3992,6 +4000,10 @@ impl SessionLog {
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,
     /// at the end of its thread. `None` when the branch shows no such run.
+    ///
+    /// A run has one end record. A second one is refused as
+    /// [`SessionError::InvalidAppend`] by the transaction that would have
+    /// appended it, and stores nothing.
     pub fn append_subagent_end(
         &mut self,
         agent_id: usize,
@@ -4130,6 +4142,17 @@ pub mod test_support {
     /// transaction, which then rolls back, as a full disk would.
     pub fn fail_sqlite_commits(log: &mut SessionLog) {
         log.sqlite_commit_fault = true;
+    }
+
+    /// A second connection that holds the write lock of the database
+    /// `log` is stored in, as another process's bulk import does. The
+    /// lock is released when the connection commits or drops.
+    pub fn lock_database(log: &SessionLog) -> rusqlite::Connection {
+        let other = rusqlite::Connection::open(log.path()).expect("open the database");
+        other
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("take the lock");
+        other
     }
 
     /// A session that `store` holds only as a legacy JSONL file, not yet

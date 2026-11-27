@@ -27,6 +27,13 @@ use crate::queue::{WaitingKind, WaitingList};
 /// The answer to a store call. `Ok` means the commit landed.
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send + 'a>>;
 
+/// A commit the store refused inside a tool call. A tool returns it as
+/// its error unchanged, and the runtime then fails the turn with
+/// [`crate::TurnError::Fatal`] instead of handing the model a tool error.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct Refused(pub BoxError);
+
 /// The start of sub-agent `child`'s run, as it is stored.
 #[derive(Debug, Clone)]
 pub struct SubAgentStart {

@@ -209,11 +209,11 @@ async fn scripted_retried_turn() -> Recorded {
 }
 
 /// Drive one scripted turn that spawns a blocking sub-agent and is
-/// cancelled while the sub-agent waits for its first response, so the
-/// cancel drops the run where it stands.
+/// cancelled while the sub-agent waits for its first response. The cancel
+/// reaches the sub-agent, which stores its aborted response and ends.
 ///
-/// The agent stores the dropped run's end before it reports its own turn
-/// ended, so the run's box closes from that entry on every client.
+/// The run's end is stored before the agent reports its own turn ended,
+/// so the run's box closes from that entry on every client.
 async fn scripted_cancelled_sub_agent_turn() -> Recorded {
     let mut spawning = finalized_text_message("delegating that");
     spawning.content.push(AssistantContent::ToolCall(ToolCall {
@@ -255,15 +255,21 @@ async fn scripted_cancelled_sub_agent_turn() -> Recorded {
     assert_eq!(
         boxes,
         [(SubAgentStatus::Failed, true)],
-        "the watcher shows the dropped run as failed, with its end record's report"
+        "the watcher shows the cancelled run as failed, with its end record's report"
     );
     let sub = reference.chat.transcript(AgentId::Sub(1));
-    assert!(
-        sub.is_some_and(|sub| !sub
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::Assistant(_)))),
-        "the run was dropped before its first response"
+    let responses: Vec<_> = sub
+        .iter()
+        .flat_map(|sub| sub.entries())
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Assistant(assistant) => Some(assistant.message.stop_reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        responses,
+        [StopReason::Aborted],
+        "the run was cancelled before its first response"
     );
     run
 }

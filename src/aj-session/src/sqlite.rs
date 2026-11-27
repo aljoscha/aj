@@ -399,6 +399,9 @@ pub enum SqliteError {
         session_id: String,
         entry_id: String,
     },
+    /// A run gets one end record, from whoever ends it.
+    #[error("the run of thread {thread} already has its end record")]
+    RunEnded { thread: ThreadId },
     #[error("session database was opened read-only")]
     ReadOnly,
     /// An invariant was broken: an agent's work has a thread from
@@ -2177,6 +2180,19 @@ impl Write<'_> {
         }
         self.appended |= !entries.is_empty();
         Ok(landed)
+    }
+
+    /// Refuse a second end record for the run that is `thread`, as
+    /// [`SqliteError::RunEnded`]. For the write that is about to append
+    /// one, so the check and the append are one transaction.
+    pub(crate) fn expect_open_run(&self, thread: ThreadId) -> Result<(), SqliteError> {
+        let mut ended = self.tx.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM entries WHERE thread = ?1 AND type = 'sub_agent_end')",
+        )?;
+        match ended.query_row([thread], |row| row.get(0))? {
+            true => Err(SqliteError::RunEnded { thread }),
+            false => Ok(()),
+        }
     }
 
     /// Save `row` as pending work of `owner` (see

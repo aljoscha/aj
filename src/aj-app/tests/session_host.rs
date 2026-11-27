@@ -39,6 +39,12 @@ use tempfile::TempDir;
 use tracing_subscriber::fmt::MakeWriter;
 
 #[cfg(target_os = "linux")]
+#[path = "session_host/cell_delegation.rs"]
+mod cell_delegation;
+#[cfg(target_os = "linux")]
+#[path = "session_host/delegation_cancel.rs"]
+mod delegation_cancel;
+#[cfg(target_os = "linux")]
 #[path = "session_host/foreground.rs"]
 mod foreground;
 #[path = "session_host/goals.rs"]

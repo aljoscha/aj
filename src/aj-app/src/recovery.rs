@@ -37,9 +37,11 @@ pub const TURN_INTERRUPTED_NOTICE: &str = "The last turn did not finish. Run \"c
      from the command palette to resume it. A tool call that was cut off is not run again: \
      the model is told it was interrupted.";
 
-/// How the end record of a run its host abandoned reports it.
-const INTERRUPTED_RUN: &str =
-    "sub-agent interrupted: the session ended while it ran. Send it a message to continue.";
+/// How the end record of a run that was cut short reports it. A user reads
+/// it on the sub-agent's box, and a parent may be handed it as the run's
+/// report, so it says who can continue the run.
+const INTERRUPTED_RUN: &str = "sub-agent interrupted: its run was cut short before it reported. \
+     The user can continue it by sending it a message.";
 
 /// How the end record reports a background run that saved its completion
 /// notification and whose host ended before the record was appended.
@@ -69,7 +71,7 @@ pub struct Recovered {
     /// in a turn after its run. Their turns stay stored as working, which
     /// is what the next open reads this from. A sub-agent's run that was
     /// cut short is not among them. The open closed it and told its parent
-    /// once that it can be continued by sending the sub-agent a message.
+    /// once that the user can continue it by sending the sub-agent a message.
     pub interrupted: Vec<AgentId>,
     /// What the user is told once, by the first client of this open.
     pub notices: Vec<String>,
@@ -406,8 +408,8 @@ fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogS
             None => (
                 format!(
                     "Sub-agent {sub_agent} was interrupted before it reported: the session \
-                     ended while this call waited for it. It keeps its branch and can \
-                     be continued by sending it a message."
+                     ended while this call waited for it. It keeps its branch, and the \
+                     user can continue it by sending it a message."
                 ),
                 true,
             ),
@@ -453,9 +455,34 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
     Ok(())
 }
 
-/// Settle sub-agent `n`, whose turn the last host left stored as working.
+/// [`settle_working_sub_agent`] as one write of a live session, for the
+/// host that finds a run of its own that nothing will end.
 ///
-/// A run without an end record was abandoned by its host. It gets its one
+/// A busy database is waited out as for every write of the journal (see
+/// [`aj_session::JournalGuard::record`]): an error of the store is the
+/// write's own error, and settling is safe to repeat.
+pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -> Result<()> {
+    let mut failed = None;
+    let recorded = journal.record(|log| {
+        let settled = settle_working_sub_agent(log, n).map(drop);
+        match settled.map_err(anyhow::Error::downcast) {
+            Ok(()) => Ok(()),
+            Err(Ok(error)) => Err(error),
+            Err(Err(other)) => {
+                failed = Some(other);
+                Ok(())
+            }
+        }
+    });
+    recorded.await?;
+    failed.map_or(Ok(()), Err)
+}
+
+/// Settle sub-agent `n`, whose turn is stored as working and runs nowhere:
+/// the last host left it, or the tool call that ran it in this host is
+/// gone without having ended it (see `Driver::end_unended_turns`).
+///
+/// A run without an end record was cut short. It gets its one
 /// `SubAgentEnd`, which says it was interrupted. A foreground run's parent
 /// is told by the answer to its tool call ([`settle_interrupted_calls`]).
 /// A background run's parent is told by a notification saved here
@@ -480,7 +507,7 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 /// a save under that id replaces or is dropped as delivered. The end
 /// record is appended after the notification is known to be saved, and the turn
 /// is stored as stopped last.
-fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
+pub(crate) fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
     let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
@@ -543,4 +570,60 @@ fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState>
     settle_interrupted_calls(log, AgentId::Sub(n))?;
     log.set_turn(AgentId::Sub(n), TurnState::Stopped)?;
     Ok(TurnState::Stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use aj_agent::events::AgentSettings;
+    use aj_models::types::{Message, UserMessage};
+    use aj_session::{Journal, ProjectSessions, lock_database};
+
+    use super::*;
+
+    /// Closing a run waits out a database another writer holds, as every
+    /// write of a live session does, and closes the run once.
+    #[tokio::test]
+    async fn closing_a_run_waits_out_a_busy_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sessions = ProjectSessions::new(dir.path().join("sessions"));
+        let mut log = SessionLog::create(&sessions).unwrap();
+        let asked = AgentMessage::wire(Message::User(UserMessage::text("delegate it")));
+        let asked = LogEntryKind::Message { message: asked };
+        let at = log.append(AgentId::Main, asked).unwrap().id;
+        let settings = AgentSettings {
+            context_window: 0,
+            provider: "p".into(),
+            model_id: "m".into(),
+            thinking: "off".into(),
+            thinking_display: String::new(),
+            speed: "default".into(),
+            verbosity: "default".into(),
+        };
+        let spawned = log.append_subagent_spawn(1, at, "look", "agent", None, false, &settings);
+        spawned.unwrap();
+        assert_eq!(log.turn(AgentId::Sub(1)), TurnState::Working);
+
+        // Held for several times as long as one try of a write waits, so
+        // the first try is refused.
+        let other = lock_database(&log);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(other);
+        });
+        let journal = Journal::new(Arc::new(tokio::sync::Mutex::new(log)));
+        close_working_run(&journal, 1)
+            .await
+            .expect("the run closes");
+        release.join().unwrap();
+
+        assert_eq!(journal.turn(AgentId::Sub(1)), TurnState::Stopped);
+        let log = journal.lock().await;
+        let run = log.branch(AgentId::Sub(1)).unwrap();
+        let run = run.agent_branch(AgentId::Sub(1)).unwrap();
+        let ended =
+            |entry: &&aj_session::LogEntry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. });
+        assert_eq!(run.entries().iter().filter(ended).count(), 1);
+    }
 }

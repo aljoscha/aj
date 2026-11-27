@@ -33,10 +33,29 @@ waits for one terminal report from the child.
   delivers the report, or the error, to the parent.
 - Killing the assignment ends it. The parent's tool call fails with
   `sub-agent assignment cancelled by user`.
-- Dropping the parent's tool call, as when the parent's turn is cancelled,
-  ends the assignment and any continuation of the child the host is driving.
-  The parent stores the run's end, as failed, before its own turn ends, so
-  every client reads the same conclusion.
+- Cancelling the parent's turn ends the assignment and reaches the child:
+  its initial turn, or a continuation the host is driving. The child ends as
+  any cancelled agent does. Its running tools are stopped, each of its open
+  tool calls gets a cancelled result, an aborted response is stored, and it
+  is stopped. The run's end is then stored as failed, with the report
+  `sub-agent failed: sub-agent assignment cancelled by user`, after the
+  child's own entries. Only then does the parent's call get its cancelled
+  result, so every client reads the same conclusion. The child's tools are
+  stopped as the parent's are, so this takes no longer than the parent's
+  own cancel.
+- The call owns the run until it has stored the run's end. A call inside a
+  Code Mode cell can outlive the turn that opened the cell, and the run goes
+  on with it. Ending the cell cancels the call, which ends the child as a
+  cancel of the parent's turn does.
+- A call that ends without storing the run's end, by a panic or with a turn
+  that panicked for example, drops the child where it stands. The host
+  closes the run once the call is gone, as an open closes a run cut short
+  (section 4), and builds the sub-agent from the store when it is next used.
+  It looks when it joins a turn and when a task ends. A run whose call lives
+  is never closed by the host.
+- A run has one end record. The store refuses a second.
+- A store that refuses the start or the end of a run fails the parent's
+  turn. It is not a tool error.
 
 A `state` frame names the sub-agents with an unfinished assignment
 (`sub_agents.assigned`), so a client knows whether the parent still waits
@@ -125,11 +144,12 @@ message to the sub-agent continues it as well.
 
 **A run cut short.** A sub-agent's run, its first turn, is not resumed. The
 next open closes it as failed with the report
-`sub-agent interrupted: the session ended while it ran. Send it a message to continue.`
+`sub-agent interrupted: its run was cut short before it reported. The user can continue it by sending it a message.`
 and answers its open tool calls. The parent is told once: a foreground run's
 `agent` call is answered with that news, and a background run's parent gets
 a task notification ([background tasks](background-tasks-spec.md),
-section 7).
+section 7). What the parent's model is told says that the user can continue
+the sub-agent: the model has no tool that messages one.
 
 A sub-agent whose run ended failed, by a cancel, a kill, a cut or an error,
 is stopped, and so is one whose turn the user cancelled. Nothing starts a

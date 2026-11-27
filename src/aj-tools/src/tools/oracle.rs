@@ -42,6 +42,10 @@ impl ToolDefinition for OracleTool {
         "oracle"
     }
 
+    fn runs_child_agent(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "Consult an expert advisor for reviews and unresolved, consequential questions.
 

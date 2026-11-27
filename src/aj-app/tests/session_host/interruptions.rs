@@ -34,9 +34,15 @@ impl Inference {
 struct HeldProvider {
     requests: mpsc::UnboundedSender<Inference>,
     panic_next: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the provider takes raw tool calls, which Code Mode needs.
+    freeform: bool,
 }
 
 impl Provider for HeldProvider {
+    fn supports_freeform_tools(&self) -> bool {
+        self.freeform
+    }
+
     fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
         panic!("the agent supplies simple stream options");
     }
@@ -73,12 +79,12 @@ pub(super) fn held() -> (Harness, mpsc::UnboundedReceiver<Inference>) {
     (h, requests)
 }
 
-fn held_with_panic() -> (
+pub(super) fn held_with_panic() -> (
     Harness,
     mpsc::UnboundedReceiver<Inference>,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let (run, receiver, panic_next) = held_run_config();
+    let (run, receiver, panic_next) = held_run_config(false);
     (
         Harness::with_run_config(run, Vec::new(), None, None),
         receiver,
@@ -86,7 +92,26 @@ fn held_with_panic() -> (
     )
 }
 
-fn held_run_config() -> (
+/// [`held_with_panic`] with Code Mode on: the model is one the pinned
+/// catalog runs in Code Mode, and the provider takes raw tool calls.
+pub(super) fn held_in_code_mode() -> (
+    Harness,
+    mpsc::UnboundedReceiver<Inference>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (mut run, receiver, panic_next) = held_run_config(true);
+    let model = Arc::make_mut(&mut run.main.model_info);
+    model.id = "gpt-6-astra".into();
+    model.api = "openai-responses".into();
+    run.main.model_key = (model.provider.clone(), model.id.clone());
+    let harness = Harness::with_run_config(run, Vec::new(), None, None);
+    harness.config.lock().unwrap().code_mode = true;
+    (harness, receiver, panic_next)
+}
+
+fn held_run_config(
+    freeform: bool,
+) -> (
     RunConfigSnapshot,
     mpsc::UnboundedReceiver<Inference>,
     Arc<std::sync::atomic::AtomicBool>,
@@ -97,13 +122,14 @@ fn held_run_config() -> (
     run.main.provider = Arc::new(HeldProvider {
         requests: sender,
         panic_next: Arc::clone(&panic_next),
+        freeform,
     });
     (run, receiver, panic_next)
 }
 
 /// A second host over `harness`'s store whose inferences the test answers.
 pub(super) fn held_over(harness: &Harness) -> (Harness, mpsc::UnboundedReceiver<Inference>) {
-    let (run, requests, _) = held_run_config();
+    let (run, requests, _) = held_run_config(false);
     (
         harness.revive_with_run_config(run, None, LIST_WINDOW),
         requests,
@@ -827,13 +853,14 @@ async fn parent_cancel_stops_paused_and_resumed_assignments_but_preserves_detach
     }
 }
 
-/// A cancel of the main agent drops the foreground run its call waited
-/// for. The run's end is stored, so a client that attaches afterwards
-/// shows the run as the client that watched does: failed, with the same
-/// report. Both whether the sub-agent was mid-inference or already
-/// interrupted when the cancel came.
+/// A cancel of the main agent ends the foreground run its call waited
+/// for. A sub-agent that was mid-inference stores its aborted response
+/// and is stopped, as one the user interrupted before already is. The
+/// run's end is stored after the sub-agent's entries and says it was
+/// cancelled, so a client that attaches afterwards shows the run as the
+/// client that watched does: failed, with the same report.
 #[tokio::test]
-async fn parent_cancel_stores_the_end_of_the_run_it_drops() {
+async fn parent_cancel_ends_the_foreground_run_its_call_waited_for() {
     for interrupted_first in [false, true] {
         let (h, mut requests) = held();
         let session = h.create().await;
@@ -867,8 +894,9 @@ async fn parent_cancel_stores_the_end_of_the_run_it_drops() {
             "a client attached after the cancel against one that watched",
         );
 
-        // The store holds the run's one end record, before the cancelled
-        // result of the call that waited for it.
+        // The store holds the run's one end record, after the sub-agent's
+        // own entries and before the cancelled result of the call that
+        // waited for it.
         let stored = h.persistence.read_entries(&session).expect("read");
         let stored = serde_json::to_value(stored).expect("entries serialize");
         let stored = stored.as_array().expect("an array of entries");
@@ -881,6 +909,19 @@ async fn parent_cancel_stores_the_end_of_the_run_it_drops() {
         assert_eq!(ends.len(), 1, "one end record: {stored:#?}");
         let (end_at, end) = ends[0];
         assert_eq!(end["conclusion"], "failed", "{end:#}");
+        let report = end["report"].as_str().expect("the run's report");
+        assert!(report.contains("cancelled by user"), "{report}");
+        let of_child = |entry: &serde_json::Value| entry["agent_id"] == 1;
+        let child_at = stored.iter().rposition(of_child);
+        assert_eq!(child_at, Some(end_at), "the end is the run's last entry");
+        let aborted = stored[..end_at].iter().rfind(|entry| of_child(entry));
+        let aborted = aborted.expect("the sub-agent's last entry before the end");
+        assert_eq!(aborted["message"]["stop_reason"], "Aborted", "{aborted:#}");
+        let rows = h.persistence.stored_rows(&session);
+        assert_eq!(
+            rows[..2],
+            ["thread 1 main - stopped", "thread 2 sub 1 stopped"]
+        );
         let result_at = stored
             .iter()
             .position(|entry| entry.to_string().contains("agent: cancelled by user"))
@@ -892,6 +933,78 @@ async fn parent_cancel_stores_the_end_of_the_run_it_drops() {
         assert!(requests.try_recv().is_err());
         h.host.shutdown().await;
     }
+}
+
+/// A cancel of the main agent also ends a continuation of its foreground
+/// sub-agent that the host drives in a task of its own. The run's end
+/// record waits for that turn: it is stored after the aborted response
+/// the continuation stores, however long that takes.
+#[tokio::test]
+async fn parent_cancel_stores_the_runs_end_after_a_continuation_the_host_drives() {
+    let (h, mut requests) = held();
+    let session = h.create().await;
+    let mut watcher = Client::attach(&h.host, &session).await;
+    delegate(&h, &session, &mut requests).await;
+    interrupt(&h, &session, &mut watcher, 1).await;
+    // The continuation's cancel path is held where it announces its
+    // aborted response, which is before it stores it.
+    let handles = h.host.local_handles(&session).await.unwrap();
+    let child = handles.registry.get(1).unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let _subscription = bounded("child lock", child.lock()).await.subscribe({
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        Arc::new(move |event| {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            Box::pin(async move {
+                let aborted = matches!(&event, AgentEvent::MessageUpdate {
+                    agent_id: AgentId::Sub(1), event, ..
+                } if event.is_terminal());
+                if aborted {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        })
+    });
+    resume(&h, &session, 1, "carry on").await;
+    let continuation = next(&mut requests).await;
+    command(
+        &h,
+        &session,
+        Command::Cancel {
+            agent: AgentId::Main,
+        },
+    )
+    .await;
+    bounded("the continuation's cancel path", entered.notified()).await;
+    assert!(continuation.cancel.is_cancelled());
+    // Time for a call that did not wait to store the run's end.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.notify_one();
+    watcher.pump_until_idle().await;
+
+    let stored = h.persistence.read_entries(&session).expect("read");
+    let of_child: Vec<_> = stored
+        .iter()
+        .filter(|entry| entry.agent() == Some(AgentId::Sub(1)))
+        .collect();
+    let [.., aborted, end] = of_child.as_slice() else {
+        panic!("the sub-agent stored its run: {of_child:#?}");
+    };
+    assert!(
+        matches!(&aborted.entry, aj_session::LogEntryKind::Message { message }
+            if matches!(message.as_stored_wire(), Some(Message::Assistant(response))
+                if response.stop_reason == aj_models::types::StopReason::Aborted)),
+        "{aborted:#?}"
+    );
+    assert!(
+        matches!(end.entry, aj_session::LogEntryKind::SubAgentEnd { .. }),
+        "the end record is the run's last entry: {end:#?}"
+    );
+    assert_no_dangling(&watcher.chat);
+    drop(handles);
+    h.host.shutdown().await;
 }
 
 /// The frames up to the `state` that says whether `child` runs, applied.

@@ -116,6 +116,13 @@ switching to an ineligible model cancels them before ordinary execution resumes.
 Session shutdown ends every cell and waits for its callbacks to settle. It
 writes nothing for them: the next open reports each open cell as lost.
 
+A sub-agent that a nested `agent` or `oracle` call runs belongs to that call
+([sub-agent steering](subagent-steering-spec.md), section 2). It goes on
+while its cell is open, also after the turn that opened the cell ended, and
+its report reaches the cell. Ending the cell cancels the call, which ends
+the sub-agent and stores the end of its run. A nested call that still waits
+for its turn among the agent's tool calls is cancelled at once.
+
 ## Builds and vendoring
 
 Run `python3 scripts/bootstrap-codex-code-mode-v8.py` before ordinary Cargo

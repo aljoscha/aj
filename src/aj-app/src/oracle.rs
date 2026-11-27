@@ -52,11 +52,14 @@ pub(crate) fn child_config(
         &config.disabled_tools,
         model.model_info.family.as_deref(),
     );
+    // No tool that runs a child agent, as for any sub-agent, and none that
+    // edits a file, which is what makes the Oracle read-only.
     child_tools.retain(|tool| {
-        !matches!(
+        let edits = matches!(
             tool.name.as_str(),
-            "agent" | "oracle" | "apply_patch" | "edit_file" | "write_file"
-        )
+            "apply_patch" | "edit_file" | "write_file"
+        );
+        !tool.runs_child_agent && !edits
     });
     let mut stream_options = model.stream_options.clone();
     stream_options.session_id = session_id;

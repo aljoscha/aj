@@ -1,0 +1,303 @@
+//! A foreground sub-agent that a Code Mode cell started belongs to the
+//! cell's nested `agent` call, which can outlive the turn that opened the
+//! cell. Its run is ended once, by that call while the call lives and by
+//! the host once the call is gone.
+//!
+//! The claims are about what the store holds, so they are asserted on the
+//! stored entries, on the stored turn of each thread and on the command's
+//! process.
+
+use super::delegation_cancel::{entries, open_calls, result_of, run_end, running, threads};
+use super::interruptions::{Inference, command, held_in_code_mode, next};
+use super::sub_agents::said;
+use super::tasks::{eventually, gated};
+use super::*;
+use aj_agent::events::SubAgentConclusion;
+use aj_session::{LogEntry, LogEntryKind, TurnState};
+use aj_tools::testing::Reaper;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const TASK: &str = "look into it";
+
+/// A raw `exec` call that runs `source`. The cell never yields by a
+/// timer, so only the script decides when it does.
+fn exec(call: &str, source: &str) -> AssistantMessage {
+    let source = format!("// @exec: {{\"yield_time_ms\": 600000}}\n{source}");
+    let mut message = calling("scripting", call, "exec", serde_json::json!(source));
+    for content in &mut message.content {
+        if let AssistantContent::ToolCall(call) = content {
+            call.is_raw = true;
+        }
+    }
+    message
+}
+
+/// A session whose main agent opened a cell that delegates [`TASK`] and
+/// hands the report on, and whose sub-agent is in a command that ends
+/// when `gate` exists.
+struct Delegated {
+    harness: Harness,
+    requests: UnboundedReceiver<Inference>,
+    panic_next: Arc<AtomicBool>,
+    session: String,
+    client: Client,
+    gate: PathBuf,
+    pid: u32,
+    _reaper: Reaper,
+    _scratch: TempDir,
+}
+
+/// Start the delegation. With `yields` the cell yields before it
+/// delegates and the main agent's turn has ended. Without, the turn is
+/// still inside its `exec` call.
+async fn delegated(yields: bool) -> Delegated {
+    let scratch = TempDir::new().unwrap();
+    let (harness, mut requests, panic_next) = held_in_code_mode();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "open a cell").await;
+    let script = format!(
+        "{}const report = await tools.agent({{task: \"{TASK}\"}});\ntext(report.content[0].text);",
+        if yields { "yield_control();\n" } else { "" }
+    );
+    next(&mut requests).await.answer(exec("call-exec", &script));
+
+    // The sub-agent's first inference, and with a cell that yielded the
+    // main agent's next, in either order.
+    let delegate = |inference: &Inference| said(inference).contains(&TASK.to_string());
+    let first = next(&mut requests).await;
+    let (child, main) = match yields {
+        false => (first, None),
+        true => {
+            let second = next(&mut requests).await;
+            match delegate(&first) {
+                true => (first, Some(second)),
+                false => (second, Some(first)),
+            }
+        }
+    };
+    assert!(delegate(&child), "the sub-agent was given the task");
+
+    let gate = scratch.path().join("gate");
+    let pid_file = scratch.path().join("pid");
+    let run = format!("echo $$ > '{}'; {}", pid_file.display(), gated(&gate));
+    let args = serde_json::json!({"command": run, "timeout": 300, "description": "run"});
+    child.answer(exec(
+        "call-run",
+        &format!("await tools.bash({args});\ntext(\"ran\");"),
+    ));
+    let (pid, reaper) = running(&pid_file).await;
+
+    if let Some(main) = main {
+        main.answer(finalized_text_message("the cell is open"));
+        client.pump_until_idle().await;
+    }
+    Delegated {
+        harness,
+        requests,
+        panic_next,
+        session,
+        client,
+        gate,
+        pid,
+        _reaper: reaper,
+        _scratch: scratch,
+    }
+}
+
+impl Delegated {
+    fn stored(&self) -> Vec<LogEntry> {
+        entries(&self.harness, &self.session)
+    }
+
+    /// The run of the sub-agent is as its call left it: working, with its
+    /// `exec` call open, no end record, and its live agent retained.
+    async fn assert_child_untouched(&self) {
+        let stored = self.stored();
+        let ends = stored.iter().filter(|entry| is_end(entry)).count();
+        assert_eq!(ends, 0, "the run has no end record");
+        assert_eq!(open_calls(&stored, AgentId::Sub(1)), ["call-run"]);
+        let handles = self.harness.host.local_handles(&self.session).await;
+        let handles = handles.unwrap();
+        assert_eq!(handles.journal.turn(AgentId::Sub(1)), TurnState::Working);
+        assert_eq!(handles.registry.ids(), [1], "the sub-agent is retained");
+        assert!(process_running(self.pid), "its command runs");
+    }
+
+    /// Stop the cell's task, as the user does from the task list, and
+    /// wait for the run to end. The turn that tells the main agent its
+    /// cell was cancelled is answered only after, so no turn is joined
+    /// before the run has ended.
+    async fn stop_cell(&mut self) {
+        let task = self.cell_task().await;
+        let kill = Command::KillTask { task };
+        command(&self.harness, &self.session, kill).await;
+        let told = next(&mut self.requests).await;
+        self.run_ended().await;
+        told.answer(finalized_text_message("noted"));
+        self.client.pump_until_idle().await;
+    }
+
+    /// The id of the cell's background task.
+    async fn cell_task(&self) -> usize {
+        let handles = self.harness.host.local_handles(&self.session).await;
+        let tasks = handles.unwrap().task_registry.snapshot();
+        let cells = tasks
+            .iter()
+            .filter(|task| matches!(task.kind, TaskKind::CodeMode { .. }));
+        let cells: Vec<_> = cells.collect();
+        assert_eq!(cells.len(), 1, "{tasks:?}");
+        assert_eq!(cells[0].status, TaskStatus::Running);
+        cells[0].id
+    }
+
+    async fn run_ended(&self) {
+        eventually("the run to end", || self.stored().iter().any(is_end)).await;
+    }
+
+    /// The run ended once and nothing of the sub-agent goes on: every
+    /// call of its thread has one result, its command is gone, its turn
+    /// is stored as stopped and the model is not asked again. Returns the
+    /// run's report.
+    async fn assert_child_ended_failed(&mut self) -> String {
+        self.run_ended().await;
+        let pid = self.pid;
+        eventually("the command to be gone", || !process_running(pid)).await;
+        let stored = self.stored();
+        let (end_at, conclusion, report) = run_end(&stored, 1);
+        assert_eq!(conclusion, SubAgentConclusion::Failed);
+        assert_eq!(open_calls(&stored, AgentId::Sub(1)), Vec::<String>::new());
+        result_of(&stored, "call-run");
+        let rows = threads(&self.harness, &self.session);
+        assert_eq!(rows[1], "thread 2 sub 1 stopped", "{rows:?}");
+
+        // Nothing is stored for the sub-agent after its run's end.
+        tasks::quiet(&self.harness, &self.session).await;
+        let stored = self.stored();
+        let later = stored[end_at + 1..]
+            .iter()
+            .filter(|entry| entry.agent() == Some(AgentId::Sub(1)));
+        assert_eq!(later.count(), 0, "entries after the run's end");
+        run_end(&stored, 1);
+        result_of(&stored, "call-run");
+        assert!(self.requests.try_recv().is_err(), "the model was asked");
+        report
+    }
+}
+
+fn is_end(entry: &LogEntry) -> bool {
+    matches!(entry.entry, LogEntryKind::SubAgentEnd { .. })
+}
+
+/// A cell starts a foreground sub-agent and yields, and the main agent's
+/// turn ends. The cell's call still owns the run, so the end of the turn
+/// leaves it alone: it goes on, ends with its own report, and that report
+/// reaches the cell. The run has one end record, and its tool call has
+/// one result.
+#[tokio::test]
+async fn a_run_a_yielded_cell_owns_outlives_the_turn_that_opened_the_cell() {
+    let mut delegated = delegated(true).await;
+    delegated.assert_child_untouched().await;
+
+    std::fs::write(&delegated.gate, "").unwrap();
+    let report = finalized_text_message("the sub found nothing");
+    next(&mut delegated.requests).await.answer(report);
+    delegated.run_ended().await;
+    let stored = delegated.stored();
+    let (_, conclusion, report) = run_end(&stored, 1);
+    assert_eq!(conclusion, SubAgentConclusion::Completed);
+    assert_eq!(report, "the sub found nothing");
+    assert_eq!(open_calls(&stored, AgentId::Sub(1)), Vec::<String>::new());
+    let (_, ran) = result_of(&stored, "call-run");
+    assert!(ran.contains("ran"), "{ran}");
+    let rows = threads(&delegated.harness, &delegated.session);
+    assert_eq!(rows[1], "thread 2 sub 1 idle", "{rows:?}");
+
+    // The main agent collects the cell, which holds the report.
+    let (_, opened) = result_of(&stored, "call-exec");
+    let cell = opened.split("cell ID ").nth(1).expect("the cell's id");
+    let cell: String = cell
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let (harness, session) = (&delegated.harness, &delegated.session);
+    harness.prompt(session, "collect it").await;
+    let wait = serde_json::json!({"cell_id": cell});
+    let collect = calling("collecting", "call-wait", "wait", wait);
+    next(&mut delegated.requests).await.answer(collect);
+    // The next inference is asked once the cell's result is stored.
+    let done = finalized_text_message("done");
+    next(&mut delegated.requests).await.answer(done);
+    let stored = delegated.stored();
+    let (_, collected) = result_of(&stored, "call-wait");
+    assert!(collected.contains("the sub found nothing"), "{collected}");
+    run_end(&stored, 1);
+    result_of(&stored, "call-run");
+    delegated.harness.host.shutdown().await;
+}
+
+/// The user stops the task of a yielded cell while the sub-agent the cell
+/// delegated to runs and the main agent is idle. The stop reaches the
+/// sub-agent through the cell's call, and the run ends once.
+#[tokio::test]
+async fn stopping_a_cell_ends_the_run_it_owns_once() {
+    let mut delegated = delegated(true).await;
+    delegated.assert_child_untouched().await;
+
+    delegated.stop_cell().await;
+    let report = delegated.assert_child_ended_failed().await;
+    assert!(report.contains("cancelled by user"), "{report}");
+    delegated.harness.host.shutdown().await;
+}
+
+/// The user cancels the main agent's turn while a cell's nested `agent`
+/// call runs, with the turn still inside the cell's `exec` call. The
+/// cancel ends the cell, which ends the sub-agent through its call. Both
+/// threads are left as a cancel leaves them.
+#[tokio::test]
+async fn a_cancel_ends_the_run_of_a_cell_inside_its_exec_call() {
+    let mut delegated = delegated(false).await;
+    delegated.assert_child_untouched().await;
+    let open = open_calls(&delegated.stored(), AgentId::Main);
+    assert_eq!(open, ["call-exec"], "the turn is inside its exec call");
+
+    let cancel = Command::Cancel {
+        agent: AgentId::Main,
+    };
+    command(&delegated.harness, &delegated.session, cancel).await;
+    delegated.client.pump_until_idle().await;
+    let report = delegated.assert_child_ended_failed().await;
+    assert!(report.contains("cancelled by user"), "{report}");
+    let stored = delegated.stored();
+    assert_eq!(open_calls(&stored, AgentId::Main), Vec::<String>::new());
+    result_of(&stored, "call-exec");
+    let rows = threads(&delegated.harness, &delegated.session);
+    assert_eq!(rows[0], "thread 1 main - stopped", "{rows:?}");
+    delegated.harness.host.shutdown().await;
+}
+
+/// A cell's nested `agent` call that ends without ending its run, here by
+/// a panic, leaves the run to the host while the main agent is idle. The
+/// host closes it when the cell's task ends: the run gets its one end
+/// record and the sub-agent is stored as stopped and built again when it
+/// is next used.
+#[tokio::test]
+async fn a_run_a_cells_call_dropped_is_closed_when_the_cell_ends() {
+    let mut delegated = delegated(true).await;
+
+    // The sub-agent's next inference panics inside the cell's call.
+    delegated.panic_next.store(true, Ordering::SeqCst);
+    std::fs::write(&delegated.gate, "").unwrap();
+    let panic_next = Arc::clone(&delegated.panic_next);
+    eventually("the call to panic", || !panic_next.load(Ordering::SeqCst)).await;
+
+    delegated.stop_cell().await;
+    let report = delegated.assert_child_ended_failed().await;
+    assert!(report.contains("sub-agent interrupted"), "{report}");
+    let handles = delegated.harness.host.local_handles(&delegated.session);
+    let handles = handles.await.unwrap();
+    assert!(handles.registry.ids().is_empty(), "built again when used");
+    drop(handles);
+    delegated.harness.host.shutdown().await;
+}

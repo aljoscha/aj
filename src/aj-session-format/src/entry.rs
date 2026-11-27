@@ -210,10 +210,11 @@ pub enum LogEntryKind {
     /// How a sub-agent's run ended: the last entry the run itself writes
     /// on its thread. `report` is what the parent was handed, the run's
     /// final text or the failure. A later prompt to the same sub-agent
-    /// continues the thread and writes no second one. A run its process
-    /// abandoned gets one from the next process to open the session,
-    /// saying it was interrupted. Runs recorded before this existed, and
-    /// runs dropped with their parent's cancelled turn, have none.
+    /// continues the thread and writes no second one. A run that was cut
+    /// short gets one saying it was interrupted: from its host, when the
+    /// turn that ran it ended without ending it, or from the next process
+    /// to open the session. Runs recorded before this existed, and runs
+    /// an older host dropped with their parent's cancelled turn, have none.
     SubAgentEnd {
         conclusion: aj_agent::events::SubAgentConclusion,
         report: String,

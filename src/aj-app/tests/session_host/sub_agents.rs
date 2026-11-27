@@ -517,7 +517,7 @@ async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
         .filter(|text| text.contains("Background agent 1 was interrupted"))
         .collect();
     assert_eq!(told.len(), 1, "{:?}", said(&inference));
-    assert!(told[0].contains("can be continued by sending it a message"));
+    assert!(told[0].contains("the user can continue it by sending it a message"));
     inference.answer(finalized_text_message("noted"));
     client.pump_until_idle().await;
     assert_eq!(pending(&again).await, 0);
@@ -665,7 +665,7 @@ async fn a_foreground_run_left_working_answers_its_call_and_takes_a_prompt() {
     assert_eq!(answer.len(), 1, "{answer:?}");
     assert!(
         answer[0].contains("Sub-agent 1 was interrupted")
-            && answer[0].contains("can be continued by sending it a message"),
+            && answer[0].contains("the user can continue it by sending it a message"),
         "{answer:?}"
     );
     assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
@@ -768,7 +768,7 @@ async fn a_run_a_shutdown_stopped_is_closed_as_interrupted_by_the_next_open() {
     assert_eq!(told.len(), 1, "{:?}", said(&inference));
     assert!(
         told[0].contains("Background agent 1 was interrupted")
-            && told[0].contains("can be continued by sending it a message"),
+            && told[0].contains("the user can continue it by sending it a message"),
         "{told:?}"
     );
     inference.answer(finalized_text_message("noted"));
@@ -902,12 +902,12 @@ async fn an_open_skips_a_damaged_sub_agent_and_restores_the_others() {
     }
 }
 
-/// A run dropped with its parent's cancelled turn was ended by its host:
-/// it has its end record, and its turn ended in its process. The next open
+/// A run cancelled with its parent's turn was ended by its host: it has
+/// its end record, and its turn ended in its process. The next open
 /// picks up the work it left, and does not close it again as interrupted
 /// or tell its parent so.
 #[tokio::test]
-async fn a_run_dropped_with_its_parents_turn_is_not_closed_again_as_interrupted() {
+async fn a_run_cancelled_with_its_parents_turn_is_not_closed_again_as_interrupted() {
     let (harness, mut requests) = held();
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
@@ -1192,7 +1192,7 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     let interrupted = answer(&spawned_by[&1]);
     assert!(
         interrupted.contains("Sub-agent 1 was interrupted")
-            && interrupted.contains("can be continued by sending it a message")
+            && interrupted.contains("the user can continue it by sending it a message")
             && !interrupted.contains("Sub-agent 2"),
         "{interrupted}"
     );

@@ -102,8 +102,9 @@ pub fn uses_apply_patch(family: Option<&str>) -> bool {
 
 /// Build the builtin catalog for a model family with the user's
 /// `disabled_tools` names filtered out, ready for `Agent::with_provider`.
-/// Sub-agents inherit the filtered list (minus the `agent` and `oracle`
-/// tools) by cloning.
+/// Sub-agents inherit the filtered list by cloning, minus the tools that
+/// run a child agent (see
+/// [`aj_agent::tool::ToolDefinition::runs_child_agent`]).
 ///
 /// GPT-family models get the Codex-style patch tool. Other families keep
 /// the string-replacement and whole-file editors they are trained to use.
@@ -153,6 +154,20 @@ mod tests {
             tools.len(),
             builtin_tools_for_model(&opts, &[], None).len() - disabled.len()
         );
+    }
+
+    /// The runner treats a tool that runs a child agent differently (see
+    /// [`aj_agent::tool::ToolDefinition::runs_child_agent`]), and it
+    /// learns which ones do from the catalog.
+    #[test]
+    fn the_delegation_tools_say_that_they_run_a_child_agent() {
+        let tools = get_builtin_tools(&BuiltinToolOptions::default());
+        let delegating: Vec<&str> = tools
+            .iter()
+            .filter(|tool| tool.runs_child_agent)
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(delegating, ["agent", "oracle"]);
     }
 
     #[test]

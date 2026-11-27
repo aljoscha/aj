@@ -84,6 +84,13 @@ A thread found working while no host runs its turn was cut short by a host
 that ended. An open reads it as interrupted and leaves it stored as working,
 so every later open reads the same until a turn starts there.
 
+A cancelled turn that waits for a sub-agent cancels it first, so the
+sub-agent's thread is closed by its own cancelled turn. A turn of a living
+host that ends without cancelling it, by a panic for example, leaves the
+sub-agent's run working. The host closes that run when it joins the turn,
+as an open closes one
+([sub-agent steering](subagent-steering-spec.md), section 2).
+
 An agent that is stopped or interrupted waits for the user. Inputs and task
 notifications for it are accepted and stored as always, and nothing starts a
 turn for it by itself: not a task that ends, not an input that waits, not a

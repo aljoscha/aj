@@ -665,7 +665,7 @@ mod tests {
     use super::{Committed, Journal};
     use crate::log::{
         AgentLog, LogEntry, LogEntryKind, SessionLog, SessionSettings,
-        test_support::fail_sqlite_commits,
+        test_support::{fail_sqlite_commits, lock_database},
     };
     use crate::persistence::ProjectSessions;
 
@@ -795,16 +795,6 @@ mod tests {
             Some(&fused),
             "the first failure stays the log's failure"
         );
-    }
-
-    /// A second connection that holds the session database's write lock,
-    /// as another process's bulk import does.
-    fn lock_database(log: &SessionLog) -> rusqlite::Connection {
-        let other = rusqlite::Connection::open(log.path()).expect("open the database");
-        other
-            .execute_batch("BEGIN IMMEDIATE")
-            .expect("take the lock");
-        other
     }
 
     #[tokio::test]
@@ -1534,6 +1524,41 @@ mod tests {
         }
         // It is not part of what the sub-agent's model reads.
         assert_eq!(convo.agent_messages().len(), 1);
+    }
+
+    /// A run gets one end record. A second end is refused and stores
+    /// nothing, and the log takes the entries that follow.
+    #[tokio::test]
+    async fn a_second_end_of_a_run_is_refused() {
+        let (_dir, log) = fresh_log();
+        AgentLog::main(&mut *log.lock().await)
+            .add_message(user_msg("hi"))
+            .expect("u");
+        let agent = TestAgent::new(&log);
+        agent.start(sub_start(1, "do thing")).await.expect("start");
+        let end = |conclusion, report| {
+            let journal = &agent.journal;
+            journal.sub_agent_end(AgentId::Main, 1, conclusion, report)
+        };
+        let first = end(SubAgentConclusion::Completed, "found it").await;
+        assert!(first.expect("store the end").is_some());
+
+        let second = end(SubAgentConclusion::Failed, "sub-agent interrupted").await;
+        let refused = second.expect_err("a second end is refused").to_string();
+        assert!(refused.contains("already has its end record"), "{refused}");
+        assert_eq!(agent.journal.turn(AgentId::Sub(1)), crate::TurnState::Idle);
+
+        // A later turn of the sub-agent is stored after the one end.
+        let later = agent.message(AgentId::Sub(1), user_msg("and now?")).await;
+        later.expect("the log is still writable");
+        let log = log.lock().await;
+        let head = log.latest_leaf(AgentId::Sub(1)).expect("the run");
+        let run = log.all().linearize(&head, AgentId::Sub(1));
+        let ends = run.entries().iter().filter_map(|entry| match &entry.entry {
+            LogEntryKind::SubAgentEnd { report, .. } => Some(report.as_str()),
+            _ => None,
+        });
+        assert_eq!(ends.collect::<Vec<_>>(), ["found it"]);
     }
 
     #[tokio::test]

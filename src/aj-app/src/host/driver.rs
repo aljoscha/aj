@@ -132,6 +132,10 @@ pub(crate) struct Driver {
     /// User goal input not yet admitted by Main. A yield decided against
     /// the earlier objective must not swallow that request to continue.
     goal_resume_pending: bool,
+    /// A task ended since the runs that lost their owner were last looked
+    /// for (see [`Self::end_unended_turns`]). An event is folded where
+    /// nothing can be awaited, so the driver loop does the looking.
+    task_ended: bool,
     goal: goal::GoalRun,
     /// Set once this materialization was ended from inside a request (see
     /// [`Self::stop_with`]). The driver loop returns when it sees it.
@@ -163,6 +167,7 @@ impl Driver {
             cancelling: HashMap::new(),
             waiting_for_input: false,
             goal_resume_pending: false,
+            task_ended: false,
             goal,
             stopped: false,
             goal_revision,
@@ -264,6 +269,13 @@ impl Driver {
             if self.stopped {
                 return;
             }
+            if std::mem::take(&mut self.task_ended) {
+                self.end_unended_turns(None).await;
+                if self.stopped {
+                    return;
+                }
+                self.refresh_state();
+            }
             // What this pass decided about the goal is committed before the
             // next request is taken, and the goal continues only from a
             // committed state.
@@ -356,6 +368,7 @@ impl Driver {
             AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
         );
         self.observe_turn_bracket(&event);
+        self.task_ended |= matches!(event, AgentEvent::TaskEnd { .. });
         self.publish_event(event);
         // A turn this task drives ends at its join, which is where what
         // the user asked for since a cancel is looked at.
@@ -417,7 +430,7 @@ impl Driver {
         if agent == AgentId::Main {
             self.goal.finish(&outcome);
         }
-        self.end_unended_turns(agent).await;
+        self.end_unended_turns(Some(agent)).await;
         if self.stopped {
             return;
         }
@@ -540,17 +553,32 @@ impl Driver {
         self.refresh_state();
     }
 
-    /// Store as idle the turns that the joined task of `agent` left
-    /// stored as working. An agent stores its own turn's end (see
-    /// [`aj_agent::store::SessionStore::turn_ended`]), so this is for a
-    /// turn that never got there, and it is the one place that ends a
-    /// turn for its agent:
+    /// End the turns that are stored as working and that nothing will end.
+    /// An agent stores its own turn's end (see
+    /// [`aj_agent::store::SessionStore::turn_ended`]), and the tool call
+    /// that runs a foreground sub-agent stores the end of its run, also
+    /// under a cancel, which reaches the sub-agent through the call. So
+    /// this is for a turn that never got there, and it is the one place
+    /// that ends a turn for its agent:
     ///
-    /// - `agent`'s own, when its task panicked.
-    /// - A sub-agent's that the main agent's turn ran inside a tool call
-    ///   and dropped, by a cancel or a panic. A main turn's end bounds
-    ///   every such turn. A turn this task drives and a background run
-    ///   are not the main turn's and go on.
+    /// - `joined`'s own, when its task panicked. It is stored as idle.
+    /// - A foreground sub-agent's run whose tool call is gone without
+    ///   having ended it (see
+    ///   [`aj_agent::SubAgentRegistry::caller_gone`]): the call panicked,
+    ///   it was dropped with a turn that did, or a failure of the store
+    ///   ended it. The run is closed as the next open closes one a dead
+    ///   host left (see [`crate::recovery::settle_working_sub_agent`]): it
+    ///   gets its end record, its open tool calls are answered, and it is
+    ///   stored as stopped.
+    ///
+    /// A run whose call lives is its call's to end, whatever the call
+    /// belongs to: a turn, or a Code Mode cell that outlives the turn that
+    /// opened it. A background run is its task's. A turn this task drives
+    /// ends at its own join. None of them is touched here.
+    ///
+    /// A call goes away with the turn or with the cell it ran in, so this
+    /// runs when a turn is joined, with `joined` as its agent, and after a
+    /// task ended, with none.
     ///
     /// A draining session is closed for writing (see [`Self::wind_down`]),
     /// so nothing is stored for it. A turn the host stops stays marked
@@ -558,35 +586,50 @@ impl Driver {
     /// agent's as interrupted and closes a sub-agent's run.
     ///
     /// A write that finds the database busy is made again (see
-    /// [`aj_session::Journal::set_turn`]). One that fails ends the session
-    /// (see [`Self::stop_with`]): the stored state is what says whether a
-    /// sub-agent is busy, so a host that went on would hold an agent busy
-    /// that no turn will ever end. The next open settles the turn as it
-    /// settles one a dead host left.
-    async fn end_unended_turns(&mut self, agent: AgentId) {
+    /// [`aj_session::Journal::set_turn`] and
+    /// [`crate::recovery::close_working_run`]). One that fails ends the
+    /// session (see [`Self::stop_with`]): the stored state is what says
+    /// whether a sub-agent is busy, so a host that went on would hold an
+    /// agent busy that no turn will ever end. The next open settles the
+    /// turn as it settles one a dead host left.
+    async fn end_unended_turns(&mut self, joined: Option<AgentId>) {
         let journal = self.session.core.journal.clone();
-        let mut left = vec![agent];
-        if agent == AgentId::Main {
-            let tasks = &self.session.core.task_registry;
-            let dropped = journal.working_subs().into_iter();
-            left.extend(
-                dropped
-                    .filter(|n| !tasks.agent_task_running(*n))
-                    .map(AgentId::Sub),
-            );
-        }
-        for agent in left {
+        let registry = &self.session.core.registry;
+        let dropped = journal.working_subs().into_iter();
+        let dropped = dropped.filter(|n| registry.caller_gone(*n));
+        let left: Vec<_> = joined
+            .into_iter()
+            .chain(dropped.map(AgentId::Sub))
+            .collect();
+        for owner in left {
             if self.session.is_draining()
-                || self.turns.is_driving(agent)
-                || journal.turn(agent) != TurnState::Working
+                || self.turns.is_driving(owner)
+                || journal.turn(owner) != TurnState::Working
             {
                 continue;
             }
-            if let Err(error) = journal.set_turn(agent, TurnState::Idle).await {
-                tracing::warn!("could not record that {agent:?}'s turn ended: {error}");
+            let ended = match owner {
+                AgentId::Sub(n) if Some(owner) != joined => self.close_dropped_run(n).await,
+                _ => journal
+                    .set_turn(owner, TurnState::Idle)
+                    .await
+                    .map_err(Into::into),
+            };
+            if let Err(error) = ended {
+                tracing::warn!("could not record that {owner:?}'s turn ended: {error:#}");
                 self.stop_with(turn_end_unsaved_message(&error)).await;
             }
         }
+    }
+
+    /// Close the run of sub-agent `n`, whose tool call is gone without
+    /// having ended it. The live sub-agent holds less than its thread now
+    /// does, so it is let go and built from the store when it is next
+    /// used.
+    async fn close_dropped_run(&self, n: usize) -> anyhow::Result<()> {
+        crate::recovery::close_working_run(&self.session.core.journal, n).await?;
+        self.session.core.registry.remove(n);
+        Ok(())
     }
 
     // -- publishing ------------------------------------------------------
@@ -1967,7 +2010,7 @@ fn confirmed(entry: &aj_session::EntryRef, confirmation: String) -> CommandOutco
 }
 
 /// What clients are told when the end of a turn could not be stored.
-fn turn_end_unsaved_message(error: &aj_session::SessionError) -> String {
+fn turn_end_unsaved_message(error: &anyhow::Error) -> String {
     format!(
         "Saving this session failed: the end of a turn could not be stored ({error}). AJ stopped \
          the session and opens it again from what is stored."

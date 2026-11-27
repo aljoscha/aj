@@ -41,10 +41,11 @@ fn tools_for_turn(
     let mut tools = builtin_tools_for_model(options, disabled, family);
     if !include_agent_tool {
         tools.retain(|tool| {
-            !matches!(
+            let mains = matches!(
                 tool.name.as_str(),
-                "agent" | "oracle" | "create_goal" | "get_goal" | "update_goal" | "wait"
-            )
+                "create_goal" | "get_goal" | "update_goal" | "wait"
+            );
+            !tool.runs_child_agent && !mains
         });
     }
     tools

@@ -65,7 +65,7 @@ pub use id::is_valid_session_id;
 pub use journal::{Committed, Journal, JournalGuard};
 pub use lock::{LockHolder, LockMetadata, SessionLock};
 #[cfg(any(test, feature = "test-support"))]
-pub use log::test_support::{fail_sqlite_commits, jsonl_session};
+pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{
     BranchRead, BranchView, ClientBlock, ContextFileRecord, ContextSkillRecord, DISPLAY_TAIL,
     Entries, EntryId, EntryRef, Found, LeftSubAgent, LogEntry, LogEntryKind, LogSnapshot, Page,
