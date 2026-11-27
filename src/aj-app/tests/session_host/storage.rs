@@ -39,8 +39,17 @@ fn compacted_long_ago(persistence: &ProjectSessions) -> (String, Vec<String>) {
             let (kept, retained) = (prompts[100].clone(), vec![prompts[3].clone()]);
             let filter = aj_agent::events::AgentId::Main;
             let usage = Default::default();
-            log.append_compaction(filter, "SUMMARY".into(), kept, retained, 1, None, usage)
-                .unwrap();
+            log.append_compaction(
+                filter,
+                "SUMMARY".into(),
+                kept,
+                retained,
+                1,
+                None,
+                None,
+                usage,
+            )
+            .unwrap();
         }
     }
     (log.session_id().to_string(), prompts)

@@ -48,10 +48,11 @@ fn summary_text(message: &AssistantMessage) -> Result<String, &'static str> {
 /// Outcome of a compaction run. Progress is also emitted on the event bus.
 #[derive(Debug)]
 pub enum CompactionOutcome {
-    /// Compaction ran. Token counts are estimated occupancy.
+    /// Compaction ran. Token counts are estimated occupancy, as the
+    /// checkpoint stores them.
     Compacted {
         tokens_before: u64,
-        tokens_after: u64,
+        tokens_after: Option<u64>,
     },
     /// Nothing to compact (session too small or already compacted).
     NothingToDo,
@@ -115,18 +116,19 @@ pub async fn run_compaction(
     };
     let plan = match read {
         Some(read) => match tokio::task::spawn_blocking(move || read.read()).await {
-            Ok(Ok(read)) => {
-                let branch = read.agent_branch(AgentId::Main);
-                let branch = branch.as_ref();
-                Ok(branch.and_then(|b| planning::prepare_compaction(b, keep_recent_tokens)))
-            }
+            Ok(Ok(read)) => Ok(read.agent_branch(AgentId::Main).and_then(|branch| {
+                let plan = planning::prepare_compaction(&branch, keep_recent_tokens)?;
+                Some((plan, branch))
+            })),
             Ok(Err(error)) => Err(error.to_string()),
             Err(error) => Err(error.to_string()),
         },
         None => Ok(None),
     };
-    let plan = match plan {
-        Ok(Some(plan)) => plan,
+    // The branch is kept to estimate what the checkpoint leaves, once its
+    // summary is written.
+    let (plan, branch) = match plan {
+        Ok(Some(planned)) => planned,
         Ok(None) => return finish_nothing(agent, reason, keep_recent_tokens).await,
         Err(error) => return finish_failed(journal, reason, 0, error).await,
     };
@@ -240,6 +242,11 @@ pub async fn run_compaction(
     // which is what tells a client that the compaction ended.
     emit_progress(agent, CompactionPhase::Saving).await;
     let tokens_before = plan.tokens_before;
+    // What the next request sends: the tail's last response reported the
+    // context before the summary, so the estimate is of the projection.
+    // It is stored with the checkpoint, where every client reads it.
+    let tokens_after = planning::estimate_compacted_context(&branch, &plan, &summary);
+    drop(branch);
     let committed = journal
         .record(|log| {
             // Cancellation before the commit boundary leaves history untouched.
@@ -254,6 +261,7 @@ pub async fn run_compaction(
                 plan.first_kept_entry_id.clone(),
                 plan.retained_user_entry_ids.clone(),
                 tokens_before,
+                tokens_after,
                 Some(plan.file_ops.clone()),
                 summarizer_usage.clone(),
             )?;
@@ -270,25 +278,20 @@ pub async fn run_compaction(
             // a user/tool-result message so `continue_turn` can re-drive
             // inference against the reduced context.
             trim_trailing_failed_assistant(&mut messages);
-            // The just-appended compaction sits at the head, so the
-            // retained tail's assistant `usage` is stale; the
-            // compaction-aware estimate uses the projection's heuristic
-            // size instead, which is what the next turn will actually send.
-            let after = planning::estimate_branch_context(&branch).tokens;
             agent.reseed_transcript(messages);
             // The checkpoint is committed, and its entry tells every
             // reader that the compaction ended and what it cost.
             agent.account_usage(&summarizer_usage);
-            Ok(Some(after))
+            Ok(Some(()))
         })
         .await;
-    let tokens_after = match committed {
-        Ok(Some(after)) => after,
+    match committed {
+        Ok(Some(())) => {}
         Ok(None) => return finish_canceled(agent).await,
         Err(err) => {
             return finish_failed(journal, reason, tokens_before, err.to_string()).await;
         }
-    };
+    }
 
     CompactionOutcome::Compacted {
         tokens_before,
@@ -557,11 +560,17 @@ mod tests {
             let LogEntryKind::Compaction {
                 retained_user_entry_ids,
                 first_kept_entry_id,
+                tokens_after,
                 ..
             } = &branch.entries().last().unwrap().entry
             else {
                 panic!("checkpoint missing")
             };
+            // The checkpoint stores what the context holds after it, as
+            // an estimate over the whole stored branch gives it.
+            let left = planning::estimate_branch_context(&branch).tokens;
+            assert!(left > 0);
+            assert_eq!(*tokens_after, Some(left));
             assert!(
                 retained_user_entry_ids.len() >= 3,
                 "both original requests and steering were outside the tail"

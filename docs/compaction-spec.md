@@ -37,6 +37,11 @@ end. It changes only the projection. The entry holds:
   the model sees them in the user role. An absent field retains none.
 - `tokens_before`: estimated context tokens before the compaction. It is
   shown in the UI and not used by projection.
+- `tokens_after`: estimated context tokens once the checkpoint is the
+  branch's last entry. The host estimates it when it compacts, and a
+  client shows the stored number. It is absent on a checkpoint written
+  before it was stored. A client shows that one without it and estimates
+  nothing.
 - `details`: the files read and modified in the summarized range, when
   there are any (section 4.4).
 - `usage`: the priced usage summed across the summarizer calls.

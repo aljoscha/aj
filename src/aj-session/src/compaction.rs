@@ -240,6 +240,23 @@ pub fn estimate_branch_context(branch: &BranchView) -> ContextEstimate {
     }
 }
 
+/// Estimate what the model context of `branch` holds once the compaction
+/// `plan` describes is stored with `summary`: the number its entry
+/// carries as `tokens_after`. `branch` is the one `plan` was made from.
+///
+/// No response follows a new checkpoint, so this is the heuristic size of
+/// the projection, as [`estimate_branch_context`] reports for the branch
+/// once the checkpoint is its last entry.
+pub fn estimate_compacted_context(
+    branch: &BranchView,
+    plan: &CompactionPlan,
+    summary: &str,
+) -> Option<u64> {
+    let (first_kept, retained) = (&plan.first_kept_entry_id, &plan.retained_user_entry_ids);
+    let messages = branch.messages_after_compaction(summary, first_kept, retained)?;
+    Some(messages.iter().map(estimate_message_tokens).sum())
+}
+
 /// Whether occupancy has crossed the configured fraction of the window.
 /// `threshold` is a fraction in (0, 1]; `context_tokens` and
 /// `context_window` are absolute token counts.
@@ -777,6 +794,7 @@ mod tests {
                 first_kept_entry_id: first_kept.to_string(),
                 retained_user_entry_ids: Vec::new(),
                 tokens_before: 0,
+                tokens_after: None,
                 details: None,
                 usage: Default::default(),
             },

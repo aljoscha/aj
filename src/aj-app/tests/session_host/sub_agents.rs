@@ -127,6 +127,7 @@ fn later_compacted(log: &mut aj_session::SessionLog) {
         vec![],
         1,
         None,
+        None,
         usage,
     )
     .expect("append a compaction");

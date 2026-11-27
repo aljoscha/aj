@@ -260,8 +260,7 @@ impl Journal {
     /// Send what every write from now on publishes to the returned stream.
     /// The entries the receiver gets are already stored. Writes arrive in
     /// commit order, so the entries each one appended have higher positions
-    /// than those of the write before. A compaction's write also carries
-    /// the user's earlier messages it kept, at their earlier positions.
+    /// than those of the write before.
     ///
     /// A dropped receiver is ignored, so an absent consumer never fails a
     /// write.
@@ -2007,6 +2006,7 @@ mod tests {
                     first_kept.clone(),
                     Vec::new(),
                     100,
+                    None,
                     None,
                     aj_models::types::Usage::default(),
                 )

@@ -65,23 +65,13 @@ fn whole_view(log: &SessionLog, shown_from: u64) -> ClientView {
     client_view(log, &start, &block.entries)
 }
 
-/// Every transcript of `chat`, row by row. The occupancy a compaction
-/// reports is left out: it is estimated from the messages held, which may
-/// not reach back to the first entry an older compaction kept.
+/// Every transcript of `chat`, row by row.
 fn rows(chat: &ChatState) -> Vec<(AgentId, Vec<CanonicalEntry>)> {
     assert_no_dangling(chat);
     let state = CanonicalState::of_reduced(chat, &AgentLifecycle::default());
     let agents = state.agents.into_iter();
     agents
-        .map(|agent| {
-            let mut entries = agent.entries;
-            for entry in &mut entries {
-                if let CanonicalEntry::Compaction { tokens_after, .. } = entry {
-                    *tokens_after = 0;
-                }
-            }
-            (agent.agent, entries)
-        })
+        .map(|agent| (agent.agent, agent.entries))
         .filter(|(_, entries)| !entries.is_empty())
         .collect()
 }
@@ -319,6 +309,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
         kept,
         vec![],
         1,
+        None,
         None,
         Default::default(),
     )

@@ -1221,7 +1221,7 @@ pub enum CanonicalEntry {
     },
     Compaction {
         tokens_before: u64,
-        tokens_after: u64,
+        tokens_after: Option<u64>,
         summary: String,
         entry: Option<String>,
     },

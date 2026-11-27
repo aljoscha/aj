@@ -14815,8 +14815,17 @@ async fn a_reopened_session_sends_the_model_its_whole_context() {
                 let (kept, retained) = (prompts[100].clone(), vec![prompts[3].clone()]);
                 let filter = AgentId::Main;
                 let usage = Default::default();
-                log.append_compaction(filter, "SUMMARY".into(), kept, retained, 1, None, usage)
-                    .unwrap();
+                log.append_compaction(
+                    filter,
+                    "SUMMARY".into(),
+                    kept,
+                    retained,
+                    1,
+                    None,
+                    None,
+                    usage,
+                )
+                .unwrap();
             }
         }
         add(&mut log, call("dangling".into()));

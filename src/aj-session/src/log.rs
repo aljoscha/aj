@@ -622,10 +622,20 @@ impl BranchView {
             LogEntryKind::Message { message } => Some(expand_message(message.clone())),
             _ => None,
         };
-        let Some((k, summary, retained_users)) = self.kept() else {
-            return self.entries.iter().filter_map(message).collect();
-        };
+        match self.kept() {
+            Some((k, summary, retained)) => self.compacted(k, summary, retained),
+            None => self.entries.iter().filter_map(message).collect(),
+        }
+    }
 
+    /// The agent transcript of a compaction that keeps the entries from
+    /// index `k` on, with `summary` and the earlier user messages
+    /// `retained_users` in front of them.
+    fn compacted(&self, k: usize, summary: &str, retained_users: &[EntryId]) -> Vec<AgentMessage> {
+        let message = |entry: &LogEntry| match &entry.entry {
+            LogEntryKind::Message { message } => Some(expand_message(message.clone())),
+            _ => None,
+        };
         let mut out: Vec<AgentMessage> = Vec::new();
         let users = retained_user_messages(&self.entries[..k], retained_users);
         if !users.is_empty() {
@@ -641,6 +651,25 @@ impl BranchView {
         out.push(crate::compaction::summary_message(summary));
         out.extend(self.entries[k..].iter().filter_map(message));
         out
+    }
+
+    /// The messages the model is sent once a compaction with this
+    /// summary, first kept entry and retained user messages is the
+    /// branch's last. `None` when the branch does not hold `first_kept`.
+    pub(crate) fn messages_after_compaction(
+        &self,
+        summary: &str,
+        first_kept: &EntryId,
+        retained_users: &[EntryId],
+    ) -> Option<Vec<Message>> {
+        let k = self.entries.iter().position(|e| &e.id == first_kept)?;
+        let messages = self.compacted(k, summary, retained_users);
+        Some(
+            messages
+                .iter()
+                .filter_map(|m| m.to_projected_wire())
+                .collect(),
+        )
     }
 
     /// Extract the session settings recorded on this path. One
@@ -725,8 +754,8 @@ pub struct LogSnapshot {
 ///   and compactions are read from them, and they are few
 /// - the main agent's last response before `from`, which names the model
 ///   in use there
-/// - the user's messages that the compactions from `from` on kept. The
-///   last one's are part of the model context.
+/// - in a read of the model context, the user's messages that the
+///   compactions from `from` on kept. The last one's are part of it.
 ///
 /// and the meta entries, which belong to every branch. `from` is at or
 /// before the start of the branch's model context.
@@ -997,8 +1026,13 @@ impl BranchPlan {
         }
 
         // What stands in for the main agent's messages before the window.
-        let window = entries.range(from..).map(|(_, (_, entry))| entry);
-        let mut wanted = kept_messages(store, session, threads, &ancestry, window)?;
+        // The user's messages a compaction kept are model context, which
+        // a client's window is not read for.
+        let mut wanted = BTreeMap::new();
+        if scope != Scope::Window {
+            let window = entries.range(from..).map(|(_, (_, entry))| entry);
+            wanted = kept_messages(store, session, threads, &ancestry, window)?;
+        }
         wanted.extend(last_response(store, threads, &ancestry, from)?);
         if scope == (Scope::Context { users: true }) {
             let spans = spans_before(threads, &ancestry, from);
@@ -1162,8 +1196,7 @@ impl BranchRead {
 impl BranchPlan {
     /// The entries a view of the branch shows after position `after`:
     /// those of its threads, of the sub-agent runs on it and the meta
-    /// entries, with the user's earlier messages a compaction among them
-    /// kept.
+    /// entries.
     fn read_after(
         &self,
         store: &crate::sqlite::SqliteStore,
@@ -1204,12 +1237,6 @@ impl BranchPlan {
                 }
             }
         }
-        let read = entries.values().map(|(_, entry)| entry);
-        let mut wanted = kept_messages(store, &self.session_id, threads, &ancestry, read)?;
-        wanted.retain(|seq, _| !entries.contains_key(seq));
-        for (seq, thread, entry) in read_entries(store, &self.session_id, wanted)? {
-            entries.insert(seq, (thread, entry));
-        }
         Ok(entries)
     }
 
@@ -1245,11 +1272,10 @@ impl BranchPlan {
                         entries.insert(seq, (*thread, entry));
                     }
                 }
-                let page = entries.values().map(|(_, entry)| entry);
-                let mut wanted = kept_messages(store, session, threads, &ancestry, page)?;
-                wanted.extend(last_response(store, threads, &ancestry, start)?);
-                wanted.retain(|seq, _| !entries.contains_key(seq));
-                for (seq, thread, entry) in read_entries(store, session, wanted)? {
+                let wanted = last_response(store, threads, &ancestry, start)?;
+                for (seq, thread, entry) in
+                    read_entries(store, session, wanted.into_iter().collect())?
+                {
                     entries.insert(seq, (thread, entry));
                 }
                 usage = Some(usage_before(store, threads, &ancestry, start)?);
@@ -1324,8 +1350,7 @@ fn on_branch(ancestry: &[(usize, u64)], thread: usize, seq: u64) -> bool {
 /// Where the user's messages sit that the compactions among `entries`
 /// kept, on the branch whose threads are `ancestry`: position and
 /// thread. A compaction names them by id, and they may lie far before it.
-/// The last compaction's are part of the model context. An earlier one's
-/// are what the occupancy it reports is estimated from.
+/// The last compaction's are part of the model context.
 fn kept_messages<'a>(
     store: &crate::sqlite::SqliteStore,
     session: &str,
@@ -2836,35 +2861,6 @@ impl SessionLog {
             store.refuse_entry_writes();
         }
         let session = &self.session_id;
-        // A reader estimates what a compaction left from the messages of
-        // the user it kept, and may not hold them, so they are published
-        // with it. They are read before the write: a read that fails
-        // refuses the compaction, and no reader is left with less than
-        // another.
-        let mut kept = Vec::new();
-        if let Some((entry, target)) = &entry
-            && matches!(entry.entry, LogEntryKind::Compaction { .. })
-            && shared.stored
-        {
-            let threads = &self.threads;
-            let at = match target {
-                Target::Thread(thread) => threads.get(*thread).map(|end| (*thread, end.tip)),
-                Target::Draft => self.draft.as_ref().and_then(|draft| {
-                    let from = draft.from.as_ref()?;
-                    Some((threads.thread_of(from.thread)?, from.seq))
-                }),
-                Target::Run { .. } => None,
-            };
-            let ancestry = threads.ancestry(at);
-            let wanted = kept_messages(
-                store,
-                session,
-                threads,
-                &ancestry,
-                [entry.as_ref()].into_iter(),
-            )?;
-            kept = read_entries(store, session, wanted)?;
-        }
         let now = Utc::now();
         let mut write = match draft {
             Some(draft) if !shared.stored => store.begin_session(session, &draft.annotations, now),
@@ -2966,10 +2962,6 @@ impl SessionLog {
                 }
             };
             self.land(index, entry, landed.seq);
-            // They go out with the compaction, before it.
-            let kept = kept.into_iter();
-            self.committed
-                .extend(kept.map(|(seq, thread, entry)| (seq, thread, Arc::new(entry))));
             self.committed.push((landed.seq, index, Arc::clone(entry)));
         }
         if started {
@@ -3302,8 +3294,7 @@ impl SessionLog {
     }
 
     /// Take what this log committed since the last call: every entry
-    /// with its position and thread, in commit order, and with a
-    /// compaction the user's earlier messages it kept. The journal
+    /// with its position and thread, in commit order. The journal
     /// publishes it.
     pub(crate) fn take_committed(&mut self) -> Entries {
         let committed = std::mem::take(&mut self.committed);
@@ -3902,6 +3893,7 @@ impl SessionLog {
         first_kept_entry_id: EntryId,
         retained_user_entry_ids: Vec<EntryId>,
         tokens_before: u64,
+        tokens_after: Option<u64>,
         details: Option<crate::compaction::CompactionDetails>,
         usage: aj_models::types::Usage,
     ) -> Result<EntryRef, SessionError> {
@@ -3960,6 +3952,7 @@ impl SessionLog {
                 first_kept_entry_id,
                 retained_user_entry_ids,
                 tokens_before,
+                tokens_after,
                 details,
                 usage,
             },
@@ -6256,6 +6249,7 @@ mod tests {
                 vec![],
                 1000,
                 None,
+                None,
                 aj_models::types::Usage::default(),
             )
             .expect("compact");
@@ -6458,6 +6452,7 @@ mod tests {
             first_kept.id,
             Vec::new(),
             1_000,
+            None,
             None,
             aj_models::types::Usage::default(),
         )
@@ -6676,6 +6671,7 @@ mod tests {
             unnamed_tip.id,
             Vec::new(),
             100,
+            None,
             None,
             aj_models::types::Usage::default(),
         )
@@ -7157,6 +7153,7 @@ mod tests {
                 first_kept.clone(),
                 vec![retained_user.clone()],
                 1234,
+                Some(321),
                 Some(details),
                 usage,
             )
@@ -7186,6 +7183,7 @@ mod tests {
                 first_kept_entry_id,
                 retained_user_entry_ids,
                 tokens_before,
+                tokens_after,
                 details,
                 usage,
             } => {
@@ -7193,6 +7191,7 @@ mod tests {
                 assert_eq!(first_kept_entry_id, &first_kept);
                 assert_eq!(retained_user_entry_ids, &[retained_user]);
                 assert_eq!(*tokens_before, 1234);
+                assert_eq!(*tokens_after, Some(321));
                 // The durability edge: the summarizer's spend has no
                 // other entry, so a field that does not survive the
                 // round trip loses it outright.
@@ -7223,6 +7222,7 @@ mod tests {
                 "no-such-id".into(),
                 Vec::new(),
                 0,
+                None,
                 None,
                 aj_models::types::Usage::default(),
             )
@@ -7265,6 +7265,7 @@ mod tests {
                     ids,
                     0,
                     None,
+                    None,
                     aj_models::types::Usage::default(),
                 ),
                 Err(SessionError::InvalidAppend(_))
@@ -7278,6 +7279,7 @@ mod tests {
             .append(
                 AgentId::Main,
                 LogEntryKind::Compaction {
+                    tokens_after: None,
                     summary: "SUMMARY".into(),
                     first_kept_entry_id: kept.clone(),
                     retained_user_entry_ids: vec![
@@ -7329,6 +7331,7 @@ mod tests {
             kept_user,
             Vec::new(),
             999,
+            None,
             None,
             aj_models::types::Usage::default(),
         )
@@ -7405,6 +7408,7 @@ mod tests {
             first_kept,
             Vec::new(),
             999,
+            None,
             None,
             aj_models::types::Usage::default(),
         )
@@ -7527,6 +7531,7 @@ mod tests {
                 user.id.clone(),
                 Vec::new(),
                 42,
+                None,
                 None,
                 aj_models::types::Usage::default(),
             )

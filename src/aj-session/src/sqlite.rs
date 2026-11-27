@@ -3129,6 +3129,7 @@ mod tests {
             first_kept_entry_id: "b1".into(),
             retained_user_entry_ids: vec!["u1".into()],
             tokens_before: 9,
+            tokens_after: Some(4),
             details: None,
             usage: Default::default(),
         };

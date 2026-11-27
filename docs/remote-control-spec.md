@@ -253,8 +253,7 @@ internally tagged with `kind`:
   absent for the main agent's. `parent` is `[thread, seq]`, the entry
   the thread continues from, absent for the session's first thread. A
   fork and a sub-agent's run are announced this way, with their first
-  entry. A frame may also carry entries at earlier positions that a
-  later one needs: with a compaction, the user's messages it kept.
+  entry.
   `start` is `{from, usage, shown_from}`, present on the first frame of
   an attach block that starts afresh (section 5.5).
 - `event`: `{kind, session, epoch, event}` where `event` is a
@@ -516,9 +515,8 @@ reader of a window needs and cannot derive from it:
 
 - `from`: the position the window starts at, which is at or before the
   start of the model context. Of the branch before it the block carries
-  the state entries (settings, goals, the environment, compactions), the
-  main agent's last response, and the user's messages a compaction in
-  the window kept. A sub-agent's run that reaches into the window comes
+  the state entries (settings, goals, the environment, compactions) and
+  the main agent's last response. A sub-agent's run that reaches into the window comes
   whole. One that ended before it does not come and is not shown.
 - `usage`: what the main agent's completed responses before `from`
   reported. A client's totals are this plus what the entries it holds

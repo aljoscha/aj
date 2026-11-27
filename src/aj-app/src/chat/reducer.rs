@@ -2326,16 +2326,17 @@ mod tests {
         assert_eq!(last.source_entry.as_deref(), Some(checkpoint.id.as_str()));
         assert_eq!(last.usage.turn_input, 900);
         // The summarizer's prompt is spend, not the model's retained context.
-        assert_ne!(row.tokens_after, 900);
+        assert_eq!(row.tokens_after, Some(300), "the stored estimate");
         assert_eq!(
             s.footers().context_usage(AgentId::Main).tokens,
-            Some(row.tokens_after)
+            row.tokens_after
         );
     }
 
     /// The main agent's context is compacted from the entry `first_kept`
     /// on: the checkpoint is stored, with `spent` input tokens of the
-    /// summarizer, and the client is sent the commit.
+    /// summarizer and a quarter of `tokens_before` as what it leaves, and
+    /// the client is sent the commit.
     fn compact(
         state: &mut ChatState,
         host: &mut Watcher,
@@ -2354,6 +2355,7 @@ mod tests {
             first_kept.id.clone(),
             Vec::new(),
             tokens_before,
+            Some(tokens_before / 4),
             None,
             usage,
         );
@@ -3188,11 +3190,11 @@ mod tests {
 
         compact(&mut s, &mut host, &first, "summary", 100, 900);
         let kept = compaction_row(&s).tokens_after;
-        assert_ne!(kept, 900, "the estimate is not the summarizer's spend");
+        assert_eq!(kept, Some(25), "the stored estimate, not the spend");
         assert_eq!(
             s.footers().context_usage(AgentId::Main),
             crate::footer::ContextUsage {
-                tokens: Some(kept),
+                tokens: kept,
                 context_window: 200_000,
             }
         );

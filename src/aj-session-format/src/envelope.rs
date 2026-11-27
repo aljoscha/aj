@@ -109,8 +109,8 @@ impl Entries<SentEntry> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewStart {
     /// Position the window starts at. Of the branch before it the
-    /// reader is given the state entries, the main agent's last response
-    /// and the user's messages a compaction kept.
+    /// reader is given the state entries and the main agent's last
+    /// response.
     pub from: u64,
     /// What the main agent's completed responses before `from` reported.
     pub usage: Usage,

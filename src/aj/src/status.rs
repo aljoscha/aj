@@ -519,6 +519,7 @@ mod tests {
             Vec::new(),
             100,
             None,
+            None,
             Default::default(),
         );
         checkpoint.expect("store the checkpoint");

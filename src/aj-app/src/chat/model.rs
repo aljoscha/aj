@@ -230,7 +230,8 @@ pub struct SubAgentEntry {
 #[derive(Debug)]
 pub struct CompactionEntry {
     pub tokens_before: u64,
-    pub tokens_after: u64,
+    /// `None` for a checkpoint stored without it.
+    pub tokens_after: Option<u64>,
     pub summary: String,
     /// The compaction checkpoint log entry this row reports on.
     pub entry: Option<String>,

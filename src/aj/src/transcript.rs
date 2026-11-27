@@ -1567,8 +1567,14 @@ fn build_compaction_markdown(
 /// Header line for a compaction row: `Context compacted: 152k → 48k
 /// tokens (freed 68%)`. `freed` is `0` when occupancy didn't drop (a
 /// degenerate compaction), avoiding a misleading negative percentage.
+/// A checkpoint stored without `tokens_after` reads `Context compacted:
+/// 152k tokens before`.
 #[allow(clippy::as_conversions)]
-fn compaction_header(tokens_before: u64, tokens_after: u64) -> String {
+fn compaction_header(tokens_before: u64, tokens_after: Option<u64>) -> String {
+    let Some(tokens_after) = tokens_after else {
+        let before = format_tokens(tokens_before);
+        return format!("Context compacted: {before} tokens before");
+    };
     let freed = if tokens_before > tokens_after && tokens_before > 0 {
         ((tokens_before - tokens_after) as f64 / tokens_before as f64 * 100.0).round() as u64
     } else {
@@ -4701,23 +4707,28 @@ mod tests {
     #[test]
     fn compaction_header_states_freed_percentage_and_clamps() {
         assert_eq!(
-            compaction_header(100_000, 25_000),
+            compaction_header(100_000, Some(25_000)),
             "Context compacted: 100k → 25k tokens (freed 75%)",
         );
         assert_eq!(
-            compaction_header(1_000, 2_000),
+            compaction_header(1_000, Some(2_000)),
             "Context compacted: 1.0k → 2.0k tokens (freed 0%)",
         );
         assert_eq!(
-            compaction_header(0, 0),
+            compaction_header(0, Some(0)),
             "Context compacted: 0 → 0 tokens (freed 0%)",
+        );
+        // A checkpoint stored without what it left states no reduction.
+        assert_eq!(
+            compaction_header(100_000, None),
+            "Context compacted: 100k tokens before",
         );
     }
 
     fn compaction(summary: &str) -> Transcript {
         transcript_with(EntryKind::Compaction(CompactionEntry {
             tokens_before: 100_000,
-            tokens_after: 25_000,
+            tokens_after: Some(25_000),
             summary: summary.into(),
             entry: None,
         }))

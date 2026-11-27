@@ -512,6 +512,7 @@ mod tests {
             Vec::new(),
             1_000,
             None,
+            None,
             usage,
         )
         .unwrap();

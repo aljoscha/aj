@@ -409,6 +409,7 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
             u2.clone(),
             vec![u1],
             9,
+            Some(4),
             None,
             usage,
         )
@@ -436,6 +437,12 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
         .export_jsonl(&id, &root.path().join("exported"))
         .unwrap();
     let exported = aj_session::read_jsonl(&file).unwrap();
+    // What the compaction left is exported with it.
+    let left = exported.iter().find_map(|entry| match &entry.entry {
+        LogEntryKind::Compaction { tokens_after, .. } => Some(*tokens_after),
+        _ => None,
+    });
+    assert_eq!(left, Some(Some(4)));
     let written = exported
         .iter()
         .map(|entry| (entry.id.clone(), entry.parent_id.clone()));
@@ -456,49 +463,6 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
         std::fs::read(&again).unwrap(),
         std::fs::read(&file).unwrap()
     );
-}
-
-/// A compaction is published with the messages of the user it kept, so
-/// they are read before it is written. A read that fails refuses the
-/// compaction: nothing is stored, and no reader is given a compaction
-/// without what it kept.
-#[test]
-fn a_compaction_whose_kept_messages_cannot_be_read_is_not_stored() {
-    let root = tempfile::tempdir().unwrap();
-    let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
-    let kept = append(&mut log, "keep me");
-    let last = append(&mut log, "and go on");
-    let before = log.last_seq();
-
-    // The kept message's row no longer reads as an entry.
-    let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
-    let broken = raw.execute(
-        "UPDATE entries SET entry = '{}' WHERE entry_id = ?1",
-        [&kept],
-    );
-    assert_eq!(broken.unwrap(), 1);
-
-    let usage = aj_models::types::Usage::default();
-    let refused = log.append_compaction(
-        AgentId::Main,
-        "summary".into(),
-        last,
-        vec![kept],
-        9,
-        None,
-        usage,
-    );
-    assert!(refused.is_err());
-    assert_eq!(log.last_seq(), before);
-    let compactions: i64 = raw
-        .query_row(
-            "SELECT count(*) FROM entries WHERE type = 'compaction'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(compactions, 0);
 }
 
 #[test]
@@ -887,6 +851,7 @@ fn a_long_session_reopens_partially() {
                 vec![turn_starts[3].clone()],
                 1000,
                 None,
+                None,
                 Default::default(),
             )
             .unwrap();
@@ -968,11 +933,8 @@ fn a_block_and_its_pages_reach_back_to_the_first_entry() {
     assert!(start.from < start.shown_from && start.shown_from < last);
     assert_eq!(block.last_seq, last);
     let given = u64::try_from(block.entries.entries.len()).unwrap();
-    assert_eq!(
-        given,
-        last - 300 + 1 + 1,
-        "the window, a kept prompt, a call"
-    );
+    // The prompt the compaction kept is model context and is not sent.
+    assert_eq!(given, last - 300 + 1, "the window and a call");
 
     let mut before = start.shown_from;
     let mut pages = 0;
@@ -1088,6 +1050,7 @@ fn a_session_compacted_long_ago(log: &mut SessionLog) -> Vec<(String, Vec<String
                 kept,
                 retained,
                 1,
+                None,
                 None,
                 usage,
             )
@@ -1219,6 +1182,7 @@ fn a_draft_reads_as_the_stored_branch_then_its_entries() {
         kept,
         retained,
         1,
+        None,
         None,
         Default::default(),
     )

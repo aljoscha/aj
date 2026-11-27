@@ -249,6 +249,12 @@ pub enum LogEntryKind {
         /// for the UI ("freed ~N tokens") and telemetry; not used by
         /// projection.
         tokens_before: u64,
+        /// Estimated context tokens once this compaction is the branch's
+        /// last: its summary, the user messages it retains and the suffix
+        /// it keeps. The host estimates it when it compacts, where it has
+        /// all of them. Absent on an entry written before it was stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
         /// Files read / modified in the summarized range, surfaced so
         /// the model knows what was touched without parsing the prose.
         /// `None` when extraction found nothing.

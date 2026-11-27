@@ -203,6 +203,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
             vec![],
             100,
             None,
+            None,
             Default::default(),
         )
         .unwrap();

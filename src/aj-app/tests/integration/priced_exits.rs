@@ -157,6 +157,7 @@ fn log_with_compaction(responses: Vec<Message>, usage: Usage) -> (TempDir, Sessi
         Vec::new(),
         1_000,
         None,
+        None,
         usage,
     )
     .expect("compaction");

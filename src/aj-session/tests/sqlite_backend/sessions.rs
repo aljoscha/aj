@@ -77,6 +77,7 @@ pub fn a_long_compacted_session(store: &ProjectSessions) -> String {
                 turn_starts[100].clone(),
                 vec![turn_starts[3].clone()],
                 1000,
+                Some(400),
                 None,
                 Default::default(),
             )
@@ -245,6 +246,7 @@ pub fn a_generated_session(log: &mut SessionLog, seed: u64) -> Vec<String> {
                     kept,
                     retained,
                     9,
+                    Some(4),
                     None,
                     usage,
                 )

@@ -23,8 +23,8 @@
 //!   environment change shows a notice only when a message precedes it on
 //!   its thread. The entries that seed a session show none.
 //! - **Compaction.** The summarized entries still show, in order. The
-//!   checkpoint's row carries what the summarizer spent and an estimate of
-//!   what the model context holds after it.
+//!   checkpoint's row carries what the summarizer spent and the stored
+//!   estimates of what the model context held before and holds after it.
 //!
 //! ## Sub-agent runs
 //!
@@ -64,7 +64,6 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, ErrorCategory, Message, StopReason, ToolResultMessage,
     Usage, UserContent, UserMessage,
 };
-use aj_session::compaction::estimate_branch_context;
 use aj_session::{
     Entries, LogEntry, LogEntryKind, LogSnapshot, Page, SessionSettings, ThreadKind, UnknownThread,
     ViewStart, resolve_tool_details,
@@ -300,7 +299,7 @@ impl Fold {
         for (seq, entry) in log.shown(range.start, range.end) {
             let keep = seq > shown_after;
             self.bracket(entry, keep, out);
-            self.entry(log, entry, seq, keep, out);
+            self.entry(entry, seq, keep, out);
         }
     }
 
@@ -448,9 +447,8 @@ impl Fold {
         }
     }
 
-    /// Show what `entry` shows. `log` is consulted for a compaction, to
-    /// estimate what the model context holds after it.
-    fn entry(&mut self, log: &LogSnapshot, entry: &LogEntry, seq: u64, keep: bool, out: &mut Out) {
+    /// Show what `entry` shows.
+    fn entry(&mut self, entry: &LogEntry, seq: u64, keep: bool, out: &mut Out) {
         if entry.thread == ThreadKind::Main {
             // A user message's row keeps the settings recorded before it.
             // Seed entries count like visible changes.
@@ -543,6 +541,7 @@ impl Fold {
             }
             LogEntryKind::Compaction {
                 tokens_before,
+                tokens_after,
                 summary,
                 usage,
                 ..
@@ -552,8 +551,7 @@ impl Fold {
                 // request and the model's retained context.
                 let usage = self.account_usage(agent, usage);
                 if out.shows(keep, agent) {
-                    let after = log.linearize(&entry.id, AgentId::Main);
-                    let tokens = (*tokens_before, estimate_branch_context(&after).tokens);
+                    let tokens = (*tokens_before, *tokens_after);
                     show_compaction(
                         out.chat,
                         out.lifecycle,
@@ -980,13 +978,15 @@ fn show_compaction_failed(
 
 /// A compaction's checkpoint: it ends the compaction in flight and shows
 /// the summary row, keyed by `entry`, with what the summarizer spent.
-/// `tokens` is the estimated context occupancy before and after.
+/// `tokens` is the estimated context occupancy before and after, as the
+/// checkpoint stores it. One stored without the latter leaves the footer
+/// to the next response's usage.
 fn show_compaction(
     state: &mut ChatState,
     lifecycle: &mut AgentLifecycle,
     agent_id: AgentId,
     entry: &str,
-    (tokens_before, tokens_after): (u64, u64),
+    (tokens_before, tokens_after): (u64, Option<u64>),
     summary: String,
     usage: TokenUsage,
 ) {
@@ -1002,7 +1002,9 @@ fn show_compaction(
     transcript.append(EntryKind::Compaction(row));
     append_usage_row(state, agent_id, usage, Some(entry.to_owned()));
     // Summarizer spend does not describe the retained model context.
-    state.footers.set_context_tokens(agent_id, tokens_after);
+    if let Some(tokens_after) = tokens_after {
+        state.footers.set_context_tokens(agent_id, tokens_after);
+    }
 }
 
 /// A user's message: its row, with the settings recorded before it.

@@ -709,6 +709,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             Vec::new(),
             100,
             None,
+            None,
             aj_models::types::Usage::default(),
         )
         .unwrap();
@@ -1737,6 +1738,7 @@ fn a_compaction_shows_reduced_occupancy_and_its_recorded_usage() {
         first_kept,
         Vec::new(),
         50_000,
+        Some(8_000),
         None,
         Usage {
             input: 7,
@@ -1773,15 +1775,12 @@ fn a_compaction_shows_reduced_occupancy_and_its_recorded_usage() {
     // collapsible row.
     assert_eq!(checkpoint.summary, "PRICED SUMMARY");
     assert_eq!(checkpoint.tokens_before, 50_000);
-    let after = checkpoint.tokens_after;
-    assert!(
-        after < 10_000,
-        "tokens_after should drop below the stale 100k anchor, got {after}"
-    );
-    // The footer shows what the model context holds after it.
+    // What the context holds after it is the number the host stored, and
+    // the footer shows it in place of the last response's stale usage.
+    assert_eq!(checkpoint.tokens_after, Some(8_000));
     assert_eq!(
         shown.chat.footers().context_usage(AgentId::Main).tokens,
-        Some(after)
+        Some(8_000)
     );
     let updates = shown.usage(AgentId::Main);
     assert_eq!(updates.len(), 3, "two assistants plus the checkpoint");
@@ -1793,6 +1792,54 @@ fn a_compaction_shows_reduced_occupancy_and_its_recorded_usage() {
     assert_eq!(checkpoint.turn_cache_write, 13);
     assert_eq!(checkpoint.turn_cache_read, 17);
     assert_usage_totals_agree(&log);
+}
+
+/// A checkpoint stored without what it left, as one from before that was
+/// stored or from an imported file is, shows no such number. Nothing is
+/// estimated in its place, and the footer stays as the last response left
+/// it until the next one reports.
+#[test]
+fn a_compaction_stored_without_tokens_after_shows_none_and_leaves_the_footer() {
+    let dir = fresh_sessions_dir();
+    let persistence = ProjectSessions::new(dir.path().to_path_buf());
+    let mut log = SessionLog::create(&persistence).expect("create log");
+    let kept = {
+        let mut view = AgentLog::main(&mut log);
+        let kept = view.add_message(user_msg("request")).expect("u0");
+        let text = AssistantContent::Text(TextContent {
+            text: "reply".into(),
+            text_signature: None,
+        });
+        view.add_message(assistant_msg_with_usage(vec![text], 70_000, 10, 0, 0))
+            .expect("a0");
+        kept.id
+    };
+    let usage = Usage::default();
+    log.append_compaction(
+        AgentId::Main,
+        "S".into(),
+        kept,
+        vec![],
+        70_000,
+        None,
+        None,
+        usage,
+    )
+    .expect("append compaction");
+
+    let shown = whole(&log.all());
+    let mut rows = shown.rows(AgentId::Main).iter();
+    let checkpoint = rows.find_map(|row| match &row.kind {
+        EntryKind::Compaction(row) => Some(row),
+        _ => None,
+    });
+    let checkpoint = checkpoint.expect("a checkpoint row");
+    assert_eq!(checkpoint.tokens_before, 70_000);
+    assert_eq!(checkpoint.tokens_after, None);
+    assert_eq!(
+        shown.chat.footers().context_usage(AgentId::Main).tokens,
+        Some(70_000)
+    );
 }
 
 /// Main and sub-agent assistants keep independent
@@ -2914,6 +2961,7 @@ fn open_sub_log() -> (TempDir, SessionLog) {
         first_kept,
         Vec::new(),
         500,
+        None,
         None,
         aj_models::types::Usage::default(),
     )

@@ -99,6 +99,7 @@ async fn native_error_completion_restores_store_through_session_core_after_compa
             vec![],
             100,
             None,
+            None,
             Default::default(),
         )
         .unwrap();
@@ -423,6 +424,7 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
             tail,
             vec![],
             100,
+            None,
             None,
             Default::default(),
         )
