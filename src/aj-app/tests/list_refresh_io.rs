@@ -334,14 +334,17 @@ async fn sqlite_directory_io() {
             .unwrap();
     }
     let metadata = persistence.list_sessions().unwrap();
-    let payload_bytes = u64::try_from(LOG_BYTES).unwrap();
     assert_eq!(metadata.len(), COLD_LOGS);
-    let size = |row: &aj_session::SessionMetadata| persistence.session_size(&row.session_id);
-    assert!(
-        metadata
-            .iter()
-            .all(|row| size(row).unwrap() > Some(payload_bytes))
-    );
+    // The store holds every payload, so a read of the transcripts would
+    // show in the byte counts below.
+    let database = persistence.sqlite_path();
+    let stored: u64 = ["", "-wal"]
+        .iter()
+        .filter_map(|suffix| std::fs::metadata(format!("{}{suffix}", database.display())).ok())
+        .map(|file| file.len())
+        .sum();
+    let payload_bytes = u64::try_from(LOG_BYTES).unwrap();
+    assert!(stored > u64::try_from(COLD_LOGS).unwrap() * payload_bytes);
     let mut setup = setup(&dir, &persistence);
     setup.list_coalesce = Some(Duration::from_millis(20));
     let before = read_bytes();

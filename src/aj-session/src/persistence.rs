@@ -557,24 +557,6 @@ impl ProjectSessions {
         legacy::metadata(self, session_id)
     }
 
-    /// How large a stored session's history is, in bytes: the summed length
-    /// of its entries. `Ok(None)` when the database does not hold the
-    /// session.
-    ///
-    /// Computed when asked, by reading the session's row headers, so it is
-    /// for a caller that shows the size and not for one that polls.
-    pub fn session_size(&self, session_id: &str) -> Result<Option<u64>, SessionError> {
-        if !crate::id::is_valid_session_id(session_id) {
-            return Ok(None);
-        }
-        if let Some(store) = self.sqlite_reader()?
-            && store.contains_session(session_id)?
-        {
-            return Ok(Some(store.entry_bytes(session_id)?));
-        }
-        Ok(None)
-    }
-
     /// Get the latest session ID, if any exist.
     ///
     /// Archived sessions are passed over. Archiving puts a session away
@@ -1086,7 +1068,6 @@ mod tests {
                 .expect("ask for a preview")
                 .is_none()
         );
-        assert_eq!(persistence.session_size(&id).expect("size"), None);
         assert_eq!(persistence.read_tag(&id).expect("tag"), None);
         assert!(persistence.enumerate_tags().expect("tags").is_empty());
         assert!(crate::workspace_history(&persistence, 10, &|| false).is_empty());
@@ -1128,7 +1109,6 @@ mod tests {
         assert_eq!(preview.message_count, 2);
         assert_eq!(preview.tag.as_deref(), Some("fix-auth"));
         assert!(preview.archived);
-        assert!(persistence.session_size(&id).expect("size").is_some());
         assert_eq!(
             persistence.enumerate_tags().expect("tags"),
             vec![TagListing {

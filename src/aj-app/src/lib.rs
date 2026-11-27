@@ -116,10 +116,9 @@ pub(crate) async fn shutdown_background_tasks_owned(registry: &TaskRegistry) -> 
 ///
 /// Output: one row per session, as [`session_line`] formats it. Archived
 /// sessions are marked, not dropped: a listing lists, and only the
-/// interactive pickers filter. The underlying iteration and size formatting
-/// live in [`ProjectSessions::list_sessions`] (`aj-session`);
-/// this function resolves the store and prints what [`session_listing`]
-/// answers.
+/// interactive pickers filter. The iteration lives in
+/// [`ProjectSessions::list_sessions`] (`aj-session`). This function
+/// resolves the store and prints what [`session_listing`] answers.
 pub fn handle_list_sessions() -> Result<()> {
     for line in session_listing(&current_project_persistence()?)? {
         println!("{line}");
@@ -302,39 +301,28 @@ fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
             HashSet::new()
         }
     };
-    let mut lines = Vec::new();
-    for session in &sessions {
-        let size = if session.is_stored() {
-            // A session that vanished since the listing has no size to show.
-            Some(persistence.session_size(&session.session_id)?.unwrap_or(0))
-        } else {
-            None
-        };
-        let archived = archived.contains(&session.session_id);
-        lines.push(session_line(session, size, archived));
-    }
-    Ok(lines)
+    let line = |session| session_line(session, archived.contains(&session.session_id));
+    Ok(sessions.iter().map(line).collect())
 }
 
-/// One `list-sessions` row: `<session_id> (modified: <utc-ts>, <size>)`, with a
-/// trailing ` [archived]` when the session is archived. The size of the
-/// session's history stands in for the session's length. A JSONL session
-/// that was never imported has no size, and its row says `not imported`
-/// in its place.
+/// One `list-sessions` row: `<session_id> (modified: <utc-ts>)`, with a
+/// trailing ` [archived]` when the session is archived. The row of a JSONL
+/// session that was never imported says `not imported` after the time.
+/// Nothing in a row is computed from the session's entries, so the listing
+/// costs the same however long the sessions are.
 ///
 /// The marker trails the metadata so the ids stay left-aligned down the column
 /// and every row that carries one carries it at the end.
-fn session_line(session: &SessionMetadata, size_bytes: Option<u64>, archived: bool) -> String {
-    let size = match size_bytes {
-        None => "not imported".to_string(),
-        Some(bytes) if bytes < 1024 => format!("{bytes}B"),
-        Some(bytes) if bytes < 1024 * 1024 => format!("{}KB", bytes / 1024),
-        Some(bytes) => format!("{}MB", bytes / (1024 * 1024)),
-    };
+fn session_line(session: &SessionMetadata, archived: bool) -> String {
     format!(
-        "{} (modified: {}, {size}){}",
+        "{} (modified: {}{}){}",
         session.session_id,
         session.modified_display(),
+        if session.is_stored() {
+            ""
+        } else {
+            ", not imported"
+        },
         if archived { " [archived]" } else { "" }
     )
 }
@@ -372,8 +360,8 @@ mod tests {
     #[test]
     fn an_archived_session_is_marked() {
         assert_eq!(
-            session_line(&row("2024-01-01-00-00-00"), Some(2048), true),
-            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC, 2KB) [archived]",
+            session_line(&row("2024-01-01-00-00-00"), true),
+            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC) [archived]",
             "an archived session printed with no marker, or with the rest of the row changed",
         );
     }
@@ -381,9 +369,9 @@ mod tests {
     #[test]
     fn an_unarchived_session_is_not_marked() {
         assert_eq!(
-            session_line(&row("2024-01-01-00-00-00"), Some(2048), false),
-            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC, 2KB)",
-            "an unarchived session printed a marker, or the row lost its id, time, or size",
+            session_line(&row("2024-01-01-00-00-00"), false),
+            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC)",
+            "an unarchived session printed a marker, or the row lost its id or time",
         );
     }
 
@@ -391,8 +379,8 @@ mod tests {
     fn the_marker_is_all_that_archiving_adds() {
         let session = row("2024-02-03-04-05-06");
         assert_eq!(
-            session_line(&session, Some(10), true),
-            format!("{} [archived]", session_line(&session, Some(10), false)),
+            session_line(&session, true),
+            format!("{} [archived]", session_line(&session, false)),
             "archiving a session changed more of its row than the trailing marker",
         );
     }
@@ -440,7 +428,7 @@ mod tests {
 
     /// The marker follows the store's archive metadata, and every session is
     /// listed either way. A session that was never imported is listed with
-    /// its id and date, and says so in place of a size.
+    /// its id and date, and says so.
     #[test]
     fn the_listing_marks_the_sessions_the_store_says_are_archived() {
         let (_dir, persistence, kept, put_away) = store_with_two_sessions();
