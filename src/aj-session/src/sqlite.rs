@@ -118,7 +118,7 @@ const MIGRATIONS: &[(&str, &str)] = &[("001-initial", INITIAL_001)];
 
 /// `sessions.name` is the session id users see. `sessions.last_seq` is the
 /// position of the session's last entry. Which main thread a reopen lands
-/// on is read off the threads (see [`SqliteStore::main_with_pending`]).
+/// on is read off the threads (see [`crate::SessionLog::resume`]).
 ///
 /// A thread's id is assigned by SQLite, so within a session id order is the
 /// order threads started. `parent` and `forked_at` name the fork point, the
@@ -1243,13 +1243,14 @@ impl SqliteStore {
     /// End task `id`: delete its row and save its notification `row` in
     /// one transaction, so the task is either still recorded or has its
     /// notification saved, never neither and never both. The notification
-    /// goes to the thread the task was recorded in. A task without a row
-    /// was not recorded, and its notification is saved as
-    /// [`Self::save_pending`] saves it, with the same answer.
+    /// goes to the thread the task was recorded in, wherever its owner is
+    /// now. A task without a row was not recorded, and its notification is
+    /// saved as [`Self::save_pending`] saves it, with the same answer. Only
+    /// then is `owner` needed, and an owner without a thread is an error.
     pub(crate) fn finish_task(
         &self,
         session_id: &str,
-        owner: (AgentId, ThreadId),
+        owner: Option<(AgentId, ThreadId)>,
         id: u64,
         row: &PendingRow,
     ) -> Result<Option<ThreadId>, SqliteError> {
@@ -1270,7 +1271,12 @@ impl SqliteStore {
                 )?;
                 Some(thread)
             }
-            None => insert_pending(&tx, session, owner, row)?,
+            None => {
+                let owner = owner.ok_or_else(|| {
+                    SqliteError::NoThread(format!("the owner of unrecorded task {id}"))
+                })?;
+                insert_pending(&tx, session, owner, row)?
+            }
         };
         tx.commit()?;
         Ok(saved)
@@ -1327,26 +1333,6 @@ impl SqliteStore {
         )?;
         let rows = statement.query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// The main thread that holds the session's newest pending row,
-    /// `None` when none holds any. A reopen lands there: the row was
-    /// accepted for the thread its host was on.
-    pub(crate) fn main_with_pending(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<ThreadId>, SqliteError> {
-        let Some(session) = self.session(session_id)? else {
-            return Ok(None);
-        };
-        let found = self.connection.query_row(
-            "SELECT p.thread FROM pending p
-             JOIN threads th ON th.id = p.thread AND th.kind = 'main'
-             WHERE p.session = ?1 ORDER BY p.rowid DESC LIMIT 1",
-            [session],
-            |row| row.get(0),
-        );
-        Ok(found.optional()?)
     }
 
     /// The stored turn state of one thread.
@@ -2875,7 +2861,6 @@ mod tests {
         let empty = (fork, AgentId::Main, Some((main, 1)), 1, "root".to_owned());
         assert_eq!(threads(&store, "s")[1], empty);
         assert_eq!(store.pending("s").unwrap(), [(fork, pending)]);
-        assert_eq!(store.main_with_pending("s").unwrap(), Some(fork));
 
         // A sibling that starts at the same entry is another thread, and
         // the entry the input becomes goes to the one its writer names.

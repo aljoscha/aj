@@ -14,7 +14,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolResultMessage, UserContent, UserMessage,
 };
 use aj_session::{
-    LogEntryKind, MigrationResult, ProjectSessions, SessionError, SessionLock, SessionLog,
+    Journal, LogEntryKind, MigrationResult, ProjectSessions, SessionError, SessionLock, SessionLog,
     fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
 };
 
@@ -664,16 +664,18 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     ));
 
     // A session that is not stored has nowhere to record a task.
-    let mut log = SessionLog::create(&store).unwrap();
-    assert!(log.start_task(&task(3)).is_err());
+    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+    let mut log = log.try_lock().unwrap();
+    assert!(journal.start_task(&task(3)).is_err());
     assert_eq!(log.last_task_id().unwrap(), 0);
 
     append(&mut log, "prompt");
     let id = log.session_id().to_owned();
-    log.start_task(&task(3)).unwrap();
+    journal.start_task(&task(3)).unwrap();
     assert_eq!(log.restore_tasks(AgentId::Main).unwrap(), vec![task(3)]);
     assert_eq!(log.last_task_id().unwrap(), 3);
-    assert!(log.start_task(&task(3)).is_err(), "an id records one task");
+    let again = journal.start_task(&task(3));
+    assert!(again.is_err(), "an id records one task");
 
     // The notification cannot be saved, so the record is not removed either.
     store.refuse_sqlite_pending_writes();
@@ -702,10 +704,10 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     assert_eq!(log.waiting(Main).notifications(), 1);
 
     // A later process mints above every id this one used, recorded or not.
-    log.reserve_task(7).unwrap();
-    log.reserve_task(5).unwrap();
+    journal.reserve_task(7).unwrap();
+    journal.reserve_task(5).unwrap();
 
-    log.start_task(&task(8)).unwrap();
+    journal.start_task(&task(8)).unwrap();
     let read = |log: &SessionLog| {
         let listed = store.task_records().unwrap();
         let listed: Vec<_> = listed.into_iter().map(|(_, _, task)| task).collect();
@@ -715,6 +717,7 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     read(&log);
 
     drop(log);
+    drop(journal);
     let log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.last_task_id().unwrap(), 8);
     read(&log);
@@ -820,15 +823,18 @@ fn pending_work_is_retired_only_by_the_append_that_delivers_it() {
         log.waiting(Main).is_empty(),
         "an earlier entry is not the branch"
     );
-    append(&mut log, "another branch");
+    let other = append(&mut log, "another branch");
     assert!(log.waiting(Main).is_empty());
     log.set_head(tip.clone()).unwrap();
     assert_eq!(input_texts(&log, Main), ["for this branch"]);
-    // The session reopens on the branch that was selected, which is not
-    // the one last written to, and finds that branch's pending work.
+    // What waits does not decide where a reopen lands. The session
+    // reopens on the branch last written to, and the other branch's
+    // pending work is found by going there.
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
-    assert_eq!(log.head(), Some(&tip));
+    let mut log = SessionLog::resume(&store, &id).unwrap();
+    assert_eq!(log.head(), Some(&other));
+    assert!(log.waiting(Main).is_empty());
+    log.set_head(tip).unwrap();
     assert_eq!(input_texts(&log, Main), ["for this branch"]);
 }
 
@@ -1521,6 +1527,56 @@ fn a_reopen_lands_on_the_main_thread_last_written() {
     assert_eq!(log.head(), Some(&last));
 }
 
+/// A task notification that waits on a thread the user has left does not
+/// decide where a reopen lands: that is the thread last appended to. The
+/// notification stays stored on its own thread and is delivered there.
+#[test]
+fn a_notification_on_a_left_thread_does_not_move_where_a_reopen_lands() {
+    use aj_agent::events::AgentId::Main;
+    use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
+    use aj_agent::queue::WaitingKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let mut log = SessionLog::create(&store).unwrap();
+    let a = append(&mut log, "a");
+    let left = append(&mut log, "left");
+    let id = log.session_id().to_owned();
+    log.set_head(a).unwrap();
+    let last = append(&mut log, "a branch");
+    // The notification is filed on the thread the user left, after the
+    // last entry was appended to the other one.
+    switch(&mut log, &left);
+    let notice = AgentMessage::task_notification(TaskNotification::new(
+        "make".into(),
+        TaskNotificationKind::Bash,
+        TaskOutcome::Succeeded,
+        "exit 0".into(),
+    ));
+    log.save_task_notification(Main, &notice).unwrap();
+    let waits = [("notification", notice.id().to_owned())];
+    assert_eq!(waiting(&log, Main), waits);
+    drop(log);
+
+    let mut log = SessionLog::resume(&store, &id).unwrap();
+    assert_eq!(log.head(), Some(&last));
+    assert!(waiting(&log, Main).is_empty());
+
+    // Back on its thread it waits for the agent, and the message a turn
+    // takes it as is appended there.
+    switch(&mut log, &left);
+    assert_eq!(waiting(&log, Main), waits);
+    let message = log.next_waiting(Main, WaitingKind::TaskNotification);
+    let message = message.expect("the notification waits");
+    let delivered = log.append(Main, LogEntryKind::Message { message });
+    assert_eq!(delivered.unwrap().id, notice.id());
+    assert!(waiting(&log, Main).is_empty());
+    assert_eq!(
+        threads(&store, &id)[0].2.last(),
+        Some(&notice.id().to_owned())
+    );
+}
+
 /// SQLite replays a write-ahead log into the database that carries its
 /// name, so a database is not created beside one that lost its own.
 #[test]
@@ -1576,6 +1632,14 @@ fn a_reader_answers_from_the_database_now_at_its_path() {
 
     remove_database();
     assert!(listed(&store).is_empty(), "no database, no sessions");
+}
+
+/// `log` behind the journal a host writes its task records through. The
+/// journal's task writes take the store, not the log, so a test holds the
+/// log locked while it makes them.
+fn journaled(log: SessionLog) -> (Journal, std::sync::Arc<tokio::sync::Mutex<SessionLog>>) {
+    let log = std::sync::Arc::new(tokio::sync::Mutex::new(log));
+    (Journal::new(std::sync::Arc::clone(&log)), log)
 }
 
 /// Queue `text` for `agent` as a host does for a busy agent.
@@ -2155,7 +2219,9 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let (mut log, prompt, _) = a_prompted_session(&store);
+    let (log, prompt, _) = a_prompted_session(&store);
+    let (journal, log) = journaled(log);
+    let mut log = log.try_lock().unwrap();
     let tip = append(&mut log, "first");
     let id = log.session_id().to_owned();
     let restored = |log: &SessionLog| input_texts(log, Main);
@@ -2181,7 +2247,7 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     log.set_head(prompt.clone()).unwrap();
     let before = selection(&store, &id);
     let refusals = [
-        ("task start", log.start_task(&task).err()),
+        ("task start", journal.start_task(&task).err()),
         ("task end", log.finish_task(9, Main, &notice).err()),
         ("notice", log.save_task_notification(Main, &notice).err()),
     ];
@@ -2201,7 +2267,7 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     switch(&mut log, &prompt);
     let started = append(&mut log, "start over");
     follow_up(&mut log, Main, "on the branch");
-    log.start_task(&task).unwrap();
+    journal.start_task(&task).unwrap();
     assert_eq!(restored(&log), ["on the branch"]);
     assert_eq!(recorded(&log), std::slice::from_ref(&task));
     switch(&mut log, &tip);
@@ -2211,10 +2277,66 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     assert!(restored(&log).is_empty() && recorded(&log).is_empty());
     switch(&mut log, &started);
     drop(log);
+    drop(journal);
     let log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&started));
     assert_eq!(restored(&log), ["on the branch"]);
     assert_eq!(recorded(&log), [task]);
+}
+
+/// A recorded task ends on the thread it was recorded on, wherever its
+/// owner is by then. The main agent on a draft has no thread, and the end
+/// of a task it started earlier is still saved: the record is removed and
+/// the notification is stored on the task's thread.
+#[test]
+fn a_recorded_task_ends_on_its_thread_while_its_owner_is_on_a_draft() {
+    use aj_agent::events::AgentId::Main;
+    use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
+    use aj_session::TaskRecord;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let (log, prompt, _) = a_prompted_session(&store);
+    let (journal, log) = journaled(log);
+    let mut log = log.try_lock().unwrap();
+    let tip = append(&mut log, "first");
+    let id = log.session_id().to_owned();
+    let task = TaskRecord {
+        id: 1,
+        owner: Main,
+        call_id: "call".into(),
+        command: "make".into(),
+        pid: 4242,
+        process_start: 99,
+        output_path: "/tmp/out.log".into(),
+        exit_path: "/tmp/out.exit".into(),
+        started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    };
+    let notice = AgentMessage::task_notification(TaskNotification::new(
+        "make".into(),
+        TaskNotificationKind::Bash,
+        TaskOutcome::Succeeded,
+        "exit 0".into(),
+    ));
+    journal.start_task(&task).unwrap();
+    assert_eq!(store.task_records().unwrap().len(), 1);
+
+    // "Branch before this message": a draft, so the agent has no thread.
+    switch(&mut log, &prompt);
+    assert!(log.is_draft());
+    journal.finish_task(1, Main, &notice).unwrap();
+    assert!(store.task_records().unwrap().is_empty());
+    assert!(waiting(&log, Main).is_empty(), "nothing waits on the draft");
+
+    // The notification waits where the task ran, in this host and the next.
+    let waits = [("notification", notice.id().to_owned())];
+    switch(&mut log, &tip);
+    assert_eq!(waiting(&log, Main), waits);
+    drop(log);
+    drop(journal);
+    let log = SessionLog::resume(&store, &id).unwrap();
+    assert_eq!(log.head(), Some(&tip));
+    assert_eq!(waiting(&log, Main), waits);
 }
 
 /// An export is the entries in append order as they were written, also
@@ -2381,7 +2503,8 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     let answer = || LogEntryKind::Message {
         message: AgentMessage::wire(Message::Assistant(AssistantMessage::empty())),
     };
-    let mut log = SessionLog::create(&store).unwrap();
+    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+    let mut log = log.try_lock().unwrap();
     let id = log.session_id().to_owned();
     let prompt = append(&mut log, "prompt");
     for agent in [1, 2] {
@@ -2397,7 +2520,7 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
         .unwrap();
     }
     assert_eq!(
-        (log.turn(Sub(1)), log.working_subs()),
+        (log.turn(Sub(1)), journal.working_subs()),
         (Working, vec![1, 2])
     );
     assert_eq!(stored_turns(&store, &id), ["working", "working", "working"]);
@@ -2407,25 +2530,27 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
         log.append(AgentId::Sub(agent), message("task")).unwrap();
     }
     log.append(AgentId::Sub(1), answer()).unwrap();
-    assert_eq!(log.working_subs(), [1, 2]);
+    assert_eq!(journal.working_subs(), [1, 2]);
     let completed = aj_agent::events::SubAgentConclusion::Completed;
     log.append_subagent_end(1, completed, "report").unwrap();
-    assert_eq!(log.working_subs(), [2]);
+    assert_eq!(journal.working_subs(), [2]);
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
     drop(log);
+    drop(journal);
 
     // A later log is told which runs were left working, and reads one when
     // it picks the run up: interrupted while its task is unanswered.
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let (journal, log) = journaled(SessionLog::resume(&store, &id).unwrap());
+    let mut log = log.try_lock().unwrap();
     let left = log.sub_agents_with_work().unwrap();
     assert_eq!(
         (left.len(), left[0].agent_id, left[0].working),
         (1, 2, true)
     );
-    assert_eq!((log.turn(Sub(2)), log.working_subs()), (Idle, vec![]));
+    assert_eq!((log.turn(Sub(2)), journal.working_subs()), (Idle, vec![]));
     assert_eq!(log.pick_up_turn(2).unwrap(), Interrupted);
     assert_eq!(
-        (log.turn(Sub(2)), log.working_subs()),
+        (log.turn(Sub(2)), journal.working_subs()),
         (Interrupted, vec![])
     );
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
@@ -2433,6 +2558,7 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     // it, as the main agent's is.
     log.append(AgentId::Sub(2), answer()).unwrap();
     drop(log);
+    drop(journal);
     let mut log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.pick_up_turn(2).unwrap(), Idle);
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "idle"]);
@@ -2506,7 +2632,8 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let mut log = SessionLog::create(&store).unwrap();
+    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+    let mut log = log.try_lock().unwrap();
     let id = log.session_id().to_owned();
     let fork = append(&mut log, "prompt");
     let first = append(&mut log, "the first branch");
@@ -2553,7 +2680,7 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
             exit_path: "/tmp/out.exit".into(),
             started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         };
-        log.start_task(&task).unwrap();
+        journal.start_task(&task).unwrap();
         // A message, a state entry and the run's end, which find the
         // run's last entry in three ways.
         let answer = ToolResultMessage::text(name, "read", "output", false);

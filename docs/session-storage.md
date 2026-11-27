@@ -118,9 +118,12 @@ fetches earlier history in pages
 ([remote control](remote-control-spec.md), section 5).
 
 Nothing stores which branch a session is on. An open lands on the main
-thread that holds an input or an undelivered task notification, and
-otherwise on the one last appended to. A head switch that is followed by no
-action is not remembered.
+thread last appended to. A task notification that waits on another branch
+does not change that. It is delivered when a turn next runs on its branch.
+A head switch that is followed by no action is not remembered. One case is
+not decided by the last append: a new branch whose first prompt was accepted
+and has not become a message yet holds no entry, so an open lands on it
+while that prompt waits.
 
 ## What an open settles
 

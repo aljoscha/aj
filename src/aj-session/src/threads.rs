@@ -131,6 +131,13 @@ impl Thread {
     pub(crate) fn is_empty(&self) -> bool {
         self.tip == self.parent.map_or(0, |(_, at)| at)
     }
+
+    /// Whether a main thread holds an entry of the main agent. The root
+    /// thread that ends at the session's first entry does only when that
+    /// entry is the main agent's (`first_is_main`), not the system prompt.
+    fn holds_main_entry(&self, first_is_main: bool) -> bool {
+        !self.is_empty() && (self.tip != 1 || first_is_main)
+    }
 }
 
 /// A session's threads, in the order they started. A thread is known here
@@ -244,12 +251,26 @@ impl Threads {
     /// is the main agent's (`first_is_main`), not the system prompt.
     pub(crate) fn last_main(&self, first_is_main: bool) -> Option<usize> {
         let tips = self.threads.iter().enumerate().filter(|(_, thread)| {
-            thread.owner == AgentId::Main
-                && !thread.is_empty()
-                && (thread.tip != 1 || first_is_main)
+            thread.owner == AgentId::Main && thread.holds_main_entry(first_is_main)
         });
         let (last, _) = tips.max_by_key(|(_, thread)| thread.tip)?;
         Some(last)
+    }
+
+    /// The newest of the main agent's threads that hold no entry of its
+    /// yet and that `waits` says hold pending work: one created for an
+    /// input that has not become a message. [`Self::last_main`] never
+    /// answers such a thread.
+    pub(crate) fn unstarted_main(
+        &self,
+        first_is_main: bool,
+        waits: impl Fn(ThreadId) -> bool,
+    ) -> Option<usize> {
+        self.threads.iter().rposition(|thread| {
+            thread.owner == AgentId::Main
+                && !thread.holds_main_entry(first_is_main)
+                && thread.id.is_some_and(&waits)
+        })
     }
 
     /// The thread of every sub-agent's run on `path`, by sub-agent

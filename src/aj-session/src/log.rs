@@ -59,10 +59,11 @@
 //! # Which thread a reopen is on
 //!
 //! Nothing stores which main thread is selected. A reopen lands on
-//! the one that holds pending work, and otherwise on the one last appended
-//! to (see [`SessionLog::resume`]). A head switch to another
-//! thread's last entry writes nothing, so it lasts as long as its
-//! host unless something is done there.
+//! the one last appended to (see [`SessionLog::resume`]). A head switch
+//! to another thread's last entry writes nothing, so it lasts as long as
+//! its host unless something is done there. A thread whose first input
+//! has not become a message holds no entry, and a reopen lands on it
+//! while that input waits.
 //!
 //! The log names the thread each entry goes to: the one the main agent
 //! is on, a sub-agent's run, or one it creates in the same transaction.
@@ -2407,15 +2408,23 @@ impl SessionLog {
         let metadata = store.session_metadata(session_id)?;
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
+        let mut waiting: HashMap<_, aj_agent::queue::WaitingList> = HashMap::new();
+        for (thread, row) in store.pending(session_id)? {
+            if let Some(item) = crate::pending::waiting(row) {
+                waiting.entry(thread).or_default().put(item);
+            }
+        }
         // Which main thread the open lands on is read off stored state:
-        // the one that holds pending work, because its host accepted that
-        // for the thread it was on, and otherwise the one last appended
-        // to. A thread that holds no entry is landed on only for its
-        // pending work. The head is then the entry it continues from.
-        let pending = store.main_with_pending(session_id)?;
-        let pending = pending.and_then(|thread_id| threads.thread_of(thread_id));
+        // the one last appended to. What waits on another thread does not
+        // move it, and is taken when a turn next runs there. The one
+        // exception is a thread that was created for its first input and
+        // ended before that input became a message. No append names it
+        // and no entry leads to it, so the open lands on it for as long
+        // as the input waits. The head is then the entry it continues
+        // from.
         let first_is_main = first.as_ref().is_none_or(|first| first.main);
-        let selected = pending.or_else(|| threads.last_main(first_is_main));
+        let unstarted = threads.unstarted_main(first_is_main, |id| waiting.contains_key(&id));
+        let selected = unstarted.or_else(|| threads.last_main(first_is_main));
         let main = match selected {
             Some(thread) => threads.get(thread).and_then(|thread| thread.id),
             // No thread has a message, so the session is on its first.
@@ -2437,12 +2446,6 @@ impl SessionLog {
             Some(thread_id) => store.turn(session_id, thread_id)?,
             None => crate::TurnState::Idle,
         };
-        let mut waiting: HashMap<_, aj_agent::queue::WaitingList> = HashMap::new();
-        for (thread, row) in store.pending(session_id)? {
-            if let Some(item) = crate::pending::waiting(row) {
-                waiting.entry(thread).or_default().put(item);
-            }
-        }
         let held = Held {
             main,
             turn,
@@ -3375,12 +3378,6 @@ impl SessionLog {
         self.held().turn_of(agent)
     }
 
-    /// The sub-agents of the selected branch whose turn this process
-    /// started and has not ended, in ascending order. Reads no database.
-    pub fn working_subs(&self) -> Vec<usize> {
-        self.held().working_subs()
-    }
-
     /// Store `turn` for `agent`, for a turn that ends without an entry
     /// that says so. A refused save leaves the state as it was. An agent
     /// without a thread holds no turn, so a state other than the idle it
@@ -3407,33 +3404,6 @@ impl SessionLog {
         self.writer().save_pending(owner, item)
     }
 
-    /// Note that task id `id` is taken. A session that is not stored
-    /// cannot note it.
-    ///
-    /// This and the three writes after it are a session's task records
-    /// (see [`crate::tasks`]). The tasks of a hosted session write them
-    /// through its [`crate::Journal`], which does not wait for the log.
-    pub fn reserve_task(&self, id: usize) -> Result<(), SessionError> {
-        self.writer().reserve_task(id)
-    }
-
-    /// Record a running task. `Ok` means a later process will find it.
-    /// An owner without a thread is an error.
-    pub fn start_task(&self, task: &crate::TaskRecord) -> Result<(), SessionError> {
-        self.writer().start_task(task)
-    }
-
-    /// Save `lost` as the notification `owner` gets if this host ends
-    /// before one of its tasks does. It is for a later host: this one's
-    /// agent is not shown it, and the task's end replaces it.
-    pub fn announce_task_loss(
-        &self,
-        owner: AgentId,
-        lost: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        self.writer().announce_task_loss(owner, lost)
-    }
-
     /// End task `id` of `owner`: remove its record, if it has one, and
     /// save its notification in one transaction, then hold the
     /// notification as waiting for the owner's agent. On an error nothing
@@ -3456,7 +3426,9 @@ impl SessionLog {
     /// `agent`'s task records on its thread of the selected
     /// branch. None where it has no thread.
     pub fn restore_tasks(&self, agent: AgentId) -> Result<Vec<crate::TaskRecord>, SessionError> {
-        match self.held().thread(agent) {
+        // The held state is let go before the store is locked (see [`Held`]).
+        let thread = self.held().thread(agent);
+        match thread {
             Some(thread_id) => self.writer().tasks_of(agent, thread_id),
             None => Ok(Vec::new()),
         }

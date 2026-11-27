@@ -88,8 +88,10 @@ impl crate::log::StoreHandle {
     /// End task `id` of `owner`: remove its record, if it has one, and save
     /// its notification in one transaction, then hold the notification as
     /// waiting for the owner's agent. On an error nothing happened.
-    /// A task without a record, a sub-agent run for example, only has its
-    /// notification saved.
+    /// A recorded task's notification goes to the thread of its record,
+    /// also when its owner has left that thread or is on a draft. A task
+    /// without a record, a sub-agent run for example, only has its
+    /// notification saved, on its owner's thread, which it then needs.
     pub(crate) fn finish_task(
         &self,
         id: usize,
@@ -98,7 +100,8 @@ impl crate::log::StoreHandle {
     ) -> Result<(), SessionError> {
         let item = aj_agent::queue::Waiting::TaskNotification(notification.clone());
         let row = crate::pending::row(&item)?;
-        let (session, owner) = (&self.session_id, self.held().owner(owner)?);
+        let thread = self.held().thread(owner);
+        let (session, owner) = (&self.session_id, thread.map(|thread| (owner, thread)));
         let saved = self
             .writable()?
             .finish_task(session, owner, wide(id), &row)?;
