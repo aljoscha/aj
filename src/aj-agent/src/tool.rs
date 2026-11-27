@@ -42,8 +42,8 @@ use crate::events::{AgentEvent, AgentId, SubAgentConclusion};
 /// tools forms one group that runs concurrently, while each
 /// [`ExecutionMode::Sequential`] tool is its own singleton group and
 /// acts as an ordering barrier. Groups run one at a time in source
-/// order and results are recorded in source order regardless of which
-/// calls finish first. Tools requiring exclusive resource access opt into
+/// order. Within a group each result is recorded when its call
+/// finishes. Tools requiring exclusive resource access opt into
 /// [`ExecutionMode::Sequential`] so they never interleave with their neighbours.
 ///
 /// Default: [`ExecutionMode::Parallel`].

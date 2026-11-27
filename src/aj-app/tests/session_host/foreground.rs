@@ -58,21 +58,28 @@ fn spill(harness: &Harness) -> Vec<PathBuf> {
 
 /// Every stored tool result for [`CALL`], as text.
 fn answers(harness: &Harness, session: &str) -> Vec<String> {
-    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+    answers_to(harness, session, CALL)
+}
+
+/// Every stored tool result for `call`, as text.
+fn answers_to(harness: &Harness, session: &str, call: &str) -> Vec<String> {
+    fn walk(value: &serde_json::Value, call: &str, found: &mut Vec<String>) {
         match value {
             serde_json::Value::Object(map) => {
-                if map.get("tool_call_id").and_then(|id| id.as_str()) == Some(CALL) {
+                if map.get("tool_call_id").and_then(|id| id.as_str()) == Some(call) {
                     found.push(value.to_string());
                     return;
                 }
-                map.values().for_each(|value| walk(value, found));
+                map.values().for_each(|value| walk(value, call, found));
             }
-            serde_json::Value::Array(items) => items.iter().for_each(|value| walk(value, found)),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|value| walk(value, call, found))
+            }
             _ => {}
         }
     }
     let mut found = Vec::new();
-    walk(&harness.stored(session), &mut found);
+    walk(&harness.stored(session), call, &mut found);
     found
 }
 
@@ -150,6 +157,60 @@ async fn a_host_that_ended_under_a_command_leaves_a_call_answered_as_interrupted
     registry(&third, &session).await;
     assert_eq!(answers(&third, &session).len(), 1, "answered once");
     third.host.shutdown().await;
+}
+
+/// A call that finished while an earlier call of its response still ran
+/// has its result stored then. A host that ends under the earlier call
+/// leaves that result as it is, and the next host answers only the call
+/// that was still running.
+#[tokio::test]
+async fn a_host_that_ended_under_a_command_keeps_the_result_of_a_call_that_finished() {
+    const FAST: &str = "call-fast";
+    let scratch = TempDir::new().unwrap();
+    let mut calls = running(&gated(&scratch.path().join("never")));
+    calls.content.push(AssistantContent::ToolCall(ToolCall {
+        is_raw: false,
+        id: FAST.to_string(),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "echo quick", "description": "fast"}),
+    }));
+    let harness = Harness::new(vec![calls]);
+    let session = harness.create().await;
+    let client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "run them").await;
+    eventually("the fast call's result to be stored", || {
+        !answers_to(&harness, &session, FAST).is_empty()
+    })
+    .await;
+    assert!(
+        answers(&harness, &session).is_empty(),
+        "the slow call still runs"
+    );
+
+    let revived = harness.revive(Vec::new());
+    drop(client);
+    drop(harness.host);
+    // The session is released once the slow command's teardown is done.
+    bounded("the next host to open the session", async {
+        while revived.host.local_handles(&session).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let fast = answers_to(&revived, &session, FAST);
+    assert_eq!(fast.len(), 1, "{fast:?}");
+    assert!(
+        fast[0].contains("quick") && !fast[0].contains("interrupted"),
+        "{fast:?}"
+    );
+    let slow = answers(&revived, &session);
+    assert_eq!(slow.len(), 1, "{slow:?}");
+    assert!(
+        slow[0].contains("Previous session was interrupted before this tool call completed"),
+        "{slow:?}"
+    );
+    revived.host.shutdown().await;
 }
 
 /// A host that shuts down under a foreground command stops it. The call

@@ -529,7 +529,7 @@ hunks.";
 /// nondeterministic order. The demo stays deterministic by making the
 /// children's same-phase inferences interchangeable: both "make a bash
 /// call" scripts are identical, and both "report back" scripts are
-/// identical. `buffered` kicks off both children before either
+/// identical. The parent starts both children before either
 /// completes, so the two tool-call scripts are consumed first, then the
 /// two report scripts, then the parent's wrap-up.
 fn parallel_agents() -> Vec<ProviderScript> {

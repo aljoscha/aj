@@ -1721,8 +1721,8 @@ impl Agent {
                 // becomes one group that runs concurrently. Groups run
                 // one at a time and each is fully finalized before the
                 // next starts, so a `Sequential` tool never overlaps
-                // its neighbours and the transcript lands in original
-                // call order regardless of which futures finish first.
+                // its neighbours. Within a group the results land in
+                // the order the calls finish.
                 let cap = self.max_tool_concurrency;
                 let groups = group_tool_calls(tool_calls, |name| {
                     self.tool_definitions
@@ -1738,7 +1738,7 @@ impl Agent {
                     if aborted {
                         // An earlier group was cancelled. Synthesize
                         // cancelled `tool_result`s for the remaining
-                        // calls, in order, so no `tool_use` is left
+                        // calls so no `tool_use` is left
                         // without a matching `tool_result`. Each emits
                         // its own ToolExecutionStart / ToolExecutionEnd
                         // bracket so listeners get a uniform shape.
@@ -1759,17 +1759,21 @@ impl Agent {
                     }
 
                     // Drive the group's calls concurrently, capped at
-                    // `cap`. `buffered` (not `buffer_unordered`) yields
-                    // the results in original call order, each as soon
-                    // as it and the calls before it have finished. Each
-                    // future only borrows `&self`, so the whole group
-                    // can be in flight at once.
+                    // `cap`. Each future only borrows `&self`, so the
+                    // whole group can be in flight at once.
                     //
-                    // A result is stored when the stream
-                    // yields it, not when the group ends, so a host that
-                    // dies while a slow call runs keeps the results before
-                    // it. The transcript takes the stored results once
-                    // the group no longer borrows the agent. A cancelled
+                    // `buffer_unordered` yields each result when its call
+                    // finishes, and the result is stored then. A host
+                    // that dies while a slow call runs keeps the result
+                    // of every call that finished. The stored order is
+                    // the order of the transcript and of the next
+                    // request. A result names its call, so nothing
+                    // needs the results in call order. Each call yields
+                    // one result, real or cancelled, so each is stored
+                    // once.
+                    //
+                    // The transcript takes the stored results once the
+                    // group no longer borrows the agent. A cancelled
                     // call flips `aborted`, which drains every
                     // remaining group as cancelled above before we
                     // return `Aborted`.
@@ -1781,7 +1785,7 @@ impl Agent {
                                 self.run_tool_call(call_id, tool_name, args, cancel.clone())
                             },
                         ))
-                        .buffered(cap);
+                        .buffer_unordered(cap);
                         while let Some(result) = results.next().await {
                             let stored_result = match result {
                                 Ok(RunToolResult {
@@ -4707,8 +4711,8 @@ type PendingToolCall = (String, String, serde_json::Value);
 
 /// Outcome of [`Agent::run_tool_call`]: the produced result plus
 /// whether the call was cancelled before it could finish. The result
-/// is finalized (transcript append + terminal events) by the caller,
-/// in original call order.
+/// is finalized (stored, announced, taken into the transcript) by the
+/// caller when the call yields it.
 struct RunToolResult {
     call_id: String,
     tool_name: String,
@@ -4722,8 +4726,7 @@ struct RunToolResult {
 /// `true` forms one group that runs concurrently; every other tool —
 /// serial, or unknown to `is_parallel` — is its own singleton group
 /// and acts as a barrier. Order is preserved, so a serial tool never
-/// overlaps the parallel groups on either side of it, and finalizing
-/// groups in order reproduces the model's original call order.
+/// overlaps the parallel groups on either side of it.
 fn group_tool_calls(
     calls: Vec<PendingToolCall>,
     is_parallel: impl Fn(&str) -> bool,
@@ -8713,44 +8716,202 @@ mod event_protocol_tests {
         }
     }
 
-    /// `buffered` keeps a parallel group's results in original call
-    /// order, so a slow first call still lands ahead of a fast second
-    /// one in the transcript. The completion order proves they actually
-    /// overlapped and finished out of order.
-    #[tokio::test(start_paused = true)]
-    async fn parallel_results_keep_call_order_despite_skew() {
-        let state = Arc::new(ProbeState::default());
-        let probe = ProbeTool {
-            name: "probe",
-            mode: ExecutionMode::Parallel,
-            state: Arc::clone(&state),
-            cancel_on_start: None,
-        };
-        let scripts = vec![
-            finalize_script(finalize_tool_uses(&[
-                (
-                    "c0",
-                    "probe",
-                    serde_json::json!({"id": "c0", "delay_ms": 60}),
-                ),
-                (
-                    "c1",
-                    "probe",
-                    serde_json::json!({"id": "c1", "delay_ms": 0}),
-                ),
-            ])),
-            finalize_script(finalize_text("done")),
-        ];
-        let mut agent = build_agent(scripts, vec![probe.into()]);
-        agent.run_single_turn("go".to_string()).await.expect("turn");
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct HeldInput {
+        id: String,
+        #[serde(default)]
+        hold: bool,
+    }
 
-        assert_eq!(tool_result_ids(&agent), vec!["c0", "c1"]);
+    /// Test tool whose held call says that it started and then ends only
+    /// when the test releases it. A call that is not held ends at once.
+    #[derive(Clone, Default)]
+    struct HeldTool {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl ToolDefinition for HeldTool {
+        type Input = HeldInput;
+
+        fn name(&self) -> &'static str {
+            "held"
+        }
+
+        fn description(&self) -> &'static str {
+            "a call the test holds"
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &mut dyn ToolContext,
+            input: HeldInput,
+        ) -> Result<ToolOutcome, crate::BoxError> {
+            if input.hold {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(ToolOutcome {
+                structured_content: None,
+                content: vec![aj_models::types::UserContent::text(input.id.clone())],
+                details: ToolDetails::Text {
+                    summary: input.id,
+                    body: String::new(),
+                },
+                is_error: false,
+            })
+        }
+    }
+
+    /// One response that calls `held` twice: `slow`, which the test
+    /// holds, then `fast`.
+    fn slow_then_fast() -> Vec<AssistantMessageEvent> {
+        finalize_script(finalize_tool_uses(&[
+            (
+                "slow",
+                "held",
+                serde_json::json!({"id": "slow", "hold": true}),
+            ),
+            ("fast", "held", serde_json::json!({"id": "fast"})),
+        ]))
+    }
+
+    /// Have `store` signal when the result of call `fast` is stored.
+    fn when_fast_is_stored(store: &MemoryStore) -> Arc<tokio::sync::Notify> {
+        let stored_fast = Arc::new(tokio::sync::Notify::new());
+        store.watch({
+            let stored_fast = Arc::clone(&stored_fast);
+            move |stored| {
+                if let Stored::Message { message, .. } = stored
+                    && let Some(Message::ToolResult(result)) = message.as_stored_wire()
+                    && result.tool_call_id == "fast"
+                {
+                    stored_fast.notify_one();
+                }
+            }
+        });
+        stored_fast
+    }
+
+    /// The tool results `store` holds, as `(call id, text, is_error)` in
+    /// the order they were stored.
+    fn stored_results(store: &MemoryStore) -> Vec<(String, String, bool)> {
+        let results = store.tool_results().into_iter();
+        results
+            .map(|(_, result)| {
+                let text = match result.content.first() {
+                    Some(aj_models::types::UserContent::Text(text)) => text.text.clone(),
+                    _ => String::new(),
+                };
+                (result.tool_call_id, text, result.is_error)
+            })
+            .collect()
+    }
+
+    /// A result is stored when its call finishes, whatever the calls
+    /// made before it are doing. The stored order is the order in which
+    /// the calls finished, and the next request carries the results in
+    /// that order after the response that made the calls.
+    ///
+    /// The held call is released only once the other's result is seen
+    /// in the store. An agent that kept that result back until the held
+    /// call ended would never get there, and the timeout would end the
+    /// test.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_stored_when_its_call_finishes() {
+        let held = HeldTool::default();
+        let provider = Arc::new(ChildRecordingProvider {
+            scripted: ScriptedProvider::from_event_vecs(vec![
+                slow_then_fast(),
+                finalize_script(finalize_text("done")),
+            ])
+            .on_exhausted(ExhaustedBehavior::Panic),
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut agent = build_agent(Vec::new(), vec![held.clone().into()]);
+        agent.provider = Arc::<ChildRecordingProvider>::clone(&provider);
+        let store = memory_store(&mut agent);
+        let stored_fast = when_fast_is_stored(&store);
+
+        let turn = agent.run_single_turn("go".to_string());
+        let release = async {
+            held.started.notified().await;
+            stored_fast.notified().await;
+            assert_eq!(
+                stored_results(&store),
+                vec![("fast".to_string(), "fast".to_string(), false)],
+                "the fast call's result is stored while the slow call runs"
+            );
+            held.release.notify_one();
+        };
+        let (turn, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(turn, release)
+        })
+        .await
+        .expect("the fast result is stored before the slow call ends");
+        turn.expect("turn");
+
         assert_eq!(
-            *state.finish_order.lock().unwrap(),
-            vec!["c1".to_string(), "c0".to_string()],
-            "the no-delay call should finish first, proving overlap"
+            stored_results(&store),
+            vec![
+                ("fast".to_string(), "fast".to_string(), false),
+                ("slow".to_string(), "slow".to_string(), false),
+            ]
         );
-        assert_eq!(*state.max_active.lock().unwrap(), 2);
+        assert_eq!(tool_result_ids(&agent), vec!["fast", "slow"]);
+        let calls = provider.calls.lock().unwrap();
+        let request: Vec<String> = calls[1]
+            .1
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::User(_) => "user".to_string(),
+                Message::Assistant(_) => "assistant".to_string(),
+                Message::ToolResult(result) => format!("result {}", result.tool_call_id),
+            })
+            .collect();
+        assert_eq!(
+            request,
+            vec!["user", "assistant", "result fast", "result slow"]
+        );
+    }
+
+    /// A cancel while one call of a group still runs leaves the result
+    /// of the call that finished as it was stored and answers the
+    /// running call as cancelled. Each call has one result.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_keeps_the_result_of_a_call_that_finished() {
+        let held = HeldTool::default();
+        let mut agent = build_agent(vec![slow_then_fast()], vec![held.clone().into()]);
+        let store = memory_store(&mut agent);
+        let stored_fast = when_fast_is_stored(&store);
+
+        let cancel = CancellationToken::new();
+        let turn = agent.prompt("go".to_string(), cancel.clone());
+        let stop = async {
+            held.started.notified().await;
+            stored_fast.notified().await;
+            cancel.cancel();
+        };
+        let (turn, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(turn, stop)
+        })
+        .await
+        .expect("the fast result is stored before the slow call ends");
+        assert!(matches!(turn, Err(crate::TurnError::Aborted)));
+
+        assert_eq!(
+            stored_results(&store),
+            vec![
+                ("fast".to_string(), "fast".to_string(), false),
+                (
+                    "slow".to_string(),
+                    "held: cancelled by user".to_string(),
+                    true
+                ),
+            ]
+        );
+        assert_eq!(tool_result_ids(&agent), vec!["fast", "slow"]);
     }
 
     /// A result is stored while a later call of its group still runs. A
@@ -8841,7 +9002,7 @@ mod event_protocol_tests {
     }
 
     /// The concurrency cap bounds in-flight calls within a parallel
-    /// group while still finalizing results in order.
+    /// group, and every call gets its result.
     #[tokio::test(start_paused = true)]
     async fn concurrency_cap_bounds_in_flight_calls() {
         let state = Arc::new(ProbeState::default());
@@ -8885,13 +9046,16 @@ mod event_protocol_tests {
             2,
             "a cap of 2 must bound concurrent probes to 2"
         );
-        assert_eq!(tool_result_ids(&agent), vec!["c0", "c1", "c2", "c3"]);
+        // The calls of a pair finish together, in no set order.
+        let mut answered = tool_result_ids(&agent);
+        answered.sort();
+        assert_eq!(answered, vec!["c0", "c1", "c2", "c3"]);
     }
 
     /// Cancelling mid-batch synthesizes a `tool_result` for every
     /// call — the in-flight parallel group and the not-yet-started
-    /// serial barrier after it — in original order, and the turn ends
-    /// in `Aborted`. No `tool_use` is left dangling.
+    /// serial barrier after it — the group's before the barrier's, and
+    /// the turn ends in `Aborted`. No `tool_use` is left dangling.
     ///
     /// The cancel is fired from inside the first probe's `execute`
     /// (via `cancel_on_start`) rather than a background timer, so the
@@ -8934,7 +9098,12 @@ mod event_protocol_tests {
 
         let result = agent.prompt("go".to_string(), cancel).await;
         assert!(matches!(result, Err(crate::TurnError::Aborted)));
-        assert_eq!(tool_result_ids(&agent), vec!["c0", "c1", "c2"]);
+        // The two calls of the group are cancelled together, in no set
+        // order.
+        let mut answered = tool_result_ids(&agent);
+        assert_eq!(answered.pop().as_deref(), Some("c2"));
+        answered.sort();
+        assert_eq!(answered, vec!["c0", "c1"]);
         assert!(
             state.finish_order.lock().unwrap().is_empty(),
             "no probe body should complete: the parallel calls are dropped \
@@ -8944,7 +9113,7 @@ mod event_protocol_tests {
 
     /// Two foreground (`Blocking`) `agent` calls in one batch each spawn
     /// and drive a child concurrently. Both children are retained and
-    /// both tool results land, in original call order.
+    /// both tool results land.
     #[tokio::test]
     async fn parallel_blocking_agent_calls_both_run() {
         use crate::SubAgentRegistry;
@@ -8972,7 +9141,9 @@ mod event_protocol_tests {
             .expect("turn");
 
         assert_eq!(registry.ids(), vec![1, 2], "both spawns retained");
-        assert_eq!(tool_result_ids(&agent), vec!["tu-1", "tu-2"]);
+        let mut answered = tool_result_ids(&agent);
+        answered.sort();
+        assert_eq!(answered, vec!["tu-1", "tu-2"]);
     }
 
     /// Output source for a task with no driver behind it.

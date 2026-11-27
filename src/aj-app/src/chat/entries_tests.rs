@@ -6,7 +6,7 @@ use aj_agent::events::{AgentId, AgentSettings, SubAgentConclusion};
 use aj_agent::message::AgentMessage;
 use aj_agent::tool::ToolDetails;
 use aj_agent::types::TokenUsage;
-use aj_models::types::{Message, StopReason, Usage};
+use aj_models::types::{Message, StopReason, Usage, UserContent};
 use aj_session::{
     EntryRef, LogEntryKind, LogSnapshot, ProjectSessions, SessionLog, SessionSettings, ThreadKind,
 };
@@ -116,6 +116,23 @@ impl Walked {
     fn rows(&self, agent: AgentId) -> &[Entry] {
         let transcript = self.chat.transcript(agent);
         transcript.map(|t| t.entries()).unwrap_or_default()
+    }
+
+    /// The text of the result each of `agent`'s tool cells holds, as
+    /// `(call id, text)` in the order of the cells.
+    fn results(&self, agent: AgentId) -> Vec<(String, String)> {
+        let rows = self.rows(agent).iter();
+        rows.filter_map(|row| match &row.kind {
+            EntryKind::Tool(cell) => {
+                let text = cell.content.iter().map(|block| match block {
+                    UserContent::Text(text) => text.text.as_str(),
+                    UserContent::Image(_) => "<image>",
+                });
+                Some((cell.call_id.clone(), text.collect()))
+            }
+            _ => None,
+        })
+        .collect()
     }
 
     /// `agent`'s transcript, one line per row.
@@ -3161,10 +3178,11 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
 }
 
 /// One assistant message carrying three tool calls, followed by the
-/// three tool results.
+/// three tool results in the order the calls finished, which is not the
+/// order of the calls.
 ///
 /// Positions: 1 system prompt, 2 user, 3 assistant with the
-/// batch, 4/5/6 the tool results.
+/// batch, 4/5/6 the results of calls 2, 3 and 1.
 fn tool_batch_log() -> (TempDir, SessionLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
@@ -3186,7 +3204,7 @@ fn tool_batch_log() -> (TempDir, SessionLog) {
                 .collect(),
         ))
         .expect("a");
-        for n in 1..=3 {
+        for n in [2, 3, 1] {
             view.add_message(tool_result_msg(
                 &format!("call-{n}"),
                 "read_file",
@@ -4087,8 +4105,9 @@ fn ids_at(snapshot: &LogSnapshot, seqs: &[u64]) -> Vec<String> {
     seqs.iter().map(|seq| entries[at(seq)].id.clone()).collect()
 }
 
-/// A tool batch persists one entry per result, so the projection must
-/// tag each result's own `MessageEnd` and nothing else.
+/// A tool batch has one cell per call, in the order of the calls. Its
+/// results are stored in the order the calls finished, and each finishes
+/// the cell of the call it names.
 #[test]
 fn a_tool_batch_has_one_cell_per_call_in_call_order() {
     let (_dir, log) = tool_batch_log();
@@ -4107,6 +4126,8 @@ fn a_tool_batch_has_one_cell_per_call_in_call_order() {
             "tool read_file call-3: done",
         ]
     );
+    let call = |n: u8| (format!("call-{n}"), format!("body {n}"));
+    assert_eq!(backfill.results(AgentId::Main), [call(1), call(2), call(3)]);
 }
 
 /// An abandoned branch's entries occupy interior positions that
@@ -4214,6 +4235,11 @@ fn every_fixture_shows_alike_attached_watched_and_paged() {
                 assert_eq!(
                     paged.lines(*agent),
                     attached.lines(*agent),
+                    "{agent:?} from position {cursor}, paged back"
+                );
+                assert_eq!(
+                    paged.results(*agent),
+                    attached.results(*agent),
                     "{agent:?} from position {cursor}, paged back"
                 );
             }

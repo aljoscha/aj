@@ -1112,10 +1112,16 @@ async fn a_wake_with_nothing_to_deliver_writes_nothing() {
 }
 
 /// Two parallel `agent` calls with the same task spawn two sub-agents. The
-/// second finishes while the first still runs, and the process dies before
-/// either call has its result. The next host answers each call for the
-/// sub-agent that call spawned: the one whose run ended gets its report,
-/// and the other is told its sub-agent was interrupted.
+/// process dies while the first still runs, and after the end of the
+/// second's run is stored but before its call has its result. The next
+/// host answers each call for the sub-agent that call spawned: the one
+/// whose run ended gets its report, and the other is told its sub-agent
+/// was interrupted.
+///
+/// A host stores a run's end and its call's result one after the other,
+/// with nothing a test can hold between them. So the host here dies
+/// with both runs open, and the test stores the end of the second run
+/// as that host would have.
 #[tokio::test]
 async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     let (harness, mut requests) = held();
@@ -1140,17 +1146,19 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
         (other, one)
     };
     assert_eq!((&first.cache_key, &second.cache_key), (&of(1), &of(2)));
-    second.answer(finalized_text_message("the second found it"));
-    let ended = |frame: &Frame| {
-        placed(std::slice::from_ref(frame)).iter().any(|placed| {
-            let end = matches!(
+    let mut spawns = 0;
+    let both_spawned = |frame: &Frame| {
+        let placed = placed(std::slice::from_ref(frame));
+        let spawn = |placed: &&aj_session::PlacedEntry| {
+            matches!(
                 placed.entry.entry,
-                aj_session::LogEntryKind::SubAgentEnd { .. }
-            );
-            end && placed.entry.agent() == Some(AgentId::Sub(2))
-        })
+                aj_session::LogEntryKind::SubAgentSpawn { .. }
+            )
+        };
+        spawns += placed.iter().filter(spawn).count();
+        spawns == 2
     };
-    let frames = frames_until(&mut client.stream, "the second run to end", ended).await;
+    let frames = frames_until(&mut client.stream, "both spawn entries", both_spawned).await;
     // Which call spawned which sub-agent, as the spawn entries say.
     let spawned_by: BTreeMap<usize, String> = placed(&frames)
         .into_iter()
@@ -1170,6 +1178,13 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     assert_eq!(calls, ["call-a", "call-b"], "{spawned_by:?}");
 
     let (revived, _requests, _store) = crashed(harness, &session).await;
+    {
+        let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
+        let completed = aj_agent::events::SubAgentConclusion::Completed;
+        log.append_subagent_end(2, completed, "the second found it")
+            .expect("store the end of the second run")
+            .expect("the second sub-agent has a thread");
+    }
     let handles = revived.host.local_handles(&session).await.unwrap();
     let answer = |call: &str| -> String {
         let stored = revived.stored(&session);
