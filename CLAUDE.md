@@ -101,6 +101,14 @@ costly, such as durability, ordering, or recovery, break it once and confirm
 that the relevant check notices. A surviving break is a finding about the test
 or design. Do not repeat this for every commit or every fix.
 
+Tests that need real elapsed time are gated behind the `slow-tests` feature
+with `ignore = "slow: <what it waits for>"`, and `rg 'ignore = "slow' src`
+lists them. The fast suite waits on events, not on timers. Prefer paused Tokio
+time driven through the composed path, or a frame as an ordering fence. Keep a
+real wait only where the wait is the behavior under test or crosses a process
+or kernel boundary: process teardown, `std::time::Instant` clocks, filesystem
+watchers, lock exclusion, socket timeouts.
+
 Scratch ownership must match task lifetime. Lexical test state uses an owning
 guard. Work that may outlive a test uses a process-lifetime root with per-test
 subdirectories so late tasks cannot recreate residue after cleanup.
