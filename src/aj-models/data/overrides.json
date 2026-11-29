@@ -217,6 +217,23 @@
     {
       "target": {
         "provider": "openai-codex",
+        "id": "gpt-6.2-sol"
+      },
+      "patch": {
+        "additional_speed_modes": [
+          {
+            "speed": "ultrafast",
+            "name": "Ultrafast",
+            "description": "Higher speed on eligible plans, increased usage",
+            "wire_value": "ultrafast"
+          }
+        ]
+      },
+      "reason": "https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol documents Codex Ultrafast for GPT-6.2 Sol on eligible plans. The bundled Codex catalog omits this account-dependent tier."
+    },
+    {
+      "target": {
+        "provider": "openai-codex",
         "id": "gpt-6-astra"
       },
       "patch": {

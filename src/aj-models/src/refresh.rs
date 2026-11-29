@@ -1297,7 +1297,11 @@ mod tests {
     #[test]
     fn codex_regeneration_preserves_documented_supplements_and_source_modes() {
         let native: Catalog = serde_json::from_str(include_str!("../data/models.json")).unwrap();
-        for (id, input_cost) in [("gpt-6-astra", 60.0), ("gpt-6.1-sol", 12.0)] {
+        for (id, input_cost) in [
+            ("gpt-6-astra", Some(60.0)),
+            ("gpt-6.1-sol", Some(12.0)),
+            ("gpt-6.2-sol", None),
+        ] {
             let body = serde_json::json!({"models":[{"slug":id, "service_tiers":[
                 {"id":"priority", "name":"Source Fast"},
                 {"id":"future-tier", "name":"Future"}
@@ -1313,7 +1317,7 @@ mod tests {
             );
             let ultra = model.speed_mode(&Speed::Ultrafast).unwrap();
             assert_eq!(ultra.wire_value, "ultrafast");
-            assert_eq!(ultra.cost.as_ref().unwrap().input, input_cost);
+            assert_eq!(ultra.cost.as_ref().map(|cost| cost.input), input_cost);
             assert!(model.speed_mode(&Speed::Flex).is_none());
             assert!(
                 model.default_speed.is_none(),

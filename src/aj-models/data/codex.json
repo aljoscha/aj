@@ -38,6 +38,12 @@
             "cache_read": 0.2,
             "cache_write": 5.0
           }
+        },
+        {
+          "speed": "ultrafast",
+          "name": "Ultrafast",
+          "description": "Higher speed on eligible plans, increased usage",
+          "wire_value": "ultrafast"
         }
       ],
       "input": [

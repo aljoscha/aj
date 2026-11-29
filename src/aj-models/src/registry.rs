@@ -1052,6 +1052,11 @@ mod tests {
                     calculate_cost(cost, &mut usage);
                     assert!((usage.cost.total - expected).abs() < 1e-10);
                 }
+            } else if model.id == "gpt-6.2-sol" {
+                assert_eq!(
+                    model.speed_mode(&Speed::Ultrafast).unwrap().wire_value,
+                    "ultrafast"
+                );
             } else {
                 assert!(model.speed_mode(&Speed::Ultrafast).is_none());
             }
