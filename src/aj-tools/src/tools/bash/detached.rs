@@ -1452,10 +1452,6 @@ mod tests {
             self.waiting.notify(owner, notice.clone());
             Ok(())
         }
-
-        fn undelivered(&self, owner: AgentId) -> usize {
-            self.waiting.notifications(owner).len()
-        }
     }
 
     /// A context whose task registry saves to the returned store, so a
@@ -1910,7 +1906,7 @@ mod tests {
         registry.shutdown();
         assert!(registry.quiesce(Duration::from_secs(5)).await);
         assert_eq!(registry.status(1), None, "the registry let go of it");
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert!(store.waiting.notifications(AgentId::Main).is_empty());
         assert!(store.finished.lock().unwrap().is_empty());
         assert!(process.alive(), "the command keeps running");
     }

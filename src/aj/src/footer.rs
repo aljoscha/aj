@@ -1,17 +1,15 @@
 //! The live footer: one dim row of session facts under the editor.
 //!
-//! Reads the shared [`ChatState`] (model line, context usage, tasks),
-//! [`StatusState`] (running sub-agent count), and, for a local run, the
-//! session's [`TaskRegistry`] (notices queued for the viewed agent) at draw
-//! time, so it refreshes on every frame without any event-driven sync of its
-//! own.
+//! Reads the shared [`ChatState`] (model line, context usage, tasks, task
+//! notifications that wait for the viewed agent) and [`StatusState`]
+//! (running sub-agent count) at draw time, so it refreshes on every frame
+//! without any event-driven sync of its own.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use aj_agent::TaskRegistry;
 use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::tool::{TaskKind, TaskStatus};
 use aj_app::chat::ChatState;
@@ -44,14 +42,6 @@ pub(crate) struct FooterLine {
     styles: Rc<TranscriptStyles>,
     /// Working-directory display string for the focused session's host.
     cwd: String,
-    /// The session's task registry, asked how many task notifications wait
-    /// for the viewed agent in the session's store. Session-scoped, so a session switch replaces it
-    /// through [`FooterLine::set_task_registry`].
-    ///
-    /// `None` in connect mode. The count has no protocol equivalent: it is
-    /// the host's own undelivered-notice bookkeeping, which no frame and no
-    /// read carries, so the part is simply left out rather than guessed at.
-    task_registry: Option<TaskRegistry>,
 }
 
 impl FooterLine {
@@ -60,33 +50,18 @@ impl FooterLine {
         status: Rc<RefCell<StatusState>>,
         styles: Rc<TranscriptStyles>,
         cwd: String,
-        task_registry: Option<TaskRegistry>,
     ) -> FooterLine {
         FooterLine {
             chat,
             status,
             styles,
             cwd,
-            task_registry,
         }
-    }
-
-    /// Point the footer at another session's task registry.
-    pub(crate) fn set_task_registry(&mut self, task_registry: Option<TaskRegistry>) {
-        self.task_registry = task_registry;
     }
 
     /// Show the focused session's host working directory.
     pub(crate) fn set_working_directory(&mut self, cwd: String) {
         self.cwd = cwd;
-    }
-
-    /// How many task notifications wait for `owner`, zero when there
-    /// is no registry to ask.
-    pub(crate) fn pending_notices(&self, owner: aj_agent::events::AgentId) -> usize {
-        self.task_registry
-            .as_ref()
-            .map_or(0, |registry| registry.pending_notices(owner))
     }
 
     /// Replace the palette styles, for a runtime theme swap.
@@ -157,9 +132,9 @@ impl Widget for FooterLine {
         }
         // Notices queued for the viewed agent: tasks that finished but
         // whose completion the agent has not been handed yet, because a
-        // notice can only be delivered between tool batches. Local-only:
-        // this is host-internal bookkeeping with no wire representation.
-        if let Some(text) = format_pending_notices(self.pending_notices(active)) {
+        // notice is only delivered between tool batches, and to an agent
+        // that waits for the user only once the user continues.
+        if let Some(text) = format_pending_notices(chat.task_notifications(active)) {
             parts.push(vec![span(text, dim)]);
         }
 
@@ -285,7 +260,6 @@ pub(crate) fn format_goal_runtime(seconds: u64) -> String {
 mod tests {
 
     use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
-    use aj_agent::tool::TaskNotice;
     use aj_agent::types::TokenUsage;
     use aj_app::chat::reduce;
     use aj_app::session::AgentLifecycle;
@@ -313,34 +287,23 @@ mod tests {
     }
 
     fn footer(chat: Rc<RefCell<ChatState>>, status: StatusState) -> FooterLine {
-        footer_with_registry(chat, status, TaskRegistry::default())
-    }
-
-    fn footer_with_registry(
-        chat: Rc<RefCell<ChatState>>,
-        status: StatusState,
-        task_registry: TaskRegistry,
-    ) -> FooterLine {
         FooterLine::new(
             chat,
             Rc::new(RefCell::new(status)),
             styles(),
             "/home/user/proj".into(),
-            Some(task_registry),
         )
     }
 
-    fn notice(owner: AgentId, task_id: usize) -> TaskNotice {
-        TaskNotice {
-            owner,
-            task_id,
-            kind: TaskKind::Bash {
-                command: "make".into(),
-            },
-            label: "make".into(),
-            status: TaskStatus::Exited(Some(0)),
-            body: "exit 0".into(),
-        }
+    /// A chat that was told `count` task notifications wait for `agent`.
+    fn chat_with_notifications(agent: AgentId, count: usize) -> Rc<RefCell<ChatState>> {
+        let chat = chat_with_window(200_000);
+        let waiting = aj_wire::WaitingNotifications {
+            agent_id: agent,
+            count,
+        };
+        chat.borrow_mut().note_task_notifications(vec![waiting]);
+        chat
     }
 
     fn usage(tokens: u64) -> TokenUsage {
@@ -607,40 +570,18 @@ mod tests {
         assert!(!r[0].contains("pending"), "{r:?}");
     }
 
-    /// Connect mode has no registry to read, so the part is absent rather
-    /// than reported as zero or guessed at.
-    #[test]
-    fn footer_without_a_registry_omits_the_notice_part() {
-        let mut f = FooterLine::new(
-            chat_with_window(200_000),
-            Rc::new(RefCell::new(StatusState::default())),
-            styles(),
-            "/home/user/proj".into(),
-            None,
-        );
-        assert_eq!(f.pending_notices(AgentId::Main), 0);
-        let r = draw_rows(&mut f, 100);
-        assert!(!r[0].contains("pending"), "{r:?}");
-    }
-
     #[test]
     fn footer_shows_a_single_pending_notice() {
-        let registry = TaskRegistry::default();
-        registry.push_notice(notice(AgentId::Main, 1));
-        let mut f =
-            footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
+        let chat = chat_with_notifications(AgentId::Main, 1);
+        let mut f = footer(chat, StatusState::default());
         let r = draw_rows(&mut f, 100);
         assert!(r[0].ends_with("1 notice pending"), "{r:?}");
     }
 
     #[test]
     fn footer_pluralizes_several_pending_notices() {
-        let registry = TaskRegistry::default();
-        for id in 1..=3 {
-            registry.push_notice(notice(AgentId::Main, id));
-        }
-        let mut f =
-            footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
+        let chat = chat_with_notifications(AgentId::Main, 3);
+        let mut f = footer(chat, StatusState::default());
         let r = draw_rows(&mut f, 100);
         assert!(r[0].ends_with("3 notices pending"), "{r:?}");
     }
@@ -649,10 +590,8 @@ mod tests {
     /// notices are that agent's footer's business.
     #[test]
     fn footer_ignores_notices_owned_by_another_agent() {
-        let registry = TaskRegistry::default();
-        registry.push_notice(notice(AgentId::Sub(1), 1));
-        let mut f =
-            footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
+        let chat = chat_with_notifications(AgentId::Sub(1), 1);
+        let mut f = footer(chat, StatusState::default());
         let r = draw_rows(&mut f, 100);
         assert!(!r[0].contains("pending"), "{r:?}");
     }

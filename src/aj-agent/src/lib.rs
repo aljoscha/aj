@@ -2523,9 +2523,6 @@ pub trait TaskStore: Send + Sync {
     /// announced loss saved under the same id. On an error nothing
     /// happened.
     fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError>;
-
-    /// How many of `owner`'s ended tasks its agent has not been told of.
-    fn undelivered(&self, owner: AgentId) -> usize;
 }
 
 struct TaskRegistryInner {
@@ -3157,17 +3154,6 @@ impl TaskRegistry {
             .expect("the store takes the notification");
     }
 
-    /// How many of `owner`'s ended tasks its agent has not been told of,
-    /// as the session's store counts them. A frontend polls this to show
-    /// that finished tasks are waiting to be delivered.
-    pub fn pending_notices(&self, owner: AgentId) -> usize {
-        let store = {
-            let inner = self.inner.lock().expect("task registry mutex poisoned");
-            Arc::clone(&inner.store)
-        };
-        store.undelivered(owner)
-    }
-
     /// Cancel the session-scoped root token, which cancels every
     /// task's child token. Callers then await driver quiescence with
     /// a bounded grace via [`TaskRegistry::quiesce`].
@@ -3584,10 +3570,6 @@ mod task_registry_tests {
             self.waiting.notify(owner, notice.clone());
             Ok(())
         }
-
-        fn undelivered(&self, owner: AgentId) -> usize {
-            self.waiting(owner).len()
-        }
     }
 
     use crate::message::AgentMessage;
@@ -3608,7 +3590,7 @@ mod task_registry_tests {
             .finish(id, ended, notice(AgentId::Main, id, "done"))
             .expect("finish");
         assert_eq!(registry.status(id), Some(ended));
-        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        assert_eq!(store.waiting(AgentId::Main).len(), 1);
         assert_eq!(store.notices.lock().unwrap().len(), 1);
     }
 
@@ -3633,7 +3615,7 @@ mod task_registry_tests {
         );
         assert!(refused.is_err());
         assert_eq!(registry.status(id), Some(TaskStatus::Running));
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).len(), 0);
 
         store
             .refuse
@@ -3646,7 +3628,7 @@ mod task_registry_tests {
             )
             .expect("finish");
         assert_eq!(registry.status(id), Some(TaskStatus::Exited(Some(0))));
-        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        assert_eq!(store.waiting(AgentId::Main).len(), 1);
         assert!(store.recorded.lock().unwrap().is_empty());
     }
 
@@ -3666,7 +3648,7 @@ mod task_registry_tests {
         let finished = registry.finish(id, ended, notice(AgentId::Main, id, "x"));
         assert!(finished.is_err());
         assert_eq!(registry.status(id), Some(TaskStatus::Running));
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).len(), 0);
     }
 
     /// A task that lives in the host's memory announces its loss before it
@@ -3691,7 +3673,7 @@ mod task_registry_tests {
         refuse(false);
         registry.announce_loss(id, lost.clone()).expect("announce");
         assert_eq!(
-            registry.pending_notices(AgentId::Main),
+            store.waiting(AgentId::Main).len(),
             0,
             "an announced loss is for a later host"
         );
@@ -3700,7 +3682,7 @@ mod task_registry_tests {
         let ended = TaskStatus::Exited(Some(0));
         let refused = registry.finish(id, ended, notice(AgentId::Main, id, "report"));
         assert!(refused.is_err());
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).len(), 0);
         refuse(false);
         registry
             .finish(id, ended, notice(AgentId::Main, id, "report"))
@@ -3814,14 +3796,16 @@ mod task_registry_tests {
     /// agent takes it.
     #[test]
     fn terminal_read_does_not_consume_notices() {
-        let registry = TaskRegistry::default();
+        let store = crate::store::MemoryStore::default();
+        let registry = TaskRegistry::new(Arc::new(store.clone()));
         let (id, _) = register(&registry, AgentId::Main, "echo hi");
         registry.set_status(id, TaskStatus::Exited(Some(0)));
         registry.push_notice(notice(AgentId::Main, id, "done"));
 
         let (status, _) = registry.read(id).expect("terminal task stays readable");
         assert!(status.is_terminal());
-        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        let waiting = crate::store::SessionStore::waiting(&store, AgentId::Main);
+        assert_eq!(waiting.notifications(), 1);
     }
 
     #[tokio::test]
@@ -7504,7 +7488,7 @@ mod event_protocol_tests {
         // Quiescence includes the driver's notification and terminal bus events,
         // not just its displayed status.
         assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
-        assert!(tasks.pending_notices(AgentId::Main) > 0);
+        assert!(store.waiting(AgentId::Main).notifications() > 0);
         assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(0))));
         assert_eq!(
             *task_events.lock().unwrap(),
@@ -7584,7 +7568,7 @@ mod event_protocol_tests {
         assert_eq!(*started.lock().unwrap(), vec![(1, 1)]);
 
         assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
-        assert!(tasks.pending_notices(AgentId::Main) > 0);
+        assert!(store.waiting(AgentId::Main).notifications() > 0);
         assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(1))));
         let conclusions: Vec<_> = store
             .stored()
@@ -7764,7 +7748,7 @@ mod event_protocol_tests {
         assert_eq!(stored, expected);
 
         // The queue is consumed and the notification is on the transcript.
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).notifications(), 0);
         let first = user_text(&agent.messages()[0]).expect("first transcript message is user");
         assert!(first.starts_with("<task-notification>"));
     }
@@ -7900,8 +7884,7 @@ mod event_protocol_tests {
             finalize_script(finalize_tool_use("tu-1", "finish_task")),
             finalize_script(finalize_text("done")),
         ];
-        let (mut agent, registry, store) =
-            build_agent_with_tasks(scripts, vec![FinishTaskTool.into()]);
+        let (mut agent, _, store) = build_agent_with_tasks(scripts, vec![FinishTaskTool.into()]);
         let (_handle, captured) = see(&agent, &store);
 
         agent
@@ -7944,7 +7927,7 @@ mod event_protocol_tests {
             "<task-notification>\nBackground task #1 finished: sleep 1 — exit code 0\
              \n</task-notification>"
         );
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).notifications(), 0);
     }
 
     /// Sub-agent runs share the prompt-top drain: notifications owned by the
@@ -7980,8 +7963,8 @@ mod event_protocol_tests {
             ]
         );
         // The other owner's queue is untouched.
-        assert!(registry.pending_notices(AgentId::Main) > 0);
-        assert_eq!(registry.pending_notices(AgentId::Sub(2)), 0);
+        assert!(store.waiting(AgentId::Main).notifications() > 0);
+        assert_eq!(store.waiting(AgentId::Sub(2)).notifications(), 0);
     }
 
     // ---- Agent::wake ------------------------------------------------------
@@ -8039,7 +8022,7 @@ mod event_protocol_tests {
         // The drained notification is the turn's user-role message.
         let first = user_text(&agent.messages()[0]).expect("first message is the notice");
         assert!(first.starts_with("<task-notification>\nBackground task #2"));
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).notifications(), 0);
     }
 
     /// An empty queue makes wake a pure no-op: `Empty` outcome, no
@@ -8504,7 +8487,7 @@ mod event_protocol_tests {
         let store = TestStore::refusing(0);
         let registry = TaskRegistry::new(Arc::new(store.waiting.clone()));
         let mut agent = build_agent_from(
-            store,
+            Arc::<TestStore>::clone(&store),
             registry.clone(),
             vec![ProviderScript::from_events(finalize_script(finalize_text(
                 "ok",
@@ -8519,10 +8502,10 @@ mod event_protocol_tests {
             matches!(refused, Err(crate::TurnError::Fatal(_))),
             "{refused:?}"
         );
-        assert_eq!(registry.pending_notices(AgentId::Main), 1);
+        assert_eq!(store.waiting(AgentId::Main).notifications(), 1);
 
         agent.wake(CancellationToken::new()).await.expect("wake");
-        assert_eq!(registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(store.waiting(AgentId::Main).notifications(), 0);
         assert_eq!(agent.messages().len(), 2);
     }
 

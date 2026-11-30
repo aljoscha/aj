@@ -123,6 +123,14 @@ pub struct LiveSubAgents {
     pub assigned: Vec<usize>,
 }
 
+/// How many task notifications wait for one agent of a session: tasks that
+/// ended and that the agent has not been told of yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingNotifications {
+    pub agent_id: AgentId,
+    pub count: usize,
+}
+
 /// One host a fan-out read could not include, named for the user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFailure {
@@ -1620,6 +1628,11 @@ pub enum Frame {
         /// The sub-agents the host runs. A host without the field decodes
         /// as running none.
         sub_agents: LiveSubAgents,
+        /// The agents of the selected branch that task notifications wait
+        /// for, with how many. Not an entry until it is delivered. An
+        /// agent that is not named has none, and a host without the field
+        /// decodes as none waiting.
+        task_notifications: Vec<WaitingNotifications>,
         /// The notice a session that is not stored yet opens with: the
         /// context it was assembled from. Present while the session is a
         /// draft. A draft has no entry to show it, and once the session
@@ -1761,6 +1774,8 @@ enum FrameRef<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         credential_warning: Option<&'a str>,
         sub_agents: &'a LiveSubAgents,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        task_notifications: &'a [WaitingNotifications],
         #[serde(skip_serializing_if = "Option::is_none")]
         draft_context: Option<&'a str>,
     },
@@ -1825,6 +1840,7 @@ impl Serialize for Frame {
                 goal,
                 credential_warning,
                 sub_agents,
+                task_notifications,
                 draft_context,
             } => FrameRef::State {
                 session,
@@ -1838,6 +1854,7 @@ impl Serialize for Frame {
                 goal: goal.as_ref(),
                 credential_warning: credential_warning.as_deref(),
                 sub_agents,
+                task_notifications,
                 draft_context: draft_context.as_deref(),
             },
             Self::CaughtUp {
@@ -1918,6 +1935,7 @@ impl<'de> Deserialize<'de> for Frame {
                     goal,
                     credential_warning,
                     sub_agents,
+                    task_notifications,
                     draft_context,
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::State {
@@ -1932,6 +1950,7 @@ impl<'de> Deserialize<'de> for Frame {
                     goal,
                     credential_warning,
                     sub_agents,
+                    task_notifications,
                     draft_context,
                 })
             }
@@ -2017,6 +2036,8 @@ struct StateFrameFields {
     credential_warning: Option<String>,
     #[serde(default)]
     sub_agents: LiveSubAgents,
+    #[serde(default)]
+    task_notifications: Vec<WaitingNotifications>,
     #[serde(default)]
     draft_context: Option<String>,
 }

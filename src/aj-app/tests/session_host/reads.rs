@@ -7,7 +7,7 @@
 
 use super::recovery::{mid_turn, stored_state};
 use super::sub_agents::crashed;
-use super::tasks::{eventually, gated, registry, root_and_tip, started, switch};
+use super::tasks::{eventually, gated, root_and_tip, started, switch};
 use super::*;
 
 /// What `host` answers the reads of `session` with, as a client is sent
@@ -76,8 +76,7 @@ async fn a_read_of_a_stored_session_does_not_open_it() {
     assert!(!live(&revived.host, &session).await);
 
     // The open finds the end and saves it.
-    let tasks = registry(&revived, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert!(revived.persistence.recorded_tasks(&session).is_empty());
     revived.host.shutdown().await;
 }

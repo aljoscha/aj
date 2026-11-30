@@ -215,6 +215,12 @@ pub fn queued_text(journal: &Journal, agent: AgentId) -> String {
     input.map(|(_, input)| input.text()).unwrap_or_default()
 }
 
+/// How many task notifications wait for `agent`, as the session's store
+/// holds them.
+pub fn waiting_notices(journal: &Journal, agent: AgentId) -> usize {
+    SessionStore::waiting(journal, agent).notifications()
+}
+
 /// Build a headless agent over a fresh (`Create`) session by running
 /// the frontend-agnostic session setup through [`SessionCore::build`],
 /// then decomposing the core into the owned agent, its shared log and
@@ -346,6 +352,7 @@ pub fn state_frame(
         turn_outcome: None,
         credential_warning: None,
         sub_agents: host.sub_agents.clone(),
+        task_notifications: Vec::new(),
         draft_context: host.draft_context.clone(),
     }
 }
@@ -1863,6 +1870,7 @@ mod tests {
                 turn_outcome: None,
                 credential_warning: None,
                 sub_agents: aj_wire::LiveSubAgents::default(),
+                task_notifications: Vec::new(),
                 draft_context: None,
             },
         );

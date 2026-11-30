@@ -813,6 +813,7 @@ fn state_frame_carries_display_settings_and_credential_warning() {
         turn_outcome: None,
         credential_warning: Some("host credentials are missing".into()),
         sub_agents: aj_wire::LiveSubAgents::default(),
+        task_notifications: Vec::new(),
         draft_context: None,
     };
     let frame = serde_json::to_value(frame).unwrap();
@@ -869,11 +870,51 @@ fn every_state_frame_says_which_sub_agents_run() {
         credential_warning: None,
         sub_agents: aj_wire::LiveSubAgents::default(),
         draft_context: None,
+        task_notifications: Vec::new(),
     });
     assert_eq!(
         idle.unwrap()["sub_agents"],
         json!({"running": [], "assigned": []})
     );
+}
+
+/// A `state` frame names the agents task notifications wait for, with how
+/// many. One that names none omits the field, and a frame without the
+/// field reads as none waiting.
+#[test]
+fn a_state_frame_says_which_task_notifications_wait() {
+    let waiting = json!([{"agent_id": "main", "count": 2}, {"agent_id": {"sub": 1}, "count": 1}]);
+    let mut wire = json!({
+        "kind": "state", "session": "s", "epoch": "e", "working": false,
+        "settings": {
+            "provider": "p", "model_id": "m", "thinking": "off",
+            "thinking_display": "default", "speed": "standard", "verbosity": "default",
+        },
+        "goal": null,
+        "sub_agents": {"running": [], "assigned": []},
+        "task_notifications": waiting,
+    });
+    let frame: Frame = serde_json::from_value(wire.clone()).unwrap();
+    let Frame::State {
+        task_notifications, ..
+    } = &frame
+    else {
+        panic!("a state frame");
+    };
+    let counts: Vec<_> = task_notifications
+        .iter()
+        .map(|waiting| (waiting.agent_id, waiting.count))
+        .collect();
+    assert_eq!(counts, [(AgentId::Main, 2), (AgentId::Sub(1), 1)]);
+    let sent = serde_json::to_value(&frame).unwrap();
+    assert_eq!(sent["task_notifications"], wire["task_notifications"]);
+
+    wire.as_object_mut().unwrap().remove("task_notifications");
+    let frame: Frame = serde_json::from_value(wire).unwrap();
+    assert!(matches!(&frame, Frame::State { task_notifications, .. }
+        if task_notifications.is_empty()));
+    let sent = serde_json::to_value(&frame).unwrap();
+    assert!(sent.get("task_notifications").is_none(), "{sent}");
 }
 
 /// An accepted command's answer can confirm a change that stored no
@@ -956,6 +997,7 @@ fn state_round_trips_independent_oracle_settings() {
             turn_outcome: None,
             credential_warning: None,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         };
         let encoded = serde_json::to_value(frame).unwrap();
@@ -3015,6 +3057,7 @@ fn local_frames() -> Vec<Frame> {
             turn_outcome: None,
             credential_warning: None,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         },
         Frame::CaughtUp {

@@ -484,7 +484,7 @@ async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
         let (host, session) = (harness.host.clone(), session.clone());
         async move {
             let handles = host.local_handles(&session).await.expect("live session");
-            handles.task_registry.pending_notices(AgentId::Main)
+            waiting_notices(&handles.journal, AgentId::Main)
         }
     };
 
@@ -532,14 +532,6 @@ async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
     third.host.shutdown().await;
 }
 
-/// How many notices wait for the main agent of `session` on `harness`'s
-/// host, which opens the session if it has not.
-async fn pending_notices(harness: &Harness, session: &str) -> usize {
-    let handles = harness.host.local_handles(session).await;
-    let handles = handles.expect("live session");
-    handles.task_registry.pending_notices(AgentId::Main)
-}
-
 /// A background run that finishes just before its host dies has told its
 /// parent once: the task notification is saved before the end record, so
 /// the next host finds the report among the parent's pending work and
@@ -573,7 +565,7 @@ async fn a_background_run_that_ended_as_its_host_died_tells_its_parent_once() {
     let (revived, mut requests, _store) = crashed(harness, &session).await;
     drop((parent, handles));
 
-    assert_eq!(pending_notices(&revived, &session).await, 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
     let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
@@ -590,7 +582,11 @@ async fn a_background_run_that_ended_as_its_host_died_tells_its_parent_once() {
     revived.host.shutdown().await;
 
     let third = revived.revive(Vec::new());
-    assert_eq!(pending_notices(&third, &session).await, 0, "delivered once");
+    assert_eq!(
+        notices_waiting(&third, &session, AgentId::Main).await,
+        0,
+        "delivered once"
+    );
     assert_eq!(main_notices(&third, &session).await.len(), 1);
     assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
     third.host.shutdown().await;
@@ -619,7 +615,7 @@ async fn a_run_whose_completion_was_saved_without_its_end_keeps_the_report() {
         saved.expect("save the completion");
     }
 
-    assert_eq!(pending_notices(&revived, &session).await, 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
     let (_, report) = concluded(&revived, &session, 1).await;
     assert!(report.contains("sub-agent finished"), "{report}");
@@ -669,7 +665,7 @@ async fn a_foreground_run_left_working_answers_its_call_and_takes_a_prompt() {
             && answer[0].contains("the user can continue it by sending it a message"),
         "{answer:?}"
     );
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
     let (status, report) = concluded(&revived, &session, 1).await;
     assert_eq!(status, "Failed");
@@ -942,7 +938,7 @@ async fn a_run_cancelled_with_its_parents_turn_is_not_closed_again_as_interrupte
     let handles = revived.host.local_handles(&session).await.unwrap();
     assert_eq!(handles.registry.ids(), [1], "built to receive its work");
     assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     drop(handles);
     revived.host.shutdown().await;
 }
@@ -981,7 +977,7 @@ async fn a_sub_agents_interrupted_turn_waits_for_continue_as_the_main_agents_doe
     frames_until(&mut stream, "the notice", waits).await;
     let handles = third.host.local_handles(&session).await.unwrap();
     assert_eq!(handles.registry.ids(), [1], "built to be continued");
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     drop(handles);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(requests.try_recv().is_err(), "the open starts no turn");

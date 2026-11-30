@@ -2276,6 +2276,7 @@ impl SessionHost {
             last_seq: log.last_seq(),
             working: false,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: log.draft_context(),
             session_working: false,
             turn_interrupted: core.journal.turn(AgentId::Main) == TurnState::Interrupted,
@@ -2450,6 +2451,7 @@ impl SessionHost {
             oracle_settings_seen,
             goal_seen,
             sub_agents_seen,
+            task_notifications_seen,
         ) = {
             let log = tokio::select! {
                 biased;
@@ -2460,6 +2462,7 @@ impl SessionHost {
             // driver last published, and the read below may hold a spawn
             // entry the driver has not folded yet.
             let sub_agents = session.live_subs();
+            let task_notifications = session.waiting_notifications();
             let status = session.status();
             (
                 log.client_read(),
@@ -2472,6 +2475,7 @@ impl SessionHost {
                 status.oracle_settings.clone(),
                 status.goal.clone(),
                 sub_agents,
+                task_notifications,
             )
         };
         let boundary = read.last_seq();
@@ -2539,6 +2543,9 @@ impl SessionHost {
                 // between the turns of a foreground assignment (see
                 // `LiveSession::live_subs`). Neither is an entry.
                 sub_agents: sub_agents_seen.clone(),
+                // Read from the store, so a notification that has waited
+                // since before this host opened the session counts.
+                task_notifications: task_notifications_seen.clone(),
                 // What a session that is not stored shows of itself.
                 draft_context: draft_context.clone(),
             },
@@ -2640,9 +2647,10 @@ impl SessionHost {
             .fanout
             .finish_block(id, session.id(), boundary);
 
-        // `working`, the sub-agents and both settings were read before the
-        // block, and a change during it was held and dropped as lossy. One more `state`
-        // frame is what self-heals that. Only when something actually
+        // `working`, the sub-agents, the waiting task notifications and
+        // both settings were read before the block, and a change during it
+        // was held and dropped as lossy. One more `state` frame is what
+        // self-heals that. Only when something actually
         // moved: an unconditional re-emission would make every attach look
         // like a state change to every other client on the host.
         session.publish_state(&self.inner.shared.fanout, |status| {
@@ -2652,6 +2660,7 @@ impl SessionHost {
                 || status.settings != settings_seen
                 || status.oracle_settings != oracle_settings_seen
                 || status.sub_agents != sub_agents_seen
+                || status.task_notifications != task_notifications_seen
                 || status.draft_context != draft_context
         });
         true

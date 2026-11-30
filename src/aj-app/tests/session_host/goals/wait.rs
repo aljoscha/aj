@@ -363,11 +363,11 @@ async fn completion_already_queued_before_yield_is_not_lost() {
             },
         )
         .expect("an unrecorded task's end is not refused");
-    assert!(handles.task_registry.pending_notices(AgentId::Main) > 0);
+    assert!(waiting_notices(&handles.journal, AgentId::Main) > 0);
     release(stream, waiting());
     completed(&mut client).await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Complete);
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
     assert!(

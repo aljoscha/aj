@@ -5794,6 +5794,205 @@ async fn a_task_that_ended_while_away_reads_as_ended_from_caught_up() {
     fixture.shutdown().await;
 }
 
+/// Answers the first inference from its script and leaves every later one
+/// open, so the turn that asked stays in it until it is cancelled. Each
+/// open one is handed to the test.
+struct HoldsAfterFirst {
+    first: Arc<ScriptedProvider>,
+    calls: AtomicUsize,
+    held: tokio::sync::mpsc::UnboundedSender<AssistantMessageEventStream>,
+}
+
+impl Provider for HoldsAfterFirst {
+    fn stream(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> AssistantMessageEventStream {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return self.first.stream(model, context, options);
+        }
+        let stream = AssistantMessageEventStream::new();
+        stream.push(aj_models::streaming::AssistantMessageEvent::Start {
+            partial: finalized_text_message(""),
+        });
+        let _ = self.held.send(stream.clone());
+        stream
+    }
+
+    fn stream_simple(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &SimpleStreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.stream(model, context, &options.base)
+    }
+}
+
+/// The footer row a client with this chat model draws.
+fn footer_row(chat: &mut ChatState) -> String {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let styles = crate::transcript::TranscriptStyles::from_theme(
+        &aj_app::theme::Theme::bundled_dark_with_mode(aj_app::theme::ColorMode::Truecolor),
+        crate::terminal::TerminalCaps::default(),
+    );
+    // The footer shares the model it draws. The fold owns it here, so it is
+    // lent for the draw and taken back.
+    let shared = Rc::new(RefCell::new(std::mem::replace(
+        chat,
+        ChatState::new(settings()),
+    )));
+    let mut footer = crate::footer::FooterLine::new(
+        Rc::clone(&shared),
+        Rc::default(),
+        Rc::new(styles),
+        "/work".into(),
+    );
+    let surface = vaxis::vxfw::Widget::draw(&mut footer, &crate::test_support::draw_ctx(120, None));
+    drop(footer);
+    let Ok(lent) = Rc::try_unwrap(shared) else {
+        panic!("the footer was the model's only other holder");
+    };
+    *chat = lent.into_inner();
+    crate::test_support::rows(&surface).join("\n")
+}
+
+/// The footer counts the task notifications that wait for the viewed agent,
+/// and counts the same in process and over HTTP: for a client that watches
+/// the task end, for one that was away and re-attaches, and for one that
+/// attaches afterwards. The count is host state no entry holds, so each of
+/// them has it from a `state` frame alone.
+///
+/// The main agent's turn was cancelled, so it waits for the user and the
+/// task's end starts no turn for it. That is when a notification waits for
+/// long, and it is what keeps it waiting here while the clients look.
+#[tokio::test]
+async fn the_footer_counts_waiting_task_notifications_locally_and_remotely() {
+    const WAITING: &str = "1 notice pending";
+    let state_after_turn = |frame: &Frame| {
+        matches!(
+            frame,
+            Frame::State {
+                opens_block: false,
+                working: false,
+                ..
+            }
+        )
+    };
+    let waits = |wanted: bool| {
+        move |frame: &Frame| {
+            matches!(frame, Frame::State { opens_block: false, task_notifications, .. }
+                if task_notifications.is_empty() != wanted)
+        }
+    };
+
+    let (held, mut inferences) = tokio::sync::mpsc::unbounded_channel();
+    let provider = Arc::new(HoldsAfterFirst {
+        first: scripted(vec![background_task_turn().remove(0)], 0, Duration::ZERO),
+        calls: AtomicUsize::new(0),
+        held,
+    });
+    let fixture = Fixture::build(provider, IdentityGate::local(), Duration::from_secs(30)).await;
+    let session = fixture.create().await;
+    let local = || Transport::Local(fixture.host.clone());
+    let remote = || Transport::Remote(fixture.client());
+    let mut watching = [
+        Attached::attach(local(), &session).await,
+        Attached::attach(remote(), &session).await,
+    ];
+    let mut away = [
+        Attached::attach(local(), &session).await,
+        Attached::attach(remote(), &session).await,
+    ];
+
+    // The turn starts the command and asks again. Cancelled there, the
+    // main agent waits for the user and the command runs on.
+    fixture.prompt(&session, "background something").await;
+    let _open = bounded("the turn's second inference", inferences.recv()).await;
+    fixture
+        .client
+        .command(&session, &RemoteCommand::Cancel(CancelRequest::default()))
+        .await
+        .expect("the cancel is accepted");
+    for client in watching.iter_mut().chain(&mut away) {
+        client
+            .pump_until("the cancelled turn's end", state_after_turn)
+            .await;
+        assert!(
+            !footer_row(&mut client.chat).contains("pending"),
+            "nothing waits while the command runs",
+        );
+    }
+    let handles = fixture.host.local_handles(&session).await.unwrap();
+    assert!(
+        handles.journal.turn(AgentId::Main).waits_for_user(),
+        "the cancelled main agent waits for the user",
+    );
+    let running = |(_, task): &(_, &aj_app::chat::TaskInfo)| {
+        task.status == aj_agent::tool::TaskStatus::Running
+    };
+    let (task, _) = watching[0].chat.tasks().iter().find(running).unwrap();
+    let task = *task;
+    for client in &mut away {
+        client.cut();
+    }
+
+    fixture
+        .client
+        .command(&session, &RemoteCommand::KillTask(task))
+        .await
+        .expect("the kill is accepted");
+    for client in &mut watching {
+        client
+            .pump_until("the task's notification to wait", waits(true))
+            .await;
+    }
+    assert!(
+        !fixture.client.sessions().await.unwrap().sessions[0].working,
+        "the task's end started a turn, which would take the notification",
+    );
+    assert!(inferences.try_recv().is_err(), "the model was asked");
+    for client in &mut away {
+        client.reattach().await;
+    }
+    let mut late = [
+        Attached::attach(local(), &session).await,
+        Attached::attach(remote(), &session).await,
+    ];
+    for clients in [&mut watching, &mut away, &mut late] {
+        let [local, remote] = clients
+            .each_mut()
+            .map(|client| footer_row(&mut client.chat));
+        assert!(local.ends_with(WAITING), "the local footer: {local}");
+        assert_eq!(
+            local, remote,
+            "the remote footer shows what the local one does"
+        );
+    }
+
+    // Continue starts the turn that takes the notification. It is an entry
+    // from then on, and nothing waits.
+    fixture
+        .client
+        .command(&session, &RemoteCommand::Continue)
+        .await
+        .expect("continue is accepted");
+    for client in &mut watching {
+        client
+            .pump_until("the notification's delivery", waits(false))
+            .await;
+        assert!(
+            !footer_row(&mut client.chat).contains("pending"),
+            "a delivered notification no longer waits",
+        );
+    }
+    fixture.shutdown().await;
+}
+
 /// A sub-agent's run ends while a client is away. The end is an entry in
 /// the log, so the client's cursor covers it and the re-attach serves it like
 /// any other entry: the box the client came back with is concluded by the

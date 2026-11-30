@@ -527,13 +527,13 @@ async fn a_task_notice_waits_for_a_stopped_assignment_and_a_message_fulfills_the
     let ended = handles.task_registry.wait_terminal(tasks[0].id);
     bounded("the command to end", ended).await;
     bounded("the notification to be saved", async {
-        while handles.task_registry.pending_notices(AgentId::Sub(1)) == 0 {
+        while waiting_notices(&handles.journal, AgentId::Sub(1)) == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await;
     held_back(&h, &session, &mut requests).await;
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Sub(1)), 1);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Sub(1)), 1);
 
     resume(&h, &session, 1, "what did the evidence say?").await;
     let awakened = next(&mut requests).await;

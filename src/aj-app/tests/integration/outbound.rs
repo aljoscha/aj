@@ -112,6 +112,7 @@ fn state(revision: u64) -> Frame {
         turn_outcome: None,
         credential_warning: None,
         sub_agents: aj_wire::LiveSubAgents::default(),
+        task_notifications: Vec::new(),
         draft_context: None,
     }
 }

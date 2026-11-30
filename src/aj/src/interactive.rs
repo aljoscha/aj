@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use aj_agent::TaskRegistry;
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_agent::tool::TaskId;
 use aj_app::actions::AjAction;
@@ -1339,7 +1338,7 @@ async fn focus_session(
     // A swap reads the session's handles now; a reopen reads them once the
     // target proves usable. A swap whose handles cannot be read has lost its
     // host, which the reopen path is the one that knows how to report.
-    let swapped = !reopening && refresh_local_handles(world, shell).await.is_ok();
+    let swapped = !reopening && refresh_local_handles(world).await.is_ok();
     if !swapped {
         // Selection is the gesture's commit point. Dropping the stream keeps the
         // transition one-stream-at-a-time and makes failure leave no hidden
@@ -1758,7 +1757,7 @@ fn head_refusal(branching: bool, err: &ControlError) -> String {
 #[cfg(test)]
 async fn reattach(world: &mut World, shell: &Rc<RefCell<Shell>>) -> Result<CatchUp, ControlError> {
     world.stream = Some(open_stream(&world.control, &mut world.directory).await?);
-    refresh_local_handles(world, shell).await?;
+    refresh_local_handles(world).await?;
     let caught = fold_attach_block(world).await;
     // Adopting an epoch restarts the transcript under the view, so the view
     // state that named positions in the old one goes with it: the scroll
@@ -1780,23 +1779,19 @@ async fn reattach(world: &mut World, shell: &Rc<RefCell<Shell>>) -> Result<Catch
 /// A stream that had to be reopened can land on a fresh materialization: the
 /// host releases a session once it is idle and unattached, and
 /// a client whose stream died is not attached. The handles the world holds then
-/// name a core nothing drives, so the footer's task table and every overlay
-/// that reads the log would be frozen at the state the old materialization
-/// ended on. Ordered after the attach, whose registration is what keeps the
-/// session from going again underneath this.
+/// name a core nothing drives, so every overlay that reads the log would be
+/// frozen at the state the old materialization ended on. Ordered after the
+/// attach, whose registration is what keeps the session from going again
+/// underneath this.
 ///
 /// A no-op in connect mode, which holds no handles.
-async fn refresh_local_handles(
-    world: &mut World,
-    shell: &Rc<RefCell<Shell>>,
-) -> Result<(), ControlError> {
+async fn refresh_local_handles(world: &mut World) -> Result<(), ControlError> {
     let Some(host) = world.control.host().cloned() else {
         return Ok(());
     };
     let handles = host.local_handles(world.session()).await?;
     world.working_directory = handles.env.working_directory.clone();
     world.local = Some(handles);
-    shell.borrow().rebind_handles(world);
     Ok(())
 }
 
@@ -6054,7 +6049,6 @@ impl SessionView {
             Rc::clone(&status),
             Rc::clone(&styles),
             cwd.display().to_string(),
-            None,
         )));
         let splash = Splash::new(Rc::clone(&chat), Rc::clone(&styles), theme.color_mode());
         let chat_slot = Rc::new(RefCell::new(ChatSlot {
@@ -6099,7 +6093,6 @@ impl SessionView {
         self.transcript.borrow_mut().suspend();
         self.status_line.borrow_mut().set_visible(false);
         self.splash.borrow_mut().set_visible(false);
-        self.footer.borrow_mut().set_task_registry(None);
     }
 
     fn activate(&self) {
@@ -6279,7 +6272,6 @@ impl Shell {
     fn new(
         chat: Rc<RefCell<ChatState>>,
         status: Rc<RefCell<StatusState>>,
-        task_registry: Option<TaskRegistry>,
         theme: ThemeHandle,
         header: String,
         session_id: &str,
@@ -6300,7 +6292,6 @@ impl Shell {
             session_id,
             cwd,
         ));
-        view.footer.borrow_mut().set_task_registry(task_registry);
         let views = Rc::new(RefCell::new(SessionViews {
             active: Rc::clone(&view),
             parked: HashMap::new(),
@@ -6940,7 +6931,6 @@ impl Shell {
         self.overlays.borrow_mut().close_all();
         *self.settings_ui.borrow_mut() = None;
         *self.task_view.borrow_mut() = None;
-        self.rebind_handles(world);
         self.rebind_working_directory(world);
         self.restyle();
     }
@@ -6953,22 +6943,6 @@ impl Shell {
             .set_working_directory(world.working_directory.display().to_string());
         self.window_title =
             aj_app::session::window_title(APP_TITLE, world.session(), &world.working_directory);
-    }
-
-    /// Point the chrome that reads a session's own handles at the ones the
-    /// world now holds.
-    ///
-    /// Split out of [`Self::select_session`] because a re-attach can land on a fresh
-    /// materialization of the same session, which needs this and nothing else
-    /// selection does: closing the overlay stack and choosing the widget tree
-    /// belong to a session change.
-    fn rebind_handles(&self, world: &World) {
-        self.view().footer.borrow_mut().set_task_registry(
-            world
-                .local
-                .as_ref()
-                .map(|local| local.task_registry.clone()),
-        );
     }
 }
 
@@ -7456,10 +7430,6 @@ pub async fn run(args: Args) -> Result<()> {
     let shell = Rc::new(RefCell::new(Shell::new(
         Rc::clone(&world.chat),
         Rc::clone(&world.status),
-        world
-            .local
-            .as_ref()
-            .map(|local| local.task_registry.clone()),
         theme.clone(),
         header,
         world.session(),
@@ -8826,7 +8796,7 @@ async fn drive(
                         // after the target proved usable, bind its direct read
                         // handles into the shell. A failed read means this
                         // process's host is gone. Remote mode has no handles.
-                        if let Err(error) = refresh_local_handles(world, shell).await {
+                        if let Err(error) = refresh_local_handles(world).await {
                             break Err(anyhow::anyhow!("the session host is gone: {error}"));
                         }
                         world.connection = Connection::Connected;
@@ -9312,7 +9282,6 @@ mod tests {
         Rc::new(RefCell::new(Shell::new(
             chat,
             Rc::new(RefCell::new(StatusState::default())),
-            Some(TaskRegistry::default()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(
                 aj_app::theme::ColorMode::Truecolor,
             )),
@@ -9328,7 +9297,6 @@ mod tests {
         Shell::new(
             empty_chat(),
             Rc::new(RefCell::new(StatusState::default())),
-            Some(TaskRegistry::default()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(
                 aj_app::theme::ColorMode::Truecolor,
             )),
@@ -9374,47 +9342,6 @@ mod tests {
         assert_ne!(
             shell.window_title, "aj - old-session - oldproj",
             "rebind must retitle for the switched-to session"
-        );
-    }
-
-    /// A session switch must repoint the footer at the new session's task
-    /// registry. The registry is session-scoped, so without the swap the
-    /// footer keeps asking the torn-down session and the
-    /// pending-notice indicator silently never fires again.
-    #[tokio::test]
-    async fn rebind_repoints_the_footer_at_the_new_task_registry() {
-        let dir = TempDir::new().expect("tempdir");
-        let mut world = scripted_world(&dir, "streaming-text").await;
-        // A notification waits on the main agent's thread, which the
-        // session has from its first turn on.
-        install_unpaced_demo(&world, "streaming-text");
-        run_prompt(&mut world, "seed").await;
-        world
-            .handles()
-            .task_registry
-            .push_notice(aj_agent::tool::TaskNotice {
-                owner: AgentId::Main,
-                task_id: 1,
-                kind: aj_agent::tool::TaskKind::Bash {
-                    command: "make".into(),
-                },
-                label: "make".into(),
-                status: aj_agent::tool::TaskStatus::Exited(Some(0)),
-                body: "exit 0".into(),
-            });
-
-        let mut shell = titled_shell("old-session", "/home/me/oldproj");
-        assert_eq!(
-            shell.view().footer.borrow().pending_notices(AgentId::Main),
-            0,
-            "a fresh shell holds its own empty registry"
-        );
-
-        shell.select_session(&world);
-        assert_eq!(
-            shell.view().footer.borrow().pending_notices(AgentId::Main),
-            1,
-            "rebind must repoint the footer at the switched-to session's registry"
         );
     }
 
@@ -9488,7 +9415,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             empty_chat(),
             Rc::new(RefCell::new(StatusState::default())),
-            Some(TaskRegistry::default()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(
                 aj_app::theme::ColorMode::Truecolor,
             )),
@@ -10133,7 +10059,6 @@ mod tests {
         Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -13114,7 +13039,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let persistence = store_in(&dir);
         let id = seed_session(&persistence);
-        let (mut world, shell) = with_shell(resumed_world(&dir, "streaming-text", &id).await);
+        let mut world = resumed_world(&dir, "streaming-text", &id).await;
         install_unpaced_demo(&world, "streaming-text");
         run_prompt(&mut world, "seed").await;
         let failed_session = world.session().to_string();
@@ -13152,7 +13077,7 @@ mod tests {
             "the failed append surfaced as the actionable error row: {errors:?}",
         );
 
-        drive_resume(&mut world, &shell)
+        drive_resume(&mut world)
             .await
             .expect("the loop's ordinary rejoin");
         assert_eq!(world.session(), failed_session);
@@ -13269,10 +13194,7 @@ mod tests {
     /// converges on, under a caller's own control, and says nothing about the
     /// loop's own driver. That one is
     /// [`the_loop_reads_input_while_a_block_arrives`].
-    async fn drive_resume(
-        world: &mut World,
-        shell: &Rc<RefCell<Shell>>,
-    ) -> Result<(), ControlError> {
+    async fn drive_resume(world: &mut World) -> Result<(), ControlError> {
         let mut pending = Some(Resume::new());
         let deadline = Instant::now() + SETTLE_DEADLINE;
         world.connection = Connection::Reconnecting;
@@ -13297,7 +13219,7 @@ mod tests {
                         caught: CatchUp::Caught,
                         ..
                     } => {
-                        refresh_local_handles(world, shell).await?;
+                        refresh_local_handles(world).await?;
                         fold_notice(world, reattached_notice(&world.control));
                         pending = None;
                     }
@@ -13336,7 +13258,7 @@ mod tests {
     #[tokio::test]
     async fn an_evicted_local_stream_is_re_attached() {
         let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        let mut world = scripted_world(&dir, "streaming-text").await;
         install_unpaced_demo(&world, "streaming-text");
         run_prompt(&mut world, "seed").await;
         assert_eq!(user_rows(&world), vec!["seed"]);
@@ -13346,7 +13268,7 @@ mod tests {
 
         // What the drive loop does with it: re-attach with the cursor, exactly
         // as a connection would.
-        drive_resume(&mut world, &shell)
+        drive_resume(&mut world)
             .await
             .expect("the host is still there, so the attach is served");
         assert!(
@@ -13901,7 +13823,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(
                 aj_app::theme::ColorMode::Truecolor,
             )),
@@ -13936,7 +13857,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -13987,7 +13907,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(
                 aj_app::theme::ColorMode::Truecolor,
             )),
@@ -18108,7 +18027,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             chat,
             Rc::new(RefCell::new(StatusState::default())),
-            Some(TaskRegistry::default()),
             theme.clone(),
             "aj".to_string(),
             "",
@@ -18445,7 +18363,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -18511,7 +18428,7 @@ mod tests {
                     state: _,
                     caught: CatchUp::Caught,
                 } => {
-                    refresh_local_handles(world, shell)
+                    refresh_local_handles(world)
                         .await
                         .expect("caught local session exposes its handles");
                     world.connection = Connection::Connected;
@@ -18748,7 +18665,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -19337,6 +19253,7 @@ mod tests {
             turn_outcome: None,
             credential_warning: None,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         };
         let _ = world.directory.apply(frame.clone());
@@ -19425,6 +19342,7 @@ mod tests {
             turn_outcome: None,
             credential_warning: None,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         };
         let _ = world.directory.apply(frame);
@@ -24604,7 +24522,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            None,
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -29692,7 +29609,7 @@ mod tests {
     async fn connect_mode_reconnects_after_a_dropped_stream() {
         let dir = TempDir::new().expect("tempdir");
         let remote = RemoteHost::start(&dir, "streaming-text").await;
-        let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
+        let mut world = connect_world(&dir, &remote, &["--new"]).await;
         let session = world.session().to_string();
 
         assert!(handle_submit(&mut world, "hello".to_string()).await);
@@ -29707,7 +29624,7 @@ mod tests {
 
         // Recover through the helper: re-attach with the client's cursor and
         // fold the block.
-        drive_resume(&mut world, &shell)
+        drive_resume(&mut world)
             .await
             .expect("a connection's re-attach is never fatal");
         assert!(
@@ -30014,6 +29931,7 @@ mod tests {
             credential_warning: credential_warning.map(str::to_string),
             sub_agents: aj_wire::LiveSubAgents::default(),
             draft_context: None,
+            task_notifications: Vec::new(),
         })
         .expect("a state frame")
     }
@@ -30380,7 +30298,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            None,
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
@@ -35023,7 +34940,6 @@ mod tests {
         let shell = Rc::new(RefCell::new(Shell::new(
             Rc::clone(&world.chat),
             Rc::clone(&world.status),
-            Some(world.handles().task_registry.clone()),
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),

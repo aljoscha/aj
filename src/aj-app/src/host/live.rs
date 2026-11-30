@@ -126,6 +126,9 @@ pub(crate) struct SessionStatus {
     /// foreground assignment, as last published (see
     /// [`LiveSession::publish_state`]).
     pub(crate) sub_agents: aj_wire::LiveSubAgents,
+    /// The task notifications that wait for each agent, as last published
+    /// (see [`LiveSession::publish_state`]).
+    pub(crate) task_notifications: Vec<aj_wire::WaitingNotifications>,
     /// The notice a session that is not stored yet opens with, from the
     /// `Context` entry of its draft. `None` from the first commit on:
     /// the entry then shows it.
@@ -194,6 +197,7 @@ impl SessionStatus {
             turn_interrupted: self.turn_interrupted,
             credential_warning: None,
             sub_agents: self.sub_agents.clone(),
+            task_notifications: self.task_notifications.clone(),
             draft_context: self.draft_context.clone(),
         }
     }
@@ -259,6 +263,24 @@ impl LiveSession {
         }
     }
 
+    /// How many task notifications wait for each agent of the selected
+    /// branch, as the session's store holds them. An agent that none
+    /// waits for is left out.
+    ///
+    /// The store holds a notification from the commit that ends its task
+    /// to the commit that delivers it as a message. The first is announced
+    /// and the second is an entry, so the driver publishes after both.
+    pub(crate) fn waiting_notifications(&self) -> Vec<aj_wire::WaitingNotifications> {
+        let waiting = self.core.journal.all_waiting().into_iter();
+        waiting
+            .map(|(agent_id, waiting)| aj_wire::WaitingNotifications {
+                agent_id,
+                count: waiting.notifications(),
+            })
+            .filter(|waiting| waiting.count > 0)
+            .collect()
+    }
+
     /// The published status. Never hold this across an await, and never
     /// take the log lock while holding it (see the module docs).
     pub(crate) fn status(&self) -> MutexGuard<'_, SessionStatus> {
@@ -267,9 +289,10 @@ impl LiveSession {
 
     /// Apply `update` to the published status and publish the `state` frame it
     /// describes, unless `update` reports nothing changed and the sub-agents
-    /// the session runs are the ones last published.
+    /// the session runs and the task notifications that wait are the ones
+    /// last published.
     ///
-    /// Which sub-agents run is read here, under the status lock, so every
+    /// Both are read here, under the status lock, so every
     /// publisher says the newest answer and none has to be told of a change:
     /// whoever publishes next carries it. The driver refreshes after every
     /// commit and every announcement that is not progress of running work,
@@ -295,8 +318,9 @@ impl LiveSession {
     ///
     /// `update` runs under the status lock, so it must take no other lock that
     /// anything holds while reading the status (the log's above all, see the
-    /// module docs). The locks [`Self::live_subs`] takes are held for a
-    /// memory access only.
+    /// module docs). The locks [`Self::live_subs`] and
+    /// [`Self::waiting_notifications`] take are held for a memory access
+    /// only.
     pub(crate) fn publish_state(
         &self,
         fanout: &Fanout,
@@ -304,8 +328,10 @@ impl LiveSession {
     ) {
         let mut status = self.status();
         let live = self.live_subs();
-        let moved = status.sub_agents != live;
+        let waiting = self.waiting_notifications();
+        let moved = status.sub_agents != live || status.task_notifications != waiting;
         status.sub_agents = live;
+        status.task_notifications = waiting;
         if update(&mut status) || moved {
             fanout.publish(status.frame(self.id()));
         }

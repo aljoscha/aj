@@ -10146,6 +10146,7 @@ mod tests {
                 credential_warning: None,
                 sub_agents: Default::default(),
                 draft_context: None,
+                task_notifications: Vec::new(),
             });
             seat.apply(aj_app::test_support::fresh_block(SEAT_SESSION, SEAT_EPOCH));
             let last = u64::try_from(entries.len()).expect("fits") + 1;

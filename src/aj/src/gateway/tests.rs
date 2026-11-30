@@ -7115,6 +7115,7 @@ fn state_frame(session: &str, epoch: &str) -> String {
         credential_warning: None,
         sub_agents: aj_wire::LiveSubAgents::default(),
         draft_context: None,
+        task_notifications: Vec::new(),
     })
     .expect("a state frame")
 }

@@ -2316,7 +2316,11 @@ esac
 
         let registry = ctx.task_registry();
         assert_eq!(registry.status(1), Some(TaskStatus::Running));
-        assert_eq!(registry.pending_notices(aj_agent::events::AgentId::Main), 0);
+        assert!(
+            waiting
+                .notifications(aj_agent::events::AgentId::Main)
+                .is_empty()
+        );
         drop(held);
         let status = await_terminal(&registry, 1).await;
         assert_eq!(status, aj_agent::tool::TaskStatus::Exited(Some(0)));

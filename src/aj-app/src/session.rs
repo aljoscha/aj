@@ -356,10 +356,6 @@ impl TaskStore for SessionTaskStore {
     fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError> {
         Ok(self.0.finish_task(id, owner, notice)?)
     }
-
-    fn undelivered(&self, owner: AgentId) -> usize {
-        self.0.undelivered_tasks(owner)
-    }
 }
 
 impl SessionCore {

@@ -391,9 +391,5 @@ mod memory {
             self.notify(owner, notice.clone());
             Ok(())
         }
-
-        fn undelivered(&self, owner: AgentId) -> usize {
-            self.waiting(owner).notifications()
-        }
     }
 }

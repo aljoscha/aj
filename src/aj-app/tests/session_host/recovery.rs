@@ -111,7 +111,7 @@ async fn a_second_recovery_equals_the_first() {
     // A host that opens it now holds the same, and delivers each thing once.
     let handles = revived.host.local_handles(&session).await.unwrap();
     assert_eq!(stored_state(&revived, &session), stored_first);
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 2);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 2);
     assert!(handles.task_registry.snapshot().is_empty());
     let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
@@ -171,7 +171,7 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     assert!(matches!(tasks[0].kind, TaskKind::CodeMode { .. }));
     assert_eq!(tasks[0].status, TaskStatus::Running);
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     let rows = harness.persistence.stored_rows(&session);
     let queued: Vec<_> = rows
         .iter()
@@ -184,17 +184,18 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
     let revived = harness.revive(vec![finalized_text_message("noted")]);
     let Harness { host, .. } = harness;
     drop(host);
-    let tasks = bounded("the next host to open the session", async {
+    let handles = bounded("the next host to open the session", async {
         loop {
             if let Ok(handles) = revived.host.local_handles(&session).await {
-                return handles.task_registry;
+                return handles;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
+    let tasks = &handles.task_registry;
     assert!(tasks.snapshot().is_empty(), "the cell is not restored");
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 1);
     let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
     client.pump_until_idle().await;
@@ -208,7 +209,7 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
 
     let third = revived.revive(Vec::new());
     let handles = third.host.local_handles(&session).await.unwrap();
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     assert_eq!(delivered(&third, &session).await.len(), 1, "told once");
     drop(handles);
     third.host.shutdown().await;
@@ -284,7 +285,7 @@ async fn a_shutdown_mid_turn_leaves_what_a_dead_host_leaves() {
         let handles = harness.host.local_handles(session).await.unwrap();
         let tasks = handles.task_registry.snapshot();
         let tasks: Vec<_> = tasks.iter().map(|task| (task.id, task.status)).collect();
-        let notices = handles.task_registry.pending_notices(AgentId::Main);
+        let notices = waiting_notices(&handles.journal, AgentId::Main);
         let queued = queued_text(&handles.journal, AgentId::Main);
         let stored = shape(&stored_state(harness, session));
         reopened.push((tasks, notices, queued, stored));

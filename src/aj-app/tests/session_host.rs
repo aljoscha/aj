@@ -24,7 +24,7 @@ use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{
     CanonicalState, RecordedTasks, assert_canonical_eq, assert_no_dangling, finalized_text_message,
     finalized_text_message_with_usage, queue_follow_up, queued_counts, queued_kind,
-    queued_messages, queued_text, scripted_model_info, stored_messages,
+    queued_messages, queued_text, scripted_model_info, stored_messages, waiting_notices,
 };
 use aj_conf::{Config, ConfigLayer, ConfigThinkingDisplay};
 use aj_models::auth::AuthStorage;
@@ -173,6 +173,13 @@ fn harness_config(dir: &TempDir) -> Config {
         spill_dir: Some(dir.path().join("spill").to_string_lossy().into_owned()),
         ..Config::default()
     }
+}
+
+/// How many task notifications the store of `session` holds waiting for
+/// `agent` on `harness`'s host, which opens the session if it has not.
+async fn notices_waiting(harness: &Harness, session: &str, agent: AgentId) -> usize {
+    let handles = harness.host.local_handles(session).await;
+    waiting_notices(&handles.expect("live session").journal, agent)
 }
 
 impl Harness {
@@ -1723,7 +1730,7 @@ async fn an_undelivered_task_notice_survives_a_restart_and_continue_delivers_it(
     let revived = harness.revive(vec![finalized_text_message("it exited cleanly")]);
     let mut client = Client::attach(&revived.host, &session).await;
     let handles = revived.host.local_handles(&session).await.unwrap();
-    assert!(handles.task_registry.pending_notices(AgentId::Main) > 0);
+    assert!(waiting_notices(&handles.journal, AgentId::Main) > 0);
     revived
         .host
         .command(&session, Command::Continue)
@@ -1738,7 +1745,7 @@ async fn an_undelivered_task_notice_survives_a_restart_and_continue_delivers_it(
 
     let again = revived.revive(Vec::new());
     let handles = again.host.local_handles(&session).await.unwrap();
-    assert_eq!(handles.task_registry.pending_notices(AgentId::Main), 0);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
 }
 
 /// A message queued behind a busy agent is saved when it is accepted. It
@@ -12348,7 +12355,7 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
         "the killed task driver emitted its TaskEnd before shutdown"
     );
     assert!(
-        handles.task_registry.pending_notices(AgentId::Main) > 0,
+        waiting_notices(&handles.journal, AgentId::Main) > 0,
         "the task notification is ready for the wake this test must suppress"
     );
     let shutdown_host = harness.host.clone();
@@ -12404,7 +12411,7 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
         &teardown[task_end..]
     );
     assert!(
-        handles.task_registry.pending_notices(AgentId::Main) > 0,
+        waiting_notices(&handles.journal, AgentId::Main) > 0,
         "no shutdown wake consumed the task notification"
     );
 }

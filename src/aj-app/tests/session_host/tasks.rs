@@ -64,7 +64,8 @@ pub(super) async fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
 /// Wait until nothing runs and nothing waits to be delivered: no turn, no
 /// task, and no notice that a wake has yet to deliver.
 pub(super) async fn quiet(harness: &Harness, session: &str) {
-    let tasks = registry(harness, session).await;
+    let handles = harness.host.local_handles(session).await;
+    let journal = handles.expect("live session").journal;
     bounded("the session to go quiet", async {
         loop {
             let list = harness.host.sessions().await.expect("sessions");
@@ -74,7 +75,7 @@ pub(super) async fn quiet(harness: &Harness, session: &str) {
                 .find(|entry| entry.id == session)
                 .is_none_or(|entry| entry.working);
             if !working
-                && tasks.pending_notices(AgentId::Main) == 0
+                && waiting_notices(&journal, AgentId::Main) == 0
                 && running_tasks(&harness.host, session).await == 0
             {
                 return;
@@ -245,7 +246,7 @@ async fn a_task_outlives_its_host_and_reports_to_the_next() {
     // Delivered once: a third host has nothing left to deliver or track.
     let third = revived.revive(Vec::new());
     let tasks = registry(&third, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Main), 0);
+    assert_eq!(notices_waiting(&third, &session, AgentId::Main).await, 0);
     assert!(tasks.snapshot().is_empty());
     assert_eq!(delivered(&third, &session).await.len(), 1);
     third.host.shutdown().await;
@@ -274,7 +275,7 @@ async fn a_task_that_finished_with_no_host_up_is_reported_on_reopen() {
     // An empty script: a turn started by the reopen would panic.
     let revived = harness.revive(Vec::new());
     let tasks = registry(&revived, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert_eq!(tasks.summary(task).map(|task| task.status), None);
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
     // The end is saved, so the exit file has no reader left.
@@ -285,8 +286,7 @@ async fn a_task_that_finished_with_no_host_up_is_reported_on_reopen() {
 
     // The notice was saved, not only queued: the next host has it too.
     let again = revived.revive(vec![finalized_text_message("noted")]);
-    let tasks = registry(&again, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&again, &session, AgentId::Main).await, 1);
     let mut client = Client::attach(&again.host, &session).await;
     again
         .host
@@ -300,16 +300,11 @@ async fn a_task_that_finished_with_no_host_up_is_reported_on_reopen() {
         notices[0].contains("exit code 0") && notices[0].contains("first\nsecond"),
         "{notices:?}"
     );
-    assert_eq!(tasks.pending_notices(AgentId::Main), 0);
+    assert_eq!(notices_waiting(&again, &session, AgentId::Main).await, 0);
     again.host.shutdown().await;
 
     let third = again.revive(Vec::new());
-    assert_eq!(
-        registry(&third, &session)
-            .await
-            .pending_notices(AgentId::Main),
-        0
-    );
+    assert_eq!(notices_waiting(&third, &session, AgentId::Main).await, 0);
     assert_eq!(delivered(&third, &session).await.len(), 1);
     third.host.shutdown().await;
 }
@@ -337,7 +332,7 @@ async fn a_task_killed_without_an_exit_status_is_reported_lost() {
     let revived = harness.revive(vec![finalized_text_message("noted")]);
     let tasks = registry(&revived, &session).await;
     assert_eq!(tasks.summary(task).map(|task| task.status), None);
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
     let mut client = Client::attach(&revived.host, &session).await;
     revived
@@ -469,7 +464,7 @@ async fn a_task_end_that_cannot_be_saved_leaves_the_task_recorded() {
         "the record outlives a notice that could not be saved"
     );
     assert_eq!(tasks.status(task), Some(TaskStatus::Running));
-    assert_eq!(tasks.pending_notices(AgentId::Main), 0);
+    assert_eq!(notices_waiting(&harness, &session, AgentId::Main).await, 0);
 
     harness.persistence.allow_sqlite_pending_writes();
     let ended = bounded("the save to be tried again", tasks.wait_terminal(task)).await;
@@ -554,13 +549,13 @@ async fn a_head_switch_waits_for_a_branchs_tasks_and_their_notices() {
     eventually("the command to finish", || !process_running(pid)).await;
     let revived = harness.revive(vec![finalized_text_message("noted")]);
     let tasks = registry(&revived, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     let said = refusal(switch(&revived, &session, &root).await);
     assert!(
         said.contains("notification is waiting") && said.contains("with Continue"),
         "{said}"
     );
-    assert_eq!(tasks.pending_notices(AgentId::Main), 1);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     assert_eq!(root_and_tip(&revived, &session).await.1, tip);
 
     let mut client = Client::attach(&revived.host, &session).await;
@@ -666,7 +661,7 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
     // Delivered once: a third host has nothing left to deliver or track.
     let third = revived.revive(Vec::new());
     let tasks = registry(&third, &session).await;
-    assert_eq!(tasks.pending_notices(AgentId::Sub(1)), 0);
+    assert_eq!(notices_waiting(&third, &session, AgentId::Sub(1)).await, 0);
     assert!(tasks.snapshot().is_empty());
     let notices = delivered_to(&third, &session, AgentId::Sub(1)).await;
     assert_eq!(notices.len(), 1, "{notices:?}");

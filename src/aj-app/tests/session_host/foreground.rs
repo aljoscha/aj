@@ -114,10 +114,10 @@ async fn a_host_that_ended_under_a_command_leaves_a_call_answered_as_interrupted
     drop(harness.host);
     eventually("the command to end with its host", || !process_running(pid)).await;
     // The session is released once the command's teardown is done.
-    let tasks = bounded("the next host to open the session", async {
+    let handles = bounded("the next host to open the session", async {
         loop {
             if let Ok(handles) = revived.host.local_handles(&session).await {
-                return handles.task_registry;
+                return handles;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -132,8 +132,9 @@ async fn a_host_that_ended_under_a_command_leaves_a_call_answered_as_interrupted
         "{found:?}"
     );
     assert!(revived.persistence.recorded_tasks(&session).is_empty());
-    assert!(tasks.snapshot().is_empty(), "the command is no task");
-    assert_eq!(tasks.pending_notices(AgentId::Main), 0);
+    let tasks = handles.task_registry.snapshot();
+    assert!(tasks.is_empty(), "the command is no task");
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     let left = std::fs::read_dir(harness._dir.path().join("spill"));
     let left: Vec<_> = left.map(|dir| dir.flatten().collect()).unwrap_or_default();
     assert!(left.is_empty(), "files left behind: {left:?}");

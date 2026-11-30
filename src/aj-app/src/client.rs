@@ -334,6 +334,7 @@ impl SessionClient {
                 goal,
                 credential_warning,
                 sub_agents,
+                task_notifications,
                 draft_context,
             } => {
                 if !self.is_ours(&session) {
@@ -359,6 +360,7 @@ impl SessionClient {
                 // repair: the next one says it whole.
                 chat.footers_mut()
                     .note_settings(AgentId::Main, settings.clone());
+                chat.note_task_notifications(task_notifications);
                 self.lifecycle.set_running(working, &sub_agents.running);
                 let aj_wire::LiveSubAgents { running, assigned } = sub_agents;
                 self.live_subs = running.into_iter().chain(assigned).collect();
@@ -1047,6 +1049,7 @@ mod tests {
             turn_outcome: None,
             credential_warning: credential_warning.map(str::to_string),
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         }
     }
@@ -1246,6 +1249,7 @@ mod tests {
             turn_outcome: None,
             credential_warning: None,
             sub_agents: aj_wire::LiveSubAgents::default(),
+            task_notifications: Vec::new(),
             draft_context: None,
         };
         let opening = |session, epoch, oracle| frame(session, epoch, true, oracle);

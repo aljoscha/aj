@@ -23,7 +23,7 @@ use aj_agent::message::{TaskNotificationKind, TaskOutcome};
 use aj_agent::tool::{TaskId, TaskKind, TaskStatus, ToolDetails};
 use aj_agent::types::TokenUsage;
 use aj_models::types::{AssistantMessage, UserContent};
-use aj_wire::{AgentQueue, QueueState, TaskTable};
+use aj_wire::{AgentQueue, QueueState, TaskTable, WaitingNotifications};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
@@ -520,6 +520,9 @@ pub struct ChatState {
     pub(crate) tasks: BTreeMap<TaskId, TaskInfo>,
     /// Pending messages as reported by queue frames and reads.
     queue: QueueState,
+    /// The task notifications that wait for each agent, as the latest
+    /// `state` frame said them.
+    task_notifications: Vec<WaitingNotifications>,
     /// Per-agent footer store (model line + context occupancy).
     pub(crate) footers: AgentFooters,
     /// Locates the `Sub(n)` box entry: the parent transcript that
@@ -569,6 +572,7 @@ impl ChatState {
             render: HashMap::new(),
             tasks: BTreeMap::new(),
             queue: QueueState::default(),
+            task_notifications: Vec::new(),
             footers: AgentFooters::new(main_settings),
             sub_boxes: HashMap::new(),
             draft_context: None,
@@ -945,6 +949,22 @@ impl ChatState {
         }
     }
 
+    /// How many task notifications wait for `agent`: tasks that ended and
+    /// that the agent has not been told of yet.
+    pub fn task_notifications(&self, agent: AgentId) -> usize {
+        let waiting = self.task_notifications.iter();
+        waiting
+            .filter(|waiting| waiting.agent_id == agent)
+            .map(|waiting| waiting.count)
+            .sum()
+    }
+
+    /// Replaces the waiting task notifications with what a `state` frame
+    /// says, which names every agent that has any.
+    pub fn note_task_notifications(&mut self, waiting: Vec<WaitingNotifications>) {
+        self.task_notifications = waiting;
+    }
+
     /// Snapshot of every known agent for the agent picker: the main
     /// agent first, then each sub-agent in ascending index order with
     /// the task that spawned it and its run status.
@@ -1115,6 +1135,9 @@ impl ChatState {
     ///
     /// Main's footer keeps its settings seed, which the stream never wrote:
     /// a client reads the host's active settings off the `state` frame.
+    /// The waiting task notifications stay for the same reason: the frame
+    /// that opens a block says them before the block's entries ask for
+    /// this, and no later frame repeats what did not change.
     /// Every other agent's footer goes with its transcript, and Main's
     /// occupancy numerator goes with the responses it measured.
     pub fn reset(&mut self, lifecycle: &mut AgentLifecycle) {

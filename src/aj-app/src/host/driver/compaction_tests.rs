@@ -366,7 +366,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         let tasks = session.core.task_registry.snapshot();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, TaskStatus::Running);
-        assert_eq!(session.core.task_registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(session.waiting(AgentId::Main).notifications(), 0);
         prompt(&host, &id, "QUEUED_FOLLOW_UP").await;
         assert_eq!(
             queued_kind(&session.core.journal, AgentId::Main),
@@ -470,7 +470,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         fence(&host, &id).await;
         assert!(!session.status().working, "late TaskEnd must not wake Main");
         assert_eq!(requests.lock().unwrap().len(), 3);
-        assert!(session.core.task_registry.pending_notices(AgentId::Main) > 0);
+        assert!(session.waiting(AgentId::Main).notifications() > 0);
         assert_eq!(
             queued_text(&session.core.journal, AgentId::Main),
             "QUEUED_FOLLOW_UP"
@@ -523,7 +523,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         prompt(&host, &id, "EXPLICIT_RESTART").await;
         idle(&host, &id, &session).await;
         assert!(!queued_kind(&session.core.journal, AgentId::Main).is_some());
-        assert_eq!(session.core.task_registry.pending_notices(AgentId::Main), 0);
+        assert_eq!(session.waiting(AgentId::Main).notifications(), 0);
         {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 4);

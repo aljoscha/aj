@@ -295,7 +295,7 @@ internally tagged with `kind`:
   a response in flight at the agent's `agent_end`. An event names no entry:
   what an entry shows, a client shows from the entry. The envelope's semantics
   apply whether or not the nested event type is known to the receiver.
-- `state`: `{kind, session, epoch, opens_block?, working, sub_agents, turn_outcome?, turn_interrupted?, settings, oracle_settings?, goal?, draft_context?, credential_warning?}`.
+- `state`: `{kind, session, epoch, opens_block?, working, sub_agents, task_notifications?, turn_outcome?, turn_interrupted?, settings, oracle_settings?, goal?, draft_context?, credential_warning?}`.
   `opens_block: true` marks the `state` that opens an attach block
   (section 5.5), absent reads false. It is the only thing that tells a
   block's opening from an on-change `state`, so a client reads it off the
@@ -327,6 +327,14 @@ internally tagged with `kind`:
   from the latest `state` it was sent and from nothing else, so a
   client that watched and one that attached later show the same, and a
   `state` that was dropped or coalesced leaves nothing to repair.
+  `task_notifications` is a list of `{agent_id, count}`: the agents of
+  the selected branch that task notifications wait for, with how many.
+  A notification waits from the end of its task until a turn of its
+  agent takes it, and is an entry from then on. For an agent that waits
+  for the user that can be long. An agent that is not listed has none,
+  and an absent field reads as none waiting. Every `state` frame says
+  all of them, so a client shows the count from the latest `state` and
+  from nothing else.
   `settings` is the active `AgentSettings` (`provider`,
   `model_id`, `thinking`, `thinking_display`, `speed`, `verbosity`, `context_window`),
   `oracle_settings` carries the independently staged Oracle bundle in the same
@@ -348,7 +356,8 @@ internally tagged with `kind`:
   about the host's credentials for the active provider.
   Sent at the start of every attach block, before its entries and marked
   `opens_block`, and unmarked whenever `working`, `sub_agents`,
-  `settings`, `oracle_settings`, `goal`, or `draft_context` changes. Which agents run
+  `task_notifications`, `settings`, `oracle_settings`, `goal`, or
+  `draft_context` changes. Which agents run
   changes when a turn starts or ends, never with a stream delta or tool
   progress, so a sub-agent's turn costs two `state` frames, or three
   when its assignment ends apart from its turn. A host publishes the

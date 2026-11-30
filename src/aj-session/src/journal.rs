@@ -382,12 +382,6 @@ impl Journal {
         self.writer().finish_task(id, owner, notification)
     }
 
-    /// How many task notifications wait for `owner`'s agent. Reads no
-    /// database, takes no log lock and waits for no write.
-    pub fn undelivered_tasks(&self, owner: AgentId) -> usize {
-        self.held().waiting(owner).notifications()
-    }
-
     /// Every agent of the selected branch that something waits for, with
     /// what waits: the main agent first, then sub-agents by number. Reads
     /// no database, takes no log lock and waits for no write.
@@ -948,7 +942,7 @@ mod tests {
                 waiting,
                 reader.turn(main),
                 reader.working_subs(),
-                reader.undelivered_tasks(main),
+                reader.waiting(main).notifications(),
             );
             let _ = answer.send(read);
         });
