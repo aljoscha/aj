@@ -2260,10 +2260,9 @@ esac
     /// task notification carrying exit status, tail, and spill path.
     #[tokio::test]
     async fn background_started_result_carries_id_and_spill_path() {
-        let mut ctx = DummyToolContext::default();
         // Where the task's notification waits once the task ends.
         let waiting = aj_agent::store::MemoryStore::default();
-        ctx.task_registry().set_store(Arc::new(waiting.clone()));
+        let mut ctx = DummyToolContext::with_task_store(Arc::new(waiting.clone()));
         let gate = BashGate::new().await;
         let command = format!("echo hello; {}", gate.command());
         let spill_dir = TempDir::new().expect("create temp dir");

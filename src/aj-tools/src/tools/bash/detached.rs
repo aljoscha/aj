@@ -1462,8 +1462,7 @@ mod tests {
     /// test can read the notification a task ended with.
     fn stored_ctx() -> (DummyToolContext, Arc<Store>) {
         let store = Arc::new(Store::default());
-        let ctx = DummyToolContext::default();
-        ctx.task_registry().set_store(Arc::<Store>::clone(&store));
+        let ctx = DummyToolContext::with_task_store(Arc::<Store>::clone(&store));
         (ctx, store)
     }
 
@@ -1640,8 +1639,7 @@ mod tests {
 
         // A wrapper killed outright cannot write its status. The process
         // that started it knows the status and writes it.
-        let store = Arc::new(Store::default());
-        ctx.task_registry().set_store(Arc::<Store>::clone(&store));
+        let (mut ctx, store) = stored_ctx();
         launch_in(&mut ctx, &dir, "sleep 300")
             .await
             .expect("launch");
@@ -1650,7 +1648,7 @@ mod tests {
         assert!(process.alive());
         nix::sys::signal::kill(process.pgid().unwrap(), nix::sys::signal::Signal::SIGKILL)
             .expect("kill the wrapper");
-        assert_eq!(terminal(&ctx, 2).await, TaskStatus::Exited(Some(137)));
+        assert_eq!(terminal(&ctx, 1).await, TaskStatus::Exited(Some(137)));
     }
 
     /// A kill reaches every process of the command, and the task ends as
@@ -1708,9 +1706,7 @@ mod tests {
     async fn a_process_left_behind_does_not_hold_the_task_open() {
         let dir = TempDir::new().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let store = Arc::new(Store::default());
-        let mut ctx = DummyToolContext::default();
-        ctx.task_registry().set_store(Arc::<Store>::clone(&store));
+        let (mut ctx, store) = stored_ctx();
         let command = format!("sleep 300 & echo $! > '{}'; echo done", pid_file.display());
         launch_in(&mut ctx, &dir, &command).await.expect("launch");
         let _reaper = Reaper(store.process().pid);
@@ -1727,10 +1723,8 @@ mod tests {
     async fn a_refused_record_fails_the_launch_and_runs_nothing() {
         let dir = TempDir::new().unwrap();
         let marker = dir.path().join("ran");
-        let store = Arc::new(Store::default());
+        let (mut ctx, store) = stored_ctx();
         store.refuse.store(true, Ordering::SeqCst);
-        let mut ctx = DummyToolContext::default();
-        ctx.task_registry().set_store(Arc::<Store>::clone(&store));
 
         let command = format!("touch '{}'; sleep 300", marker.display());
         let error = launch_in(&mut ctx, &dir, &command)
@@ -1756,9 +1750,7 @@ mod tests {
     #[tokio::test]
     async fn a_foreground_command_leaves_no_record_no_file_and_no_process() {
         let dir = TempDir::new().unwrap();
-        let store = Arc::new(Store::default());
-        let mut ctx = DummyToolContext::default();
-        ctx.task_registry().set_store(Arc::<Store>::clone(&store));
+        let (mut ctx, store) = stored_ctx();
         for _ in 0..25 {
             let outcome = execute_in(&mut ctx, &dir, "echo out; exit 3", false)
                 .await
@@ -1908,11 +1900,7 @@ mod tests {
     #[tokio::test]
     async fn a_task_outlives_its_registry() {
         let dir = TempDir::new().unwrap();
-        let store = Arc::new(Store::default());
-        let mut recorded = DummyToolContext::default();
-        recorded
-            .task_registry()
-            .set_store(Arc::<Store>::clone(&store));
+        let (mut recorded, store) = stored_ctx();
         launch_in(&mut recorded, &dir, "sleep 300")
             .await
             .expect("launch");

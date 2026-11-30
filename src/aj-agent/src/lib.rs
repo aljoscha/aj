@@ -556,24 +556,9 @@ impl Agent {
         self.sub_agent_registry = registry;
     }
 
-    /// Replace the task registry the agent was built with. For a test
-    /// that builds its agent through a shared fixture.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_task_registry(&mut self, registry: TaskRegistry) {
-        self.task_registry = registry;
-    }
-
     /// The slot a host sets this agent's [`ContextHint`] through.
     pub fn context_hint(&self) -> ContextHint {
         self.context.clone()
-    }
-
-    /// Replace the store the agent was built with, for it and every
-    /// sub-agent spawned from here on. For a test that builds its agent
-    /// through a shared fixture.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_store(&mut self, store: Arc<dyn SessionStore>) {
-        self.store = store;
     }
 
     /// Subscribe an async listener to the agent's internal event
@@ -3172,14 +3157,6 @@ impl TaskRegistry {
             .expect("the store takes the notification");
     }
 
-    /// Replace the store the registry was built with. For a test that
-    /// builds its registry through a shared fixture.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_store(&self, store: Arc<dyn TaskStore>) {
-        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.store = store;
-    }
-
     /// How many of `owner`'s ended tasks its agent has not been told of,
     /// as the session's store counts them. A frontend polls this to show
     /// that finished tasks are waiting to be delivered.
@@ -3622,10 +3599,9 @@ mod task_registry_tests {
     /// it.
     #[test]
     fn a_task_end_is_saved_before_the_task_reads_as_ended() {
-        let registry = TaskRegistry::default();
         let store = Arc::new(RecordingStore::default());
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
         *store.probe.lock().unwrap() = Some(registry.clone());
-        registry.set_store(Arc::<RecordingStore>::clone(&store));
         let (id, _) = register(&registry, AgentId::Main, "make");
         let ended = TaskStatus::Exited(Some(0));
         registry
@@ -3641,9 +3617,8 @@ mod task_registry_tests {
     /// the record is still the one account of it.
     #[test]
     fn a_recorded_task_does_not_finish_unless_its_end_is_saved() {
-        let registry = TaskRegistry::default();
         let store = Arc::new(RecordingStore::default());
-        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
         let (id, _) = register(&registry, AgentId::Main, "sleep 5");
         assert_eq!(*store.minted.lock().unwrap(), vec![id]);
         registry.record(id, serde_json::json!({})).expect("record");
@@ -3700,9 +3675,8 @@ mod task_registry_tests {
     /// is an error, and a refused completion leaves the announcement.
     #[test]
     fn an_announced_loss_is_replaced_by_the_completion_under_one_id() {
-        let registry = TaskRegistry::default();
         let store = Arc::new(RecordingStore::default());
-        registry.set_store(Arc::<RecordingStore>::clone(&store));
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
         let (id, _) = register(&registry, AgentId::Main, "agent 1");
         let refuse = |refuse| {
             store
@@ -3747,8 +3721,7 @@ mod task_registry_tests {
     async fn a_recorded_task_leaves_a_shut_down_registry_without_a_kill() {
         let mut seen = Vec::new();
         for kill in [false, true] {
-            let registry = TaskRegistry::default();
-            registry.set_store(Arc::new(RecordingStore::default()));
+            let registry = TaskRegistry::new(Arc::new(RecordingStore::default()));
             let (id, cancel, driver) = registry.register_driver(
                 AgentId::Main,
                 "call".into(),
@@ -3777,8 +3750,7 @@ mod task_registry_tests {
         assert_eq!(seen, vec![false, true]);
 
         // An earlier registry's id is taken up as it is, once.
-        let registry = TaskRegistry::default();
-        registry.set_store(Arc::new(RecordingStore::default()));
+        let registry = TaskRegistry::new(Arc::new(RecordingStore::default()));
         let resumed = registry.resume_driver(
             7,
             AgentId::Main,
@@ -3843,7 +3815,6 @@ mod task_registry_tests {
     #[test]
     fn terminal_read_does_not_consume_notices() {
         let registry = TaskRegistry::default();
-        registry.set_store(Arc::new(crate::store::MemoryStore::default()));
         let (id, _) = register(&registry, AgentId::Main, "echo hi");
         registry.set_status(id, TaskStatus::Exited(Some(0)));
         registry.push_notice(notice(AgentId::Main, id, "done"));
@@ -5143,23 +5114,6 @@ mod event_protocol_tests {
         }
     }
 
-    /// Record what `agent` announces and what it stores in one list, in
-    /// the order it happens. The agent stores into the returned store.
-    fn observe(
-        agent: &mut Agent,
-    ) -> (SubscriptionHandle, MemoryStore, Arc<Mutex<Vec<EventLabel>>>) {
-        let store = memory_store(agent);
-        let (handle, recorded) = observe_with(agent, &store);
-        (handle, store, recorded)
-    }
-
-    /// Give `agent` a store that holds what it stores, to read back.
-    fn memory_store(agent: &mut Agent) -> MemoryStore {
-        let store = MemoryStore::default();
-        agent.set_store(Arc::new(store.clone()));
-        store
-    }
-
     /// The messages stored in `store` so far, of every agent, in order.
     fn stored_messages(store: &MemoryStore) -> Vec<AgentMessage> {
         let messages = store.messages().into_iter();
@@ -5206,7 +5160,8 @@ mod event_protocol_tests {
         (handle, seen)
     }
 
-    /// [`observe`] for an agent that already stores into `store`.
+    /// Record what `agent` announces and what it stores into `store` in
+    /// one list, in the order it happens.
     fn observe_with(
         agent: &Agent,
         store: &MemoryStore,
@@ -5306,14 +5261,40 @@ mod event_protocol_tests {
         }
     }
 
-    /// Give `agent` a task registry and a store that holds what waits in
-    /// memory, so that a task's notification reaches the agent.
-    fn memory_tasks(agent: &mut Agent) -> (TaskRegistry, MemoryStore) {
-        let (registry, store) = (TaskRegistry::default(), MemoryStore::default());
-        registry.set_store(Arc::new(store.clone()));
-        agent.set_task_registry(registry.clone());
-        agent.set_store(Arc::new(store.clone()));
-        (registry, store)
+    /// An agent that stores into `store`, for a test that reads the
+    /// store or makes it refuse. Its task registry has a store of its own.
+    fn build_agent_on(
+        store: Arc<dyn SessionStore>,
+        scripts: Vec<Vec<AssistantMessageEvent>>,
+        tools: Vec<ErasedToolDefinition>,
+    ) -> Agent {
+        let scripts = scripts
+            .into_iter()
+            .map(ProviderScript::from_events)
+            .collect();
+        build_agent_from(store, TaskRegistry::default(), scripts, tools, Vec::new())
+    }
+
+    /// An agent and its task registry on one store, which is returned
+    /// with them, so that a task's notification reaches the agent.
+    fn build_agent_with_tasks(
+        scripts: Vec<Vec<AssistantMessageEvent>>,
+        tools: Vec<ErasedToolDefinition>,
+    ) -> (Agent, TaskRegistry, MemoryStore) {
+        let scripts = scripts
+            .into_iter()
+            .map(ProviderScript::from_events)
+            .collect();
+        let store = MemoryStore::default();
+        let tasks = TaskRegistry::new(Arc::new(store.clone()));
+        let agent = build_agent_from(
+            Arc::new(store.clone()),
+            tasks.clone(),
+            scripts,
+            tools,
+            Vec::new(),
+        );
+        (agent, tasks, store)
     }
 
     fn build_agent(
@@ -5332,20 +5313,18 @@ mod event_protocol_tests {
             .into_iter()
             .map(ProviderScript::from_events)
             .collect();
-        build_agent_scripts_with_transcript(scripts, tools, transcript)
+        let store = MemoryStore::default();
+        let tasks = TaskRegistry::new(Arc::new(store.clone()));
+        build_agent_from(Arc::new(store), tasks, scripts, tools, transcript)
     }
 
-    /// Like [`build_agent`], but takes full [`ProviderScript`]s so
-    /// tests can script per-step delays (e.g. a child inference that
-    /// stalls until cancelled).
-    fn build_agent_scripts(
-        scripts: Vec<ProviderScript>,
-        tools: Vec<ErasedToolDefinition>,
-    ) -> Agent {
-        build_agent_scripts_with_transcript(scripts, tools, Vec::new())
-    }
-
-    fn build_agent_scripts_with_transcript(
+    /// The agent every fixture here builds: the session store and the
+    /// task registry it is given, and a provider that plays `scripts`.
+    /// A [`ProviderScript`] can delay a step, for a child inference that
+    /// stalls until it is cancelled for example.
+    fn build_agent_from(
+        store: Arc<dyn SessionStore>,
+        tasks: TaskRegistry,
         scripts: Vec<ProviderScript>,
         tools: Vec<ErasedToolDefinition>,
         transcript: Vec<AgentMessage>,
@@ -5356,7 +5335,6 @@ mod event_protocol_tests {
         let provider: Arc<dyn Provider> =
             Arc::new(ScriptedProvider::new(scripts).on_exhausted(ExhaustedBehavior::Panic));
         let model_info = Arc::new(scripted_model_info());
-        let store = MemoryStore::default();
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             tools,
@@ -5365,8 +5343,8 @@ mod event_protocol_tests {
             model_info,
             StreamOptions::default(),
             None,
-            Arc::new(store.clone()),
-            TaskRegistry::new(Arc::new(store)),
+            store,
+            tasks,
         );
         agent.seed_session(AgentSeed {
             transcript,
@@ -5530,14 +5508,15 @@ mod event_protocol_tests {
         ];
 
         let ping: ErasedToolDefinition = PingTool.into();
-        let mut agent = build_agent(scripts, vec![ping]);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, vec![ping]);
         // Mirror what `SessionContextWrapper::spawn_agent` does in
         // production: tagging the agent with its sub-agent id keeps
         // bus events aligned to the [`ThreadKind::Sub`]
         // entries the journal would write.
         agent.set_agent_id(AgentId::Sub(1));
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         agent
             .run_single_turn("run ping".to_string())
@@ -5644,11 +5623,10 @@ mod event_protocol_tests {
             finalize_script(finalize_tool_use("tu-1", "ping")),
             finalize_script(finalize_text("done")),
         ];
-        let mut agent = build_agent(scripts, vec![PingTool.into()]);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, vec![PingTool.into()]);
         agent.set_agent_id(AgentId::Main);
 
-        let store = MemoryStore::default();
-        agent.set_store(Arc::new(store.clone()));
         let timeline: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stored = Arc::clone(&timeline);
         store.watch(move |item| {
@@ -5796,10 +5774,9 @@ mod event_protocol_tests {
             finalize_script(finalize_text("done")),
         ];
         let ping: ErasedToolDefinition = PingTool.into();
-        let mut agent = build_agent(scripts, vec![ping]);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, vec![ping]);
         agent.set_agent_id(AgentId::Sub(42));
-
-        let store = memory_store(&mut agent);
 
         agent
             .run_single_turn("run ping".to_string())
@@ -5941,7 +5918,9 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn host_context_is_persistable_but_does_not_wake_a_turn() {
         use crate::message::AgentMessageKind;
-        let mut agent = build_agent(
+        let waiting = MemoryStore::default();
+        let mut agent = build_agent_on(
+            Arc::new(waiting.clone()),
             vec![
                 finalize_script(finalize_text("ok")),
                 finalize_script(finalize_text("ok")),
@@ -5953,7 +5932,6 @@ mod event_protocol_tests {
             agent.wake(CancellationToken::new()).await.unwrap(),
             crate::WakeOutcome::Empty
         ));
-        let waiting = memory_store(&mut agent);
         agent
             .prompt("real user".into(), CancellationToken::new())
             .await
@@ -5997,10 +5975,11 @@ mod event_protocol_tests {
         // id.
         let scripts = vec![finalize_script(finalize_text("ok"))];
 
-        let mut agent = build_agent(scripts, Vec::new());
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, Vec::new());
         agent.set_agent_id(AgentId::Sub(7));
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         agent
             .run_single_turn("test prompt".to_string())
@@ -6044,9 +6023,10 @@ mod event_protocol_tests {
         // disk.
         let scripts = vec![finalize_script(finalize_text("done"))];
 
-        let mut agent = build_agent(scripts, Vec::new());
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, Vec::new());
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         agent
             .prompt("hello agent".to_string(), CancellationToken::new())
@@ -6135,15 +6115,21 @@ mod event_protocol_tests {
         // Seed a user-role last message — typically the prompt the
         // user already submitted before the previous turn errored
         // out.
-        let mut agent = build_agent_with_transcript(
-            scripts,
+        let store = MemoryStore::default();
+        let mut agent = build_agent_from(
+            Arc::new(store.clone()),
+            TaskRegistry::default(),
+            scripts
+                .into_iter()
+                .map(ProviderScript::from_events)
+                .collect(),
             Vec::new(),
             vec![AgentMessage::wire(Message::User(UserMessage::text(
                 "retry me",
             )))],
         );
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         agent
             .continue_turn(CancellationToken::new())
@@ -6306,9 +6292,10 @@ mod event_protocol_tests {
         // event sequence never enters the `MessageStart Assistant`
         // phase.
         let scripts = vec![finalize_script(finalize_text("should not run"))];
-        let mut agent = build_agent(scripts, Vec::new());
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, Vec::new());
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         let token = CancellationToken::new();
         token.cancel();
@@ -6552,9 +6539,10 @@ mod event_protocol_tests {
             transient_error_script(),
             finalize_script(finalize_text("recovered")),
         ];
-        let mut agent = build_agent(scripts, Vec::new());
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, Vec::new());
 
-        let (_handle, _store, recorded) = observe(&mut agent);
+        let (_handle, recorded) = observe_with(&agent, &store);
 
         let final_text = agent
             .run_single_turn("hello".to_string())
@@ -6664,8 +6652,12 @@ mod event_protocol_tests {
     /// failed sub-agent as completed.
     #[tokio::test]
     async fn a_failed_turn_stores_an_error_stop_reason_terminal() {
-        let mut agent = build_agent(vec![overflow_error_script()], Vec::new());
-        let store = memory_store(&mut agent);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(
+            Arc::new(store.clone()),
+            vec![overflow_error_script()],
+            Vec::new(),
+        );
 
         let result = agent.run_single_turn("hi".to_string()).await;
         assert!(result.is_err(), "non-retryable overflow surfaces as error");
@@ -7204,7 +7196,9 @@ mod event_protocol_tests {
         });
         let mut spawn: ErasedToolDefinition = spawn.into();
         spawn.name = "consult".into();
-        let mut parent = build_agent(
+        let store = MemoryStore::default();
+        let mut parent = build_agent_on(
+            Arc::new(store.clone()),
             vec![
                 finalize_script(finalize_tool_use("tu-1", "consult")),
                 finalize_script(finalize_text("parent done")),
@@ -7215,7 +7209,6 @@ mod event_protocol_tests {
         let original_model = Arc::clone(&parent.model_info);
         let registry = SubAgentRegistry::default();
         parent.set_sub_agent_registry(registry.clone());
-        let store = memory_store(&mut parent);
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         let _subscription = parent.subscribe(listener_from_sync(move |event| {
@@ -7465,10 +7458,9 @@ mod event_protocol_tests {
         ];
 
         let (tool, started) = SpawnTool::background();
-        let mut agent = build_agent(scripts, vec![tool.into()]);
+        let (mut agent, tasks, store) = build_agent_with_tasks(scripts, vec![tool.into()]);
         let sub_registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(sub_registry.clone());
-        let (tasks, store) = memory_tasks(&mut agent);
         let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
         agent.set_should_stop_after_round(Some(stop_hook));
@@ -7580,8 +7572,7 @@ mod event_protocol_tests {
         ];
 
         let (tool, started) = SpawnTool::background();
-        let mut agent = build_agent(scripts, vec![tool.into()]);
-        let (tasks, store) = memory_tasks(&mut agent);
+        let (mut agent, tasks, store) = build_agent_with_tasks(scripts, vec![tool.into()]);
         let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
         agent.set_should_stop_after_round(Some(stop_hook));
@@ -7660,10 +7651,17 @@ mod event_protocol_tests {
         ];
 
         let (tool, started) = SpawnTool::background();
-        let mut agent = build_agent_scripts(scripts, vec![tool.into()]);
+        let waiting = MemoryStore::default();
+        let tasks = TaskRegistry::new(Arc::new(waiting.clone()));
+        let mut agent = build_agent_from(
+            Arc::new(waiting.clone()),
+            tasks.clone(),
+            scripts,
+            vec![tool.into()],
+            Vec::new(),
+        );
         let sub_registry = SubAgentRegistry::default();
         agent.set_sub_agent_registry(sub_registry.clone());
-        let (tasks, waiting) = memory_tasks(&mut agent);
         let stop_hook: crate::hooks::ShouldStopAfterRoundHook =
             Arc::new(|| Box::pin(async { true }));
         agent.set_should_stop_after_round(Some(stop_hook));
@@ -7741,8 +7739,7 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn queued_notice_drains_before_prompt_user_message() {
         let scripts = vec![finalize_script(finalize_text("ok"))];
-        let mut agent = build_agent(scripts, Vec::new());
-        let (registry, store) = memory_tasks(&mut agent);
+        let (mut agent, registry, store) = build_agent_with_tasks(scripts, Vec::new());
         registry.push_notice(bash_notice(
             AgentId::Main,
             3,
@@ -7781,8 +7778,7 @@ mod event_protocol_tests {
         use crate::message::{AgentMessageKind, TaskNotificationKind, TaskOutcome};
 
         let scripts = vec![finalize_script(finalize_text("ok"))];
-        let mut agent = build_agent(scripts, Vec::new());
-        let (registry, _) = memory_tasks(&mut agent);
+        let (mut agent, registry, _) = build_agent_with_tasks(scripts, Vec::new());
         registry.push_notice(TaskNotice {
             owner: AgentId::Main,
             task_id: 4,
@@ -7823,8 +7819,7 @@ mod event_protocol_tests {
         use crate::message::AgentMessageKind;
 
         let scripts = vec![finalize_script(finalize_text("ok"))];
-        let mut agent = build_agent(scripts, Vec::new());
-        let (registry, _) = memory_tasks(&mut agent);
+        let (mut agent, registry, _) = build_agent_with_tasks(scripts, Vec::new());
         registry.push_notice(TaskNotice {
             owner: AgentId::Main,
             task_id: 7,
@@ -7905,8 +7900,8 @@ mod event_protocol_tests {
             finalize_script(finalize_tool_use("tu-1", "finish_task")),
             finalize_script(finalize_text("done")),
         ];
-        let mut agent = build_agent(scripts, vec![FinishTaskTool.into()]);
-        let (registry, store) = memory_tasks(&mut agent);
+        let (mut agent, registry, store) =
+            build_agent_with_tasks(scripts, vec![FinishTaskTool.into()]);
         let (_handle, captured) = see(&agent, &store);
 
         agent
@@ -7958,9 +7953,8 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn sub_agent_drains_its_own_notices_at_run_start() {
         let scripts = vec![finalize_script(finalize_text("sub done"))];
-        let mut agent = build_agent(scripts, Vec::new());
+        let (mut agent, registry, store) = build_agent_with_tasks(scripts, Vec::new());
         agent.set_agent_id(AgentId::Sub(2));
-        let (registry, store) = memory_tasks(&mut agent);
 
         registry.push_notice(bash_notice(AgentId::Sub(2), 5, "task #5 done"));
         registry.push_notice(bash_notice(AgentId::Main, 6, "task #6 done"));
@@ -7999,8 +7993,7 @@ mod event_protocol_tests {
     #[tokio::test]
     async fn wake_drains_notices_and_runs_bracketed_turn() {
         let scripts = vec![finalize_script(finalize_text("reacted"))];
-        let mut agent = build_agent(scripts, Vec::new());
-        let (registry, store) = memory_tasks(&mut agent);
+        let (mut agent, registry, store) = build_agent_with_tasks(scripts, Vec::new());
         registry.push_notice(bash_notice(
             AgentId::Main,
             2,
@@ -8054,8 +8047,7 @@ mod event_protocol_tests {
     /// an unscripted inference).
     #[tokio::test]
     async fn wake_on_empty_queue_returns_empty_without_events() {
-        let mut agent = build_agent(Vec::new(), Vec::new());
-        let (_, store) = memory_tasks(&mut agent);
+        let (mut agent, _, store) = build_agent_with_tasks(Vec::new(), Vec::new());
         let (_handle, recorded) = observe_with(&agent, &store);
 
         let outcome = agent
@@ -8121,7 +8113,8 @@ mod event_protocol_tests {
             finalize_script(finalize_tool_use("tu-1", "steer_tool")),
             finalize_script(finalize_text("done")),
         ];
-        let mut agent = build_agent(
+        let mut agent = build_agent_on(
+            Arc::new(queues.clone()),
             scripts,
             vec![
                 SteerTool {
@@ -8130,7 +8123,6 @@ mod event_protocol_tests {
                 .into(),
             ],
         );
-        agent.set_store(Arc::new(queues.clone()));
         let (_handle, captured) = see(&agent, &queues);
 
         agent
@@ -8192,8 +8184,7 @@ mod event_protocol_tests {
     async fn wake_delivers_queued_follow_up() {
         let queues = MemoryStore::default();
         let scripts = vec![finalize_script(finalize_text("on it"))];
-        let mut agent = build_agent(scripts, Vec::new());
-        agent.set_store(Arc::new(queues.clone()));
+        let mut agent = build_agent_on(Arc::new(queues.clone()), scripts, Vec::new());
         queues.follow_up(AgentId::Main, "then clean up the temp files");
 
         let outcome = agent
@@ -8345,9 +8336,12 @@ mod event_protocol_tests {
             finalize_script(finalize_text("sub report")),
             finalize_script(finalize_text("parent done")),
         ];
-        let mut agent = build_agent(scripts, vec![SpawnTool::blocking().into()]);
         let store = Arc::new(TestStore::default());
-        agent.set_store(Arc::<TestStore>::clone(&store));
+        let mut agent = build_agent_on(
+            Arc::<TestStore>::clone(&store),
+            scripts,
+            vec![SpawnTool::blocking().into()],
+        );
 
         agent
             .prompt("delegate work".to_string(), CancellationToken::new())
@@ -8379,12 +8373,15 @@ mod event_protocol_tests {
             finalize_script(finalize_text("sub report")),
             finalize_script(finalize_text("never asked")),
         ];
-        let mut agent = build_agent(scripts, vec![SpawnTool::blocking().into()]);
         let store = Arc::new(TestStore {
             refuse_run_end: true,
             ..TestStore::default()
         });
-        agent.set_store(Arc::<TestStore>::clone(&store));
+        let mut agent = build_agent_on(
+            Arc::<TestStore>::clone(&store),
+            scripts,
+            vec![SpawnTool::blocking().into()],
+        );
 
         let refused = agent
             .prompt("delegate work".to_string(), CancellationToken::new())
@@ -8421,12 +8418,15 @@ mod event_protocol_tests {
             (None, fired, TurnEnd::Cancelled),
         ];
         for (refuse, cancel, expected) in cases {
-            let mut agent = build_agent(vec![finalize_script(finalize_text("done"))], Vec::new());
             let store = Arc::new(TestStore {
                 refuse,
                 ..TestStore::default()
             });
-            agent.set_store(Arc::<TestStore>::clone(&store));
+            let mut agent = build_agent_on(
+                Arc::<TestStore>::clone(&store),
+                vec![finalize_script(finalize_text("done"))],
+                Vec::new(),
+            );
             let told = Arc::clone(&store.ends);
             let at_announcement = Arc::new(Mutex::new(None));
             let seen = Arc::clone(&at_announcement);
@@ -8446,10 +8446,13 @@ mod event_protocol_tests {
     /// A response the store refuses is not held, and the turn ends.
     #[tokio::test]
     async fn a_response_whose_commit_is_refused_ends_the_turn_unheld() {
-        let mut agent = build_agent(vec![finalize_script(finalize_text("lost"))], Vec::new());
         // Message 0 is the prompt, message 1 the response.
         let store = TestStore::refusing(1);
-        agent.set_store(Arc::<TestStore>::clone(&store));
+        let mut agent = build_agent_on(
+            Arc::<TestStore>::clone(&store),
+            vec![finalize_script(finalize_text("lost"))],
+            Vec::new(),
+        );
 
         let refused = agent
             .prompt("hello".to_string(), CancellationToken::new())
@@ -8470,8 +8473,11 @@ mod event_protocol_tests {
     async fn an_input_whose_commit_is_refused_stays_queued() {
         let store = TestStore::refusing(0);
         let queues = store.waiting.clone();
-        let mut agent = build_agent(vec![finalize_script(finalize_text("on it"))], Vec::new());
-        agent.set_store(store);
+        let mut agent = build_agent_on(
+            store,
+            vec![finalize_script(finalize_text("on it"))],
+            Vec::new(),
+        );
         queues.follow_up(AgentId::Main, "the prompt");
 
         let refused = agent.wake(CancellationToken::new()).await;
@@ -8495,12 +8501,17 @@ mod event_protocol_tests {
     /// The same for a task notification.
     #[tokio::test]
     async fn a_notification_whose_commit_is_refused_stays_queued() {
-        let mut agent = build_agent(vec![finalize_script(finalize_text("ok"))], Vec::new());
         let store = TestStore::refusing(0);
-        let registry = TaskRegistry::default();
-        registry.set_store(Arc::new(store.waiting.clone()));
-        agent.set_task_registry(registry.clone());
-        agent.set_store(store);
+        let registry = TaskRegistry::new(Arc::new(store.waiting.clone()));
+        let mut agent = build_agent_from(
+            store,
+            registry.clone(),
+            vec![ProviderScript::from_events(finalize_script(finalize_text(
+                "ok",
+            )))],
+            Vec::new(),
+            Vec::new(),
+        );
         registry.push_notice(bash_notice(AgentId::Main, 2, "Background task #2 finished"));
 
         let refused = agent.wake(CancellationToken::new()).await;
@@ -8531,7 +8542,8 @@ mod event_protocol_tests {
             finalize_script(finalize_tool_use("tu-1", "steer_tool")),
             finalize_script(finalize_text("done")),
         ];
-        let mut agent = build_agent(
+        let mut agent = build_agent_on(
+            Arc::new(queues.clone()),
             scripts,
             vec![
                 SteerTool {
@@ -8540,7 +8552,6 @@ mod event_protocol_tests {
                 .into(),
             ],
         );
-        agent.set_store(Arc::new(queues.clone()));
         let (_handle, captured) = see(&agent, &queues);
 
         let outcome = agent
@@ -8828,9 +8839,13 @@ mod event_protocol_tests {
             .on_exhausted(ExhaustedBehavior::Panic),
             calls: Mutex::new(Vec::new()),
         });
-        let mut agent = build_agent(Vec::new(), vec![held.clone().into()]);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(
+            Arc::new(store.clone()),
+            Vec::new(),
+            vec![held.clone().into()],
+        );
         agent.provider = Arc::<ChildRecordingProvider>::clone(&provider);
-        let store = memory_store(&mut agent);
         let stored_fast = when_fast_is_stored(&store);
 
         let turn = agent.run_single_turn("go".to_string());
@@ -8882,8 +8897,12 @@ mod event_protocol_tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancel_keeps_the_result_of_a_call_that_finished() {
         let held = HeldTool::default();
-        let mut agent = build_agent(vec![slow_then_fast()], vec![held.clone().into()]);
-        let store = memory_store(&mut agent);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(
+            Arc::new(store.clone()),
+            vec![slow_then_fast()],
+            vec![held.clone().into()],
+        );
         let stored_fast = when_fast_is_stored(&store);
 
         let cancel = CancellationToken::new();
@@ -8940,10 +8959,11 @@ mod event_protocol_tests {
             ])),
             finalize_script(finalize_text("done")),
         ];
-        let mut agent = build_agent(scripts, vec![probe.into()]);
+        let store = MemoryStore::default();
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, vec![probe.into()]);
         // What had finished when each result was stored.
         let seen: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
-        memory_store(&mut agent).watch({
+        store.watch({
             let (seen, state) = (Arc::clone(&seen), Arc::clone(&state));
             move |stored| {
                 if let Stored::Message { message, .. } = stored
@@ -9232,8 +9252,6 @@ mod event_protocol_tests {
             scripts,
             vec![SpawnTool::blocking().into(), start_task.into()],
         );
-        agent.set_task_registry(TaskRegistry::default());
-
         agent
             .run_single_turn("delegate".to_string())
             .await

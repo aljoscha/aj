@@ -6,6 +6,7 @@ use std::time::Duration;
 use aj_agent::Agent;
 use aj_agent::hooks::BeforeToolCallOutcome;
 use aj_agent::message::AgentMessageKind;
+use aj_agent::store::MemoryStore;
 use aj_models::provider::Provider;
 use aj_models::registry::{InputModality, ModelCost, ModelInfo};
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
@@ -57,6 +58,7 @@ fn setup(api: &str, code_mode: bool, arguments: Value) -> (TempDir, Agent, Arc<R
         code_mode,
         arguments,
         aj_models::provider::provider_for(api).unwrap(),
+        MemoryStore::default(),
     )
 }
 
@@ -65,6 +67,7 @@ fn setup_with_interface(
     code_mode: bool,
     arguments: Value,
     interface: Box<dyn Provider>,
+    store: MemoryStore,
 ) -> (TempDir, Agent, Arc<Recorder>) {
     let directory = TempDir::new().unwrap();
     let model = ModelInfo {
@@ -113,7 +116,7 @@ fn setup_with_interface(
         Arc::new(model),
         StreamOptions::default(),
         None,
-        Arc::new(aj_agent::store::MemoryStore::default()),
+        Arc::new(store),
         aj_agent::TaskRegistry::default(),
     );
     agent.set_code_mode(code_mode);
@@ -200,6 +203,7 @@ async fn selected_provider_controls_raw_tools_and_code_mode_not_the_api_label() 
                 native,
                 arguments,
                 aj_models::provider::provider_for(interface).unwrap(),
+                MemoryStore::default(),
             );
             agent.set_code_mode(requested);
             run(&mut agent).await;
@@ -225,9 +229,14 @@ async fn code_mode_accepts_patch_strings_and_preserves_hook_rewrites_and_audit_k
         "const result = await tools.apply_patch({}); text(result);",
         json!(PATCH)
     );
-    let (directory, mut agent, provider) = setup("openai-responses", true, json!(source));
-    let audit = aj_agent::store::MemoryStore::default();
-    agent.set_store(Arc::new(audit.clone()));
+    let audit = MemoryStore::default();
+    let (directory, mut agent, provider) = setup_with_interface(
+        "openai-responses",
+        true,
+        json!(source),
+        aj_models::provider::provider_for("openai-responses").unwrap(),
+        audit.clone(),
+    );
     agent.set_before_tool_call(Some(Arc::new(|context, args| {
         Box::pin(async move {
             let args = if context.tool_name == "apply_patch" {

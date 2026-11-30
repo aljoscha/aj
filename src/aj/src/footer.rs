@@ -330,13 +330,6 @@ mod tests {
         )
     }
 
-    /// A registry whose store holds the notifications pushed to it.
-    fn registry_with_store() -> TaskRegistry {
-        let registry = TaskRegistry::default();
-        registry.set_store(std::sync::Arc::new(aj_agent::store::MemoryStore::default()));
-        registry
-    }
-
     fn notice(owner: AgentId, task_id: usize) -> TaskNotice {
         TaskNotice {
             owner,
@@ -632,7 +625,7 @@ mod tests {
 
     #[test]
     fn footer_shows_a_single_pending_notice() {
-        let registry = registry_with_store();
+        let registry = TaskRegistry::default();
         registry.push_notice(notice(AgentId::Main, 1));
         let mut f =
             footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);
@@ -642,7 +635,7 @@ mod tests {
 
     #[test]
     fn footer_pluralizes_several_pending_notices() {
-        let registry = registry_with_store();
+        let registry = TaskRegistry::default();
         for id in 1..=3 {
             registry.push_notice(notice(AgentId::Main, id));
         }
@@ -656,7 +649,7 @@ mod tests {
     /// notices are that agent's footer's business.
     #[test]
     fn footer_ignores_notices_owned_by_another_agent() {
-        let registry = registry_with_store();
+        let registry = TaskRegistry::default();
         registry.push_notice(notice(AgentId::Sub(1), 1));
         let mut f =
             footer_with_registry(chat_with_window(200_000), StatusState::default(), registry);

@@ -141,8 +141,19 @@ impl Harness {
     }
 
     fn with_model(model: ModelInfo, tools: Vec<ErasedToolDefinition>) -> Self {
-        let provider = Arc::new(RecordingProvider::default());
         let waiting = aj_agent::store::MemoryStore::default();
+        Self::on(Arc::new(waiting.clone()), waiting, model, tools)
+    }
+
+    /// A harness whose agent stores into `store`. Its task registry is
+    /// on `waiting`.
+    fn on(
+        store: Arc<dyn aj_agent::store::SessionStore>,
+        waiting: aj_agent::store::MemoryStore,
+        model: ModelInfo,
+        tools: Vec<ErasedToolDefinition>,
+    ) -> Self {
+        let provider = Arc::new(RecordingProvider::default());
         let registry = TaskRegistry::new(Arc::new(waiting.clone()));
         let mut agent = Agent::with_provider(
             std::env::current_dir().unwrap(),
@@ -152,7 +163,7 @@ impl Harness {
             Arc::new(model),
             StreamOptions::default(),
             None,
-            Arc::new(waiting.clone()),
+            store,
             registry.clone(),
         );
         agent.set_code_mode(true);
@@ -899,10 +910,9 @@ where
 
 #[tokio::test]
 async fn store_failure_is_fatal_even_after_the_store_recovers() {
-    let mut h = Harness::new(true, vec![]);
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let fails = Arc::clone(&failing);
-    h.agent.set_store(Arc::new(CodeModeWrites(move || {
+    let store = Arc::new(CodeModeWrites(move || {
         let fails = fails.load(std::sync::atomic::Ordering::SeqCst);
         async move {
             if fails {
@@ -911,7 +921,8 @@ async fn store_failure_is_fatal_even_after_the_store_recovers() {
                 Ok(1)
             }
         }
-    })));
+    }));
+    let mut h = Harness::on(store, Default::default(), model(true), vec![]);
     h.provider.enqueue("exec", json!(r#"store("saved", 42);"#));
     let error = bounded(h.agent.prompt("save".into(), CancellationToken::new()))
         .await
@@ -935,12 +946,10 @@ async fn store_failure_is_fatal_even_after_the_store_recovers() {
 
 #[tokio::test]
 async fn background_store_failure_during_admission_prevents_the_next_inference() {
-    let mut h = Harness::new(true, vec![]);
     let entered = CancellationToken::new();
     let release = CancellationToken::new();
     let starts = std::sync::atomic::AtomicUsize::new(0);
-    let registry = h.registry.clone();
-    h.agent.set_store(Arc::new(CodeModeWrites({
+    let store = Arc::new(CodeModeWrites({
         let entered = entered.clone();
         let release = release.clone();
         move || {
@@ -952,7 +961,9 @@ async fn background_store_failure_during_admission_prevents_the_next_inference()
                 Err("injected background acknowledgment failure".into())
             }
         }
-    })));
+    }));
+    let mut h = Harness::on(store, Default::default(), model(true), vec![]);
+    let registry = h.registry.clone();
     let _listener = h.agent.subscribe(Arc::new(move |event| {
         let next = matches!(event, AgentEvent::MessageStart { .. })
             && starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;

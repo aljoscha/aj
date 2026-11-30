@@ -79,9 +79,11 @@ fn agent_with(
     working_directory: &Path,
     tools: Vec<ErasedToolDefinition>,
     scripts: Vec<ProviderScript>,
-) -> Agent {
+) -> (Agent, MemoryStore, TaskRegistry) {
     let provider: Arc<dyn Provider> =
         Arc::new(ScriptedProvider::new(scripts).on_exhausted(ExhaustedBehavior::Panic));
+    let store = MemoryStore::default();
+    let tasks = TaskRegistry::new(Arc::new(store.clone()));
     let mut agent = Agent::with_provider(
         working_directory.to_path_buf(),
         tools,
@@ -90,14 +92,14 @@ fn agent_with(
         Arc::new(model_info()),
         StreamOptions::default(),
         None,
-        Arc::new(aj_agent::store::MemoryStore::default()),
-        aj_agent::TaskRegistry::default(),
+        Arc::new(store.clone()),
+        tasks.clone(),
     );
     agent.seed_session(AgentSeed {
         assembled_system_prompt: Some("test system prompt".to_string()),
         ..AgentSeed::default()
     });
-    agent
+    (agent, store, tasks)
 }
 
 fn text_of(content: &[UserContent]) -> String {
@@ -108,14 +110,6 @@ fn text_of(content: &[UserContent]) -> String {
             UserContent::Image(_) => None,
         })
         .collect()
-}
-
-/// Give `agent` a store to read its tool results back from. A sub-agent
-/// it spawns stores through the same one.
-fn capture_tool_outputs(agent: &mut Agent) -> MemoryStore {
-    let store = MemoryStore::default();
-    agent.set_store(Arc::new(store.clone()));
-    store
 }
 
 /// The text of every result of `tool` that `agent_id` stored, in order.
@@ -156,7 +150,7 @@ async fn session_env_layers_between_process_inheritance_and_fixed_bash_overrides
     );
     let dir = TempDir::new().expect("tempdir");
     let tool = BashTool::new(false, Some(dir.path().to_path_buf())).into();
-    let mut agent = agent_with(
+    let (mut agent, outputs, _) = agent_with(
         dir.path(),
         vec![tool],
         bash_turn(
@@ -170,8 +164,6 @@ async fn session_env_layers_between_process_inheritance_and_fixed_bash_overrides
         ("NO_COLOR".to_string(), "session-color".to_string()),
         ("AGENT".to_string(), "session-agent".to_string()),
     ]));
-    let outputs = capture_tool_outputs(&mut agent);
-
     agent
         .prompt("read it".to_string(), CancellationToken::new())
         .await
@@ -197,14 +189,14 @@ async fn one_shared_bash_tool_reads_each_agents_own_session_env() {
         "the test must share one erased tool Arc or it cannot distinguish the context seam"
     );
     let command = format!(r#"printf '%s\n' "${{{KEY}-<unset>}}""#);
-    let mut first = agent_with(dir.path(), vec![first_tool], bash_turn(&command, false));
-    let mut second = agent_with(dir.path(), vec![second_tool], bash_turn(&command, false));
+    let (mut first, first_outputs, _) =
+        agent_with(dir.path(), vec![first_tool], bash_turn(&command, false));
+    let (mut second, second_outputs, _) =
+        agent_with(dir.path(), vec![second_tool], bash_turn(&command, false));
     first.set_session_env(BTreeMap::from([(
         KEY.to_string(),
         "first-session".to_string(),
     )]));
-    let first_outputs = capture_tool_outputs(&mut first);
-    let second_outputs = capture_tool_outputs(&mut second);
 
     first
         .prompt("read it".to_string(), CancellationToken::new())
@@ -257,7 +249,7 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
     ];
     scripts.extend(bash_turn(&command, false));
     let registry = aj_agent::SubAgentRegistry::default();
-    let mut agent = agent_with(
+    let (mut agent, outputs, _) = agent_with(
         dir.path(),
         vec![
             AgentTool.into(),
@@ -270,8 +262,6 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
         KEY.to_string(),
         "parent-session".to_string(),
     )]));
-    let outputs = capture_tool_outputs(&mut agent);
-
     agent
         .prompt("delegate".to_string(), CancellationToken::new())
         .await
@@ -304,7 +294,7 @@ async fn background_bash_child_observes_the_session_env_in_its_spill() {
     assert_host_env_absent(KEY);
     let dir = TempDir::new().expect("tempdir");
     let command = format!(r#"printf '%s\n' "${{{KEY}-<unset>}}""#);
-    let mut agent = agent_with(
+    let (mut agent, _, registry) = agent_with(
         dir.path(),
         vec![BashTool::new(false, Some(dir.path().to_path_buf())).into()],
         bash_turn(&command, true),
@@ -313,8 +303,6 @@ async fn background_bash_child_observes_the_session_env_in_its_spill() {
         KEY.to_string(),
         "background-session".to_string(),
     )]));
-    let registry = TaskRegistry::default();
-    agent.set_task_registry(registry.clone());
 
     agent
         .prompt("start it".to_string(), CancellationToken::new())

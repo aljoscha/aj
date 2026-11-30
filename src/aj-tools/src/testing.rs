@@ -87,6 +87,16 @@ impl DummyToolContext {
         self.agent_id = agent_id;
         self
     }
+
+    /// A context whose task registry is on `store` instead of `commands`,
+    /// for a test that reads what the registry saved or makes a save
+    /// fail. Nothing kills the commands such a context leaves running.
+    pub fn with_task_store(store: Arc<dyn aj_agent::TaskStore>) -> Self {
+        Self {
+            task_registry: TaskRegistry::new(store),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for DummyToolContext {

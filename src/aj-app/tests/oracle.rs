@@ -199,8 +199,16 @@ fn snapshot(main: Arc<RecordingProvider>, oracle: Arc<RecordingProvider>) -> Run
 }
 
 fn build(config: &Config, run: &RunConfigSnapshot) -> Agent {
+    build_on(config, run, aj_agent::store::MemoryStore::default())
+}
+
+/// An agent that stores into `store`, for a test that reads it back.
+fn build_on(
+    config: &Config,
+    run: &RunConfigSnapshot,
+    store: aj_agent::store::MemoryStore,
+) -> Agent {
     let parts = agent_parts(config, run);
-    let store = aj_agent::store::MemoryStore::default();
     let mut agent = build_agent(
         config,
         run,
@@ -929,9 +937,8 @@ async fn explicit_other_provider_uses_its_endpoint_credentials_and_oracle_axes()
         let model = &mut run.oracle;
         apply_thinking_display(&mut model.stream_options, model.thinking_display);
     }
-    let mut agent = build(&config, &run);
     let store = aj_agent::store::MemoryStore::default();
-    agent.set_store(Arc::new(store.clone()));
+    let mut agent = build_on(&config, &run, store.clone());
     prompt(&mut agent, HISTORY).await;
     prompt(&mut agent, "ordinary unrelated work").await;
     let (headers, body) = tokio::time::timeout(Duration::from_secs(2), &mut server.request)
