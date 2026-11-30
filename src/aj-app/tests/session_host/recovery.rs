@@ -27,7 +27,9 @@ pub(super) fn stored_state(harness: &Harness, session: &str) -> (serde_json::Val
 /// is in its run, a recorded background command runs until `gate` exists,
 /// and a prompt is queued behind the turn. Returns the pid of the
 /// task record.
-async fn mid_turn(gate: &std::path::Path) -> (Harness, UnboundedReceiver<Inference>, String, u32) {
+pub(super) async fn mid_turn(
+    gate: &std::path::Path,
+) -> (Harness, UnboundedReceiver<Inference>, String, u32) {
     let (harness, mut requests) = held();
     let session = harness.create().await;
     harness.prompt(&session, "kick it off").await;

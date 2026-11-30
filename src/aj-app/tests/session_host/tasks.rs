@@ -38,7 +38,7 @@ fn starting(commands: &[String]) -> Vec<AssistantMessage> {
 
 /// A host with a session whose first turn started `commands` in the
 /// background, and the id and pid of each recorded task.
-async fn started(commands: &[String]) -> (Harness, String, Vec<(usize, u32)>) {
+pub(super) async fn started(commands: &[String]) -> (Harness, String, Vec<(usize, u32)>) {
     let harness = Harness::new(starting(commands));
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
@@ -126,7 +126,7 @@ pub(super) async fn delivered_to(harness: &Harness, session: &str, agent: AgentI
         .collect()
 }
 
-async fn switch(
+pub(super) async fn switch(
     harness: &Harness,
     session: &str,
     entry: &str,
@@ -138,7 +138,7 @@ async fn switch(
     harness.host.command(session, head).await
 }
 
-async fn root_and_tip(harness: &Harness, session: &str) -> (String, String) {
+pub(super) async fn root_and_tip(harness: &Harness, session: &str) -> (String, String) {
     let handles = harness.host.local_handles(session).await.unwrap();
     let log = handles.log.lock().await;
     let root = log.system_prompt_id().cloned().expect("a root");

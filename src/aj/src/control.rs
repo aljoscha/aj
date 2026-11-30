@@ -373,7 +373,9 @@ impl Control {
         }
     }
 
-    /// Aggregate facts from the host's log, loading the session if needed.
+    /// Aggregate facts of the session as the host's store holds it. Like
+    /// the tree, a page of history, the environment and the export, this
+    /// read does not open the session.
     pub(crate) async fn session_info(
         &self,
         session: &str,

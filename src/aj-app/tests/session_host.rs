@@ -53,6 +53,9 @@ mod goals;
 mod interruptions;
 #[path = "session_host/prompts.rs"]
 mod prompts;
+#[cfg(target_os = "linux")]
+#[path = "session_host/reads.rs"]
+mod reads;
 #[path = "session_host/recovery.rs"]
 mod recovery;
 #[cfg(target_os = "linux")]
@@ -11618,8 +11621,8 @@ async fn caught_up_answers_tasks_and_the_reads_answer_tree_and_hello() {
 
 /// The task-output read answers a session that is not live without
 /// materializing it, and the directory carries its row with the stamp its log
-/// file bears. The tree read is the exception: it has to parse the log, so it
-/// materializes.
+/// file bears. The tree read is answered from the store and does not
+/// materialize either (`session_host/reads.rs` covers the reads of the store).
 #[tokio::test]
 async fn reads_do_not_materialize_a_cold_session() {
     let harness = Harness::new(vec![finalized_text_message("on the record")]);
@@ -11685,7 +11688,7 @@ async fn reads_do_not_materialize_a_cold_session() {
         .expect_err("an unknown session is refused");
     assert!(matches!(err, HostError::UnknownSession(_)), "got {err:?}");
 
-    // The tree read parses the log, so it materializes like a command.
+    // The tree read is answered from the store.
     assert!(
         !revived
             .host
@@ -11695,7 +11698,10 @@ async fn reads_do_not_materialize_a_cold_session() {
             .segments
             .is_empty(),
     );
-    assert!(is_live().await.live, "the tree read materialized it");
+    assert!(
+        !is_live().await.live,
+        "the tree read did not materialize the session",
+    );
     revived.host.shutdown().await;
 }
 

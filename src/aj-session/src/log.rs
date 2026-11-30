@@ -2383,6 +2383,128 @@ impl LogSnapshot {
     }
 }
 
+/// Which main thread an open lands on, and the head there. Both are read
+/// off stored state.
+///
+/// The thread is the one last appended to. What waits on another thread
+/// does not move it, and is taken when a turn next runs there. The one
+/// exception is a thread that was created for its first input and ended
+/// before that input became a message. No append names it and no entry
+/// leads to it, so the open lands on it for as long as the input waits
+/// (`waits`). The head is then the entry it continues from. Neither is
+/// answered while no thread holds a message of the main agent.
+fn landing(
+    threads: &crate::threads::Threads,
+    first: Option<&First>,
+    waits: impl Fn(crate::sqlite::ThreadId) -> bool,
+) -> (Option<usize>, Option<EntryId>) {
+    let first_is_main = first.is_none_or(|first| first.main);
+    let unstarted = threads.unstarted_main(first_is_main, waits);
+    let selected = unstarted.or_else(|| threads.last_main(first_is_main));
+    let head = selected.and_then(|index| {
+        let thread = threads.get(index)?;
+        let ends = match thread.is_empty() {
+            true => thread.parent.is_some(),
+            false => thread.tip != 1 || first_is_main,
+        };
+        ends.then(|| thread.tip_id.clone())
+    });
+    (selected, head)
+}
+
+impl BranchRead {
+    /// [`SessionLog::branch_read`] for the main agent of a stored session
+    /// that no log is open on, planned from the store alone: the branch
+    /// an open would land on, as the store holds it now.
+    ///
+    /// It opens nothing and writes nothing. It takes no session lock, so
+    /// it also answers for a session another process hosts. An open turn
+    /// and a tool call without a result are read as they are stored.
+    /// Blocking database I/O.
+    ///
+    /// A session the database does not hold is refused with
+    /// [`SessionError::NotStored`]: a JSONL session is imported by an
+    /// open, which is a write.
+    pub fn of_stored(
+        persistence: &crate::persistence::ProjectSessions,
+        session_id: &str,
+    ) -> Result<Self, SessionError> {
+        let not_stored = || SessionError::NotStored(session_id.to_owned());
+        let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
+        let metadata = store.session_metadata(session_id)?.ok_or_else(not_stored)?;
+        let threads = crate::threads::Threads::stored(store.threads(session_id)?)?;
+        let first = store.entries_at(session_id, &[1])?.pop();
+        let first = first.as_ref().map(First::of);
+        let pending = store.pending(session_id)?.into_iter();
+        let waiting: Vec<_> = pending
+            .filter_map(|(thread, row)| crate::pending::waiting(row).map(|_| thread))
+            .collect();
+        let (selected, head) = landing(&threads, first.as_ref(), |id| waiting.contains(&id));
+        let count = metadata.last_seq;
+        let plan = selected.zip(head.clone()).and_then(|(index, id)| {
+            Some(BranchPlan {
+                session_id: session_id.to_owned(),
+                head: (id, index, threads.get(index)?.tip),
+                threads: threads.clone(),
+                count,
+            })
+        });
+        Ok(Self {
+            database: persistence.sqlite_path(),
+            project_id: persistence.project_id().to_owned(),
+            session_id: session_id.to_owned(),
+            plan,
+            stored: true,
+            count,
+            scope: Scope::Context { users: false },
+            head,
+            draft: None,
+        })
+    }
+
+    /// This read of the main agent's branch, widened to the whole
+    /// session: every stored entry, then the entries of the draft the
+    /// main agent is on. For the tree, the totals and an export.
+    pub fn whole(self) -> Self {
+        Self {
+            scope: Scope::Whole,
+            plan: None,
+            ..self
+        }
+    }
+
+    /// The session's aggregate facts, from this read widened to the whole
+    /// session (see [`crate::SessionStats`]). Its size is the summed
+    /// length of its stored entries, read from their row headers, and
+    /// `None` for a session that is not stored. Blocking database I/O on
+    /// a connection of its own.
+    pub fn stats(self) -> Result<crate::SessionStats, SessionError> {
+        let (database, project) = (self.database.clone(), self.project_id.clone());
+        let store = match self.stored {
+            true => Some(self.store()?),
+            false => None,
+        };
+        let session = self.session_id.clone();
+        let whole = self.whole().read_on(store.as_ref())?;
+        // A size that cannot be read leaves the facts without one.
+        let size = store.and_then(|store| store.entry_bytes(&session).ok());
+        Ok(crate::SessionStats::over(&whole, database, project, size))
+    }
+
+    /// This read of the main agent's branch, as the read that gives a
+    /// client the branch as the store holds it: an attach block or a page
+    /// of history (see [`Self::block`] and [`Self::page`]). A draft's
+    /// entries are not stored and are in no such read.
+    pub fn for_client(self) -> Self {
+        Self {
+            scope: Scope::Window,
+            head: self.plan.as_ref().map(|plan| plan.head.0.clone()),
+            draft: None,
+            ..self
+        }
+    }
+}
+
 impl SessionLog {
     /// Reserve a fresh session id without storing anything. The session is
     /// a draft until its first input (see the [module docs](self)).
@@ -2510,17 +2632,7 @@ impl SessionLog {
                 waiting.entry(thread).or_default().put(item);
             }
         }
-        // Which main thread the open lands on is read off stored state:
-        // the one last appended to. What waits on another thread does not
-        // move it, and is taken when a turn next runs there. The one
-        // exception is a thread that was created for its first input and
-        // ended before that input became a message. No append names it
-        // and no entry leads to it, so the open lands on it for as long
-        // as the input waits. The head is then the entry it continues
-        // from.
-        let first_is_main = first.as_ref().is_none_or(|first| first.main);
-        let unstarted = threads.unstarted_main(first_is_main, |id| waiting.contains_key(&id));
-        let selected = unstarted.or_else(|| threads.last_main(first_is_main));
+        let (selected, head) = landing(&threads, first.as_ref(), |id| waiting.contains_key(&id));
         let main = match selected {
             Some(thread) => threads.get(thread).and_then(|thread| thread.id),
             // No thread has a message, so the session is on its first.
@@ -2530,14 +2642,6 @@ impl SessionLog {
                 first.and_then(|thread| thread.id)
             }
         };
-        let head = selected.and_then(|index| {
-            let thread = threads.get(index)?;
-            let ends = match thread.is_empty() {
-                true => thread.parent.is_some(),
-                false => thread.tip != 1 || first_is_main,
-            };
-            ends.then(|| thread.tip_id.clone())
-        });
         let turn = match main {
             Some(thread_id) => store.turn(session_id, thread_id)?,
             None => crate::TurnState::Idle,
@@ -3197,11 +3301,7 @@ impl SessionLog {
     /// tree, the totals and an export. The read takes no lock on the log,
     /// so a caller can run it off the async threads.
     pub fn whole(&self) -> BranchRead {
-        BranchRead {
-            scope: Scope::Whole,
-            plan: None,
-            ..self.branch_read(AgentId::Main)
-        }
+        self.branch_read(AgentId::Main).whole()
     }
 
     /// The plan of a read of the branch ending at the stored entry `id`,
@@ -3235,14 +3335,7 @@ impl SessionLog {
     /// while the session goes on committing. A draft's entries are not
     /// stored and are in no such read.
     pub fn client_read(&self) -> BranchRead {
-        let plan = self.head_plan();
-        BranchRead {
-            scope: Scope::Window,
-            head: plan.as_ref().map(|plan| plan.head.0.clone()),
-            plan,
-            draft: None,
-            ..self.branch_read(AgentId::Main)
-        }
+        self.branch_read(AgentId::Main).for_client()
     }
 
     /// The read of what `agent` continues from on the selected branch:
@@ -3544,17 +3637,6 @@ impl SessionLog {
         Ok(store
             .session_metadata(self.session_id())?
             .map(|m| crate::SessionMetadata::new(m.id, m.updated_at, m.last_seq)))
-    }
-
-    /// The summed length of the session's stored entries, in bytes. `None`
-    /// for a session that is not stored. Reads the session's row headers,
-    /// so it is for a caller that shows the size, not for one that polls.
-    pub fn stored_bytes(&self) -> Result<Option<u64>, SessionError> {
-        let writer = self.store.lock().expect("SQLite mutex poisoned");
-        let Some(store) = writer.store.as_ref().filter(|_| writer.stored) else {
-            return Ok(None);
-        };
-        Ok(Some(store.entry_bytes(self.session_id())?))
     }
 
     /// Set or clear the session's label, which is expected to have been

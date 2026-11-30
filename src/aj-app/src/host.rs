@@ -56,8 +56,8 @@ use aj_models::registry::{ModelInfo, default_thinking_level, validate_thinking_l
 use aj_models::types::{Speed, UserContent};
 use aj_models::{speed_from_name, thinking_config_from_name, verbosity_from_name};
 use aj_session::{
-    EntryId, LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog, TurnState,
-    normalize_tag, validate_session_env,
+    BranchRead, EntryId, LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog,
+    TurnState, normalize_tag, validate_session_env,
 };
 use aj_wire::{
     AgentQueue, Cursor, Frame, Hello, MAX_HOST_NAME_BYTES, ModelSelection, PROTOCOL_VERSION,
@@ -1610,22 +1610,20 @@ impl SessionHost {
             .await)
     }
 
-    /// Aggregate facts from the session log, materializing the session if needed.
+    /// Aggregate facts of the whole session, read from the store without
+    /// opening it (see [`Self::read`]).
     pub async fn session_info(&self, session: &str) -> Result<aj_session::SessionStats, HostError> {
-        let live = self.live(session).await?;
-        // The totals cover the whole session, which the log may have to
-        // read: off the log lock, so a turn does not wait for it.
-        let whole = live.core.log.lock().await.whole();
-        let whole = tokio::task::spawn_blocking(move || whole.read())
-            .await
-            .map_err(|err| HostError::Internal(Box::new(err)))?
-            .map_err(|err| HostError::Internal(Box::new(err)))?;
-        Ok(live.core.log.lock().await.stats_over(&whole))
+        let (stats, _) = self.read(session, |read| read.stats()).await?;
+        Ok(stats)
     }
 
     /// One page of `agent`'s history before position `before`, as entries,
-    /// starting at one of its messages at least `limit` entries back.
-    /// Materializes the session if needed.
+    /// starting at one of its messages at least `limit` entries back. Read
+    /// from the store without opening the session (see [`Self::read`]).
+    ///
+    /// The page is of the selected branch, and carries the epoch of the
+    /// session this host runs. A session it does not run has no epoch, so
+    /// its page carries an empty one, which no attached client holds.
     pub async fn history(
         &self,
         session: &str,
@@ -1633,48 +1631,34 @@ impl SessionHost {
         before: u64,
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, HostError> {
-        let live = self.live(session).await?;
-        // The read and the epoch are taken under the log lock, as for an
-        // attach, because a head switch moves both under it.
-        let (read, epoch) = {
-            let log = live.core.log.lock().await;
-            (log.client_read(), live.status().epoch.clone())
-        };
-        // The read runs on the blocking pool with the log lock released.
         let limit = limit.min(MAX_HISTORY_PAGE);
-        let page = tokio::task::spawn_blocking(move || read.page(agent, before, limit))
-            .await
-            .map_err(|err| HostError::Internal(Box::new(err)))?
-            .map_err(|err| HostError::Internal(Box::new(err)))?;
+        let page = move |read: BranchRead| read.for_client().page(agent, before, limit);
+        let (page, epoch) = self.read(session, page).await?;
         let page = page.sent();
         Ok(aj_wire::HistoryPage { epoch, page })
     }
 
-    /// Render the complete session log as HTML, materializing it if needed.
-    /// This returns content only and never writes an export on the host.
+    /// Render the whole session as HTML, read from the store without
+    /// opening it (see [`Self::read`]). This returns content only and never
+    /// writes an export on the host.
     pub async fn export_html(&self, session: &str) -> Result<aj_wire::SessionExport, HostError> {
-        let live = self.live(session).await?;
-        // The session is read whole from the store and rendered on the
-        // blocking pool, with the log lock released: a turn does not wait
-        // for this.
-        let whole = live.core.log.lock().await.whole();
-        tokio::task::spawn_blocking(move || {
-            let whole = whole.read()?;
-            Ok::<_, aj_session::SessionError>(aj_wire::SessionExport {
-                html: crate::export::render_session_html(&whole),
-            })
-        })
-        .await
-        .map_err(|err| HostError::Internal(Box::new(err)))?
-        .map_err(|err| HostError::Internal(Box::new(err)))
+        let render = |read: BranchRead| {
+            let html = crate::export::render_session_html(&read.whole().read()?);
+            Ok(aj_wire::SessionExport { html })
+        };
+        let (export, _) = self.read(session, render).await?;
+        Ok(export)
     }
 
-    /// The selected branch's environment overlay, materializing the session if needed.
+    /// The selected branch's environment overlay, read from the store
+    /// without opening the session (see [`Self::read`]).
     pub async fn environment(&self, session: &str) -> Result<BTreeMap<String, String>, HostError> {
-        let live = self.live(session).await?;
-        let read = live.core.log.lock().await;
-        let read = read.branch_read(AgentId::Main).state_only();
-        Self::environment_of(read).await
+        let environment = |read: BranchRead| {
+            let state = read.state_only().read()?;
+            Ok(state.session_env().cloned().unwrap_or_default())
+        };
+        let (environment, _) = self.read(session, environment).await?;
+        Ok(environment)
     }
 
     /// The environment at the head of what `read` reads, read off the
@@ -1691,7 +1675,9 @@ impl SessionHost {
 
     /// The environment overlay before exactly `message`, with the same target
     /// validation as a head switch. This read is allowed during live work and
-    /// changes neither the head nor the runtime.
+    /// changes neither the head nor the runtime. It opens a session this
+    /// host does not run, because the target is validated by the session's
+    /// log.
     pub async fn environment_before(
         &self,
         session: &str,
@@ -1712,6 +1698,8 @@ impl SessionHost {
     }
 
     /// Account names and selection policy on the host, never bearer material.
+    /// The session's pin is read from its run config, which only a running
+    /// session has, so this opens a session this host does not run.
     pub async fn accounts(
         &self,
         session: &str,
@@ -1752,19 +1740,11 @@ impl SessionHost {
         })
     }
 
-    /// The session's branch tree, for a tree view and head switching.
-    ///
-    /// This read materializes the session: the tree spans every branch,
-    /// and it is read from the store through the session's log.
+    /// The session's branch tree, for a tree view and head switching. It
+    /// spans every branch, and is read from the store without opening the
+    /// session (see [`Self::read`]).
     pub async fn tree(&self, session: &str) -> Result<SessionTree, HostError> {
-        let live = self.live(session).await?;
-        // The tree spans every branch, which the log may have to read, so
-        // the read is planned under the lock and run outside it.
-        let read = live.core.log.lock().await.whole();
-        let snapshot = tokio::task::spawn_blocking(move || read.read())
-            .await
-            .map_err(|err| HostError::Internal(Box::new(err)))?
-            .map_err(|err| HostError::Internal(Box::new(err)))?;
+        let (snapshot, _) = self.read(session, |read| read.whole().read()).await?;
         let head = snapshot.head().cloned();
         let tree = snapshot.session_tree();
         Ok(SessionTree {
@@ -1985,7 +1965,8 @@ impl SessionHost {
     }
 
     /// The live session for `session`, materializing it when it is only on
-    /// disk.
+    /// disk. For an attach and for the requests that need the running
+    /// session. A request that only reads the session uses [`Self::read`].
     async fn live(&self, session: &str) -> Result<Arc<LiveSession>, HostError> {
         let (sessions, live) = self.live_locked(session).await?;
         drop(sessions);
@@ -2015,8 +1996,9 @@ impl SessionHost {
     ///
     /// The read path. A read must not materialize, because doing
     /// so resumes the log, rebuilds the agent environment and takes the
-    /// session's advisory lock, all to answer a question whose answer for a
-    /// cold session is "nothing".
+    /// session's advisory lock, all to answer a question the store answers
+    /// (see [`Self::read`]) or whose answer for a cold session is
+    /// "nothing".
     async fn live_or_cold(&self, session: &str) -> Result<Option<Arc<LiveSession>>, HostError> {
         self.alive()?;
         validate_session_id(session)?;
@@ -2027,6 +2009,63 @@ impl SessionHost {
             return Err(HostError::UnknownSession(session.to_string()));
         }
         Ok(None)
+    }
+
+    /// Answer a request that only reads `session`: run `answer` over the
+    /// read of the main agent's branch, off the async threads, and return
+    /// it with the session's epoch.
+    ///
+    /// A read never opens a session. An open settles what an earlier host
+    /// left, takes the session's lock and watches its tasks, none of which
+    /// looking at a session may cause.
+    ///
+    /// - A session this host runs has its read planned by its log, under
+    ///   the log lock and together with the epoch, because a head switch
+    ///   moves both. That read is of the branch its clients are on, and
+    ///   ends with the entries of a draft the main agent is on, which
+    ///   only this host's memory holds. A history page leaves them out.
+    /// - Any other session is read as the store holds it, on the branch an
+    ///   open would land on, with an empty epoch. Nothing is repaired: an
+    ///   interrupted turn shows its tool calls without results. Whoever
+    ///   holds the session's lock, the read answers. A session file that
+    ///   was never imported is refused, because importing it is an open's
+    ///   to do.
+    ///
+    /// Both run the same read of the store on a connection of its own,
+    /// with no lock of this host held.
+    async fn read<T: Send + 'static>(
+        &self,
+        session: &str,
+        answer: impl FnOnce(BranchRead) -> Result<T, aj_session::SessionError> + Send + 'static,
+    ) -> Result<(T, String), HostError> {
+        let planned = match self.live_or_cold(session).await? {
+            Some(live) => {
+                let log = live.core.log.lock().await;
+                Some((log.branch_read(AgentId::Main), live.status().epoch.clone()))
+            }
+            None => None,
+        };
+        let (persistence, session) = (self.inner.persistence.clone(), session.to_string());
+        let answered = tokio::task::spawn_blocking(move || {
+            let (read, epoch) = match planned {
+                Some(planned) => planned,
+                None => (
+                    BranchRead::of_stored(&persistence, &session)?,
+                    String::new(),
+                ),
+            };
+            Ok((answer(read)?, epoch))
+        });
+        match answered
+            .await
+            .map_err(|err| HostError::Internal(Box::new(err)))?
+        {
+            Ok(answered) => Ok(answered),
+            Err(err @ aj_session::SessionError::NotStored(_)) => {
+                Err(HostError::Unsupported(err.to_string()))
+            }
+            Err(err) => Err(HostError::Internal(Box::new(err))),
+        }
     }
 
     /// Take a session's advisory lock, refusing when another writer holds
@@ -2153,9 +2192,12 @@ impl SessionHost {
         // reads the context files and skills. It runs on the blocking pool
         // so the drivers of the sessions already live keep running
         // meanwhile. This task holds the session map throughout, so
-        // whatever takes the map waits behind it: another materialization,
-        // and a `command`, `attach`, `history` or `tree` for a session
-        // that is already live.
+        // whatever takes the map waits behind it: another open, a
+        // `command` or `attach` for a session that is already live, and a
+        // read, which takes the map only to look its session up (see
+        // `Self::read`). Only an attach, a command and the few requests
+        // that need the running session get here, so no read causes that
+        // wait.
         let (persistence, restore) = (
             self.inner.persistence.clone(),
             self.inner.shared.restore.clone(),

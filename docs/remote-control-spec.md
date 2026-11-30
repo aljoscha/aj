@@ -972,6 +972,16 @@ for a host setting.
   readable while the live session keeps them. A running `bash` task is
   taken up again by the next open of the session. A finished task is not
   kept across a release or restart.
+- Reads of a session. `tree`, `info`, `history`, `export` and `env` below
+  only read, and none of them opens the session. A session the host runs
+  answers for the branch its clients are on, and `tree`, `info`, `export`
+  and `env` include what a draft there holds. Any other session is
+  answered from the store alone, on the branch an open would land on,
+  whoever holds its lock. Such a read settles nothing: an interrupted turn
+  shows its tool calls without results, and a sub-agent's run that was cut
+  short shows no end, until an open settles them. A session file that was
+  never imported is refused with 409 `unsupported`, because importing it
+  is an open's to do: attach to it first.
 - `GET /v1/sessions/{id}/tree`: `{segments, head?}`, the
   segment-collapsed branch tree for the tree view and head switching.
   `head` is the current head entry id, absent only while the session has
@@ -1016,7 +1026,8 @@ for a host setting.
   sub-agent did to its own. It drops a page whose `epoch` is not the one
   it is attached under or whose `end` is not that agent's current
   start, so a late or repeated answer is harmless. A page changes no
-  cursor, usage total, task table or lifecycle state.
+  cursor, usage total, task table or lifecycle state. A session the host
+  does not run has no epoch, and its page carries an empty one.
 - `GET /v1/sessions/{id}/export`: `SessionExport` in `aj-wire`, `{html}`.
   The host reads the whole session and renders it with the ordinary HTML exporter, including
   all threads and branches, with environment values redacted. The endpoint
@@ -1126,7 +1137,8 @@ for a host setting.
 - `GET /v1/sessions/{id}/env/before/{entry}`: the same map at the named entry's
   parent, with the same target validation as `head.before`. An unknown entry is
   404 `unknown_entry`, and a parentless entry or invalid parent head is refused.
-  This read can open a session and is available while work runs. It
+  Unlike the reads above, this one opens a session the host does not run.
+  It is available while work runs. It
   changes neither the head nor runtime state. The entry is one URL-encoded path
   segment. A host without this resource returns `unknown_endpoint`, rather than
   ignoring a target query and returning the live map.
@@ -1139,6 +1151,8 @@ for a host setting.
   including `""` for the unnamed account. `override_active` reports whether a
   credential override is active, and `source` describes the credential source
   without exposing a secret. No keys, tokens, or credential contents travel.
+  The pin is the running session's, so this opens a session the host does
+  not run.
 
 ### 5.8 Status model
 

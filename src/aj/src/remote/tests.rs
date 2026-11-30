@@ -3588,8 +3588,9 @@ async fn a_head_switch_before_an_entry_resolves_over_http() {
 
 /// A session another host holds is a 409 `locked`: materializing takes the
 /// session's advisory lock, and a second writer on one log would corrupt it.
-/// Every route that would materialize answers it, and the
-/// reads that do not materialize answer for a cold session instead.
+/// Every route that would materialize answers it. A read does not
+/// materialize: the tree is answered from the store whoever holds the lock,
+/// and the task-output read answers for a cold session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -3636,29 +3637,32 @@ async fn a_session_another_host_holds_answers_409_locked() {
     assert!(message.contains("is held by"), "got {message}");
     drop(events);
 
-    let mut refusals = vec![
-        rival
-            .command(
-                &session,
-                &RemoteCommand::Prompt(PromptRequest {
-                    agent: None,
-                    input: PromptInput::Text {
-                        text: "mine now".to_string(),
-                    },
-                }),
-            )
-            .await
-            .err(),
-        rival.tree(&session).await.err(),
-    ];
-    assert_eq!(refusals.len(), 2, "every materializing route is covered");
-    for refusal in refusals.drain(..) {
-        let err = refusal.expect("the lock refuses");
-        assert_eq!(err.status(), Some(StatusCode::CONFLICT), "got {err}");
-        assert_eq!(err.code(), Some("locked"), "got {err}");
-    }
+    let prompt = RemoteCommand::Prompt(PromptRequest {
+        agent: None,
+        input: PromptInput::Text {
+            text: "mine now".to_string(),
+        },
+    });
+    let err = rival.command(&session, &prompt).await;
+    let err = err.expect_err("the lock refuses");
+    assert_eq!(err.status(), Some(StatusCode::CONFLICT), "got {err}");
+    assert_eq!(err.code(), Some("locked"), "got {err}");
 
-    // The task-output read does not materialize, so it answers instead, for a
+    // The tree is read from the store, which the holder's lock does not
+    // close, so the rival answers what the holder answers.
+    let tree = rival.tree(&session).await.expect("the tree read");
+    let held = fixture
+        .client()
+        .tree(&session)
+        .await
+        .expect("the tree read");
+    assert_eq!(
+        serde_json::to_value(&tree).unwrap(),
+        serde_json::to_value(&held).unwrap(),
+    );
+    assert!(!tree.segments.is_empty());
+
+    // The task-output read does not materialize either, so it answers for a
     // session that is cold as far as this host is concerned. A lock refusal
     // here would be wrong: nothing about it takes the log.
     let unknown = rival

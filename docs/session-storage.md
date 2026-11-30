@@ -11,8 +11,9 @@ project. Listings, previews and resume see the current project only.
 JSONL is the import and export format. A JSONL session under
 `~/.aj/sessions/` that is not imported yet is listed with its ID and the
 file's modification time, and nothing else. It has no preview, size or label,
-it is not searched, and its prompts are in no prompt history. An archive
-marker beside it still hides it. Opening it imports it in one transaction,
+it is not searched, and its prompts are in no prompt history. Its tree,
+info, history, environment and export are refused until it is opened. An
+archive marker beside it still hides it. Opening it imports it in one transaction,
 with the label and archive marker of its sidecars. From then on the database
 is the session.
 
@@ -158,6 +159,13 @@ A client that attaches is sent what it shows, not the model context: the
 recent tail of the branch, a few hundred entries, with the state in force
 where the tail starts. It fetches history from before the tail in pages
 ([remote control](remote-control-spec.md), section 5).
+
+A request that only reads a session does not open it: the tree, the info,
+a page of history, the environment and an export. A session the host does
+not run is read from the store as it is, on the branch an open would land
+on. That takes no lock, so it works for a session another host runs, and
+it writes nothing, so what an open settles stays unsettled. An attach, a
+prompt and every other command open the session.
 
 A host keeps the list of its project's sessions in memory. It reads the list
 from the store when it starts, when a client asks for it, and when a client

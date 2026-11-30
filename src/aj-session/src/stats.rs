@@ -129,23 +129,31 @@ pub struct SessionStats {
 impl SessionLog {
     /// Compute the aggregate [`SessionStats`] for this log.
     ///
-    /// One pass over every entry in every thread, so message and
-    /// tool-call totals include sub-agent activity. `settings` is read
-    /// from the main thread's current head via [`BranchView::settings`],
-    /// so it reflects the active branch.
-    ///
-    /// [`BranchView::settings`]: crate::log::BranchView::settings
-    ///
     /// The whole session is read from the store for this, which is
     /// blocking database I/O. A caller that must not hold the log for
-    /// that long reads [`Self::whole`] itself and passes it to
-    /// [`Self::stats_over`].
+    /// that long plans [`Self::whole`] and runs
+    /// [`BranchRead::stats`](crate::log::BranchRead::stats) elsewhere.
     pub fn stats(&self) -> Result<SessionStats, crate::log::SessionError> {
-        Ok(self.stats_over(&self.whole().read()?))
+        self.whole().stats()
     }
+}
 
-    /// [`Self::stats`] over `whole`, this log's whole session.
-    pub fn stats_over(&self, whole: &crate::log::LogSnapshot) -> SessionStats {
+impl SessionStats {
+    /// The stats of the session `whole` holds all of, which `database`
+    /// stores under `project` in entries of `size_bytes` together.
+    ///
+    /// One pass over every entry in every thread, so message and
+    /// tool-call totals include sub-agent activity. `settings` is read
+    /// at the snapshot's head via [`BranchView::settings`], so it
+    /// reflects the selected branch.
+    ///
+    /// [`BranchView::settings`]: crate::log::BranchView::settings
+    pub(crate) fn over(
+        whole: &crate::log::LogSnapshot,
+        database: PathBuf,
+        project: String,
+        size_bytes: Option<u64>,
+    ) -> Self {
         let mut user_messages = 0;
         let mut assistant_messages = 0;
         let mut tool_results = 0;
@@ -229,12 +237,12 @@ impl SessionLog {
             .unwrap_or_default();
 
         SessionStats {
-            session_id: self.session_id().to_string(),
-            path: self.path().to_path_buf(),
-            project: self.project_id().to_owned(),
-            created_at: parse_session_id_created_at(self.session_id()),
+            session_id: whole.session_id().to_string(),
+            path: database,
+            project,
+            created_at: parse_session_id_created_at(whole.session_id()),
             last_activity,
-            size_bytes: self.stored_bytes().ok().flatten(),
+            size_bytes,
             total_entries,
             user_messages,
             assistant_messages,
