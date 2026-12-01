@@ -375,110 +375,65 @@ async fn a_waiting_task_notification_stays_on_its_branch_across_a_head_switch() 
     harness.host.shutdown().await;
 }
 
-/// The same for a stopped sub-agent's notification, across a switch to a
-/// branch that does not show the sub-agent: a message to the sub-agent,
-/// back on its branch, delivers it once.
-#[tokio::test]
-async fn a_stopped_sub_agents_task_notification_stays_on_its_branch_across_a_head_switch() {
-    let scratch = TempDir::new().unwrap();
-    let gate = scratch.path().join("gate");
-    let (harness, mut requests) = held();
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "delegate it").await;
-    let delegate = serde_json::json!({"task": "look into it"});
-    let call = calling("delegating", "call-sub", "agent", delegate);
-    next(&mut requests).await.answer(call);
-    let found = finalized_text_message("the sub found nothing");
-    next(&mut requests).await.answer(found);
-    let reported = finalized_text_message("nothing to report");
-    next(&mut requests).await.answer(reported);
-    client.pump_until_idle().await;
-
-    let sub = AgentId::Sub(1);
-    resume(&harness, &session, 1, "run it").await;
-    next(&mut requests).await.answer(background(&gate));
-    let _cancelled = next(&mut requests).await;
-    command(&harness, &session, Command::Cancel { agent: sub }).await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    eventually("the cancelled turn to be stored as stopped", || {
-        handles.journal.turn(sub) == aj_session::TurnState::Stopped
-    })
-    .await;
-    ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, sub).await;
-
-    away_and_back(&harness, &session, &mut requests, "delegate it", sub).await;
-    assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);
-
-    resume(&harness, &session, 1, "what came of it?").await;
-    let inference = next(&mut requests).await;
-    let told = said(&inference);
-    let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
-    assert_eq!(count(TASK_ENDED), 1, "{told:?}");
-    assert_eq!(told.last().map(String::as_str), Some("what came of it?"));
-    inference.answer(finalized_text_message("it finished"));
-    eventually("the sub-agent's turn to end", || {
-        handles.journal.turn(sub) == aj_session::TurnState::Idle
-    })
-    .await;
-    assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
-    assert_eq!(delivered_to(&harness, &session, sub).await.len(), 1);
-    assert!(delivered(&harness, &session).await.is_empty());
-    drop(handles);
-    harness.host.shutdown().await;
-}
-
 /// A sub-agent whose turn the user cancelled is stopped as the main agent
 /// is: the end of a command it started wakes nobody, and a message to the
-/// sub-agent runs a turn that takes the notification.
+/// sub-agent runs a turn that takes the notification. The notification stays
+/// on its branch, including across a switch away and back.
 #[tokio::test]
 async fn a_stopped_sub_agent_is_not_woken_by_its_task_and_runs_on_a_message() {
-    let scratch = TempDir::new().unwrap();
-    let gate = scratch.path().join("gate");
-    let (harness, mut requests) = held();
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "delegate it").await;
-    let delegate = serde_json::json!({"task": "look into it"});
-    let call = calling("delegating", "call-sub", "agent", delegate);
-    next(&mut requests).await.answer(call);
-    let found = finalized_text_message("the sub found nothing");
-    next(&mut requests).await.answer(found);
-    let reported = finalized_text_message("nothing to report");
-    next(&mut requests).await.answer(reported);
-    client.pump_until_idle().await;
+    for switch_branch in [false, true] {
+        let scratch = TempDir::new().unwrap();
+        let gate = scratch.path().join("gate");
+        let (harness, mut requests) = held();
+        let session = harness.create().await;
+        let mut client = Client::attach(&harness.host, &session).await;
+        harness.prompt(&session, "delegate it").await;
+        let delegate = serde_json::json!({"task": "look into it"});
+        let call = calling("delegating", "call-sub", "agent", delegate);
+        next(&mut requests).await.answer(call);
+        let found = finalized_text_message("the sub found nothing");
+        next(&mut requests).await.answer(found);
+        let reported = finalized_text_message("nothing to report");
+        next(&mut requests).await.answer(reported);
+        client.pump_until_idle().await;
 
-    // A turn the user starts on the sub-agent and cancels.
-    let sub = AgentId::Sub(1);
-    resume(&harness, &session, 1, "run it").await;
-    next(&mut requests).await.answer(background(&gate));
-    let _cancelled = next(&mut requests).await;
-    command(&harness, &session, Command::Cancel { agent: sub }).await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    eventually("the cancelled turn to be stored as stopped", || {
-        handles.journal.turn(sub) == aj_session::TurnState::Stopped
-    })
-    .await;
-    let threads = rows(&harness, &session, "thread");
-    assert_eq!(threads[1], "thread 2 sub 1 stopped", "{threads:?}");
+        // A turn the user starts on the sub-agent and cancels.
+        let sub = AgentId::Sub(1);
+        resume(&harness, &session, 1, "run it").await;
+        next(&mut requests).await.answer(background(&gate));
+        let _cancelled = next(&mut requests).await;
+        command(&harness, &session, Command::Cancel { agent: sub }).await;
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        eventually("the cancelled turn to be stored as stopped", || {
+            handles.journal.turn(sub) == aj_session::TurnState::Stopped
+        })
+        .await;
+        let threads = rows(&harness, &session, "thread");
+        assert_eq!(threads[1], "thread 2 sub 1 stopped", "{threads:?}");
 
-    ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, sub).await;
-    assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);
+        ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, sub).await;
+        assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);
 
-    resume(&harness, &session, 1, "what came of it?").await;
-    let inference = next(&mut requests).await;
-    let told = said(&inference);
-    let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
-    assert_eq!(count(TASK_ENDED), 1, "{told:?}");
-    assert_eq!(told.last().map(String::as_str), Some("what came of it?"));
-    inference.answer(finalized_text_message("it finished"));
-    eventually("the sub-agent's turn to end", || {
-        handles.journal.turn(sub) == aj_session::TurnState::Idle
-    })
-    .await;
-    assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
-    assert_eq!(delivered_to(&harness, &session, sub).await.len(), 1);
-    assert!(delivered(&harness, &session).await.is_empty());
-    drop(handles);
-    harness.host.shutdown().await;
+        if switch_branch {
+            away_and_back(&harness, &session, &mut requests, "delegate it", sub).await;
+            assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);
+        }
+
+        resume(&harness, &session, 1, "what came of it?").await;
+        let inference = next(&mut requests).await;
+        let told = said(&inference);
+        let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
+        assert_eq!(count(TASK_ENDED), 1, "{told:?}");
+        assert_eq!(told.last().map(String::as_str), Some("what came of it?"));
+        inference.answer(finalized_text_message("it finished"));
+        eventually("the sub-agent's turn to end", || {
+            handles.journal.turn(sub) == aj_session::TurnState::Idle
+        })
+        .await;
+        assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
+        assert_eq!(delivered_to(&harness, &session, sub).await.len(), 1);
+        assert!(delivered(&harness, &session).await.is_empty());
+        drop(handles);
+        harness.host.shutdown().await;
+    }
 }
