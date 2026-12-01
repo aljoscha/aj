@@ -10876,7 +10876,13 @@ mod tests {
         );
         mark_archived(&persistence, newer);
         assert_eq!(
-            persistence.enumerate_archived().expect("the archive set"),
+            persistence
+                .listing()
+                .expect("the archive set")
+                .into_iter()
+                .filter(|row| row.archived)
+                .map(|row| row.metadata.session_id)
+                .collect::<Vec<_>>(),
             vec![newer.to_string()],
             "only the newer session is archived before the composed call",
         );
@@ -10953,7 +10959,13 @@ mod tests {
         );
         mark_archived(&persistence, &only);
         assert_eq!(
-            persistence.enumerate_archived().expect("the archive set"),
+            persistence
+                .listing()
+                .expect("the archive set")
+                .into_iter()
+                .filter(|row| row.archived)
+                .map(|row| row.metadata.session_id)
+                .collect::<Vec<_>>(),
             vec![only.clone()],
             "the intended archive bit is readable before sealing metadata",
         );

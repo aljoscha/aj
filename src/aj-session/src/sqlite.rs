@@ -729,41 +729,6 @@ impl SqliteStore {
         Ok(annotations)
     }
 
-    /// Every labelled or archived session of this project, plus the
-    /// sessions among `legacy_ids`, at one SQL snapshot. A legacy sidecar of
-    /// a session this database holds must not supply its state, also when
-    /// the database holds none for it.
-    pub(crate) fn annotation_snapshot<'a>(
-        &self,
-        legacy_ids: impl Iterator<Item = &'a str>,
-    ) -> Result<Vec<(String, SessionAnnotations)>, SqliteError> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let mut statement = transaction.prepare_cached(
-            "SELECT name, label, archived FROM sessions
-             WHERE project = ?1 AND (label IS NOT NULL OR archived) ORDER BY name",
-        )?;
-        let mut rows = std::collections::BTreeMap::new();
-        for row in statement.query_map([&self.project_id], |row| {
-            let annotations = SessionAnnotations {
-                tag: row.get(1)?,
-                archived: row.get(2)?,
-            };
-            Ok((row.get::<_, String>(0)?, annotations))
-        })? {
-            let (id, annotations) = row?;
-            validate_session_id(&id)?;
-            validate_tag(annotations.tag.as_deref())?;
-            rows.insert(id, annotations);
-        }
-        for id in legacy_ids {
-            if !rows.contains_key(id) && self.contains_session(id)? {
-                rows.insert(id.to_owned(), SessionAnnotations::default());
-            }
-        }
-        // Dropping the read transaction releases its snapshot without writes.
-        Ok(rows.into_iter().collect())
-    }
-
     /// Set one normalized label of a stored session, without changing
     /// archiving or the update time. The caller holds the session writer
     /// lock.

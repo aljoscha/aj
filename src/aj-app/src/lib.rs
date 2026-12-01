@@ -12,7 +12,6 @@
 //! of its frontends. CI enforces them with `scripts/check-no-tui-dep.sh` and
 //! `scripts/check-no-http-dep.sh`.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use aj_agent::TaskRegistry;
@@ -285,24 +284,18 @@ pub fn task_records_report(persistence: &ProjectSessions) -> Result<Vec<String>>
 /// The lines `list-sessions` prints for `persistence`, latest first, or the
 /// one line that says the store holds nothing.
 ///
-/// Separate from the printing so the store's answer is what a test reads. The
-/// archived set is enumerated once for the whole listing. An archive metadata
-/// read failure costs the listing its markers, not its rows. The host directory
-/// makes the same trade (see `host::store`).
+/// Separate from the printing so the store's answer is what a test reads.
+/// An unreadable listing is an error, including its archive metadata.
 fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
-    let sessions = persistence.list_sessions()?;
+    let mut sessions = persistence.listing()?;
     if sessions.is_empty() {
         return Ok(vec!["No sessions found for this project.".to_string()]);
     }
-    let archived: HashSet<String> = match persistence.enumerate_archived() {
-        Ok(ids) => ids.into_iter().collect(),
-        Err(err) => {
-            tracing::warn!("could not read the store's archived sessions: {err}");
-            HashSet::new()
-        }
-    };
-    let line = |session| session_line(session, archived.contains(&session.session_id));
-    Ok(sessions.iter().map(line).collect())
+    sessions.sort_by(|left, right| right.metadata.session_id.cmp(&left.metadata.session_id));
+    Ok(sessions
+        .iter()
+        .map(|session| session_line(&session.metadata, session.archived))
+        .collect())
 }
 
 /// One `list-sessions` row: `<session_id> (modified: <utc-ts>)`, with a
@@ -434,6 +427,7 @@ mod tests {
         let (_dir, persistence, kept, put_away) = store_with_two_sessions();
         let lines = session_listing(&persistence).expect("the listing");
         assert_eq!(lines.len(), 2, "a listing lists every session: {lines:?}");
+        assert!(lines[0].starts_with(&kept), "newest session first");
         let line_for = |id: &str| -> String {
             lines
                 .iter()
@@ -451,5 +445,27 @@ mod tests {
             "an unarchived session printed as archived: {}",
             line_for(&kept),
         );
+    }
+
+    #[test]
+    fn listing_requires_legacy_archive_metadata_only_until_import() {
+        let (_dir, persistence, _, put_away) = store_with_two_sessions();
+        let meta = persistence.sessions_dir().join("meta");
+        let saved = persistence.sessions_dir().join("saved-meta");
+        std::fs::rename(&meta, &saved).unwrap();
+        std::fs::write(&meta, "not a directory").unwrap();
+        assert!(session_listing(&persistence).is_err());
+        assert!(persistence.get_latest_session_id().is_err());
+
+        std::fs::remove_file(&meta).unwrap();
+        std::fs::rename(&saved, &meta).unwrap();
+        persistence.migrate_jsonl(&put_away).unwrap();
+        persistence.write_archived(&put_away, false).unwrap();
+        std::fs::rename(&meta, &saved).unwrap();
+        std::fs::write(&meta, "not a directory").unwrap();
+        let lines = session_listing(&persistence).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| !line.contains("[archived]")));
+        assert!(persistence.get_latest_session_id().unwrap().is_some());
     }
 }

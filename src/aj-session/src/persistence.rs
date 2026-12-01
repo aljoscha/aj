@@ -334,7 +334,7 @@ impl ProjectSessions {
     /// Whether a stored session is archived. `Ok(false)` when the database
     /// does not hold the session.
     ///
-    /// Callers listing a whole store use [`Self::enumerate_archived`]
+    /// Callers listing a whole store use [`Self::listing`]
     /// instead.
     pub fn read_archived(&self, session_id: &str) -> Result<bool, SessionError> {
         Ok(self.annotations(session_id)?.archived)
@@ -384,37 +384,6 @@ impl ProjectSessions {
             return Err(SessionError::NotStored(session_id.to_string()));
         }
         Ok(self.sqlite_writer()?.set_archived(session_id, archived)?)
-    }
-
-    /// The id of every archived session: the ones the database marks, and
-    /// the session files with an archive marker that it does not hold. No
-    /// session file is opened.
-    ///
-    /// A store that cannot be read is an error, never an empty answer. A
-    /// caller choosing a session must not be handed one the user put away,
-    /// and a listing can decide to show its rows without the markers.
-    pub fn enumerate_archived(&self) -> Result<Vec<String>, SessionError> {
-        let files = legacy::archived(self)?;
-        let Some(store) = self.sqlite_reader()? else {
-            return Ok(files);
-        };
-        // One snapshot answers for the marked files too. A session the
-        // database holds takes nothing from a marker kept beside its file,
-        // so one unarchived in the database stays unarchived.
-        let stored: BTreeMap<_, _> = store
-            .annotation_snapshot(files.iter().map(String::as_str))?
-            .into_iter()
-            .collect();
-        let mut archived: Vec<String> = files
-            .into_iter()
-            .filter(|id| !stored.contains_key(id))
-            .collect();
-        archived.extend(
-            stored
-                .into_iter()
-                .filter_map(|(id, annotations)| annotations.archived.then_some(id)),
-        );
-        Ok(archived)
     }
 
     /// Every per-session file under `dir` carrying `extension`, with the stat
@@ -597,17 +566,15 @@ impl ProjectSessions {
     /// than in [`Self::list_sessions`], because every listing depends on the
     /// unfiltered read.
     ///
-    /// A listing may lose the archived bit and still be worth showing. Here
-    /// the bit decides which session the user gets, so an archive set that
-    /// cannot be read is raised. Absence of archiving is an answer. Absence
-    /// of knowledge is not.
+    /// An unreadable listing is an error, not permission to select a
+    /// session whose archive state is unknown.
     pub fn get_latest_session_id(&self) -> Result<Option<String>, SessionError> {
-        let sessions = self.list_sessions()?;
-        let archived: HashSet<String> = self.enumerate_archived()?.into_iter().collect();
-        Ok(sessions
-            .iter()
-            .find(|metadata| !archived.contains(&metadata.session_id))
-            .map(|metadata| metadata.session_id.clone()))
+        Ok(self
+            .listing()?
+            .into_iter()
+            .filter(|session| !session.archived)
+            .map(|session| session.metadata.session_id)
+            .max())
     }
 
     /// The preview of a stored session, read without loading or locking it.
@@ -1110,11 +1077,6 @@ mod tests {
         assert!(listed[0].archived, "the marker is");
         assert!(crate::workspace_history(&persistence, 10, &|| false).is_empty());
         assert!(persistence.read_entries(&id).is_err());
-        assert_eq!(
-            persistence.enumerate_archived().expect("archived"),
-            vec![id.clone()],
-            "the marker hides the row without the session file being read",
-        );
 
         for refused in [
             persistence.write_tag(&id, Some("renamed")),
@@ -1162,9 +1124,10 @@ mod tests {
         persistence.write_archived(&id, false).expect("unarchive");
         assert!(
             persistence
-                .enumerate_archived()
+                .listing()
                 .expect("archived")
-                .is_empty()
+                .iter()
+                .all(|row| !row.archived)
         );
         assert_eq!(files(), before);
     }
@@ -1191,9 +1154,7 @@ mod tests {
         assert!(!dir.path().join("meta").exists(), "no sidecar is written");
     }
 
-    /// The two sidecars are two axes over one directory: archiving keeps the
-    /// label, and neither listing reports the other's files. A session is
-    /// archived by its own sidecar and by nothing else.
+    /// Archiving keeps the label. The combined listing carries both facts.
     #[test]
     fn the_archived_bit_and_the_label_are_independent() {
         let (_dir, persistence) = fixture();
@@ -1235,9 +1196,15 @@ mod tests {
             "the listing reports a label for the labelled session only",
         );
         assert_eq!(
-            ids(persistence.enumerate_archived().expect("enumerate")),
+            ids(persistence
+                .listing()
+                .expect("enumerate")
+                .into_iter()
+                .filter(|row| row.archived)
+                .map(|row| row.metadata.session_id)
+                .collect::<Vec<_>>()),
             vec![tagged.to_string(), archived.to_string()],
-            "and the archived listing reports the archived sidecars",
+            "and the listing marks the archived sessions",
         );
     }
 
@@ -1251,9 +1218,10 @@ mod tests {
         let (dir, persistence) = fixture();
         assert!(
             persistence
-                .enumerate_archived()
+                .listing()
                 .expect("enumerate")
-                .is_empty(),
+                .iter()
+                .all(|row| !row.archived),
             "an unarchived store has no meta directory and nothing archived",
         );
 
@@ -1268,14 +1236,21 @@ mod tests {
 
         assert!(
             persistence
-                .enumerate_archived()
+                .listing()
                 .expect("enumerate")
-                .is_empty(),
+                .iter()
+                .all(|row| !row.archived),
             "none of those is an archived session",
         );
         mark_archived(&persistence, "2024-01-02-00-00-00");
         mark_archived(&persistence, "2024-01-03-00-00-00");
-        let found = persistence.enumerate_archived().expect("enumerate");
+        let found = persistence
+            .listing()
+            .expect("enumerate")
+            .into_iter()
+            .filter(|row| row.archived)
+            .map(|row| row.metadata.session_id)
+            .collect::<Vec<_>>();
         assert_eq!(
             found.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["2024-01-02-00-00-00"],

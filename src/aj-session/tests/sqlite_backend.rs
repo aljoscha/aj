@@ -124,7 +124,14 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
             .filter(|session| session.tag.is_some())
             .count()
             == 1
-            && one.enumerate_archived().unwrap() == [id.clone()]
+            && one
+                .listing()
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.archived)
+                .map(|row| row.metadata.session_id)
+                .collect::<Vec<_>>()
+                == [id.clone()]
     );
     // Once stored, a label is committed as it is set.
     log.set_tag(Some("renamed")).unwrap();
