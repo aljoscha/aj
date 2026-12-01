@@ -45,27 +45,25 @@ fn nested_tools(tools: &HashMap<String, ErasedToolDefinition>) -> Vec<protocol::
     let mut tools: Vec<_> = tools
         .values()
         .filter(|tool| tool.code_mode_exposure == crate::tool::CodeModeExposure::Nested)
-        .map(|tool| {
-            protocol::augment_tool_definition(protocol::ToolDefinition {
-                name: tool.name.clone(),
-                tool_name: protocol::ToolName::plain(&tool.name),
-                description: tool
-                    .freeform
-                    .as_ref()
-                    .map_or_else(|| tool.description.clone(), |raw| raw.description.clone()),
-                kind: if tool.freeform.is_some() {
-                    protocol::CodeModeToolKind::Freeform
-                } else {
-                    protocol::CodeModeToolKind::Function
-                },
-                input_schema: tool.freeform.is_none().then(|| tool.input_schema.clone()),
-                input_schema_max_bytes: None,
-                output_schema: Some(
-                    tool.output_schema
-                        .clone()
-                        .unwrap_or_else(crate::tool::derive_schema::<ScriptResult>),
-                ),
-            })
+        .map(|tool| protocol::ToolDefinition {
+            name: tool.name.clone(),
+            tool_name: protocol::ToolName::plain(&tool.name),
+            description: tool
+                .freeform
+                .as_ref()
+                .map_or_else(|| tool.description.clone(), |raw| raw.description.clone()),
+            kind: if tool.freeform.is_some() {
+                protocol::CodeModeToolKind::Freeform
+            } else {
+                protocol::CodeModeToolKind::Function
+            },
+            input_schema: tool.freeform.is_none().then(|| tool.input_schema.clone()),
+            input_schema_max_bytes: None,
+            output_schema: Some(
+                tool.output_schema
+                    .clone()
+                    .unwrap_or_else(crate::tool::derive_schema::<ScriptResult>),
+            ),
         })
         .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -322,7 +320,12 @@ impl CodeMode {
             if runner.context.task_registry.root_cancel.is_cancelled() {
                 return Err("Code Mode session is shutting down".into());
             }
-            let tools = nested_tools(&runner.tools);
+            // The exec formatter adds declarations itself. Runtime discovery
+            // needs them in each ALL_TOOLS description instead.
+            let tools = nested_tools(&runner.tools)
+                .into_iter()
+                .map(protocol::augment_tool_definition)
+                .collect();
             let closed = CancellationToken::new();
             let started = self
                 .runtime

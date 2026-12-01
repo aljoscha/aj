@@ -401,6 +401,15 @@ text(await tools[entry.name]({value: "native-js-result"}));
         tools[0].input_format,
         Some(ToolInputFormat::Grammar { .. })
     ));
+    assert_eq!(
+        tools[0]
+            .description
+            .matches("exec tool declaration:")
+            .count(),
+        1,
+        "the model receives each nested declaration once"
+    );
+    assert!(tools[0].description.contains("value: string"));
     assert!(tools[1].input_format.is_none());
     assert_eq!(
         tools[1].parameters["properties"]["cell_id"]["type"],
@@ -412,6 +421,7 @@ text(await tools[entry.name]({value: "native-js-result"}));
         result.contains("value: string"),
         "JS discovery must expose schema: {result}"
     );
+    assert_eq!(result.matches("exec tool declaration:").count(), 1);
     assert!(result.contains("native-js-result"), "{result}");
     assert_eq!(*echo.0.lock().unwrap(), ["native-js-result"]);
 }
