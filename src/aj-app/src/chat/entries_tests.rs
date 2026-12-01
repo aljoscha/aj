@@ -4228,17 +4228,32 @@ fn every_fixture_shows_alike_attached_watched_and_paged() {
         // nothing, and every sub-agent. A run without an end record reads
         // by the host's answer alone, so a client that watched every
         // commit shows what one that was given the block shows.
+        //
+        // A run without a spawn entry was stored by a host from before
+        // runs had one, so no client watched it start. Its first message
+        // as a commit reads like a message to a run from before the
+        // client's block, and is refused. A client is given such a run
+        // in a block.
+        let spawns = block.entries.entries.iter();
+        let spawns = spawns
+            .filter(|placed| matches!(placed.entry.entry, LogEntryKind::SubAgentSpawn { .. }));
+        let unrecorded = !attached.subs.is_empty() && spawns.count() == 0;
         let everyone: BTreeSet<usize> = (1..=8).collect();
         for live in [BTreeSet::new(), everyone] {
             let mut view = ClientView::new(id.clone(), &start);
             let (mut chat, mut lifecycle) = (empty_chat(), AgentLifecycle::default());
+            let mut refused = false;
             for placed in &block.entries.entries {
                 let commit = aj_session::Entries {
                     threads: block.entries.threads.clone(),
                     entries: vec![placed.clone()],
                 };
                 view.hold(commit).expect("known threads");
-                let _ = view.show(&mut chat, &mut lifecycle, &live);
+                refused |= view.show(&mut chat, &mut lifecycle, &live).is_err();
+            }
+            assert_eq!(refused, unrecorded, "a run that starts unrecorded");
+            if refused {
+                continue;
             }
             let watched = Walked::of(chat, lifecycle);
             let attached = collect_suffix(&log, None, &live);

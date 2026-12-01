@@ -664,6 +664,9 @@ Client application rules:
   No event speaks of a notice an entry shows.
 - **A block that starts afresh replaces** what the client held and
   showed for the session, whatever cursor it offered.
+  Which agent it views is the client's own. It keeps viewing that agent
+  when the block is of the epoch it was in and shows the agent, and views
+  the main agent otherwise.
 - **Re-attach reconciliation**: before a block that continues from its
   cursor, the client quiesces what it shows of work in flight: the
   unfinalized streaming assistant entry goes, a running tool cell keeps
@@ -689,6 +692,14 @@ Client application rules:
   longer follows its session. It drops its cursor and re-attaches, and
   the block that starts afresh tells it every thread. An attach block
   that names such a thread is one the client cannot use (see above).
+- A block that starts afresh holds nothing of a sub-agent's run whose
+  last entry precedes its window. A client that is later given an entry
+  of such a run, in a commit or in a block that continues from its
+  cursor, cannot show it: it was never told how the run started or
+  whether it ended. It drops its cursor and re-attaches as above, and the
+  block that starts afresh carries the run, which now reaches into the
+  window. An entry that starts a run is its spawn entry, and never
+  causes this.
 - **Re-asking after a refusal.** An attach refusal ends the attempt, never
   starting a timer or a retry loop. Recovery depends on its code:
   - `locked`: keep the session selected and its cached transcript available,

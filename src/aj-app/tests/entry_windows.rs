@@ -12,9 +12,12 @@ use aj_agent::events::{AgentId, AgentSettings};
 use aj_agent::message::AgentMessage;
 use aj_app::chat::{ChatState, ClientView, SubAgentStatus};
 use aj_app::session::AgentLifecycle;
-use aj_app::test_support::{CanonicalEntry, CanonicalState, assert_no_dangling};
+use aj_app::test_support::{
+    CanonicalEntry, CanonicalState, FIXTURE_EPOCH, HostState, View, assert_no_dangling,
+    finalized_text_message_with_usage,
+};
 use aj_models::types::{Message, UserMessage};
-use aj_session::{Entries, LogEntryKind, Page, SessionLog, ViewStart};
+use aj_session::{Committed, Entries, LogEntryKind, Page, SessionLog, ViewStart};
 use sessions::{
     a_generated_session, a_long_compacted_session, add, append, call, message, project, result,
     tool_turn,
@@ -376,4 +379,199 @@ fn a_run_finished_before_the_window_shows_no_box() {
     };
     assert_eq!(boxes(client_view(&log, &given, &tail)), []);
     assert_eq!(boxes(whole_view(&log, given.shown_from)), []);
+}
+
+/// How a client is given the entries that follow its position.
+#[derive(Clone, Copy, Debug)]
+enum Given {
+    /// As a commit, while it follows the session.
+    Commit,
+    /// In the block of a re-attach that offers its position.
+    Block,
+    /// As a commit, after it paged back to where the run's box shows.
+    CommitPagedBack,
+}
+
+/// Page `agent`'s transcript in `view` back to the first entry of `log`'s
+/// branch.
+fn page_back(view: &mut View, log: &SessionLog, agent: AgentId) {
+    let read = log.client_read();
+    loop {
+        let before = view.chat.history_start(agent);
+        if before <= 1 {
+            return;
+        }
+        let page = read.page(agent, before, 150).unwrap().sent();
+        let page = aj_wire::HistoryPage {
+            epoch: FIXTURE_EPOCH.to_string(),
+            page,
+        };
+        assert!(view.client.apply_history(&mut view.chat, page), "a page");
+    }
+}
+
+/// A sub-agent's run that ended before the block a client attached with
+/// is not in that block. When the sub-agent is sent a message afterwards,
+/// the client is given entries of a run it knows nothing of. It shows
+/// none of them: it asks for a block that starts afresh, which carries
+/// the run. It then shows what a client that holds the whole branch
+/// shows, in the window and paged back, and the run's later entries are
+/// placed without asking again. A run that starts while the client
+/// follows asks for nothing.
+///
+/// The fresh block is of the branch the client showed, so a client that
+/// viewed the sub-agent views it still, with the message that caused the
+/// block. A block of another epoch, as a head switch brings, is another
+/// history: the view is the main agent's then.
+#[test]
+fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
+    let settings = AgentSettings {
+        context_window: 1000,
+        provider: "p".into(),
+        model_id: "sub-model".into(),
+        thinking: "high".into(),
+        thinking_display: String::new(),
+        speed: "default".into(),
+        verbosity: "default".into(),
+    };
+    let sub = |log: &mut SessionLog, n: usize, message: Message| {
+        let message = AgentMessage::wire(message);
+        let entry = LogEntryKind::Message { message };
+        log.append(AgentId::Sub(n), entry).unwrap();
+    };
+    let said = |text: &str, tokens: u64| {
+        Message::Assistant(finalized_text_message_with_usage(text, tokens))
+    };
+    let host = HostState::default();
+    let live = BTreeSet::new();
+    let sub_box = |chat: &ChatState| {
+        let (_, main) = rows(chat)
+            .into_iter()
+            .find(|(agent, _)| *agent == AgentId::Main)?;
+        main.into_iter().find_map(|row| match row {
+            CanonicalEntry::SubAgent {
+                child: 1,
+                task,
+                status,
+                report,
+                ..
+            } => Some((task, status, report)),
+            _ => None,
+        })
+    };
+
+    for given in [Given::Commit, Given::Block, Given::CommitPagedBack] {
+        let root = tempfile::tempdir().unwrap();
+        let store = project(root.path(), "p");
+        let mut log = SessionLog::create(&store).unwrap();
+        log.set_system_prompt("system".into()).unwrap();
+        tool_turn(&mut log, 0);
+        add(&mut log, call("delegate"));
+        let head = log.head().cloned().unwrap();
+        log.append_subagent_spawn(1, head, "task", "agent", Some("delegate"), false, &settings)
+            .unwrap();
+        sub(&mut log, 1, Message::User(UserMessage::text("task")));
+        sub(&mut log, 1, said("found it", 1000));
+        let completed = aj_agent::events::SubAgentConclusion::Completed;
+        log.append_subagent_end(1, completed, "found it").unwrap();
+        add(&mut log, result("delegate", "found it"));
+        let ended = log.last_seq();
+        for turn in 1..200 {
+            tool_turn(&mut log, turn);
+        }
+
+        let (start, tail) = tail_block(&log);
+        assert!(ended < start.from, "the run ended before the block starts");
+        let of_run = tail.entries.iter();
+        let of_run = of_run.filter(|placed| placed.entry.agent_id == Some(1));
+        assert_eq!(of_run.count(), 0, "the block holds nothing of the run");
+        let mut late = View::attaching(&log);
+        assert_eq!(sub_box(&late.chat), None, "{given:?}");
+        if matches!(given, Given::CommitPagedBack) {
+            page_back(&mut late, &log, AgentId::Main);
+            let shown = sub_box(&late.chat).expect("the page shows the box");
+            assert_eq!(shown.1, SubAgentStatus::Done, "{given:?}");
+            // The user opens the old run, which is how they message it.
+            late.chat.set_active_view(AgentId::Sub(1));
+        }
+        let viewed = late.chat.active_view();
+        let position = late.client.cursor().expect("a position").seq;
+
+        // The sub-agent is sent a message and answers.
+        sub(
+            &mut log,
+            1,
+            Message::User(UserMessage::text("one more thing")),
+        );
+        sub(&mut log, 1, said("looked again", 500));
+        match given {
+            Given::Commit | Given::CommitPagedBack => {
+                let rest = log.client_read().block(Some(position)).unwrap();
+                late.stream(Committed::Entries(rest.entries));
+            }
+            Given::Block => late.attach(&log.client_read(), FIXTURE_EPOCH, &host),
+        }
+        assert!(late.client.needs_reattach(), "{given:?}: it asks again");
+        assert_eq!(late.client.cursor(), None, "{given:?}: for a fresh block");
+
+        late.client.attach_requested();
+        late.attach(&log.client_read(), FIXTURE_EPOCH, &host);
+        assert!(!late.client.needs_reattach(), "{given:?}: once");
+        let (start, _) = tail_block(&log);
+        let whole = show(&mut whole_view(&log, start.shown_from), &live);
+        same(&format!("{given:?} window"), &late.chat, &whole);
+        assert_eq!(late.chat.active_view(), viewed, "{given:?}: the view");
+        if viewed == AgentId::Sub(1) {
+            let shown = rows(&late.chat);
+            let shown = shown.iter().find(|(agent, _)| *agent == viewed);
+            let shown = format!("{:?}", shown.expect("its transcript").1);
+            assert!(shown.contains("one more thing"), "{given:?}: {shown}");
+        }
+
+        // The run goes on, and a run starts. Both are placed.
+        let position = late.client.cursor().expect("a position").seq;
+        sub(&mut log, 1, Message::User(UserMessage::text("and another")));
+        sub(&mut log, 1, said("looked once more", 250));
+        let head = log.head().cloned().unwrap();
+        log.append_subagent_spawn(2, head, "other", "agent", None, true, &settings)
+            .unwrap();
+        sub(&mut log, 2, Message::User(UserMessage::text("other")));
+        // The host says a sub-agent runs before it stores what it did.
+        let says = HostState {
+            sub_agents: aj_wire::LiveSubAgents {
+                running: vec![2],
+                assigned: Vec::new(),
+            },
+            ..HostState::default()
+        };
+        late.host_says(FIXTURE_EPOCH, &says);
+        let rest = log.client_read().block(Some(position)).unwrap();
+        for placed in rest.entries.entries {
+            let commit = Entries {
+                threads: rest.entries.threads.clone(),
+                entries: vec![placed],
+            };
+            late.stream(Committed::Entries(commit));
+            assert!(!late.client.needs_reattach(), "{given:?}: placed");
+        }
+        let running = BTreeSet::from([2]);
+        let whole = show(&mut whole_view(&log, start.shown_from), &running);
+        same(&format!("{given:?} later"), &late.chat, &whole);
+
+        // Paged back, the box of the run is as its end record left it.
+        for agent in [AgentId::Main, AgentId::Sub(1)] {
+            page_back(&mut late, &log, agent);
+        }
+        let full = show(&mut whole_view(&log, 1), &running);
+        same(&format!("{given:?} paged back"), &late.chat, &full);
+        let shown = sub_box(&late.chat).expect("the run's box");
+        let report = Some("found it".to_string());
+        assert_eq!(shown, ("task".into(), SubAgentStatus::Done, report));
+
+        // A block of another epoch starts afresh too, and shows the run.
+        late.chat.set_active_view(AgentId::Sub(1));
+        late.attach(&log.client_read(), "another-epoch", &host);
+        assert!(late.chat.transcript(AgentId::Sub(1)).is_some(), "{given:?}");
+        assert_eq!(late.chat.active_view(), AgentId::Main, "{given:?}");
+    }
 }

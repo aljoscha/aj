@@ -29,7 +29,7 @@ mod entries;
 mod model;
 mod reducer;
 
-pub use entries::ClientView;
+pub use entries::{ClientView, UnknownRun};
 pub use model::{
     AgentEntry, AssistantEntry, ChatState, CompactionEntry, Entry, EntryId, EntryKind, NoticeEntry,
     NoticeLevel, NoticeRow, RoundUsageEntry, SubAgentEntry, SubAgentStatus, TaskInfo,

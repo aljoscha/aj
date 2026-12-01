@@ -211,6 +211,102 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
     revived.host.shutdown().await;
 }
 
+/// A client attaches when a finished sub-agent's run lies before the
+/// display tail, so its block holds nothing of the run. The sub-agent is
+/// then sent a message. The client cannot place the run's new entries and
+/// asks for a block that starts afresh. That block carries the run's spawn
+/// and end, because the run now reaches into the tail, so the client
+/// shows what a client that attaches now shows: no box opened or changed.
+/// The run's next entries are placed, and the client does not ask again.
+#[tokio::test]
+async fn a_client_given_nothing_of_a_run_starts_afresh_when_the_run_goes_on() {
+    let (harness, session) = delegated().await;
+    {
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        later_compacted(&mut *handles.log.lock().await);
+    }
+    harness.host.shutdown().await;
+    let (revived, mut requests) = held_over(&harness);
+    let sub = AgentId::Sub(1);
+    let boxes = |state: &CanonicalState| {
+        let main = &state.agent(AgentId::Main).expect("main transcript").entries;
+        let boxes = main
+            .iter()
+            .filter(|entry| matches!(entry, aj_app::test_support::CanonicalEntry::SubAgent { .. }));
+        boxes.count()
+    };
+    /// The kinds of the entries of sub-agent 1 that `frames` carry.
+    fn of_run(frames: &[Frame]) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        for frame in frames {
+            let Frame::Entries { entries, .. } = frame else {
+                continue;
+            };
+            let entries = entries.clone().read().expect("readable entries");
+            for placed in entries.entries {
+                if placed.entry.agent_id != Some(1) {
+                    continue;
+                }
+                kinds.push(match placed.entry.entry {
+                    aj_session::LogEntryKind::SubAgentSpawn { .. } => "spawn",
+                    aj_session::LogEntryKind::SubAgentEnd { .. } => "end",
+                    aj_session::LogEntryKind::Message { .. } => "message",
+                    _ => "other",
+                });
+            }
+        }
+        kinds
+    }
+
+    let mut client = Client::attach(&revived.host, &session).await;
+    assert_eq!(of_run(&client.applied), [""; 0], "the block holds no run");
+    assert_eq!(boxes(&client.canonical()), 0);
+
+    resume(&revived, &session, 1, "what did you find?").await;
+    let inference = next(&mut requests).await;
+    inference.answer(finalized_text_message("nothing, as I said"));
+    sub_idle(&revived, &mut client, 1).await;
+    assert!(client.client.needs_reattach(), "the run cannot be placed");
+    assert_eq!(client.client.cursor(), None, "a fresh block is asked for");
+
+    // The frontend's re-attach, with the cursor the client offers.
+    let again = async |client: &mut Client| {
+        client.client.attach_requested();
+        let request = AttachRequest {
+            session: session.clone(),
+            cursor: client.client.cursor(),
+        };
+        client.stream = revived.host.attach(&[request]).await.expect("attach");
+        client.apply_block().await
+    };
+    let block = again(&mut client).await;
+    assert_eq!(
+        of_run(&block),
+        ["spawn", "message", "end", "message", "message"],
+        "the run's start, its last response, its end and what followed"
+    );
+    assert!(!client.client.needs_reattach(), "the fresh block is placed");
+    let fresh = Client::attach(&revived.host, &session).await;
+    let what = "started afresh and attached now";
+    assert_canonical_eq(&client.canonical(), &fresh.canonical(), what);
+    assert_eq!(boxes(&client.canonical()), 0, "no box was opened");
+    let child = client.canonical();
+    let child = serde_json::to_string(&child.agent(sub).expect("its transcript").entries);
+    assert!(child.unwrap().contains("what did you find?"));
+
+    // The run goes on. The client knows it now.
+    resume(&revived, &session, 1, "sure?").await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("sure"));
+    sub_idle(&revived, &mut client, 1).await;
+    assert!(!client.client.needs_reattach(), "nothing asks again");
+    let fresh = Client::attach(&revived.host, &session).await;
+    assert_canonical_eq(&client.canonical(), &fresh.canonical(), what);
+    assert_eq!(boxes(&client.canonical()), 0, "no box was opened");
+    revived.host.shutdown().await;
+}
+
 /// A head switch drops the live sub-agents. One the new branch does not
 /// show is refused. Back on a branch that shows it, it is built from its
 /// stored run and answers with its earlier context.

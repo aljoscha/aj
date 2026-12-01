@@ -115,6 +115,12 @@ pub struct SessionClient {
     /// (see [`ClientView::settle`]).
     live_subs: BTreeSet<usize>,
     block: Block,
+    /// The agent the chat showed when it was reset for a block that starts
+    /// afresh in the epoch the client is in. Such a block shows the same
+    /// branch again, so the chat views this agent again once the block
+    /// commits, when the block shows it. A block of another history drops
+    /// it: the view is the main agent's then.
+    viewed: Option<AgentId>,
     /// The epoch adopted from the last attach block, `None` until the
     /// first one arrives and again after a refusal that drops the attachment.
     /// Session-scoped frames from any other epoch are dropped.
@@ -169,6 +175,7 @@ impl SessionClient {
             view: None,
             live_subs: BTreeSet::new(),
             block: Block::default(),
+            viewed: None,
             epoch: None,
             position: None,
             attach: Attach::Live,
@@ -281,7 +288,7 @@ impl SessionClient {
                         // The block starts afresh, whatever the client
                         // offered, so nothing held or shown so far stays.
                         if !self.block.fresh {
-                            chat.reset(&mut self.lifecycle);
+                            self.reset_in_epoch(chat);
                             self.block.fresh = true;
                         }
                         self.position = None;
@@ -309,7 +316,13 @@ impl SessionClient {
                     return Redraw(true);
                 }
                 let view = self.view.as_mut().expect("held above");
-                let redraw = view.show(chat, &mut self.lifecycle, &self.live_subs);
+                let Ok(redraw) = view.show(chat, &mut self.lifecycle, &self.live_subs) else {
+                    // An entry of a sub-agent's run from before what the
+                    // client was given. A block that starts afresh now
+                    // carries the run.
+                    self.lose_track();
+                    return Redraw(true);
+                };
                 if let Some(last) = last {
                     self.position = Some(self.position.map_or(last, |at| at.max(last)));
                     chat.note_log_end(last);
@@ -422,6 +435,11 @@ impl SessionClient {
                     return self.give_up(chat, NO_START);
                 }
                 let _ = self.show_block(chat);
+                if self.view.is_none() {
+                    // The block's entries could not be shown, and a block
+                    // that starts afresh is owed. This one commits nothing.
+                    return Redraw(true);
+                }
                 // The block was applied whole, so the client holds every
                 // entry of its branch up to the block's position.
                 self.position = Some(last_seq);
@@ -444,6 +462,14 @@ impl SessionClient {
                     chat.set_history_start(start);
                 }
                 chat.note_log_end(last_seq);
+                // The block shows the branch the chat showed before it was
+                // reset, so the view returns to the agent it was on. An
+                // agent the block does not show leaves the view on Main.
+                if let Some(viewed) = self.viewed.take()
+                    && chat.transcript(viewed).is_some()
+                {
+                    chat.set_active_view(viewed);
+                }
                 // The notice is not an entry, so a transcript built afresh
                 // lacks it. One continued from a position still shows it.
                 if fresh.is_some() && self.opening_turn_interrupted {
@@ -558,9 +584,9 @@ impl SessionClient {
         reduce(chat, &mut self.lifecycle, error)
     }
 
-    /// Stop following the session's entries after a commit that could
-    /// not be placed: let go of what is held and ask for a block that
-    /// starts afresh.
+    /// Stop following the session's entries after being given some that
+    /// could not be placed: let go of what is held and ask for a block
+    /// that starts afresh.
     fn lose_track(&mut self) {
         self.view = None;
         self.position = None;
@@ -577,7 +603,15 @@ impl SessionClient {
         let Some(view) = self.view.as_mut() else {
             return Redraw(false);
         };
-        let redraw = view.show(chat, &mut self.lifecycle, &self.live_subs);
+        let Ok(redraw) = view.show(chat, &mut self.lifecycle, &self.live_subs) else {
+            // The block continues from the client's position with an
+            // entry of a sub-agent's run from before what the client was
+            // given. The client leaves the block, and a block that starts
+            // afresh carries the run.
+            self.attach = Attach::Live;
+            self.lose_track();
+            return Redraw(true);
+        };
         let draft_context = self.block.draft_context.take();
         self.show_draft_context(chat, draft_context.as_deref());
         redraw
@@ -771,6 +805,7 @@ impl SessionClient {
             // histories. Replace the cache before applying the new block.
             chat.reset(&mut self.lifecycle);
             self.forget();
+            self.viewed = None;
             let _ = reduce(
                 chat,
                 &mut self.lifecycle,
@@ -785,7 +820,7 @@ impl SessionClient {
                 // left is a tail from a start this block may not repeat,
                 // so appending to it could show entries twice.
                 Some(current) if *current == epoch && self.position.is_none() => {
-                    chat.reset(&mut self.lifecycle);
+                    self.reset_in_epoch(chat);
                     self.forget();
                 }
                 Some(current) if *current == epoch => {
@@ -802,6 +837,7 @@ impl SessionClient {
                     // longer has, so the fold restarts from a fresh block.
                     chat.reset(&mut self.lifecycle);
                     self.forget();
+                    self.viewed = None;
                 }
                 // A first attach has nothing of its own to quiesce.
                 None => {}
@@ -813,6 +849,18 @@ impl SessionClient {
             fresh,
             ..Block::default()
         };
+    }
+
+    /// Reset `chat` for a block that starts afresh in the epoch the client
+    /// is in, and remember the agent it showed. The reset returns the view
+    /// to the main agent, and the block's `caught_up` restores it.
+    fn reset_in_epoch(&mut self, chat: &mut ChatState) {
+        // A block that began and never committed left the view on the main
+        // agent. The agent remembered for it still stands.
+        if chat.active_view() != AgentId::Main {
+            self.viewed = Some(chat.active_view());
+        }
+        chat.reset(&mut self.lifecycle);
     }
 
     /// Let go of the entries held and the position they reach.

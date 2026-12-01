@@ -51,6 +51,14 @@
 //! shows from are walked for their effect on the walk's state and show
 //! nothing. A run that opened among them and continues after them has its
 //! box opened at its first shown entry.
+//!
+//! A run whose last entry precedes the window is not in the block the
+//! view started from, so the walk knows nothing of it: not how it was
+//! spawned, not whether it ended, not what it reported. A later entry of
+//! such a run cannot be shown as a client that holds the run shows it.
+//! [`ClientView::show`] refuses it with [`UnknownRun`], and the client
+//! asks for a block that starts afresh, which carries the run because it
+//! now reaches into the window.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -100,6 +108,11 @@ pub struct ClientView {
     shown_from: u64,
 }
 
+/// A view was given an entry of a sub-agent's run that it was never given
+/// the start of (see the [module docs](self), "Windows").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownRun(pub usize);
+
 impl ClientView {
     /// A view that starts afresh at `start` and holds nothing yet.
     pub fn new(session_id: String, start: &ViewStart) -> Self {
@@ -125,12 +138,24 @@ impl ClientView {
     /// Put what every held entry that was not shown yet shows into
     /// `chat`, in the order of the entries, and [`Self::settle`] the
     /// runs without an end record by `live_subs`.
+    ///
+    /// Refused, with nothing shown, when one of those entries belongs to
+    /// a sub-agent's run the view was never given the start of. The view
+    /// is of no use after that: its holder starts afresh.
+    ///
+    /// The block a view starts from is never refused: it carries the
+    /// first entry of every run it carries, and a run stored before runs
+    /// had a spawn entry starts with a message. After it, the host a
+    /// view follows starts every run with its spawn entry.
     pub fn show(
         &mut self,
         chat: &mut ChatState,
         lifecycle: &mut AgentLifecycle,
         live_subs: &BTreeSet<usize>,
-    ) -> Redraw {
+    ) -> Result<Redraw, UnknownRun> {
+        if self.next > 1 {
+            self.fold.knows_runs(&self.log, self.next)?;
+        }
         let mut out = Out {
             chat,
             lifecycle,
@@ -145,7 +170,7 @@ impl ClientView {
         // what it needs of them.
         self.log.release_messages();
         let settled = self.fold.settle(out.chat, live_subs);
-        Redraw(out.redraw || settled)
+        Ok(Redraw(out.redraw || settled))
     }
 
     /// State every run without an end record whose box `chat` shows:
@@ -313,6 +338,26 @@ impl Fold {
             self.bracket(entry, keep, out);
             self.entry(entry, seq, keep, out);
         }
+    }
+
+    /// Check that every sub-agent's entry of `log`'s branch from position
+    /// `from` on belongs to a run this walk has met, or follows the spawn
+    /// entry that starts its run.
+    fn knows_runs(&self, log: &LogSnapshot, from: u64) -> Result<(), UnknownRun> {
+        let mut spawned = HashSet::new();
+        for (_, entry) in log.shown(from, u64::MAX) {
+            let Some(AgentId::Sub(n)) = entry.agent() else {
+                continue;
+            };
+            if matches!(entry.entry, LogEntryKind::SubAgentSpawn { .. }) {
+                spawned.insert(n);
+            }
+            let known = self.open_runs.contains_key(&n) || self.ended.contains(&n);
+            if !known && !spawned.contains(&n) {
+                return Err(UnknownRun(n));
+            }
+        }
+        Ok(())
     }
 
     /// State the box of every run without an end record (see
