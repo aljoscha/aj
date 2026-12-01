@@ -161,11 +161,11 @@ where the tail starts. It fetches history from before the tail in pages
 ([remote control](remote-control-spec.md), section 5).
 
 A request that only reads a session does not open it: the tree, the info,
-a page of history, the environment and an export. A session the host does
-not run is read from the store as it is, on the branch an open would land
-on. That takes no lock, so it works for a session another host runs, and
-it writes nothing, so what an open settles stays unsettled. An attach, a
-prompt and every other command open the session.
+a page of history, the environment, the accounts and an export. A session
+the host does not run is read from the store as it is, on the branch an
+open would land on. That takes no lock, so it works for a session another
+host runs, and it writes nothing, so what an open settles stays unsettled.
+An attach, a prompt and every other command open the session.
 
 A host keeps the list of its project's sessions in memory. It reads the list
 from the store when it starts, when a client asks for it, and when a client

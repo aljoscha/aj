@@ -1698,20 +1698,24 @@ impl SessionHost {
     }
 
     /// Account names and selection policy on the host, never bearer material.
-    /// The session's pin is read from its run config, which only a running
-    /// session has, so this opens a session this host does not run.
+    ///
+    /// The provider asked about defaults to the one of the session's main
+    /// model, and the pin is the session's. A session this host runs
+    /// answers both from its run config. Any other session is not opened:
+    /// its stored settings are read (see [`Self::read`]) and put on a run
+    /// config of its own the way an open puts them, so it answers what an
+    /// open would.
     pub async fn accounts(
         &self,
         session: &str,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, HostError> {
-        let live = self.live(session).await?;
+        let run_config = match self.live_or_cold(session).await? {
+            Some(live) => Arc::clone(&live.core.run_config),
+            None => self.stored_run_config(session).await?,
+        };
         let (provider, selected) = {
-            let cfg = live
-                .core
-                .run_config
-                .lock()
-                .expect("run config mutex poisoned");
+            let cfg = run_config.lock().expect("run config mutex poisoned");
             let provider = provider.unwrap_or(&cfg.main.model_key.0).to_string();
             let selected = cfg.accounts.get(&provider);
             (provider, selected)
@@ -1738,6 +1742,36 @@ impl SessionHost {
             override_active: auth.has_runtime_override(provider).await,
             source: status.summary,
         })
+    }
+
+    /// The run config an open of the stored `session` would give it,
+    /// without opening it: the host's defaults with the settings stored on
+    /// the branch an open would land on, restored by the open's own
+    /// restore. Nothing holds it afterwards.
+    async fn stored_run_config(
+        &self,
+        session: &str,
+    ) -> Result<Arc<StdMutex<RunConfigSnapshot>>, HostError> {
+        let settings = |read: BranchRead| {
+            let branch = read.state_only().read()?.agent_branch(AgentId::Main);
+            Ok(branch.map(|branch| branch.settings()))
+        };
+        let (settings, _) = self.read(session, settings).await?;
+        let shared = &self.inner.shared;
+        let config = shared.config.lock().expect("config mutex poisoned").clone();
+        let run = self.resolve_creator_settings(None, &config)?;
+        let run = Arc::new(StdMutex::new(run));
+        match (settings, &shared.restore) {
+            (Some(settings), Some(restore)) => {
+                crate::session_setup::restore_session_settings(&run, &settings, restore);
+            }
+            (Some(settings), None) => {
+                let run = run.lock().expect("run config mutex poisoned");
+                run.accounts.replace(settings.accounts);
+            }
+            (None, _) => {}
+        }
+        Ok(run)
     }
 
     /// The session's branch tree, for a tree view and head switching. It

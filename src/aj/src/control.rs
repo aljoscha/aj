@@ -374,8 +374,8 @@ impl Control {
     }
 
     /// Aggregate facts of the session as the host's store holds it. Like
-    /// the tree, a page of history, the environment and the export, this
-    /// read does not open the session.
+    /// the tree, a page of history, the environment, the accounts and the
+    /// export, this read does not open the session.
     pub(crate) async fn session_info(
         &self,
         session: &str,
@@ -413,7 +413,8 @@ impl Control {
     }
 
     /// The session overlay at the current head or before a named message.
-    /// Reads only when requested and never moves the head.
+    /// Reads only when requested and never moves the head. Asking for the
+    /// overlay before a message opens a session the host does not run.
     pub(crate) async fn environment(
         &self,
         session: &str,

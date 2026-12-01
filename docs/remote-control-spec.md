@@ -981,8 +981,8 @@ for a host setting.
   readable while the live session keeps them. A running `bash` task is
   taken up again by the next open of the session. A finished task is not
   kept across a release or restart.
-- Reads of a session. `tree`, `info`, `history`, `export` and `env` below
-  only read, and none of them opens the session. A session the host runs
+- Reads of a session. `tree`, `info`, `history`, `export`, `env` and
+  `accounts` below only read, and none of them opens the session. A session the host runs
   answers for the branch its clients are on, and `tree`, `info`, `export`
   and `env` include what a draft there holds. Any other session is
   answered from the store alone, on the branch an open would land on,
@@ -1160,8 +1160,9 @@ for a host setting.
   including `""` for the unnamed account. `override_active` reports whether a
   credential override is active, and `source` describes the credential source
   without exposing a secret. No keys, tokens, or credential contents travel.
-  The pin is the running session's, so this opens a session the host does
-  not run.
+  For a session the host does not run, the pin and the main-model provider
+  are the ones an open would restore from the stored settings of the branch
+  it would land on.
 
 ### 5.8 Status model
 

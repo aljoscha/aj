@@ -13654,6 +13654,16 @@ async fn every_published_frame_round_trips_through_the_wire_codec() {
 /// A real registry-backed restore path, with different recorded axes on the
 /// historical and active branches. No inference request is needed to restore it.
 async fn branch_restore_harness() -> (Harness, String, String, String) {
+    let (harness, session, mut heads) = branch_restore_store("openai").await;
+    harness.host.local_handles(&session).await.unwrap();
+    (harness, session, heads.remove(0), heads.remove(0))
+}
+
+/// The stored session of [`branch_restore_harness`] and a host that has
+/// not opened it, with the heads of its two branches. The host's default
+/// model is of `default_provider`, which the registry holds only for
+/// `openai`.
+async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<String>) {
     use aj_models::registry::{Catalog, ModelRegistry, OverridesFile, ReasoningOption};
     use aj_models::types::ThinkingLevel;
     let dir = TempDir::new().unwrap();
@@ -13777,6 +13787,7 @@ async fn branch_restore_harness() -> (Harness, String, String, String) {
     }
     let session = log.session_id().to_string();
     drop(log);
+    model.provider = default_provider.into();
     let bundle = aj_app::model::from_model_info(&auth, model, None).unwrap();
     let config = Arc::new(StdMutex::new(harness_config(&dir)));
     let host = SessionHost::new(HostSetup {
@@ -13796,7 +13807,7 @@ async fn branch_restore_harness() -> (Harness, String, String, String) {
                 thinking: None,
                 thinking_display: Some(ConfigThinkingDisplay::Detailed),
                 speed: None,
-                model_key: ("openai".into(), "historical".into()),
+                model_key: (default_provider.into(), "historical".into()),
             };
             RunConfigSnapshot {
                 oracle: main.clone(),
@@ -13819,19 +13830,14 @@ async fn branch_restore_harness() -> (Harness, String, String, String) {
         list_coalesce: Some(LIST_WINDOW),
     })
     .unwrap();
-    host.local_handles(&session).await.unwrap();
-    (
-        Harness {
-            _tasks: RecordedTasks(persistence.clone()),
-            _dir: dir,
-            persistence,
-            config,
-            host,
-        },
-        session,
-        heads.remove(0),
-        heads.remove(0),
-    )
+    let harness = Harness {
+        _tasks: RecordedTasks(persistence.clone()),
+        _dir: dir,
+        persistence,
+        config,
+        host,
+    };
+    (harness, session, heads)
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! Requests that only read a session: the tree, the info, a page of
-//! history, the environment and the export. They are answered from the
-//! store and open nothing.
+//! history, the environment, the accounts and the export. They are
+//! answered from the store and open nothing.
 //!
 //! The claims are about what a read leaves alone, so they are asserted on
 //! the stored rows, on the session's lock and on what a later open finds.
@@ -27,6 +27,7 @@ async fn answers(host: &SessionHost, session: &str) -> Result<serde_json::Value,
         "main": page(AgentId::Main).await?,
         "sub": page(AgentId::Sub(1)).await?,
         "environment": host.environment(session).await?,
+        "accounts": host.accounts(session, None).await?,
         "export": host.export_html(session).await?.html,
     }))
 }
@@ -199,4 +200,29 @@ async fn a_read_does_not_import_a_session_file() {
     let answered = answers(&revived.host, &session).await.expect("the reads");
     assert_eq!(answered["info"]["user_messages"], 1);
     revived.host.shutdown().await;
+}
+
+/// The accounts of a stored session are what an open would give them,
+/// read without opening it: the pin stored on the branch an open lands
+/// on, and the provider of the model stored there, which this host's
+/// registry holds and which is not the provider of its default model.
+#[tokio::test]
+async fn the_accounts_of_a_stored_session_are_those_an_open_gives() {
+    let (harness, session, _heads) = branch_restore_store("elsewhere").await;
+    let before = stored_state(&harness, &session);
+
+    let stored = harness.host.accounts(&session, None).await.expect("read");
+    assert_eq!(stored.provider, "openai");
+    assert_eq!(stored.selected.as_deref(), Some("active"));
+    let other = harness.host.accounts(&session, Some("elsewhere")).await;
+    assert_eq!(other.expect("read").selected, None);
+    assert!(!live(&harness.host, &session).await, "nothing was opened");
+    assert!(free(&harness, &session), "and no lock is held");
+    assert_eq!(stored_state(&harness, &session), before);
+
+    let _client = Client::attach(&harness.host, &session).await;
+    assert!(live(&harness.host, &session).await);
+    let running = harness.host.accounts(&session, None).await.expect("read");
+    assert_eq!(running, stored);
+    harness.host.shutdown().await;
 }
