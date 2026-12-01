@@ -628,10 +628,6 @@ impl Agent {
         self.bus.subscriptions()
     }
 
-    pub fn current_turn(&self) -> usize {
-        self.session_state.turn_counter()
-    }
-
     pub fn accumulated_usage(&self) -> Usage {
         self.session_state.accumulated_usage()
     }
@@ -1379,7 +1375,6 @@ impl Agent {
     ///    matching `tool_result`.
     async fn execute_turn(&mut self) -> Result<(), TurnError> {
         self.session_state.lock().wait_requested = false;
-        self.session_state.bump_turn_counter();
 
         // Number of streaming retries observed for the current
         // inference. Reported on `StreamRetry` events so listeners
@@ -3253,8 +3248,8 @@ impl TaskRegistry {
 ///
 /// Crate-internal: the runtime owns this as a private [`Agent`] field
 /// and exposes only the read accessors the host needs
-/// (`turn_counter` and `accumulated_usage` on
-/// [`Agent`]), so the state itself never appears in the public API.
+/// (such as [`Agent::accumulated_usage`]), so the state itself never
+/// appears in the public API.
 #[derive(Clone)]
 pub(crate) struct SessionState {
     inner: Arc<StdMutex<SessionStateInner>>,
@@ -3265,7 +3260,6 @@ pub(crate) struct SessionState {
 #[derive(Debug)]
 struct SessionStateInner {
     working_directory: PathBuf,
-    turn_counter: usize,
     accumulated_usage: Usage,
     sub_agent_counter: usize,
     wait_enabled: bool,
@@ -3277,7 +3271,6 @@ impl SessionState {
         Self {
             inner: Arc::new(StdMutex::new(SessionStateInner {
                 working_directory,
-                turn_counter: 0,
                 accumulated_usage: Usage::default(),
                 sub_agent_counter: 0,
                 wait_enabled: false,
@@ -3304,14 +3297,6 @@ impl SessionState {
 
     fn set_session_env(&self, session_env: BTreeMap<String, String>) {
         *self.session_env.lock().expect("session env mutex poisoned") = session_env;
-    }
-
-    pub(crate) fn turn_counter(&self) -> usize {
-        self.lock().turn_counter
-    }
-
-    fn bump_turn_counter(&self) {
-        self.lock().turn_counter += 1;
     }
 
     pub(crate) fn accumulated_usage(&self) -> Usage {

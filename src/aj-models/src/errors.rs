@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use regex::RegexSet;
 
-use crate::types::{AssistantError, AssistantMessage, ErrorCategory, Message, StopReason};
+use crate::types::{AssistantError, AssistantMessage, ErrorCategory, StopReason};
 
 // ---------------------------------------------------------------------------
 // Context overflow detection
@@ -110,18 +110,6 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
         }
     }
 
-    false
-}
-
-/// Whether the most recent assistant message in `messages` was a context
-/// overflow. Convenience wrapper around [`is_context_overflow`] for
-/// callers that hold a transcript instead of a single message.
-pub fn last_turn_is_context_overflow(messages: &[Message], context_window: Option<u64>) -> bool {
-    for msg in messages.iter().rev() {
-        if let Message::Assistant(a) = msg {
-            return is_context_overflow(a, context_window);
-        }
-    }
     false
 }
 

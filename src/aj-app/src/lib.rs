@@ -75,16 +75,6 @@ pub const VERSION: &str = env!("AJ_VERSION");
 /// child run), so this only guards against a wedged driver.
 const TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Kill the background-task tree and await driver quiescence with a bounded grace.
-pub async fn shutdown_background_tasks(registry: &TaskRegistry) {
-    if !shutdown_background_tasks_quietly(registry).await {
-        tracing::warn!(
-            phase = "background task quiesce",
-            "background tasks still running after the shutdown grace; forced abortable drivers and stopped waiting"
-        );
-    }
-}
-
 /// Kill the background-task tree and report whether every driver quiesced.
 pub(crate) async fn shutdown_background_tasks_quietly(registry: &TaskRegistry) -> bool {
     registry.shutdown();
