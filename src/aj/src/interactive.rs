@@ -5698,23 +5698,9 @@ fn spawn_prompt_history_bootstrap(world: &World) -> Option<UnboundedReceiver<Vec
     Some(rx)
 }
 
-/// Await the backgrounded prompt-history bootstrap. Mirrors [`recv_theme`]: an
-/// absent receiver (already delivered, so the drive loop cleared it) pends
-/// forever, making the `select!` arm a no-op once the ring is seeded.
-async fn recv_prompt_history(
-    rx: Option<&mut UnboundedReceiver<Vec<String>>>,
-) -> Option<Vec<String>> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Await the next message from an optional scan receiver, pending forever
-/// when there is no scan in flight. Mirrors [`recv_prompt_history`] so a
-/// `tokio::select!` arm can poll an `Option<Receiver>` without a nested
-/// match.
-async fn recv_scan<T>(rx: Option<&mut UnboundedReceiver<T>>) -> Option<T> {
+/// Receive from an optional channel. An absent receiver pends forever,
+/// disabling its `tokio::select!` arm.
+async fn recv_optional<T>(rx: Option<&mut UnboundedReceiver<T>>) -> Option<T> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -7585,15 +7571,6 @@ impl ThemeWatch {
     }
 }
 
-/// Pull one reparsed [`Theme`] off the watcher channel. When no watcher
-/// is active the future pends forever, so the `select!` arm is a no-op.
-async fn recv_theme(rx: Option<&mut UnboundedReceiver<Theme>>) -> Option<Theme> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// The select loop for the focused session: the host's frames, terminal
 /// input, widget timers, theme reloads, and async overlay fills.
 ///
@@ -8183,7 +8160,7 @@ async fn drive(
             // here. Replacing the handle and re-styling rebuilds every
             // widget's palette in place; a `None` means the watcher was
             // torn down, so we stop polling to avoid spinning.
-            maybe_theme = recv_theme(theme_watch.rx.as_mut()) => {
+            maybe_theme = recv_optional(theme_watch.rx.as_mut()) => {
                 match maybe_theme {
                     Some(new_theme) => {
                         let name = new_theme.name().to_string();
@@ -8209,7 +8186,7 @@ async fn drive(
             // session, so an Up press still reaches the most-recent live
             // submission first. We clear the receiver after any resolution so
             // this arm pends forever afterward (the seed happens once).
-            maybe_seed = recv_prompt_history(prompt_history_rx.as_mut()) => {
+            maybe_seed = recv_optional(prompt_history_rx.as_mut()) => {
                 if let Some(entries) = maybe_seed {
                     shell.borrow().view().editor.borrow_mut().seed_history(&entries);
                     app.request_redraw();
@@ -8675,7 +8652,7 @@ async fn drive(
             // prompt-history fill above: many streamed batches must not starve
             // typing in the filter field under `biased`.
             //
-            maybe_sessions = recv_scan(pending_session.as_mut().map(|f| &mut f.rx)) => {
+            maybe_sessions = recv_optional(pending_session.as_mut().map(|f| &mut f.rx)) => {
                 if let Some(fill) = pending_session.as_mut() {
                     match maybe_sessions {
                         Some(Ok(previews)) => {
