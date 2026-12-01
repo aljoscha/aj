@@ -119,8 +119,8 @@ pub const TASK_END_SAVE_RETRIES: [Duration; 3] = [
 
 /// The notification the parent of background sub-agent `n` gets when the run's
 /// host ended before the run did. The host that finds the run cut short
-/// saves it. Its id is also the id of the run's own task notification (see
-/// [`TaskRegistry::name_notice`]). A sub-agent number is used once per
+/// saves it. Its id is also the id of the run's own task notification.
+/// A sub-agent number is used once per
 /// session and has one background run, so the id names one notification.
 pub fn interrupted_run_notice(n: usize) -> AgentMessage {
     let mut notice = AgentMessage::task_notification(TaskNotification::new(
@@ -2441,8 +2441,7 @@ struct TaskEntry {
     /// not to this registry.
     recorded: bool,
     /// The id of the task's task notification, when it has a fixed one
-    /// (see [`TaskRegistry::name_notice`] and
-    /// [`TaskRegistry::announce_loss`]).
+    /// (see [`TaskRegistry::announce_loss`]).
     notice_id: Option<String>,
 }
 
@@ -2968,16 +2967,6 @@ impl TaskRegistry {
             }
         }
         self.status_changed.notify_waiters();
-    }
-
-    /// Give task `id`'s task notification the id `notice_id`, so that a
-    /// later host that saves a notification for the task under the same id
-    /// cannot tell its owner twice.
-    pub fn name_notice(&self, id: TaskId, notice_id: &str) {
-        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        if let Some(entry) = inner.entries.get_mut(&id) {
-            entry.notice_id = Some(notice_id.to_owned());
-        }
     }
 
     /// Save, before the work goes on, the notification task `id`'s owner gets if
@@ -4142,13 +4131,6 @@ impl SessionContextWrapper {
                         format!("agent {agent_id}"),
                         output_dyn,
                     );
-                    // The run lives in this host's memory. Its spawn
-                    // record and working turn are stored, which is what
-                    // tells a later host that it was cut short. Its
-                    // notification has one id whoever saves it, so the
-                    // parent is told once.
-                    self.task_registry
-                        .name_notice(started.id, interrupted_run_notice(agent_id).id());
                     sub_agent.set_cancellation(started.cancel.clone());
                     Some((started, kind, output))
                 }
@@ -4242,7 +4224,7 @@ impl SessionContextWrapper {
             // the run included, fails the turn.
             let ended = self
                 .store
-                .sub_agent_end(self.agent_id, agent_id, conclusion, &report)
+                .sub_agent_end(self.agent_id, agent_id, conclusion, &report, None)
                 .await;
             ended.map_err(store::Refused)?;
 
@@ -4424,17 +4406,9 @@ struct BackgroundAgentRun {
     output: Arc<AgentTaskOutput>,
 }
 
-/// Drive a background agent spawn to completion: announce it with
-/// `TaskStart`, run the child's initial turn, save the task notification,
-/// store the run's end, and finish the task. A run the session ends under
-/// stores neither the end nor a notification.
-///
-/// The notification is committed before the end record. Nothing is stored
-/// for the run before that, so a host that ends earlier leaves a run
-/// without an end, which the next open closes and tells the parent of
-/// once. A host that ends later leaves the report. Either way the parent
-/// gets one notification. A save that keeps failing stores no end record
-/// either, and leaves the run as a host that ended does.
+/// Run the child, commit its end and the parent's notification together,
+/// then publish the terminal task status. A run the session ends under
+/// stores neither, leaving recovery to report the interruption.
 async fn drive_background_agent(run: BackgroundAgentRun) {
     let BackgroundAgentRun {
         shared,
@@ -4501,28 +4475,14 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
         status,
         body: format!("Background task #{task_id} finished: {label} — {outcome_text}"),
     };
-    // From here on the notification waits for the parent, which may take
-    // it before the steps below are done.
-    if !events.save_end(&notice).await {
-        return;
-    }
-
-    // Store the run's end for every outcome, the same contract as the
-    // blocking path: a reader closes the run's box on errors too. A
-    // failure is logged and swallowed like the sink does: a run
-    // finishing outside any turn has no turn to abort.
-    //
-    // NOTE: this happens after the child's own `AgentEnd` and after the
-    // lock is released, so a wake on the sub-agent (for a task it owns
-    // itself) can come between: `AgentEnd(Sub)`, `AgentStart(Sub)`, then
-    // the end record. Benign: the pump's running set keys off the
-    // `Agent*` pair, and the store accepts entries of a run after its
-    // end.
-    let ended = store
-        .sub_agent_end(parent, agent_id, conclusion, &report)
-        .await;
-    if let Err(err) = ended {
+    let mut notification = notice.to_message();
+    notification.set_id(interrupted_run_notice(agent_id).id().to_owned());
+    if let Err(err) = store
+        .sub_agent_end(parent, agent_id, conclusion, &report, Some(&notification))
+        .await
+    {
         tracing::warn!(task_id, "could not end the sub-agent's run: {err:#}");
+        return;
     }
 
     // Store the report before the status flips terminal so a
@@ -8256,6 +8216,7 @@ mod event_protocol_tests {
             child: usize,
             _: SubAgentConclusion,
             _: &'a str,
+            _notification: Option<&'a AgentMessage>,
         ) -> crate::store::StoreFuture<'a, Option<u64>> {
             Box::pin(async move {
                 if self.refuse_run_end {

@@ -893,6 +893,7 @@ where
         _: usize,
         _: SubAgentConclusion,
         _: &'a str,
+        _notification: Option<&'a AgentMessage>,
     ) -> StoreFuture<'a, Option<u64>> {
         Box::pin(async { Ok(Some(1)) })
     }

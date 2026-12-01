@@ -109,12 +109,31 @@ const USAGE_SQL: &str = "SELECT seq, json_extract(entry, '$.message.usage'),
      WHERE thread = ?1 AND seq > ?2 AND seq <= ?3 AND type = 'assistant'
      ORDER BY seq";
 
+/// Recovery candidates, including a run whose turn ended before its report committed.
+const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM threads th
+             INDEXED BY threads_session
+             WHERE th.session = ?1 AND th.kind = 'sub' AND (
+                 th.turn = 'working'
+                 OR NOT EXISTS (SELECT 1 FROM entries e
+                                WHERE e.thread = th.id AND e.type = 'sub_agent_end')
+                 OR EXISTS (SELECT 1 FROM tasks t
+                            WHERE t.session = th.session AND t.thread = th.id)
+                 OR EXISTS (SELECT 1 FROM pending p
+                            WHERE p.session = th.session AND p.thread = th.id))
+             ORDER BY th.id";
+
 /// Applied in order, each at most once, and counted in `PRAGMA
 /// user_version`. A released migration is never edited or reordered, not
 /// even in its whitespace: a schema change is a new one at the end. Each is
 /// a literal, so nothing a later build changes elsewhere can alter it, and
 /// a test pins the fingerprint of every released prefix.
-const MIGRATIONS: &[(&str, &str)] = &[("001-initial", INITIAL_001)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("001-initial", INITIAL_001),
+    (
+        "002-run-end-index",
+        "CREATE INDEX entries_run_end ON entries(thread) WHERE type = 'sub_agent_end';",
+    ),
+];
 
 /// `sessions.name` is the session id users see. `sessions.last_seq` is the
 /// position of the session's last entry. Which main thread a reopen lands
@@ -131,9 +150,8 @@ const MIGRATIONS: &[(&str, &str)] = &[("001-initial", INITIAL_001)];
 /// `forked_at`, and `0` for the session's first thread. `turn` is the
 /// stored state of the thread's turn.
 ///
-/// An entry is found five ways. Every append maintains the first three
-/// indexes, the append of a state entry `entries_state` too, and the
-/// append of a response `entries_usage`:
+/// Every append maintains the primary key, entry-id and path indexes.
+/// The state, usage and run-end indexes hold only their respective entry kinds:
 ///
 /// - the primary key `(session, seq)` reads a whole session in append
 ///   order and one entry by position
@@ -142,6 +160,7 @@ const MIGRATIONS: &[(&str, &str)] = &[("001-initial", INITIAL_001)];
 ///   how a branch is read: its thread, then the one it continues from up
 ///   to the fork point, and so on. It carries the row type, so choosing
 ///   entries reads none of them.
+/// - `entries_run_end` finds a run's completion without reading its messages.
 /// - `entries_state` holds the state entries of each thread alone, so the
 ///   ones before a reader's window are found without passing over the
 ///   entries between them. Its list of types is frozen here. A type a
@@ -1292,8 +1311,8 @@ impl SqliteStore {
     }
 
     /// The session's sub-agent threads that hold a task record
-    /// or a pending row or whose turn is stored as working, each with
-    /// whether it is.
+    /// or a pending row, an unfinished run, or a working turn. Each row
+    /// includes whether the turn is stored as working.
     pub(crate) fn sub_threads_with_work(
         &self,
         session_id: &str,
@@ -1301,17 +1320,7 @@ impl SqliteStore {
         let Some(session) = self.session(session_id)? else {
             return Ok(Vec::new());
         };
-        let mut statement = self.connection.prepare_cached(
-            "SELECT th.id, th.turn = 'working' FROM threads th
-             INDEXED BY threads_session
-             WHERE th.session = ?1 AND th.kind = 'sub' AND (
-                 th.turn = 'working'
-                 OR EXISTS (SELECT 1 FROM tasks t
-                            WHERE t.session = th.session AND t.thread = th.id)
-                 OR EXISTS (SELECT 1 FROM pending p
-                            WHERE p.session = th.session AND p.thread = th.id))
-             ORDER BY th.id",
-        )?;
+        let mut statement = self.connection.prepare_cached(SUB_THREADS_WITH_WORK_SQL)?;
         let rows = statement.query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -3181,6 +3190,10 @@ mod tests {
             (entries_sql(false), "INDEX entries_path"),
             (entries_sql(true), "INDEX entries_state"),
             (USAGE_SQL.to_owned(), "INDEX entries_usage"),
+            (
+                SUB_THREADS_WITH_WORK_SQL.to_owned(),
+                "INDEX entries_run_end",
+            ),
         ] {
             let plan = plan(&store, &sql);
             assert!(plan.contains(index), "{sql}: {plan}");
@@ -3337,7 +3350,10 @@ mod tests {
     /// is ever changed.
     #[test]
     fn released_migrations_keep_their_fingerprints() {
-        const RELEASED: &[(&str, i64)] = &[("001-initial", 300_317_207)];
+        const RELEASED: &[(&str, i64)] = &[
+            ("001-initial", 300_317_207),
+            ("002-run-end-index", 1983080975),
+        ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {
                 (

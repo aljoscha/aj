@@ -608,11 +608,12 @@ impl SessionStore for Journal {
         child: usize,
         conclusion: SubAgentConclusion,
         report: &'a str,
+        notification: Option<&'a AgentMessage>,
     ) -> StoreFuture<'a, Option<u64>> {
         Box::pin(async move {
             let seq = self
                 .record(|log| {
-                    let entry = log.append_subagent_end(child, conclusion, report)?;
+                    let entry = log.append_subagent_end(child, conclusion, report, notification)?;
                     Ok(entry.map(|entry| entry.seq))
                 })
                 .await?;
@@ -1191,7 +1192,7 @@ mod tests {
         for (n, conclusion, expected) in cases {
             agent.start(sub_start(n, "task")).await.expect("start");
             assert_eq!(turns.turn(AgentId::Sub(n)), crate::TurnState::Working);
-            let ended = turns.sub_agent_end(AgentId::Main, n, conclusion, "report");
+            let ended = turns.sub_agent_end(AgentId::Main, n, conclusion, "report", None);
             ended.await.expect("end the run");
             assert_eq!(turns.turn(AgentId::Sub(n)), expected, "{conclusion:?}");
         }
@@ -1471,37 +1472,34 @@ mod tests {
 
     #[tokio::test]
     async fn sub_agent_end_records_how_the_run_ended() {
-        let (_dir, log) = fresh_log();
-        {
-            let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("u");
-            view.add_message(assistant_text("ack")).expect("a");
-        }
-
+        let (dir, log) = fresh_log();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let agent = TestAgent::new(&log);
-
-        agent
-            .start(sub_start(1, "do thing"))
-            .await
-            .expect("emit start");
+        agent.message(AgentId::Main, user_msg("hi")).await.unwrap();
+        agent.start(sub_start(1, "do thing")).await.unwrap();
+        let end = |child, report, notice| {
+            agent.journal.sub_agent_end(
+                AgentId::Main,
+                child,
+                SubAgentConclusion::Failed,
+                report,
+                Some(notice),
+            )
+        };
         agent
             .message(AgentId::Sub(1), assistant_text("partial"))
             .await
             .expect("emit assistant");
 
-        let ended = agent
-            .journal
-            .sub_agent_end(
-                AgentId::Main,
-                1,
-                SubAgentConclusion::Failed,
-                "sub-agent failed: boom",
-            )
+        let notice = aj_agent::interrupted_run_notice(1);
+        let before = persistence.committed_writes();
+        let ended = end(1, "sub-agent failed: boom", &notice)
             .await
             .expect("store the end");
         assert!(ended.is_some(), "the end has an entry of its own");
 
+        assert_eq!(persistence.committed_writes() - before, 1);
+        assert_eq!(agent.journal.waiting(AgentId::Main).notifications(), 1);
         let log_guard = log.lock().await;
         let sub_head = log_guard
             .latest_leaf(AgentId::Sub(1))
@@ -1517,41 +1515,44 @@ mod tests {
         }
         // It is not part of what the sub-agent's model reads.
         assert_eq!(convo.agent_messages().len(), 1);
-    }
+        drop(log_guard);
 
-    /// A run gets one end record. A second end is refused and stores
-    /// nothing, and the log takes the entries that follow.
-    #[tokio::test]
-    async fn a_second_end_of_a_run_is_refused() {
-        let (_dir, log) = fresh_log();
-        AgentLog::main(&mut *log.lock().await)
-            .add_message(user_msg("hi"))
-            .expect("u");
-        let agent = TestAgent::new(&log);
-        agent.start(sub_start(1, "do thing")).await.expect("start");
-        let end = |conclusion, report| {
-            let journal = &agent.journal;
-            journal.sub_agent_end(AgentId::Main, 1, conclusion, report)
-        };
-        let first = end(SubAgentConclusion::Completed, "found it").await;
-        assert!(first.expect("store the end").is_some());
+        let before = persistence.committed_writes();
+        let second = end(1, "replacement", &notice)
+            .await
+            .expect_err("a second end is refused")
+            .to_string();
+        assert!(second.contains("already has its end record"), "{second}");
+        assert_eq!(
+            persistence.committed_writes(),
+            before,
+            "neither fact changed"
+        );
+        assert_eq!(
+            agent.journal.turn(AgentId::Sub(1)),
+            crate::TurnState::Stopped
+        );
+        agent
+            .message(AgentId::Sub(1), user_msg("and now?"))
+            .await
+            .expect("a later turn can still write");
 
-        let second = end(SubAgentConclusion::Failed, "sub-agent interrupted").await;
-        let refused = second.expect_err("a second end is refused").to_string();
-        assert!(refused.contains("already has its end record"), "{refused}");
-        assert_eq!(agent.journal.turn(AgentId::Sub(1)), crate::TurnState::Idle);
-
-        // A later turn of the sub-agent is stored after the one end.
-        let later = agent.message(AgentId::Sub(1), user_msg("and now?")).await;
-        later.expect("the log is still writable");
-        let log = log.lock().await;
-        let head = log.latest_leaf(AgentId::Sub(1)).expect("the run");
-        let run = log.all().linearize(&head, AgentId::Sub(1));
-        let ends = run.entries().iter().filter_map(|entry| match &entry.entry {
-            LogEntryKind::SubAgentEnd { report, .. } => Some(report.as_str()),
-            _ => None,
-        });
-        assert_eq!(ends.collect::<Vec<_>>(), ["found it"]);
+        agent.start(sub_start(2, "another run")).await.unwrap();
+        let before = log.lock().await.len();
+        persistence.refuse_sqlite_pending_writes();
+        let notice = aj_agent::interrupted_run_notice(2);
+        let refused = end(2, "failed", &notice).await;
+        assert!(refused.is_err());
+        assert_eq!(log.lock().await.len(), before, "no end held in memory");
+        assert_eq!(agent.journal.waiting(AgentId::Main).notifications(), 1);
+        let id = log.lock().await.session_id().to_owned();
+        let reopened = SessionLog::resume(&persistence, &id).unwrap();
+        assert_eq!(
+            reopened.len(),
+            before,
+            "the end rolled back with the notification"
+        );
+        assert_eq!(reopened.waiting(AgentId::Main).notifications(), 1);
     }
 
     #[tokio::test]

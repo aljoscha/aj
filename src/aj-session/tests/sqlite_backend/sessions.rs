@@ -276,7 +276,7 @@ pub fn a_generated_session(log: &mut SessionLog, seed: u64) -> Vec<String> {
                         // by a crash does.
                         if roll(4) != 0 {
                             let done = aj_agent::events::SubAgentConclusion::Completed;
-                            log.append_subagent_end(n, done, &format!("report {step}"))
+                            log.append_subagent_end(n, done, &format!("report {step}"), None)
                                 .unwrap();
                             finished.push(n);
                         }

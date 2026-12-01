@@ -275,6 +275,10 @@ or by the `continue` action.
 A task found at an open is read and reported like one this host started
 (section 3).
 
+A background agent's end record and parent notification commit together.
+A refused commit stores neither and announces no completion. Recovery closes
+an unfinished run using the same atomic write.
+
 A background agent run that was cut short is closed
 ([sub-agent steering](subagent-steering-spec.md), section 4). Its parent
 gets a task notification that says the run was interrupted and that the

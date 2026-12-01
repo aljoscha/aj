@@ -2743,7 +2743,7 @@ impl SessionLog {
                 "a session's own entry is not a sub-agent's".to_string(),
             ));
         }
-        self.put((!meta).then_some(agent), None, entry)
+        self.put((!meta).then_some(agent), None, entry, None)
     }
 
     /// Append `entry` as a meta entry, whatever its kind: the environment
@@ -2751,7 +2751,7 @@ impl SessionLog {
     /// with. No current writer stores one.
     #[cfg(any(test, feature = "test-support"))]
     pub fn append_legacy_meta(&mut self, entry: LogEntryKind) -> Result<EntryRef, SessionError> {
-        self.put(None, None, entry)
+        self.put(None, None, entry, None)
     }
 
     /// Start a run of sub-agent `agent_id` at the stored entry `at`, with
@@ -2765,7 +2765,7 @@ impl SessionLog {
         at: EntryId,
         entry: LogEntryKind,
     ) -> Result<EntryRef, SessionError> {
-        self.put(Some(AgentId::Sub(agent_id)), Some(at), entry)
+        self.put(Some(AgentId::Sub(agent_id)), Some(at), entry, None)
     }
 
     /// Append `entry` for `agent` (see [`Self::append`]), or as a meta
@@ -2776,6 +2776,7 @@ impl SessionLog {
         agent: Option<AgentId>,
         start_at: Option<EntryId>,
         entry: LogEntryKind,
+        notification: Option<&AgentMessage>,
     ) -> Result<EntryRef, SessionError> {
         self.ensure_writable()?;
         let meta = agent.is_none();
@@ -2911,7 +2912,10 @@ impl SessionLog {
         // draft holds entries (see [`Self::write`]).
         let draft = self.draft.as_ref();
         let creates = draft.is_some_and(|draft| on_draft || !draft.entries.is_empty());
-        match self.write(Some((&entry, target)), None) {
+        match self.write(
+            Some((&entry, target)),
+            notification.map(|notice| aj_agent::queue::Waiting::TaskNotification(notice.clone())),
+        ) {
             Ok(()) => {}
             Err(SqliteError::EntryExists { .. }) => return Err(duplicate()),
             // Whoever asked ended a run that had ended. Nothing was
@@ -3007,8 +3011,8 @@ impl SessionLog {
     }
 
     /// One transaction of the session: create what the draft is for,
-    /// append `entry` to the thread its target names, and save `input` as
-    /// the main agent's pending work. Then move the threads' ends to the
+    /// append `entry` to the thread its target names, and save `input`
+    /// (a prompt or notification) as the main agent's pending work. Then move the threads' ends to the
     /// positions the store answers. Nothing changes here unless the
     /// transaction commits, so a refusal leaves the draft as it was.
     ///
@@ -3028,7 +3032,10 @@ impl SessionLog {
         if shared.closed {
             return Err(SqliteError::Closed);
         }
-        let for_draft = input.is_some() || matches!(entry, Some((_, Target::Draft)));
+        let for_draft = input
+            .as_ref()
+            .is_some_and(|item| matches!(item, aj_agent::queue::Waiting::Input(..)))
+            || matches!(entry, Some((_, Target::Draft)));
         let draft = self.draft.as_ref();
         let draft = draft.filter(|draft| for_draft || !draft.entries.is_empty());
         if shared.store.is_none() {
@@ -3080,9 +3087,13 @@ impl SessionLog {
         };
         let mut saved = None;
         if let Some(item) = input {
-            let (thread, _) = created.as_ref().expect("an input creates the draft");
+            let thread = created
+                .as_ref()
+                .map(|(thread, _)| *thread)
+                .or_else(|| shared.held().main)
+                .expect("pending work has an owning thread");
             let row = crate::pending::row(&item)?;
-            let thread = write.save_pending((AgentId::Main, *thread), &row)?;
+            let thread = write.save_pending((AgentId::Main, thread), &row)?;
             saved = thread.map(|thread| (thread, item));
         }
         write.commit()?;
@@ -3601,7 +3612,7 @@ impl SessionLog {
 
     /// The sub-agents with a run on the selected branch whose thread
     /// holds something an earlier process left: a task record, saved
-    /// pending work, or a turn stored as working. In ascending order.
+    /// pending work, an unfinished run, or a turn stored as working. In ascending order.
     pub fn sub_agents_with_work(&self) -> Result<Vec<LeftSubAgent>, SessionError> {
         let runs = self.runs();
         let writer = self.store.lock().expect("SQLite mutex poisoned");
@@ -4151,7 +4162,8 @@ impl SessionLog {
     }
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,
-    /// at the end of its thread. `None` when the branch shows no such run.
+    /// at the end of its thread, with `notification` waiting for the main
+    /// agent in the same commit. `None` when the branch shows no such run.
     ///
     /// A run has one end record. A second one is refused as
     /// [`SessionError::InvalidAppend`] by the transaction that would have
@@ -4161,6 +4173,7 @@ impl SessionLog {
         agent_id: usize,
         conclusion: aj_agent::events::SubAgentConclusion,
         report: &str,
+        notification: Option<&AgentMessage>,
     ) -> Result<Option<EntryRef>, SessionError> {
         if self.latest_leaf(AgentId::Sub(agent_id)).is_none() {
             return Ok(None);
@@ -4169,7 +4182,8 @@ impl SessionLog {
             conclusion,
             report: report.to_owned(),
         };
-        self.append(AgentId::Sub(agent_id), end).map(Some)
+        self.put(Some(AgentId::Sub(agent_id)), None, end, notification)
+            .map(Some)
     }
 }
 
@@ -4281,7 +4295,8 @@ impl<'a> AgentLog<'a> {
     }
 
     fn add(&mut self, entry: LogEntryKind) -> Result<EntryRef, SessionError> {
-        self.log.put(Some(self.agent), self.start_at.take(), entry)
+        self.log
+            .put(Some(self.agent), self.start_at.take(), entry, None)
     }
 }
 

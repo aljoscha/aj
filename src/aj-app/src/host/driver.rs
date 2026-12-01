@@ -567,7 +567,7 @@ impl Driver {
     ///   [`aj_agent::SubAgentRegistry::caller_gone`]): the call panicked,
     ///   it was dropped with a turn that did, or a failure of the store
     ///   ended it. The run is closed as the next open closes one a dead
-    ///   host left (see [`crate::recovery::settle_working_sub_agent`]): it
+    ///   host left (see [`crate::recovery::settle_sub_agent`]): it
     ///   gets its end record, its open tool calls are answered, and it is
     ///   stored as stopped.
     ///

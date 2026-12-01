@@ -570,66 +570,100 @@ async fn takes_a_prompt(
 
 /// A background run whose process died is closed by the next host: one end
 /// record says it was interrupted, and its parent gets one notice saying it
-/// can be continued. Neither is repeated by a later open, nor by an open
-/// that ends between saving the notice and appending the record.
+/// can be continued. A refused close stores neither, and a later open
+/// repeats neither.
 #[tokio::test]
 async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
-    let (harness, session, _running) = background_run().await;
-    let persistence = harness.persistence.clone();
-    let pending = |harness: &Harness| {
-        let (host, session) = (harness.host.clone(), session.clone());
-        async move {
-            let handles = host.local_handles(&session).await.expect("live session");
-            waiting_notices(&handles.journal, AgentId::Main)
+    for completion_refused in [false, true] {
+        let (harness, session, running) = background_run().await;
+        let persistence = harness.persistence.clone();
+        let mut running = Some(running);
+        if completion_refused {
+            let handles = harness.host.local_handles(&session).await.unwrap();
+            persistence.refuse_sqlite_pending_writes();
+            running
+                .take()
+                .unwrap()
+                .answer(finalized_text_message("finished checklist"));
+            eventually("the completion write to fail", || {
+                handles.journal.is_closed()
+            })
+            .await;
+            assert_eq!(
+                handles.journal.turn(AgentId::Sub(1)),
+                aj_session::TurnState::Idle
+            );
+            assert!(
+                harness
+                    .stored(&session)
+                    .to_string()
+                    .contains("finished checklist")
+            );
+            assert_eq!(stored_count(&harness, &session, "sub_agent_end"), 0);
+            assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
+            persistence.allow_sqlite_pending_writes();
         }
-    };
+        let pending = |harness: &Harness| {
+            let (host, session) = (harness.host.clone(), session.clone());
+            async move {
+                let handles = host.local_handles(&session).await.expect("live session");
+                waiting_notices(&handles.journal, AgentId::Main)
+            }
+        };
 
-    // An open that ends after the notice is saved and before the run is
-    // closed, then one that gets through.
-    let (revived, mut requests, _store) = crashed(harness, &session).await;
-    persistence.refuse_sqlite_entry_writes(true);
-    let refused = revived.host.local_handles(&session).await;
-    assert!(refused.is_err(), "the open could not close the run");
-    persistence.refuse_sqlite_entry_writes(false);
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+        // A refused recovery must not leave the notification behind.
+        let (revived, mut requests, _store) = crashed(harness, &session).await;
+        persistence.refuse_sqlite_entry_writes(true);
+        let refused = revived.host.local_handles(&session).await;
+        assert!(refused.is_err(), "the open could not close the run");
+        persistence.refuse_sqlite_entry_writes(false);
+        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+        assert!(
+            !revived
+                .persistence
+                .stored_rows(&session)
+                .iter()
+                .any(|row| row.starts_with("pending"))
+        );
 
-    assert_eq!(pending(&revived).await, 1);
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    let (status, report) = concluded(&revived, &session, 1).await;
-    assert_eq!(status, "Failed");
-    assert!(report.contains("interrupted"), "{report}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(requests.try_recv().is_err(), "the open starts no turn");
-    revived.host.shutdown().await;
+        assert_eq!(pending(&revived).await, 1);
+        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
+        let (status, report) = concluded(&revived, &session, 1).await;
+        assert_eq!(status, "Failed");
+        assert!(report.contains("interrupted"), "{report}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(requests.try_recv().is_err(), "the open starts no turn");
+        revived.host.shutdown().await;
 
-    // A second open closes nothing and has the same one notice.
-    let (again, mut requests) = held_over(&revived);
-    assert_eq!(pending(&again).await, 1);
-    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
-    let mut client = Client::attach(&again.host, &session).await;
-    command(&again, &session, Command::Continue).await;
-    let inference = next(&mut requests).await;
-    let told: Vec<_> = said(&inference)
-        .into_iter()
-        .filter(|text| text.contains("Background agent 1 was interrupted"))
-        .collect();
-    assert_eq!(told.len(), 1, "{:?}", said(&inference));
-    assert!(told[0].contains("the user can continue it by sending it a message"));
-    inference.answer(finalized_text_message("noted"));
-    client.pump_until_idle().await;
-    assert_eq!(pending(&again).await, 0);
-    again.host.shutdown().await;
+        // A second open closes nothing and has the same one notice.
+        let (again, mut requests) = held_over(&revived);
+        assert_eq!(pending(&again).await, 1);
+        assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+        let mut client = Client::attach(&again.host, &session).await;
+        command(&again, &session, Command::Continue).await;
+        let inference = next(&mut requests).await;
+        let told: Vec<_> = said(&inference)
+            .into_iter()
+            .filter(|text| text.contains("Background agent 1 was interrupted"))
+            .collect();
+        assert_eq!(told.len(), 1, "{:?}", said(&inference));
+        assert!(told[0].contains("the user can continue it by sending it a message"));
+        inference.answer(finalized_text_message("noted"));
+        client.pump_until_idle().await;
+        assert_eq!(pending(&again).await, 0);
+        again.host.shutdown().await;
 
-    let third = again.revive(Vec::new());
-    assert_eq!(pending(&third).await, 0, "delivered once");
-    assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
-    let notices = main_notices(&third, &session).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    third.host.shutdown().await;
+        let third = again.revive(Vec::new());
+        assert_eq!(pending(&third).await, 0, "delivered once");
+        assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
+        let notices = main_notices(&third, &session).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        third.host.shutdown().await;
+    }
 }
 
 /// A background run that finishes just before its host dies has told its
-/// parent once: the task notification is saved before the end record, so
+/// parent once: the task notification and end record share a commit, so
 /// the next host finds the report among the parent's pending work and
 /// neither loses it nor adds an "interrupted" notice to it.
 #[tokio::test]
@@ -688,15 +722,15 @@ async fn a_background_run_that_ended_as_its_host_died_tells_its_parent_once() {
     third.host.shutdown().await;
 }
 
-/// A host that dies between saving a run's task notification and appending
-/// its end record leaves the report, not the announcement. The next open
+/// An older host could save a run's notification without its end record.
+/// It left the report, not the announcement. The next open
 /// closes the run without a second notice and keeps the report.
 #[tokio::test]
 async fn a_run_whose_completion_was_saved_without_its_end_keeps_the_report() {
     let (harness, session, _running) = background_run().await;
     let (revived, _requests, _store) = crashed(harness, &session).await;
     {
-        // What the run's driver saves first when the run ends.
+        // The intermediate state an older writer could leave.
         let log = aj_session::SessionLog::resume(&revived.persistence, &session).unwrap();
         let mut report = aj_agent::message::AgentMessage::task_notification(
             aj_agent::message::TaskNotification::new(
@@ -1274,7 +1308,7 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     {
         let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
         let completed = aj_agent::events::SubAgentConclusion::Completed;
-        log.append_subagent_end(2, completed, "the second found it")
+        log.append_subagent_end(2, completed, "the second found it", None)
             .expect("store the end of the second run")
             .expect("the second sub-agent has a thread");
     }

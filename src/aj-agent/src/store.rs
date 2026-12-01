@@ -77,13 +77,15 @@ pub trait SessionStore: Send + Sync {
     fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, u64>;
 
     /// Store how sub-agent `child`'s run ended and what `parent` was
-    /// handed. `None` when the run has no thread to end.
+    /// handed. Commit a background run’s `notification` to its parent in the
+    /// same transaction. `None` when the run has no thread to end.
     fn sub_agent_end<'a>(
         &'a self,
         parent: AgentId,
         child: usize,
         conclusion: SubAgentConclusion,
         report: &'a str,
+        notification: Option<&'a AgentMessage>,
     ) -> StoreFuture<'a, Option<u64>>;
 
     /// Store the writes of one Code Mode execution on `agent`'s thread.
@@ -312,9 +314,13 @@ mod memory {
             child: usize,
             conclusion: SubAgentConclusion,
             report: &'a str,
+            notification: Option<&'a AgentMessage>,
         ) -> StoreFuture<'a, Option<u64>> {
             let report = report.to_string();
             Box::pin(async move {
+                if let Some(notification) = notification {
+                    self.notify(parent, notification.clone());
+                }
                 Ok(Some(self.store(Stored::SubAgentEnd {
                     parent,
                     child,

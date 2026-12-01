@@ -10517,19 +10517,9 @@ mod tests {
         );
     }
 
-    /// A session aborted mid sub-agent run (a torn final line and a log cut
-    /// short) still resumes: the repair drops the torn record, every box is
-    /// `Done`, and the torn sub's flushed history projects without panicking.
-    ///
-    /// `parallel-agents` runs its two children concurrently, so which of
-    /// their lines the log holds back to back is up to the machine, and the
-    /// torn sub's last bracket may hold its `ToolUse` assistant message and
-    /// the tool result answering it, or the tool result alone. Replay reads
-    /// the conclusion off the run's last message either way, so the box
-    /// resumes `Done` for every interleaving. `aj-session`'s
-    /// `an_aborted_run_concludes_the_same_under_either_interleaving` pins
-    /// that directly, on both interleavings, without needing this test to
-    /// draw the unlucky one.
+    /// A torn imported run is closed as failed, while completed siblings
+    /// keep their conclusions. Lazy and eager views show the same repaired
+    /// transcript and report, including after observing the child.
     #[cfg_attr(
         not(feature = "slow-tests"),
         ignore = "slow: paced parallel-agents replay fixture"
@@ -10612,8 +10602,12 @@ mod tests {
         for (n, status, _, _) in sub_boxes(&resumed.chat.borrow()) {
             assert_eq!(
                 status,
-                SubAgentStatus::Done,
-                "an aborted sub-agent box Sub({n}) still resumes Done"
+                if n == torn_sub {
+                    SubAgentStatus::Failed
+                } else {
+                    SubAgentStatus::Done
+                },
+                "only the torn run is closed as failed"
             );
         }
 
@@ -10639,13 +10633,7 @@ mod tests {
             .map(|(_, _, report, _)| report)
             .expect("eager box for Sub(n)");
 
-        // Report parity: the attach block's projection and the eager replay
-        // agree on the box report. Sub(n) is tool-concluding here (its last
-        // flushed entry is a tool result, its concluding assistant text was
-        // torn off), so the report is whatever its last bracket held, empty
-        // when an interleaved entry split the tool result off from the
-        // assistant message that asked for it. This is the "the report
-        // matches, per spec" guarantee.
+        // Both views read the recovered end record, not a guessed conclusion.
         let resumed_report = sub_boxes(&resumed.chat.borrow())
             .into_iter()
             .find(|(m, _, _, _)| *m == n)
@@ -10680,8 +10668,8 @@ mod tests {
         // such an interleaved sub the report set by `SubAgentEnd` (bracket
         // order) differs from the thread-order last assistant text that
         // materializing replays through `reduce_assistant_end`. The reducer
-        // refreshes the report only while the box is `Running`, so a Done box
-        // keeps its authoritative resume-time report through observe.
+        // refreshes the report only while the box is `Running`, so a terminal
+        // box keeps its authoritative resume-time report through observe.
         let post_observe_report = sub_boxes(&resumed.chat.borrow())
             .into_iter()
             .find(|(m, _, _, _)| *m == n)

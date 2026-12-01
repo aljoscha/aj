@@ -191,7 +191,8 @@ fn a_client_with_a_position_shows_what_one_given_everything_shows() {
     };
     log.append(AgentId::Sub(1), child).unwrap();
     let conclusion = aj_agent::events::SubAgentConclusion::Completed;
-    log.append_subagent_end(1, conclusion, "done").unwrap();
+    log.append_subagent_end(1, conclusion, "done", None)
+        .unwrap();
     tool_turn(&mut log, 1);
 
     let read = log.client_read();
@@ -473,7 +474,8 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
         sub(&mut log, 1, Message::User(UserMessage::text("task")));
         sub(&mut log, 1, said("found it", 1000));
         let completed = aj_agent::events::SubAgentConclusion::Completed;
-        log.append_subagent_end(1, completed, "found it").unwrap();
+        log.append_subagent_end(1, completed, "found it", None)
+            .unwrap();
         add(&mut log, result("delegate", "found it"));
         let ended = log.last_seq();
         for turn in 1..200 {

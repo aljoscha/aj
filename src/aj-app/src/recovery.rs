@@ -139,15 +139,7 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     let mut left = Vec::new();
     for sub in log.sub_agents_with_work()? {
         let n = sub.agent_id;
-        let settled = if sub.working {
-            settle_working_sub_agent(log, n)
-        } else {
-            // Its turn is read so that a stopped sub-agent is known as
-            // one: the task or the input that makes it one with work
-            // must not start a turn for it.
-            let turn = log.pick_up_turn(n).map_err(anyhow::Error::from);
-            turn.and_then(|turn| settle_interrupted_calls(log, AgentId::Sub(n)).map(|_| turn))
-        };
+        let settled = settle_sub_agent(log, n);
         match settled {
             Ok(turn) => left.push((n, turn == TurnState::Interrupted)),
             Err(error) => {
@@ -456,7 +448,7 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
     Ok(())
 }
 
-/// [`settle_working_sub_agent`] as one write of a live session, for the
+/// [`settle_sub_agent`] as one write of a live session, for the
 /// host that finds a run of its own that nothing will end.
 ///
 /// A busy database is waited out as for every write of the journal (see
@@ -465,7 +457,7 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -> Result<()> {
     let mut failed = None;
     let recorded = journal.record(|log| {
-        let settled = settle_working_sub_agent(log, n).map(drop);
+        let settled = settle_sub_agent(log, n).map(drop);
         match settled.map_err(anyhow::Error::downcast) {
             Ok(()) => Ok(()),
             Err(Ok(error)) => Err(error),
@@ -479,97 +471,56 @@ pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -
     failed.map_or(Ok(()), Err)
 }
 
-/// Settle sub-agent `n`, whose turn is stored as working and runs nowhere:
-/// the last host left it, or the tool call that ran it in this host is
-/// gone without having ended it (see `Driver::end_unended_turns`).
-///
-/// A run without an end record was cut short. It gets its one
-/// `SubAgentEnd`, which says it was interrupted. A foreground run's parent
-/// is told by the answer to its tool call ([`settle_interrupted_calls`]).
-/// A background run's parent is told by a notification saved here
-/// ([`aj_agent::interrupted_run_notice`]), unless the run saved its own
-/// completion under the same id before its host ended. The stored turn is the signal, not the
-/// missing end record alone: a run that an older host dropped with its
-/// parent's cancelled turn has none either, and was ended by that host.
-///
-/// A run with an end record needs no closing: the turn left working is a
-/// later one, or an earlier open appended the record and ended before it
-/// stored the turn's end. Its open tool calls are answered, and its turn
-/// is read as the main agent's is: interrupted while the thread
-/// leaves input unanswered, which it stays stored as, and idle otherwise.
-/// The reading is returned.
-///
-/// A run closed here has its open tool calls answered and its turn stored
-/// as stopped, so later opens do not read it and nothing starts a turn
-/// for its agent before it is sent a message.
-///
-/// Exactly once across opens and a host that ends in between: the notification
-/// has one id from the run's start to its delivery, whoever saves it, and
-/// a save under that id replaces or is dropped as delivered. The end
-/// record is appended after the notification is known to be saved, and the turn
-/// is stored as stopped last.
-pub(crate) fn settle_working_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
+/// Close an abandoned run, answering its open calls before committing its
+/// failed end, stopped turn and parent notification together. A run with an
+/// end record keeps its turn state. Older writers could leave a notification without an end
+/// record, so keep that notification rather than replacing its report.
+pub(crate) fn settle_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
     let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
     let ended =
         |entry: &aj_session::LogEntry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. });
-    if let Some(end) = run.entries().iter().position(ended) {
-        // A later turn starts with a message that is not a tool result.
-        // Without one, an earlier open closed the run and ended before it
-        // stored the turn's end, and this one finishes that.
-        let later_turn = run.entries()[end + 1..].iter().any(|entry| {
-            let LogEntryKind::Message { message } = &entry.entry else {
-                return false;
-            };
-            !matches!(
-                message.as_stored_wire(),
-                Some(aj_models::types::Message::ToolResult(_))
-            )
-        });
+    if run.entries().iter().any(ended) {
+        let turn = log.pick_up_turn(n)?;
         settle_interrupted_calls(log, AgentId::Sub(n))?;
-        if later_turn {
-            return Ok(log.pick_up_turn(n)?);
-        }
-        log.set_turn(AgentId::Sub(n), TurnState::Stopped)?;
-        return Ok(TurnState::Stopped);
+        return Ok(turn);
     }
-    {
-        let background = run.entries().iter().any(|entry| {
-            matches!(
-                entry.entry,
-                LogEntryKind::SubAgentSpawn {
-                    background: true,
-                    ..
-                }
-            )
-        });
-        let mut report = INTERRUPTED_RUN;
-        if background {
-            // The run's notification has one id. A pending one under it is
-            // the completion the run saved before its host ended, or the
-            // notification an earlier open saved here before it ended too.
-            let announced = aj_agent::interrupted_run_notice(n);
-            let waiting = log.waiting(AgentId::Main);
-            let saved = waiting.iter().find_map(|item| match item {
-                Waiting::TaskNotification(notice) if notice.id() == announced.id() => {
-                    Some(notice.clone())
-                }
-                _ => None,
-            });
-            let stored = |notice: &AgentMessage| serde_json::to_value(notice).ok();
-            match saved {
-                Some(saved) if stored(&saved) != stored(&announced) => report = FINISHED_RUN,
-                Some(_) => {}
-                // Dropped by the store when the completion was delivered
-                // already.
-                None => log.save_task_notification(AgentId::Main, &announced)?,
+    let background = run.entries().iter().any(|entry| {
+        matches!(
+            entry.entry,
+            LogEntryKind::SubAgentSpawn {
+                background: true,
+                ..
             }
+        )
+    });
+    let mut report = INTERRUPTED_RUN;
+    let notification = if background {
+        // Compatibility with writers that saved the notification first.
+        // Reuse it, including its id, so a report is never overwritten.
+        let announced = aj_agent::interrupted_run_notice(n);
+        let waiting = log.waiting(AgentId::Main);
+        let saved = waiting.iter().find_map(|item| match item {
+            Waiting::TaskNotification(notice) if notice.id() == announced.id() => {
+                Some(notice.clone())
+            }
+            _ => None,
+        });
+        let stored = |notice: &AgentMessage| serde_json::to_value(notice).ok();
+        if saved
+            .as_ref()
+            .is_some_and(|saved| stored(saved) != stored(&announced))
+        {
+            report = FINISHED_RUN;
         }
-        log.append_subagent_end(n, SubAgentConclusion::Failed, report)?;
-    }
+        Some(saved.unwrap_or(announced))
+    } else {
+        None
+    };
     settle_interrupted_calls(log, AgentId::Sub(n))?;
-    log.set_turn(AgentId::Sub(n), TurnState::Stopped)?;
+    log.append_subagent_end(n, SubAgentConclusion::Failed, report, notification.as_ref())?;
+
     Ok(TurnState::Stopped)
 }
 

@@ -3556,9 +3556,14 @@ fn an_interleaved_finished_background_run_has_one_box() {
 #[test]
 fn a_recorded_end_closes_the_box_for_good() {
     let (_dir, mut log) = log_with_foreground_sub();
-    log.append_subagent_end(1, SubAgentConclusion::Failed, "sub-agent failed: boom")
-        .expect("append the end")
-        .expect("the sub has a thread");
+    log.append_subagent_end(
+        1,
+        SubAgentConclusion::Failed,
+        "sub-agent failed: boom",
+        None,
+    )
+    .expect("append the end")
+    .expect("the sub has a thread");
     AgentLog::main(&mut log)
         .add_message(user_msg("thanks"))
         .expect("u");
