@@ -337,13 +337,13 @@ impl Journal {
         retry_busy(|| self.writer().set_turn(agent, turn)).await
     }
 
-    /// Note that task id `id` is taken, so that a later process does not
-    /// mint it again. A session that is not stored cannot note it.
+    /// Allocate a task id that no later process can reuse. A draft cannot
+    /// allocate one.
     ///
     /// This and the two writes after it are for a caller that cannot
     /// await: a busy database is waited out on the calling thread.
-    pub fn reserve_task(&self, id: usize) -> Result<(), SessionError> {
-        retry_busy_blocking(|| self.writer().reserve_task(id))
+    pub fn allocate_task(&self) -> Result<usize, SessionError> {
+        retry_busy_blocking(|| self.writer().allocate_task())
     }
 
     /// Record a running task that outlives this process. `Ok` means a
@@ -903,10 +903,10 @@ mod tests {
         assert_eq!(journal.turn(AgentId::Main), crate::TurnState::Idle);
 
         let (started, release) = hold();
-        journal.reserve_task(7).expect("the task id is stored");
+        assert_eq!(journal.allocate_task().expect("the task id is stored"), 1);
         assert!(started.elapsed() >= held, "the write did not have to wait");
         release.join().expect("release thread");
-        assert_eq!(log.lock().await.last_task_id().expect("read"), 7);
+        assert_eq!(log.lock().await.last_task_id().expect("read"), 1);
 
         let id = log.lock().await.session_id().to_owned();
         let sessions = ProjectSessions::new(dir.path().join("sessions"));
@@ -2308,7 +2308,7 @@ mod tests {
         let ended = journal.set_turn(AgentId::Main, crate::TurnState::Idle);
         assert!(ended.await.is_err(), "a turn's end was stored");
         assert_eq!(journal.turn(AgentId::Main), crate::TurnState::Working);
-        assert!(journal.reserve_task(9).is_err(), "a task id was stored");
+        assert!(journal.allocate_task().is_err(), "a task id was stored");
         assert_eq!(log.lock().await.last_task_id().expect("read"), 0);
     }
 

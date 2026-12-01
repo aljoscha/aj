@@ -452,7 +452,7 @@ impl CodeMode {
             kind.clone(),
             label.clone(),
             Arc::<CellOutput>::clone(&cell.output),
-        );
+        )?;
         let events = TaskEventSink::new(
             ctx.parent_bus.clone(),
             ctx.task_registry.clone(),

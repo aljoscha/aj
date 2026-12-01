@@ -33,6 +33,38 @@ fn exec(call: &str, source: &str) -> AssistantMessage {
     message
 }
 
+#[tokio::test]
+async fn refused_task_allocation_terminates_a_yielded_cell() {
+    let (harness, mut requests, _) = held_in_code_mode();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "open a cell").await;
+    let inference = next(&mut requests).await;
+    harness.persistence.refuse_sqlite_task_allocations(true);
+    inference.answer(exec(
+        "call-exec",
+        "yield_control(); await new Promise(() => {});",
+    ));
+    let parent = next(&mut requests).await;
+    let context = serde_json::to_string(&parent.context.messages).unwrap();
+    assert!(
+        context.contains("injected task allocation failure"),
+        "{context}"
+    );
+    parent.answer(finalized_text_message("cell refused"));
+    client.pump_until_idle().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    assert!(handles.task_registry.snapshot().is_empty());
+    assert_eq!(handles.log.lock().await.last_task_id().unwrap(), 0);
+    assert!(handles.journal.all_waiting().is_empty());
+    bounded(
+        "the refused cell's callbacks to close",
+        handles.task_registry.wait_for_quiescence(),
+    )
+    .await;
+    harness.host.shutdown().await;
+}
+
 /// A session whose main agent opened a cell that delegates [`TASK`] and
 /// hands the report on, and whose sub-agent is in a command that ends
 /// when `gate` exists.

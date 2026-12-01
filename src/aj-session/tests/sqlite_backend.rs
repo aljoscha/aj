@@ -680,8 +680,13 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     assert_eq!(log.waiting(Main).notifications(), 1);
 
     // A later process mints above every id this one used, recorded or not.
-    journal.reserve_task(7).unwrap();
-    journal.reserve_task(5).unwrap();
+    assert_eq!(journal.allocate_task().unwrap(), 4);
+    assert_eq!(journal.allocate_task().unwrap(), 5);
+    store.refuse_sqlite_task_allocations(true);
+    assert!(journal.allocate_task().is_err());
+    assert_eq!(log.last_task_id().unwrap(), 5);
+    store.refuse_sqlite_task_allocations(false);
+    assert_eq!(journal.allocate_task().unwrap(), 6);
 
     journal.start_task(&task(8)).unwrap();
     let read = |log: &SessionLog| {
@@ -700,6 +705,16 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     assert_eq!(
         waiting(&log, Main),
         [("notification", notice.id().to_owned())]
+    );
+    let (reopened, _) = journaled(log);
+    assert_eq!(reopened.allocate_task().unwrap(), 9);
+    assert_eq!(reopened.allocate_task().unwrap(), 10);
+    drop(reopened);
+    let (again, _) = journaled(SessionLog::resume(&store, &id).unwrap());
+    assert_eq!(
+        again.allocate_task().unwrap(),
+        11,
+        "allocation-only ids survive reopening"
     );
 }
 

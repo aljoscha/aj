@@ -205,6 +205,14 @@ impl ProjectSessions {
             .refuse_turn_end_writes(refuse);
     }
 
+    /// Refuse task-id allocation without refusing session entries or turns.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_sqlite_task_allocations(&self, refuse: bool) {
+        self.sqlite_writer()
+            .expect("open the session database")
+            .refuse_task_allocations(refuse);
+    }
+
     /// Make every later insert or delete of a task record in this database
     /// fail, or neither, while reads keep working.
     #[cfg(any(test, feature = "test-support"))]

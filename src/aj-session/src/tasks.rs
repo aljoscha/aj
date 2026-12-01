@@ -61,11 +61,11 @@ impl crate::log::StoreHandle {
         Ok(usize::try_from(last).unwrap_or(usize::MAX))
     }
 
-    /// Note that task id `id` is taken. A session that is not stored
-    /// cannot note it.
-    pub(crate) fn reserve_task(&self, id: usize) -> Result<(), SessionError> {
-        let session = &self.session_id;
-        Ok(self.writable()?.reserve_task(session, wide(id))?)
+    /// Allocate a committed task id. A draft cannot start a task.
+    pub(crate) fn allocate_task(&self) -> Result<usize, SessionError> {
+        let id = self.writable()?.allocate_task(&self.session_id)?;
+        usize::try_from(id)
+            .map_err(|_| crate::sqlite::SqliteError::Invalid("task id exceeds usize".into()).into())
     }
 
     /// Record a running task. `Ok` means a later process will find it.

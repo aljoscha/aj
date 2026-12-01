@@ -902,7 +902,16 @@ pub(super) fn launch(
         cancel,
         events,
         driver,
-    } = ctx.start_background_task(kind, command.clone(), output);
+    } = match ctx.start_background_task(kind, command.clone(), output) {
+        Ok(started) => started,
+        Err(error) => {
+            spawned.abandon();
+            return Err(format!(
+                "Could not allocate a background task id, so the command was not run: {error}"
+            )
+            .into());
+        }
+    };
     if let Err(error) = ctx.task_registry().record(id, spawned.state.clone()) {
         driver.abandon();
         spawned.abandon();
@@ -1419,8 +1428,8 @@ mod tests {
     }
 
     impl TaskStore for Store {
-        fn minted(&self, _id: TaskId) -> Result<(), BoxError> {
-            Ok(())
+        fn allocate(&self) -> Result<TaskId, BoxError> {
+            self.waiting.allocate()
         }
 
         fn record(&self, task: &RecordedTask) -> Result<(), BoxError> {
@@ -1930,7 +1939,9 @@ mod tests {
             cancel,
             events,
             driver,
-        } = ctx.start_background_task(kind, "quiet".to_string(), output);
+        } = ctx
+            .start_background_task(kind, "quiet".to_string(), output)
+            .unwrap();
         // The command runs for as long as the sender is held. No process
         // is looked at before that.
         let (running, reaped) = tokio::sync::oneshot::channel();

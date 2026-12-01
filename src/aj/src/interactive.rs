@@ -20273,15 +20273,44 @@ mod tests {
     /// so the world re-attaches afterwards: `caught_up` is how a client learns
     /// about a task it did not see start.
     async fn register_bash_task(world: &mut World, command: &str) -> aj_agent::tool::TaskId {
-        let (id, cancel, driver) = world.handles().task_registry.register_driver(
-            AgentId::Main,
-            "test-call".to_string(),
-            aj_agent::tool::TaskKind::Bash {
-                command: command.to_string(),
-            },
-            command.to_string(),
-            Arc::new(NoOutput),
-        );
+        world
+            .handles()
+            .journal
+            .record(|log| {
+                if !log.is_durable() {
+                    for message in [
+                        aj_models::types::Message::User(aj_models::types::UserMessage::text(
+                            "start work",
+                        )),
+                        aj_models::types::Message::Assistant(
+                            aj_app::test_support::finalized_text_message("started"),
+                        ),
+                    ] {
+                        log.append(
+                            AgentId::Main,
+                            aj_session::LogEntryKind::Message {
+                                message: aj_agent::message::AgentMessage::wire(message),
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .expect("a task's session is durable");
+        let (id, cancel, driver) = world
+            .handles()
+            .task_registry
+            .register_driver(
+                AgentId::Main,
+                "test-call".to_string(),
+                aj_agent::tool::TaskKind::Bash {
+                    command: command.to_string(),
+                },
+                command.to_string(),
+                Arc::new(NoOutput),
+            )
+            .expect("task allocation");
         driver.spawn(async move {
             cancel.cancelled().await;
         });
@@ -23145,15 +23174,18 @@ mod tests {
             .local_handles(&first)
             .await
             .expect("the backgrounded session is live");
-        let (task, cancel, driver) = handles.task_registry.register_driver(
-            AgentId::Main,
-            "parked-call".to_string(),
-            aj_agent::tool::TaskKind::Bash {
-                command: "sleep 100".to_string(),
-            },
-            "sleep 100".to_string(),
-            Arc::new(NoOutput),
-        );
+        let (task, cancel, driver) = handles
+            .task_registry
+            .register_driver(
+                AgentId::Main,
+                "parked-call".to_string(),
+                aj_agent::tool::TaskKind::Bash {
+                    command: "sleep 100".to_string(),
+                },
+                "sleep 100".to_string(),
+                Arc::new(NoOutput),
+            )
+            .expect("task allocation");
         driver.spawn(async move {
             cancel.cancelled().await;
         });
@@ -33494,6 +33526,17 @@ mod tests {
             let client_dir = TempDir::new().unwrap();
             let remote = RemoteHost::at_directory(&host_dir).await;
             let session = remote.host.create().await.unwrap();
+            remote
+                .host
+                .command(
+                    &session,
+                    Command::Prompt {
+                        agent: AgentId::Main,
+                        content: vec![UserContent::text("start work")],
+                    },
+                )
+                .await
+                .expect("a real prompt makes the task's session durable");
             let registry = remote
                 .host
                 .local_handles(&session)
@@ -33507,15 +33550,17 @@ mod tests {
             );
             assert!(content.len() > aj_wire::TASK_OUTPUT_CHUNK_BYTES);
             std::fs::write(&path, &content).unwrap();
-            let (id, cancel, driver) = registry.register_driver(
-                AgentId::Main,
-                "task-output-test".into(),
-                TaskKind::Bash {
-                    command: "long output".into(),
-                },
-                "long output".into(),
-                Arc::new(FileOutput(path.clone())),
-            );
+            let (id, cancel, driver) = registry
+                .register_driver(
+                    AgentId::Main,
+                    "task-output-test".into(),
+                    TaskKind::Bash {
+                        command: "long output".into(),
+                    },
+                    "long output".into(),
+                    Arc::new(FileOutput(path.clone())),
+                )
+                .expect("task allocation");
             let finishing = registry.clone();
             driver.spawn(async move {
                 cancel.cancelled().await;

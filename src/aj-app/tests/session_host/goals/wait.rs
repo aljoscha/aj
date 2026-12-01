@@ -340,9 +340,9 @@ async fn completion_already_queued_before_yield_is_not_lost() {
     let session = h.create().await;
     let held = hold_first(&h, &session, Arc::clone(&provider)).await;
     let handles = h.host.local_handles(&session).await.unwrap();
-    let task = live_task(&handles.task_registry);
     let mut client = Client::attach(&h.host, &session).await;
     action(&h.host, &session, create()).await;
+    let task = live_task(&handles.task_registry);
     let (stream, _) = bounded("held Main inference", held).await.unwrap();
     // A real registry notice is queued while Main is still busy. Its own
     // AgentEnd must wake the owner even though no later task event arrives.
@@ -433,16 +433,18 @@ async fn late_background_agent_completion_wakes_yielded_main() {
 
 #[tokio::test]
 async fn a_live_task_without_wait_does_not_suppress_goal_continuation() {
-    let (h, provider) = recorded(vec![
-        finalized_text_message("keep working while the server runs"),
-        complete(),
-        finalized_text_message("finished"),
-    ]);
+    let (h, provider) = recorded(vec![complete(), finalized_text_message("finished")]);
     let session = h.create().await;
+    let held = hold_first(&h, &session, Arc::clone(&provider)).await;
     let handles = h.host.local_handles(&session).await.unwrap();
-    let task = live_task(&handles.task_registry);
     let mut client = Client::attach(&h.host, &session).await;
     action(&h.host, &session, create()).await;
+    let (stream, _) = bounded("held Main inference", held).await.unwrap();
+    let task = live_task(&handles.task_registry);
+    release(
+        stream,
+        finalized_text_message("keep working while the server runs"),
+    );
     completed(&mut client).await;
     assert_eq!(goal(&h.host, &session).await.status, GoalStatus::Complete);
     assert_eq!(

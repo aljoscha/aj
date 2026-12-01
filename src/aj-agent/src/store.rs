@@ -156,6 +156,7 @@ mod memory {
         stored: Mutex<Vec<Stored>>,
         watch: Mutex<Option<Watch>>,
         tasks: Mutex<BTreeMap<TaskId, RecordedTask>>,
+        last_task: std::sync::atomic::AtomicUsize,
     }
 
     /// A store that holds in memory what it is given and what waits. For
@@ -371,12 +372,20 @@ mod memory {
     }
 
     impl TaskStore for MemoryStore {
-        fn minted(&self, _: TaskId) -> Result<(), BoxError> {
-            Ok(())
+        fn allocate(&self) -> Result<TaskId, BoxError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.0
+                .last_task
+                .fetch_update(SeqCst, SeqCst, |last| last.checked_add(1))
+                .map(|last| last + 1)
+                .map_err(|_| "task ids exhausted".into())
         }
 
         fn record(&self, task: &RecordedTask) -> Result<(), BoxError> {
             let mut tasks = self.0.tasks.lock().expect("memory store mutex poisoned");
+            self.0
+                .last_task
+                .fetch_max(task.id, std::sync::atomic::Ordering::SeqCst);
             tasks.insert(task.id, task.clone());
             Ok(())
         }

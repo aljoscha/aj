@@ -154,14 +154,14 @@ impl ToolContext for DummyToolContext {
         kind: TaskKind,
         label: String,
         output: Arc<dyn TaskOutputSource>,
-    ) -> StartedTask {
+    ) -> Result<StartedTask, aj_agent::BoxError> {
         let (id, cancel, driver) = self.task_registry.register_driver(
             self.agent_id,
             "dummy-call".to_string(),
             kind,
             label.clone(),
             output,
-        );
+        )?;
         let events = TaskEventSink::new(
             self.bus.clone(),
             self.task_registry.clone(),
@@ -170,11 +170,11 @@ impl ToolContext for DummyToolContext {
             "dummy-call".to_string(),
             label,
         );
-        StartedTask {
+        Ok(StartedTask {
             id,
             cancel,
             events,
             driver,
-        }
+        })
     }
 }

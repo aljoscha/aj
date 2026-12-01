@@ -234,7 +234,7 @@ mod tests {
             kind: TaskKind,
             label: String,
             output: Arc<dyn TaskOutputSource>,
-        ) -> StartedTask {
+        ) -> Result<StartedTask, aj_agent::BoxError> {
             self.tasks.start_background_task(kind, label, output)
         }
     }

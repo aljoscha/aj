@@ -31,6 +31,32 @@ impl TaskOutputSource for Spill {
     }
 }
 
+// A task can only belong to a durable session, as after a real tool launch.
+async fn task_registry(host: &aj_app::host::SessionHost, session: &str) -> aj_agent::TaskRegistry {
+    let handles = host.local_handles(session).await.unwrap();
+    handles
+        .journal
+        .record(|log| {
+            for message in [
+                aj_models::types::Message::User(aj_models::types::UserMessage::text("start work")),
+                aj_models::types::Message::Assistant(aj_app::test_support::finalized_text_message(
+                    "started",
+                )),
+            ] {
+                log.append(
+                    AgentId::Main,
+                    aj_session::LogEntryKind::Message {
+                        message: aj_agent::message::AgentMessage::wire(message),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    handles.task_registry
+}
+
 #[tokio::test]
 async fn code_mode_cells_stop_through_local_and_remote_control() {
     bounded("code mode task control", async {
@@ -42,22 +68,24 @@ async fn code_mode_cells_stop_through_local_and_remote_control() {
             None,
         );
         let session = host.create().await.unwrap();
-        let registry = host.local_handles(&session).await.unwrap().task_registry;
+        let registry = task_registry(&host, &session).await;
         let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
             .await
             .unwrap();
         let local = Control::local(host.clone());
         let remote = Control::remote(RemoteClient::new(&server.url()).unwrap());
         for control in [&local, &remote] {
-            let (task, cancel, driver) = registry.register_driver(
-                AgentId::Main,
-                "cell-call".into(),
-                TaskKind::CodeMode {
-                    cell_id: "cell-1".into(),
-                },
-                "Code Mode cell cell-1 (open until collected)".into(),
-                Arc::new(CellReport),
-            );
+            let (task, cancel, driver) = registry
+                .register_driver(
+                    AgentId::Main,
+                    "cell-call".into(),
+                    TaskKind::CodeMode {
+                        cell_id: "cell-1".into(),
+                    },
+                    "Code Mode cell cell-1 (open until collected)".into(),
+                    Arc::new(CellReport),
+                )
+                .expect("task allocation");
             let driver_cancel = cancel.clone();
             driver.spawn(async move {
                 driver_cancel.cancelled().await;
@@ -115,7 +143,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
             None,
         );
         let session = host.create().await.unwrap();
-        let registry = host.local_handles(&session).await.unwrap().task_registry;
+        let registry = task_registry(&host, &session).await;
         let path = dir.path().join("output");
         let mut expected: Vec<u8> = (0..TASK_OUTPUT_CHUNK_BYTES * 2 + 17)
             .map(|i| u8::try_from(i % 256).unwrap())

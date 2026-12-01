@@ -64,8 +64,6 @@ pub struct Recovered {
     pub session_env: Option<BTreeMap<String, String>>,
     /// Whether the session ever recorded a goal.
     pub goal_history: bool,
-    /// The highest task id the session minted.
-    pub last_task_id: usize,
     /// The agents whose turn the last host left unfinished and that wait
     /// for the user's `continue`: the main agent, and a sub-agent that was
     /// in a turn after its run. Their turns stay stored as working, which
@@ -181,7 +179,6 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
         }
     }
 
-    recovered.last_task_id = log.last_task_id()?;
     recovered.notices = skipped
         .into_iter()
         .map(|n| {

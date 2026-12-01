@@ -1402,15 +1402,14 @@ pub trait ToolContext: Send {
     /// which is also the identity the `task_*` tools authorize
     /// against and the recipient of the task notification.
     ///
-    /// NOTE: ids are allocated by the registry, not by session state,
-    /// so detached drivers never need the `&mut SessionState` borrow
-    /// that makes foreground tools block.
+    /// Allocation commits before the task is registered. On refusal no task
+    /// exists, and the caller must not start its work.
     fn start_background_task(
         &mut self,
         kind: TaskKind,
         label: String,
         output: Arc<dyn TaskOutputSource>,
-    ) -> StartedTask;
+    ) -> Result<StartedTask, crate::BoxError>;
 }
 
 // ---------------------------------------------------------------------------

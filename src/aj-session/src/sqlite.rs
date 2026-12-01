@@ -1193,12 +1193,20 @@ impl SqliteStore {
         )?)
     }
 
-    /// Record that task id `id` is taken.
-    pub(crate) fn reserve_task(&self, session_id: &str, id: u64) -> Result<(), SqliteError> {
+    /// Allocate an id in the transaction that advances the session's counter.
+    pub(crate) fn allocate_task(&self, session_id: &str) -> Result<u64, SqliteError> {
         let (tx, session) = self.write(session_id)?;
-        reserve_task(&tx, session, id)?;
+        let id = tx
+            .query_row(
+                "UPDATE sessions SET last_task = last_task + 1
+             WHERE id = ?1 AND last_task < 9223372036854775807 RETURNING last_task",
+                [session],
+                |row| unsigned_column(row, 0),
+            )
+            .optional()?
+            .ok_or_else(|| SqliteError::Invalid("task ids exhausted".into()))?;
         tx.commit()?;
-        Ok(())
+        Ok(id)
     }
 
     /// Record a running task in its owner's thread, chosen as
@@ -1379,6 +1387,20 @@ impl SqliteStore {
                  BEGIN SELECT RAISE(ABORT, 'injected entry write failure'); END;",
             )
             .expect("install the entry fault");
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn refuse_task_allocations(&self, refuse: bool) {
+        let mut sql = String::from("DROP TRIGGER IF EXISTS refuse_task_allocation;");
+        if refuse {
+            sql.push_str(
+                "CREATE TRIGGER refuse_task_allocation BEFORE UPDATE OF last_task ON sessions
+                BEGIN SELECT RAISE(ABORT, 'injected task allocation failure'); END;",
+            );
+        }
+        self.connection
+            .execute_batch(&sql)
+            .expect("install the allocation fault");
     }
 
     /// Make every connection's entry inserts fail, or none.
@@ -2621,7 +2643,7 @@ mod tests {
             append(&store, main, &[&next]).err(),
             store.save_pending("s", owner, &pending).err(),
             store.delete_pending("s", "q").err(),
-            store.reserve_task("s", 3).err(),
+            store.allocate_task("s").err(),
             store.set_turn("s", main, crate::TurnState::Working).err(),
             store.begin_session("new", &none, time()).err(),
         ];

@@ -323,8 +323,8 @@ struct SubAgentRun {
 struct SessionTaskStore(Journal);
 
 impl TaskStore for SessionTaskStore {
-    fn minted(&self, id: TaskId) -> Result<(), BoxError> {
-        Ok(self.0.reserve_task(id)?)
+    fn allocate(&self) -> Result<TaskId, BoxError> {
+        Ok(self.0.allocate_task()?)
     }
 
     fn record(&self, task: &RecordedTask) -> Result<(), BoxError> {
@@ -546,7 +546,6 @@ impl SessionCore {
         config: &Config,
         restore: Option<&RestoreContext>,
     ) {
-        self.task_registry.seed_last_id(recovered.last_task_id);
         let mut watch = Vec::new();
         let running = |agent: AgentId, tasks: Vec<TaskRecord>| {
             tasks.into_iter().map(move |task| (agent, task))

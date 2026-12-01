@@ -12465,23 +12465,25 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
 /// until the registry can publish terminal state, however long cleanup takes.
 #[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_detached_driver_ownership_before_lock_release() {
-    let harness = Harness::new(Vec::new());
-    let session = harness.create().await;
+    let harness = Harness::new(vec![finalized_text_message("started")]);
+    let session = stored_session(&harness).await;
     let handles = harness
         .host
         .local_handles(&session)
         .await
         .expect("live session");
     let registry = handles.task_registry.clone();
-    let (task, _cancel, driver) = registry.register_driver(
-        AgentId::Main,
-        "staged-call".to_string(),
-        TaskKind::Bash {
-            command: "staged detached process".to_string(),
-        },
-        "staged detached process".to_string(),
-        Arc::new(FixedTaskOutput),
-    );
+    let (task, _cancel, driver) = registry
+        .register_driver(
+            AgentId::Main,
+            "staged-call".to_string(),
+            TaskKind::Bash {
+                command: "staged detached process".to_string(),
+            },
+            "staged detached process".to_string(),
+            Arc::new(FixedTaskOutput),
+        )
+        .expect("task allocation");
     let (release, held) = tokio::sync::oneshot::channel();
     driver.spawn(async move {
         let _ = held.await;
@@ -12614,24 +12616,26 @@ async fn host_drop_lets_go_of_recorded_bash_before_releasing_the_session_lock() 
 /// owner keeps the advisory lock throughout.
 #[tokio::test]
 async fn shutdown_stops_detached_tasks_only_once_the_session_is_closed() {
-    let harness = Harness::new(Vec::new());
-    let session = harness.create().await;
+    let harness = Harness::new(vec![finalized_text_message("started")]);
+    let session = stored_session(&harness).await;
     let handles = harness
         .host
         .local_handles(&session)
         .await
         .expect("live session");
     let registry = handles.task_registry.clone();
-    let (task, cancel, driver) = registry.register_driver(
-        AgentId::Main,
-        "test-call".to_string(),
-        TaskKind::Agent {
-            agent_id: 1,
-            task: "wait for session stop".to_string(),
-        },
-        "agent 1".to_string(),
-        Arc::new(FixedTaskOutput),
-    );
+    let (task, cancel, driver) = registry
+        .register_driver(
+            AgentId::Main,
+            "test-call".to_string(),
+            TaskKind::Agent {
+                agent_id: 1,
+                task: "wait for session stop".to_string(),
+            },
+            "agent 1".to_string(),
+            Arc::new(FixedTaskOutput),
+        )
+        .expect("task allocation");
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
     let journal = handles.journal.clone();
     driver.spawn(async move {
@@ -12868,23 +12872,25 @@ async fn host_drop_reaps_foreground_bash_before_releasing_the_lock() {
 /// reaping keeps that lock until its tracked future actually returns.
 #[tokio::test(start_paused = true)]
 async fn session_owner_retains_the_lock_while_a_non_abortable_task_reaps() {
-    let harness = Harness::new(Vec::new());
-    let session = harness.create().await;
+    let harness = Harness::new(vec![finalized_text_message("started")]);
+    let session = stored_session(&harness).await;
     let handles = harness
         .host
         .local_handles(&session)
         .await
         .expect("live session");
     let registry = handles.task_registry.clone();
-    let (task, cancel, driver) = registry.register_driver(
-        AgentId::Main,
-        "test-call".to_string(),
-        TaskKind::Bash {
-            command: "a deliberately slow reap".to_string(),
-        },
-        "slow reap".to_string(),
-        Arc::new(FixedTaskOutput),
-    );
+    let (task, cancel, driver) = registry
+        .register_driver(
+            AgentId::Main,
+            "test-call".to_string(),
+            TaskKind::Bash {
+                command: "a deliberately slow reap".to_string(),
+            },
+            "slow reap".to_string(),
+            Arc::new(FixedTaskOutput),
+        )
+        .expect("task allocation");
     let driver_registry = registry.clone();
     driver.spawn(async move {
         cancel.cancelled().await;

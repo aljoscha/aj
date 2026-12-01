@@ -500,6 +500,44 @@ async fn concluded(harness: &Harness, session: &str, child: usize) -> (String, S
     found.expect("the sub-agent's box")
 }
 
+/// A failed ID allocation leaves no child run or live task for recovery to settle.
+#[tokio::test]
+async fn refused_task_allocation_starts_no_background_agent() {
+    let harness = Harness::new(vec![
+        calling(
+            "delegate",
+            "call-bg",
+            "agent",
+            serde_json::json!({
+                "task": "must not run", "run_in_background": true,
+            }),
+        ),
+        finalized_text_message("allocation refused"),
+    ]);
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.persistence.refuse_sqlite_task_allocations(true);
+    harness.prompt(&session, "delegate").await;
+    client.pump_until_idle().await;
+    let entries = super::delegation_cancel::entries(&harness, &session);
+    let (at, result) = super::delegation_cancel::result_of(&entries, "call-bg");
+    assert!(
+        result.contains("injected task allocation failure"),
+        "{result}"
+    );
+    assert!(
+        matches!(&entries[at].entry, aj_session::LogEntryKind::Message { message }
+        if matches!(message.as_stored_wire(), Some(Message::ToolResult(result)) if result.is_error))
+    );
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    assert!(handles.task_registry.snapshot().is_empty());
+    assert!(handles.registry.ids().is_empty());
+    assert!(handles.journal.working_subs().is_empty());
+    assert_eq!(stored_count(&harness, &session, "sub_agent_spawn"), 0);
+    assert_eq!(handles.log.lock().await.last_task_id().unwrap(), 0);
+    harness.host.shutdown().await;
+}
+
 /// A session whose main turn started a background sub-agent and ended. The
 /// sub-agent's first inference, returned, is still open.
 async fn background_run() -> (Harness, String, Inference) {

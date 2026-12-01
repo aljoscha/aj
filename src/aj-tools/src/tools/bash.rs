@@ -1006,7 +1006,7 @@ esac
             kind: aj_agent::tool::TaskKind,
             label: String,
             output: Arc<dyn aj_agent::tool::TaskOutputSource>,
-        ) -> aj_agent::tool::StartedTask {
+        ) -> Result<aj_agent::tool::StartedTask, aj_agent::BoxError> {
             self.inner.start_background_task(kind, label, output)
         }
     }

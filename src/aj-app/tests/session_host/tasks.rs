@@ -479,40 +479,46 @@ async fn a_task_end_that_cannot_be_saved_leaves_the_task_recorded() {
 /// left that no record accounts for.
 #[tokio::test]
 async fn a_launch_that_cannot_be_recorded_fails_and_runs_nothing() {
-    let scratch = TempDir::new().unwrap();
-    let marker = scratch.path().join("ran");
-    let command = format!("touch '{}'; sleep 120", marker.display());
-    let harness = Harness::new(starting(std::slice::from_ref(&command)));
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.persistence.refuse_sqlite_task_writes(true, false);
-    harness.prompt(&session, "start it").await;
-    client.pump_until_idle().await;
+    for allocation in [false, true] {
+        let scratch = TempDir::new().unwrap();
+        let marker = scratch.path().join("ran");
+        let command = format!("touch '{}'; sleep 120", marker.display());
+        let harness = Harness::new(starting(std::slice::from_ref(&command)));
+        let session = harness.create().await;
+        let mut client = Client::attach(&harness.host, &session).await;
+        if allocation {
+            harness.persistence.refuse_sqlite_task_allocations(true);
+        } else {
+            harness.persistence.refuse_sqlite_task_writes(true, false);
+        }
+        harness.prompt(&session, "start it").await;
+        client.pump_until_idle().await;
 
-    let result = main_tool_content(&client.canonical(), "call-bash-0").to_string();
-    assert!(result.contains("was not run"), "{result}");
-    assert!(harness.persistence.recorded_tasks(&session).is_empty());
-    assert!(registry(&harness, &session).await.snapshot().is_empty());
-    // The wrapper names the marker in its arguments, so it is found by it.
-    let mentions = |needle: &str| {
-        std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter(|entry| {
-                std::fs::read(entry.path().join("cmdline"))
-                    .is_ok_and(|line| String::from_utf8_lossy(&line).contains(needle))
-            })
-            .count()
-    };
-    let needle = marker.display().to_string();
-    eventually("the wrapper to be gone", || mentions(&needle) == 0).await;
-    assert!(!marker.exists(), "the command ran without a record");
-    let spill = harness._dir.path().join("spill");
-    let left: Vec<_> = std::fs::read_dir(&spill)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    assert!(left.is_empty(), "{left:?}");
-    harness.host.shutdown().await;
+        let result = main_tool_content(&client.canonical(), "call-bash-0").to_string();
+        assert!(result.contains("was not run"), "{result}");
+        assert!(harness.persistence.recorded_tasks(&session).is_empty());
+        assert!(registry(&harness, &session).await.snapshot().is_empty());
+        // The wrapper names the marker in its arguments, so it is found by it.
+        let mentions = |needle: &str| {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    std::fs::read(entry.path().join("cmdline"))
+                        .is_ok_and(|line| String::from_utf8_lossy(&line).contains(needle))
+                })
+                .count()
+        };
+        let needle = marker.display().to_string();
+        eventually("the wrapper to be gone", || mentions(&needle) == 0).await;
+        assert!(!marker.exists(), "the command ran without a record");
+        let spill = harness._dir.path().join("spill");
+        let left: Vec<_> = std::fs::read_dir(&spill)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        harness.host.shutdown().await;
+    }
 }
 
 /// A head switch waits for a branch's tasks and not for their notices: it

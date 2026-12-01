@@ -21,8 +21,10 @@ The runner of `bash` commands is described in the module docs of
 2. `task_stop` is the task-control tool. There is no task polling, list tool,
    or multi-task wait. IDs arrive in started results and task notifications.
 3. One ID space covers bash tasks, background agent runs and Code Mode
-   cells. IDs are minted per session from 1 and shown as `#1`, `#2`. An ID
-   is not used twice, also across restarts.
+   cells. The store allocates and commits each ID before the task is
+   registered or announced. IDs start at 1 and are shown as `#1`, `#2`.
+   An ID is not used twice, also across restarts. A refused allocation
+   fails the background launch.
 4. The tool result of the launching call is the "started" result. A command
    that dies right after launch surfaces through its task notification.
 5. A task notification is always delivered, even when the model already

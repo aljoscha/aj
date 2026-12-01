@@ -2493,9 +2493,9 @@ pub struct RecordedTask {
 /// A session's durable record of background tasks. Its methods run on the
 /// calling task's thread and must not block long.
 pub trait TaskStore: Send + Sync {
-    /// Note that task id `id` is taken, so that a later process does not
-    /// mint it again.
-    fn minted(&self, id: TaskId) -> Result<(), BoxError>;
+    /// Allocate a session-wide id, committing it before returning. A failure
+    /// starts no task. Allocated ids remain used across registry replacement.
+    fn allocate(&self) -> Result<TaskId, BoxError>;
 
     /// Record a running task that outlives this process. On an error
     /// nothing is recorded.
@@ -2524,9 +2524,6 @@ struct TaskRegistryInner {
     /// Where tasks are recorded and where the notification of an ended
     /// task waits for its owner.
     store: Arc<dyn TaskStore>,
-    /// Last minted task id; ids start at 1 and are monotonic per
-    /// session.
-    last_id: TaskId,
     /// Detached drivers that have not returned yet. Status is a user-facing
     /// lifecycle fact, while this map is the ownership fence: a task is not
     /// quiescent until its driver has finished every terminal event and
@@ -2660,7 +2657,6 @@ impl TaskRegistry {
             inner: Arc::new(StdMutex::new(TaskRegistryInner {
                 entries: BTreeMap::new(),
                 store,
-                last_id: 0,
                 drivers: HashMap::new(),
                 cleanups: 0,
                 drivers_aborted: false,
@@ -2682,53 +2678,46 @@ impl TaskRegistry {
         }
     }
 
-    /// Mint a task id and insert its `Running` entry. Driver ownership is added
-    /// separately by [`TaskRegistry::register_driver`].
+    /// Commit identity before any registry state or work can reference it.
+    fn allocate(&self) -> Result<TaskId, BoxError> {
+        let store = Arc::clone(
+            &self
+                .inner
+                .lock()
+                .expect("task registry mutex poisoned")
+                .store,
+        );
+        store.allocate()
+    }
+
     fn register_entry(
         &self,
+        id: TaskId,
         owner: AgentId,
         call_id: String,
         kind: TaskKind,
         label: String,
         output: Arc<dyn TaskOutputSource>,
-    ) -> (TaskId, CancellationToken) {
+    ) -> CancellationToken {
         let cancel = self.root_cancel.child_token();
-        let (id, store) = {
-            let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-            inner.last_id += 1;
-            let id = inner.last_id;
-            inner.entries.insert(
-                id,
-                TaskEntry {
-                    owner,
-                    call_id,
-                    kind,
-                    label,
-                    status: TaskStatus::Running,
-                    started_at: Instant::now(),
-                    cancel: cancel.clone(),
-                    output,
-                    kill_requested: false,
-                    recorded: false,
-                    notice_id: None,
-                },
-            );
-            (id, Arc::clone(&inner.store))
-        };
-        // A task that is recorded saves its id with its record. For the
-        // others this is the only save, and a later process could mint the
-        // id again if it fails.
-        if let Err(error) = store.minted(id) {
-            tracing::warn!(task_id = id, "could not save a minted task id: {error}");
-        }
-        (id, cancel)
-    }
-
-    /// Start minting ids above `last`, the highest id an earlier process
-    /// of this session minted.
-    pub fn seed_last_id(&self, last: TaskId) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.last_id = inner.last_id.max(last);
+        inner.entries.insert(
+            id,
+            TaskEntry {
+                owner,
+                call_id,
+                kind,
+                label,
+                status: TaskStatus::Running,
+                started_at: Instant::now(),
+                cancel: cancel.clone(),
+                output,
+                kill_requested: false,
+                recorded: false,
+                notice_id: None,
+            },
+        );
+        cancel
     }
 
     /// Save task `id` in the session's [`TaskStore`], with the `state` its
@@ -2780,7 +2769,6 @@ impl TaskRegistry {
         if inner.entries.contains_key(&id) {
             return None;
         }
-        inner.last_id = inner.last_id.max(id);
         inner.entries.insert(
             id,
             TaskEntry {
@@ -2828,7 +2816,9 @@ impl TaskRegistry {
         label: String,
         output: Arc<dyn TaskOutputSource>,
     ) -> (TaskId, CancellationToken) {
-        self.register_entry(owner, call_id, kind, label, output)
+        let id = self.allocate().expect("fixture task allocation");
+        let cancel = self.register_entry(id, owner, call_id, kind, label, output);
+        (id, cancel)
     }
 
     /// Register a task whose detached driver must be cancelled and reaped with
@@ -2845,9 +2835,24 @@ impl TaskRegistry {
         kind: TaskKind,
         label: String,
         output: Arc<dyn TaskOutputSource>,
+    ) -> Result<(TaskId, CancellationToken, TaskDriverRegistration), BoxError> {
+        let id = self.allocate()?;
+        Ok(self.register_driver_as(id, owner, call_id, kind, label, output))
+    }
+
+    /// Register an already allocated id without touching the store. A child
+    /// run commits its spawn between allocation and this synchronous handoff.
+    fn register_driver_as(
+        &self,
+        id: TaskId,
+        owner: AgentId,
+        call_id: String,
+        kind: TaskKind,
+        label: String,
+        output: Arc<dyn TaskOutputSource>,
     ) -> (TaskId, CancellationToken, TaskDriverRegistration) {
         let force_abort = matches!(kind, TaskKind::Agent { .. });
-        let (id, cancel) = self.register_entry(owner, call_id, kind, label, output);
+        let cancel = self.register_entry(id, owner, call_id, kind, label, output);
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
         inner.drivers.insert(
             id,
@@ -3121,9 +3126,8 @@ impl TaskRegistry {
     /// Contract: only valid when no driver is running. A host uses it when
     /// a session's head moves to another branch, having refused the switch
     /// while a task was live, so the entries it
-    /// drops are all terminal and belong to the branch being left. The minted-id
-    /// counter is untouched, so a later task cannot reuse an id a client
-    /// still has output for.
+    /// drops are all terminal and belong to the branch being left. The store
+    /// retains allocated ids, so clearing memory cannot reuse one.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
         inner.entries.clear();
@@ -3504,9 +3508,11 @@ mod task_registry_tests {
     }
 
     impl super::TaskStore for RecordingStore {
-        fn minted(&self, id: TaskId) -> Result<(), crate::BoxError> {
+        fn allocate(&self) -> Result<TaskId, crate::BoxError> {
+            self.refused()?;
+            let id = crate::TaskStore::allocate(&self.waiting)?;
             self.minted.lock().unwrap().push(id);
-            Ok(())
+            Ok(id)
         }
 
         fn record(&self, task: &super::RecordedTask) -> Result<(), crate::BoxError> {
@@ -3564,6 +3570,37 @@ mod task_registry_tests {
         assert_eq!(registry.status(id), Some(ended));
         assert_eq!(store.waiting(AgentId::Main).len(), 1);
         assert_eq!(store.notices.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_allocation_registers_nothing() {
+        let store = Arc::new(RecordingStore::default());
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
+        store
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            registry
+                .register_driver(
+                    AgentId::Main,
+                    "call".into(),
+                    TaskKind::Agent {
+                        agent_id: 1,
+                        task: "work".into()
+                    },
+                    "agent 1".into(),
+                    Arc::new(StubOutput)
+                )
+                .is_err()
+        );
+        assert!(registry.snapshot().is_empty());
+        assert!(registry.quiesce(Duration::ZERO).await);
+        assert!(store.minted.lock().unwrap().is_empty());
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (id, _) = register(&registry, AgentId::Main, "works");
+        assert_eq!(id, 1);
     }
 
     /// A recorded task whose end cannot be saved has not ended: it stays
@@ -3676,15 +3713,17 @@ mod task_registry_tests {
         let mut seen = Vec::new();
         for kill in [false, true] {
             let registry = TaskRegistry::new(Arc::new(RecordingStore::default()));
-            let (id, cancel, driver) = registry.register_driver(
-                AgentId::Main,
-                "call".into(),
-                TaskKind::Bash {
-                    command: "sleep 5".into(),
-                },
-                "sleep 5".into(),
-                Arc::new(StubOutput),
-            );
+            let (id, cancel, driver) = registry
+                .register_driver(
+                    AgentId::Main,
+                    "call".into(),
+                    TaskKind::Bash {
+                        command: "sleep 5".into(),
+                    },
+                    "sleep 5".into(),
+                    Arc::new(StubOutput),
+                )
+                .expect("task allocation");
             registry.record(id, serde_json::json!({})).expect("record");
             let (probe, tx) = (registry.clone(), tokio::sync::oneshot::channel());
             let (tx, rx) = tx;
@@ -3703,8 +3742,12 @@ mod task_registry_tests {
         }
         assert_eq!(seen, vec![false, true]);
 
-        // An earlier registry's id is taken up as it is, once.
-        let registry = TaskRegistry::new(Arc::new(RecordingStore::default()));
+        // The store retains IDs independently of the registry being restored.
+        let store = Arc::new(RecordingStore::default());
+        for _ in 0..7 {
+            crate::TaskStore::allocate(store.as_ref()).unwrap();
+        }
+        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
         let resumed = registry.resume_driver(
             7,
             AgentId::Main,
@@ -3740,9 +3783,9 @@ mod task_registry_tests {
         drop(driver);
         let (next, _) = register(&registry, AgentId::Main, "b");
         assert_eq!(next, 8, "ids continue above a resumed one");
-        registry.seed_last_id(20);
-        let (next, _) = register(&registry, AgentId::Main, "c");
-        assert_eq!(next, 21);
+        let replacement = TaskRegistry::new(store);
+        let (next, _) = register(&replacement, AgentId::Main, "c");
+        assert_eq!(next, 9, "replacing the registry needs no counter seeding");
     }
 
     #[test]
@@ -3832,16 +3875,18 @@ mod task_registry_tests {
     #[tokio::test(start_paused = true)]
     async fn terminal_status_does_not_quiesce_before_the_detached_driver_returns() {
         let registry = TaskRegistry::default();
-        let (id, _cancel, driver) = registry.register_driver(
-            AgentId::Main,
-            "test-call".to_string(),
-            TaskKind::Agent {
-                agent_id: 1,
-                task: "park after status".to_string(),
-            },
-            "agent 1".to_string(),
-            Arc::new(StubOutput),
-        );
+        let (id, _cancel, driver) = registry
+            .register_driver(
+                AgentId::Main,
+                "test-call".to_string(),
+                TaskKind::Agent {
+                    agent_id: 1,
+                    task: "park after status".to_string(),
+                },
+                "agent 1".to_string(),
+                Arc::new(StubOutput),
+            )
+            .expect("task allocation");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         driver.spawn(async move {
@@ -3866,15 +3911,17 @@ mod task_registry_tests {
     #[tokio::test(start_paused = true)]
     async fn dropping_an_unspawned_registration_settles_its_task() {
         let registry = TaskRegistry::default();
-        let (id, _, driver) = registry.register_driver(
-            AgentId::Main,
-            "test-call".to_string(),
-            TaskKind::Bash {
-                command: "not spawned".to_string(),
-            },
-            "not spawned".to_string(),
-            Arc::new(StubOutput),
-        );
+        let (id, _, driver) = registry
+            .register_driver(
+                AgentId::Main,
+                "test-call".to_string(),
+                TaskKind::Bash {
+                    command: "not spawned".to_string(),
+                },
+                "not spawned".to_string(),
+                Arc::new(StubOutput),
+            )
+            .expect("task allocation");
         assert!(!registry.quiesce(Duration::ZERO).await);
         drop(driver);
         assert_eq!(registry.status(id), Some(TaskStatus::Killed));
@@ -3898,13 +3945,15 @@ mod task_registry_tests {
                 if abort_before_registration {
                     registry.abort_drivers();
                 }
-                let (id, _, driver) = registry.register_driver(
-                    AgentId::Main,
-                    "test-call".to_string(),
-                    kind,
-                    "pending".to_string(),
-                    Arc::new(StubOutput),
-                );
+                let (id, _, driver) = registry
+                    .register_driver(
+                        AgentId::Main,
+                        "test-call".to_string(),
+                        kind,
+                        "pending".to_string(),
+                        Arc::new(StubOutput),
+                    )
+                    .expect("task allocation");
                 if !abort_before_registration {
                     registry.abort_drivers();
                 }
@@ -4025,6 +4074,42 @@ impl SessionContextWrapper {
         }
     }
 
+    fn started_task(
+        &self,
+        id: TaskId,
+        kind: TaskKind,
+        label: String,
+        output: Arc<dyn TaskOutputSource>,
+    ) -> StartedTask {
+        // The owner comes from `agent_id()` rather than the field, so
+        // the identity that owns a task and the identity the `task_*`
+        // tools authorize against are one expression and cannot drift
+        // apart.
+        let owner = self.agent_id();
+        let (id, cancel, driver) = self.task_registry.register_driver_as(
+            id,
+            owner,
+            self.call_id.clone(),
+            kind,
+            label.clone(),
+            output,
+        );
+        let events = TaskEventSink::new(
+            self.parent_bus.clone(),
+            self.task_registry.clone(),
+            owner,
+            id,
+            self.call_id.clone(),
+            label,
+        );
+        StartedTask {
+            id,
+            cancel,
+            events,
+            driver,
+        }
+    }
+
     fn spawn_child<'b>(
         &'b mut self,
         task: String,
@@ -4055,6 +4140,12 @@ impl SessionContextWrapper {
             if self.cancellation.is_cancelled() {
                 return Err("cancelled by user".into());
             }
+            // A refused allocation must leave no child thread to recover.
+            let task_id = if matches!(mode, SpawnMode::Background) {
+                Some(self.task_registry.allocate()?)
+            } else {
+                None
+            };
             // Get the next agent ID
             let agent_id = self.session_state.next_sub_agent_id();
 
@@ -4124,7 +4215,8 @@ impl SessionContextWrapper {
                         agent_id,
                         task: task.clone(),
                     };
-                    let started = self.start_background_task(
+                    let started = self.started_task(
+                        task_id.expect("background allocation committed"),
                         kind.clone(),
                         format!("agent {agent_id}"),
                         output_dyn,
@@ -4326,33 +4418,9 @@ impl ToolContext for SessionContextWrapper {
         kind: TaskKind,
         label: String,
         output: Arc<dyn TaskOutputSource>,
-    ) -> StartedTask {
-        // The owner comes from `agent_id()` rather than the field, so
-        // the identity that owns a task and the identity the `task_*`
-        // tools authorize against are one expression and cannot drift
-        // apart.
-        let owner = self.agent_id();
-        let (id, cancel, driver) = self.task_registry.register_driver(
-            owner,
-            self.call_id.clone(),
-            kind,
-            label.clone(),
-            output,
-        );
-        let events = TaskEventSink::new(
-            self.parent_bus.clone(),
-            self.task_registry.clone(),
-            owner,
-            id,
-            self.call_id.clone(),
-            label,
-        );
-        StartedTask {
-            id,
-            cancel,
-            events,
-            driver,
-        }
+    ) -> Result<StartedTask, crate::BoxError> {
+        let id = self.task_registry.allocate()?;
+        Ok(self.started_task(id, kind, label, output))
     }
 }
 
@@ -9132,7 +9200,7 @@ mod event_protocol_tests {
                 },
                 "sleep 30".to_string(),
                 Arc::new(NoOutput),
-            );
+            )?;
             let registry = ctx.task_registry();
             let owner = registry
                 .summary(started.id)
