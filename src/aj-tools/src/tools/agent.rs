@@ -239,328 +239,138 @@ mod tests {
         }
     }
 
-    /// A `ToolContext` whose `spawn_agent` always fails. Lets us
-    /// exercise the bubbled-error path without standing up a real
-    /// agent runtime.
-    struct FailingSpawnContext {
-        tasks: crate::testing::DummyToolContext,
-    }
-
-    impl ToolContext for FailingSpawnContext {
-        fn working_directory(&self) -> PathBuf {
-            PathBuf::from("/tmp")
-        }
-
-        fn spawn_agent<'a>(
-            &'a mut self,
-            _task: String,
-            _mode: SpawnMode,
-        ) -> Pin<
-            Box<
-                dyn std::future::Future<Output = Result<SpawnResult, aj_agent::BoxError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move { Err("model exploded".into()) })
-        }
-
-        fn emit_update<'a>(
-            &'a mut self,
-            _partial: ToolDetails,
-        ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-            Box::pin(async {})
-        }
-
-        fn cancellation(&self) -> CancellationToken {
-            CancellationToken::new()
-        }
-
-        fn task_registry(&self) -> TaskRegistry {
-            self.tasks.task_registry()
-        }
-
-        fn agent_id(&self) -> AgentId {
-            self.tasks.agent_id()
-        }
-
-        fn start_background_task(
-            &mut self,
-            kind: TaskKind,
-            label: String,
-            output: Arc<dyn TaskOutputSource>,
-        ) -> StartedTask {
-            self.tasks.start_background_task(kind, label, output)
-        }
-    }
-
-    /// On success, the tool wires the sub-agent's report into both
-    /// channels: the wire `content` carries the report text so the
-    /// parent model can read it, and `details` is the structured
-    /// `SubAgentReport` triple used for rendering / persistence.
-    #[tokio::test]
-    async fn execute_returns_sub_agent_report_outcome() {
-        let mut ctx = StubSpawnContext {
-            last_task: None,
-            last_mode: None,
-            tasks: Default::default(),
-            response: SpawnResult::Completed(SpawnedAgent {
-                agent_id: 7,
-                report: "investigation complete".to_string(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            }),
-        };
-
-        let outcome = AgentTool
-            .execute(
-                &mut ctx,
-                AgentInput {
-                    task: "scan the codebase".to_string(),
-                    description: None,
-                    run_in_background: false,
-                },
-            )
-            .await
-            .expect("execute");
-
-        // The task we forwarded to spawn_agent must round-trip through
-        // the input verbatim — the tool hasn't started rewriting it.
-        assert_eq!(ctx.last_task.as_deref(), Some("scan the codebase"));
-        // The default is a blocking spawn.
-        assert_eq!(ctx.last_mode, Some(SpawnMode::Blocking));
-
-        assert!(!outcome.is_error);
-
-        // Wire content is the report text so the parent model sees
-        // exactly what the sub-agent produced.
-        let wire = outcome
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                UserContent::Text(t) => Some(t.text.as_str()),
-                UserContent::Image(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
-        assert_eq!(wire, "investigation complete");
-
-        match outcome.details {
-            ToolDetails::SubAgentReport {
+    #[test]
+    fn completed_spawns_preserve_reports_and_flag_incomplete_results() {
+        for conclusion in [
+            SubAgentConclusion::Completed,
+            SubAgentConclusion::Truncated,
+            SubAgentConclusion::Failed,
+        ] {
+            let outcome = spawn_outcome(
+                "scan".into(),
+                SpawnResult::Completed(SpawnedAgent {
+                    agent_id: 7,
+                    report: "findings".into(),
+                    conclusion,
+                }),
+            );
+            assert_eq!(
+                outcome.is_error,
+                conclusion != SubAgentConclusion::Completed
+            );
+            let [UserContent::Text(wire)] = outcome.content.as_slice() else {
+                panic!("expected one text block: {:?}", outcome.content);
+            };
+            if conclusion == SubAgentConclusion::Truncated {
+                assert!(wire.text.starts_with("findings"));
+                assert!(wire.text.contains("truncated"));
+            } else {
+                assert_eq!(wire.text, "findings");
+            }
+            let ToolDetails::SubAgentReport {
                 agent_id,
                 task,
                 report,
-            } => {
-                assert_eq!(agent_id, 7);
-                assert_eq!(task, "scan the codebase");
-                assert_eq!(report, "investigation complete");
-            }
-            other => panic!("expected SubAgentReport, got {other:?}"),
+            } = outcome.details
+            else {
+                panic!("expected SubAgentReport");
+            };
+            assert_eq!(
+                (agent_id, task.as_str(), report.as_str()),
+                (7, "scan", "findings")
+            );
         }
     }
 
-    /// A truncated sub-agent (final message hit the token cap) still
-    /// delivers its partial report, but the tool result is flagged
-    /// `is_error` and the wire content carries an explicit truncation
-    /// note so the parent model doesn't take the cut-off text as final.
-    #[tokio::test]
-    async fn truncated_sub_agent_is_flagged_and_annotated() {
-        let mut ctx = StubSpawnContext {
-            last_task: None,
-            last_mode: None,
-            tasks: Default::default(),
-            response: SpawnResult::Completed(SpawnedAgent {
-                agent_id: 3,
-                report: "partial findings".to_string(),
-                conclusion: aj_agent::events::SubAgentConclusion::Truncated,
-            }),
-        };
-
-        let outcome = AgentTool
-            .execute(
-                &mut ctx,
-                AgentInput {
-                    task: "scan".to_string(),
-                    description: None,
-                    run_in_background: false,
-                },
-            )
-            .await
-            .expect("execute");
-
-        assert!(outcome.is_error, "a truncated report is flagged");
-        let wire = outcome
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                UserContent::Text(t) => Some(t.text.as_str()),
-                UserContent::Image(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
-        assert!(
-            wire.contains("partial findings"),
-            "the text is delivered: {wire}"
-        );
-        assert!(wire.contains("truncated"), "with a truncation note: {wire}");
-
-        // The structured details keep the raw report (the box renders it
-        // under its own truncated glyph); only the model-facing wire
-        // content carries the note.
-        match outcome.details {
-            ToolDetails::SubAgentReport { report, .. } => {
-                assert_eq!(report, "partial findings");
-            }
-            other => panic!("expected SubAgentReport, got {other:?}"),
-        }
-    }
-
-    /// Defensive: a `Failed` conclusion cannot reach the `Completed` spawn
-    /// arm today (a failure arrives as an `Err` from `spawn_agent`), but if
-    /// it ever did, the tool result must still be flagged `is_error` so the
-    /// model never reads a failure as a clean success.
-    #[tokio::test]
-    async fn a_failed_completed_spawn_is_still_flagged() {
-        let mut ctx = StubSpawnContext {
-            last_task: None,
-            last_mode: None,
-            tasks: Default::default(),
-            response: SpawnResult::Completed(SpawnedAgent {
-                agent_id: 4,
-                report: "sub-agent failed: boom".to_string(),
-                conclusion: aj_agent::events::SubAgentConclusion::Failed,
-            }),
-        };
-
-        let outcome = AgentTool
-            .execute(
-                &mut ctx,
-                AgentInput {
-                    task: "scan".to_string(),
-                    description: None,
-                    run_in_background: false,
-                },
-            )
-            .await
-            .expect("execute");
-
-        assert!(outcome.is_error, "a failed report must be flagged");
-    }
-
-    /// The optional `description` field is part of the model-facing
-    /// schema but doesn't change the structured outcome — we keep it
-    /// for backwards compatibility with the existing tool contract
-    /// even though the new renderer doesn't read it.
-    #[tokio::test]
-    async fn description_input_does_not_affect_outcome() {
-        let mut ctx = StubSpawnContext {
-            last_task: None,
-            last_mode: None,
-            tasks: Default::default(),
-            response: SpawnResult::Completed(SpawnedAgent {
-                agent_id: 1,
-                report: "ok".to_string(),
-                conclusion: aj_agent::events::SubAgentConclusion::Completed,
-            }),
-        };
-
-        let outcome = AgentTool
-            .execute(
-                &mut ctx,
-                AgentInput {
-                    task: "do thing".to_string(),
-                    description: Some("a friendly headline".to_string()),
-                    run_in_background: false,
-                },
-            )
-            .await
-            .expect("execute");
-
-        match outcome.details {
-            ToolDetails::SubAgentReport { task, report, .. } => {
-                assert_eq!(task, "do thing");
-                assert_eq!(report, "ok");
-            }
-            other => panic!("expected SubAgentReport, got {other:?}"),
-        }
-    }
-
-    /// `spawn_agent` failures propagate as `Err` so the agent runtime
-    /// can fold them into its standard error-tool_result synthesis.
-    #[tokio::test]
-    async fn spawn_failure_bubbles_up_as_error() {
-        let mut ctx = FailingSpawnContext {
-            tasks: Default::default(),
-        };
-        let result = AgentTool
-            .execute(
-                &mut ctx,
-                AgentInput {
-                    task: "doomed".to_string(),
-                    description: None,
-                    run_in_background: false,
-                },
-            )
-            .await;
-
-        assert!(result.is_err(), "spawn failure should bubble up");
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("model exploded"),
-            "unexpected error string: {err}"
-        );
-    }
-
-    /// `run_in_background: true` requests a background spawn and maps
-    /// the `Started` result onto the started outcome: a plain-text
-    /// summary naming both ids, with the "you will be notified" hint
-    /// on the wire.
-    #[tokio::test]
-    async fn background_input_returns_started_outcome() {
-        let mut ctx = StubSpawnContext {
-            last_task: None,
-            last_mode: None,
-            tasks: Default::default(),
-            response: SpawnResult::Started {
+    #[test]
+    fn background_spawn_names_both_ids_and_promises_notification() {
+        let outcome = spawn_outcome(
+            "scan".into(),
+            SpawnResult::Started {
                 agent_id: 2,
                 task_id: 5,
             },
+        );
+        assert!(!outcome.is_error);
+        let [UserContent::Text(wire)] = outcome.content.as_slice() else {
+            panic!("expected one text block: {:?}", outcome.content);
         };
+        let summary = "agent 2 started in background (task #5)";
+        assert!(wire.text.starts_with(summary));
+        assert!(wire.text.contains("You will be notified"));
+        let ToolDetails::Text {
+            summary: actual, ..
+        } = outcome.details
+        else {
+            panic!("expected Text details");
+        };
+        assert_eq!(actual, summary);
+    }
 
-        let outcome = AgentTool
+    #[tokio::test]
+    async fn execute_forwards_the_task_and_selects_the_spawn_mode() {
+        for (background, mode, response) in [
+            (
+                false,
+                SpawnMode::Blocking,
+                SpawnResult::Completed(SpawnedAgent {
+                    agent_id: 7,
+                    report: "findings".into(),
+                    conclusion: SubAgentConclusion::Completed,
+                }),
+            ),
+            (
+                true,
+                SpawnMode::Background,
+                SpawnResult::Started {
+                    agent_id: 2,
+                    task_id: 5,
+                },
+            ),
+        ] {
+            let mut ctx = StubSpawnContext {
+                last_task: None,
+                last_mode: None,
+                response,
+                tasks: Default::default(),
+            };
+            let outcome = AgentTool
+                .execute(
+                    &mut ctx,
+                    AgentInput {
+                        task: "scan the codebase".into(),
+                        description: None,
+                        run_in_background: background,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(ctx.last_task.as_deref(), Some("scan the codebase"));
+            assert_eq!(ctx.last_mode, Some(mode));
+            assert!(!outcome.is_error);
+            assert!(matches!(
+                (background, outcome.details),
+                (true, ToolDetails::Text { .. }) | (false, ToolDetails::SubAgentReport { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_bubbles_up_as_error() {
+        let error = AgentTool
             .execute(
-                &mut ctx,
+                &mut crate::testing::DummyToolContext::default(),
                 AgentInput {
-                    task: "long research".to_string(),
+                    task: "scan".into(),
                     description: None,
-                    run_in_background: true,
+                    run_in_background: false,
                 },
             )
             .await
-            .expect("execute");
-
-        assert_eq!(ctx.last_mode, Some(SpawnMode::Background));
-        assert!(!outcome.is_error);
-
-        let wire = outcome
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                UserContent::Text(t) => Some(t.text.as_str()),
-                UserContent::Image(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
+            .unwrap_err();
         assert!(
-            wire.starts_with("agent 2 started in background (task #5)"),
-            "wire: {wire:?}"
+            error.to_string().contains("spawn_agent not supported"),
+            "{error}"
         );
-        assert!(wire.contains("You will be notified"), "wire: {wire:?}");
-
-        match outcome.details {
-            ToolDetails::Text { summary, .. } => {
-                assert_eq!(summary, "agent 2 started in background (task #5)");
-            }
-            other => panic!("expected Text details, got {other:?}"),
-        }
     }
 }
