@@ -99,11 +99,15 @@ interface and the same commands.
   command's answer to the client that issued it (section 5.6).
 - **Head switching.** Refused with 409 `conflict` unless the session is
   quiesced: no turn, no agent run, no Code Mode cell and no task of any
-  agent runs, and no input or task notification waits to be delivered. The
-  refusal says what is in the way and what clears it: stopping the task,
-  the `continue` action, or withdrawing the input. So nothing runs or
-  waits on a branch the session is not on. A switch stores nothing, so a
-  host restart does not remember it unless something was done after it. A
+  agent runs, and no input waits to be delivered. The refusal says what
+  is in the way and what clears it: stopping the task, the `continue`
+  action, or withdrawing the input. So nothing runs and no input waits
+  on a branch the session is not on. A task notification that waits does
+  not refuse a switch. It stays stored with the thread it waits on, is
+  not counted in `task_notifications` on a branch that does not show that
+  thread, and is delivered when a turn next runs on its thread. A switch
+  stores nothing, so a host restart does not remember it unless something
+  was done after it. A
   switch to an earlier entry starts the draft of a branch, which the first
   prompt there creates. A switch happens whole or not at all: whatever can
   refuse it is checked before the head moves, and a refused switch leaves

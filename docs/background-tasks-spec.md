@@ -289,5 +289,7 @@ made may or may not have run.
 A cell that never yielded belongs to its `exec` call, which the open answers
 as interrupted.
 
-A head switch is refused while any task runs or a task notification is
-undelivered ([remote control](remote-control-spec.md), section 4).
+A head switch is refused while any task runs
+([remote control](remote-control-spec.md), section 4). A task notification
+that waits does not refuse it. The notification stays with its thread and is
+delivered when a turn next runs there.

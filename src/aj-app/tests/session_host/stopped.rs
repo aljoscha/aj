@@ -282,6 +282,152 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     revived.host.shutdown().await;
 }
 
+/// Leave the branch on which a task notification waits for `owner`, run a
+/// turn on another branch and come back.
+///
+/// The other branch starts before the entry that holds `before`, so it
+/// shows neither the task nor a sub-agent spawned after that entry. The
+/// notification must stay where it is: the turn there is told nothing of
+/// it, the `state` a client is sent there counts none, and the stored row
+/// is untouched. Back on the first branch a client is told of it again.
+async fn away_and_back(
+    harness: &Harness,
+    session: &str,
+    requests: &mut UnboundedReceiver<Inference>,
+    before: &str,
+    owner: AgentId,
+) {
+    let waiting = rows(harness, session, "pending");
+    assert_eq!(waiting.len(), 1, "one notification waits: {waiting:?}");
+    let tip = {
+        let handles = harness.host.local_handles(session).await.unwrap();
+        let log = handles.log.lock().await;
+        log.head().cloned().expect("a head")
+    };
+    let head = |target| Command::Head {
+        changes: Default::default(),
+        target,
+    };
+    let fork = HeadTarget::Before(entry_with(harness, session, before));
+    let switched = harness.host.command(session, head(fork)).await;
+    switched.expect("a waiting notification does not hold the branch");
+
+    let mut client = Client::attach(&harness.host, session).await;
+    let counted =
+        |client: &Client| [AgentId::Main, owner].map(|agent| client.chat.task_notifications(agent));
+    assert_eq!(counted(&client), [0, 0], "none waits on this branch");
+    harness.prompt(session, "another way").await;
+    let inference = next(requests).await;
+    let told = said(&inference);
+    assert_eq!(told, ["another way"], "the other branch's turn");
+    inference.answer(finalized_text_message("gone another way"));
+    client.pump_until_idle().await;
+    assert_eq!(counted(&client), [0, 0], "none waits on this branch");
+    assert!(delivered(harness, session).await.is_empty());
+    assert_eq!(rows(harness, session, "pending"), waiting);
+
+    command(harness, session, head(HeadTarget::Entry(tip))).await;
+    let client = Client::attach(&harness.host, session).await;
+    assert_eq!(client.chat.task_notifications(owner), 1, "it waits here");
+}
+
+/// A task notification that waits for a stopped agent does not hold the
+/// branch. The user cancels a turn, the background command it started
+/// ends, and the session moves to another branch and back. The
+/// notification is delivered once, by the user's next prompt on the
+/// branch it waits on.
+#[tokio::test]
+async fn a_waiting_task_notification_stays_on_its_branch_across_a_head_switch() {
+    let scratch = TempDir::new().unwrap();
+    let gate = scratch.path().join("gate");
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "start it and go on").await;
+    next(&mut requests).await.answer(background(&gate));
+    let _cancelled = next(&mut requests).await;
+    let main = AgentId::Main;
+    command(&harness, &session, Command::Cancel { agent: main }).await;
+    client.pump_until_idle().await;
+    ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, main).await;
+
+    away_and_back(
+        &harness,
+        &session,
+        &mut requests,
+        "start it and go on",
+        main,
+    )
+    .await;
+
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "what came of it?").await;
+    let inference = next(&mut requests).await;
+    let told = said(&inference);
+    let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
+    assert_eq!(count(TASK_ENDED), 1, "{told:?}");
+    assert_eq!(count("another way"), 0, "{told:?}");
+    inference.answer(finalized_text_message("it finished"));
+    client.pump_until_idle().await;
+    assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
+    assert_eq!(delivered(&harness, &session).await.len(), 1);
+    assert_eq!(client.chat.task_notifications(main), 0);
+    harness.host.shutdown().await;
+}
+
+/// The same for a stopped sub-agent's notification, across a switch to a
+/// branch that does not show the sub-agent: a message to the sub-agent,
+/// back on its branch, delivers it once.
+#[tokio::test]
+async fn a_stopped_sub_agents_task_notification_stays_on_its_branch_across_a_head_switch() {
+    let scratch = TempDir::new().unwrap();
+    let gate = scratch.path().join("gate");
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "delegate it").await;
+    let delegate = serde_json::json!({"task": "look into it"});
+    let call = calling("delegating", "call-sub", "agent", delegate);
+    next(&mut requests).await.answer(call);
+    let found = finalized_text_message("the sub found nothing");
+    next(&mut requests).await.answer(found);
+    let reported = finalized_text_message("nothing to report");
+    next(&mut requests).await.answer(reported);
+    client.pump_until_idle().await;
+
+    let sub = AgentId::Sub(1);
+    resume(&harness, &session, 1, "run it").await;
+    next(&mut requests).await.answer(background(&gate));
+    let _cancelled = next(&mut requests).await;
+    command(&harness, &session, Command::Cancel { agent: sub }).await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    eventually("the cancelled turn to be stored as stopped", || {
+        handles.journal.turn(sub) == aj_session::TurnState::Stopped
+    })
+    .await;
+    ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, sub).await;
+
+    away_and_back(&harness, &session, &mut requests, "delegate it", sub).await;
+    assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);
+
+    resume(&harness, &session, 1, "what came of it?").await;
+    let inference = next(&mut requests).await;
+    let told = said(&inference);
+    let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
+    assert_eq!(count(TASK_ENDED), 1, "{told:?}");
+    assert_eq!(told.last().map(String::as_str), Some("what came of it?"));
+    inference.answer(finalized_text_message("it finished"));
+    eventually("the sub-agent's turn to end", || {
+        handles.journal.turn(sub) == aj_session::TurnState::Idle
+    })
+    .await;
+    assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
+    assert_eq!(delivered_to(&harness, &session, sub).await.len(), 1);
+    assert!(delivered(&harness, &session).await.is_empty());
+    drop(handles);
+    harness.host.shutdown().await;
+}
+
 /// A sub-agent whose turn the user cancelled is stopped as the main agent
 /// is: the end of a command it started wakes nobody, and a message to the
 /// sub-agent runs a turn that takes the notification.

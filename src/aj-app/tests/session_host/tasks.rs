@@ -515,24 +515,24 @@ async fn a_launch_that_cannot_be_recorded_fails_and_runs_nothing() {
     harness.host.shutdown().await;
 }
 
-/// A head switch waits for a branch's tasks and their notices: it is
-/// refused while a task runs and while its notice is undelivered, and it
-/// lets go of nothing. Once the notice is in the transcript the branch can
-/// be left.
+/// A head switch waits for a branch's tasks and not for their notices: it
+/// is refused while a task runs and lets go of nothing. A notice that
+/// waits does not hold the branch. It stays with it, so it does not wait
+/// on the branch the session moves to, and waits again on the way back,
+/// where a turn takes it.
 #[tokio::test]
-async fn a_head_switch_waits_for_a_branchs_tasks_and_their_notices() {
+async fn a_head_switch_waits_for_a_branchs_tasks_and_leaves_their_notices() {
     let scratch = TempDir::new().unwrap();
     let gate = scratch.path().join("gate");
     let (harness, session, recorded) = started(&[gated(&gate)]).await;
     let (task, pid) = recorded[0];
     let (root, tip) = root_and_tip(&harness, &session).await;
     let tasks = registry(&harness, &session).await;
-    let refusal = |refused: Result<CommandOutcome, HostError>| match refused {
+
+    let said = match switch(&harness, &session, &root).await {
         Err(HostError::Conflict { reason }) => reason,
         other => panic!("the switch was not refused: {other:?}"),
     };
-
-    let said = refusal(switch(&harness, &session, &root).await);
     assert!(
         said.contains("1 background tasks are still running") && said.contains("stop them"),
         "{said}"
@@ -543,21 +543,22 @@ async fn a_head_switch_waits_for_a_branchs_tasks_and_their_notices() {
     assert_eq!(root_and_tip(&harness, &session).await.1, tip);
 
     // The task ends with no host up, so the next one restores its notice
-    // and starts no turn for it. The notice holds the head as well.
+    // and starts no turn for it.
     harness.host.shutdown().await;
     std::fs::write(&gate, "").unwrap();
     eventually("the command to finish", || !process_running(pid)).await;
     let revived = harness.revive(vec![finalized_text_message("noted")]);
     let tasks = registry(&revived, &session).await;
     assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
-    let said = refusal(switch(&revived, &session, &root).await);
-    assert!(
-        said.contains("notification is waiting") && said.contains("with Continue"),
-        "{said}"
-    );
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
-    assert_eq!(root_and_tip(&revived, &session).await.1, tip);
+    switch(&revived, &session, &root)
+        .await
+        .expect("a notice that waits does not hold the branch");
+    assert_eq!(root_and_tip(&revived, &session).await.1, root);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
+    assert!(tasks.snapshot().is_empty(), "the other branch has no tasks");
 
+    switch(&revived, &session, &tip).await.expect("back");
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
     let mut client = Client::attach(&revived.host, &session).await;
     revived
         .host
@@ -566,11 +567,7 @@ async fn a_head_switch_waits_for_a_branchs_tasks_and_their_notices() {
         .expect("continue");
     client.pump_until_idle().await;
     assert_eq!(delivered(&revived, &session).await.len(), 1);
-    switch(&revived, &session, &root)
-        .await
-        .expect("nothing is left on the branch");
-    assert_eq!(root_and_tip(&revived, &session).await.1, root);
-    assert!(tasks.snapshot().is_empty(), "the other branch has no tasks");
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
     revived.host.shutdown().await;
 }
 

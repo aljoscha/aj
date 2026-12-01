@@ -1544,11 +1544,18 @@ impl Driver {
     }
 
     /// Refuse a head switch unless the session is quiesced: nothing
-    /// runs for any agent, and nothing accepted waits to be delivered.
+    /// runs for any agent, and no queued message waits to be delivered.
     ///
     /// Live work therefore exists only on the thread the session is
     /// on, and a switch has nothing to carry over, let go of or take up.
     /// The refusal names what is in the way and how to clear it.
+    ///
+    /// A task notification that waits is no reason to refuse. An agent
+    /// that waits for the user takes none by itself, so a refusal would
+    /// make the user run the model before they could leave the branch.
+    /// The notification stays stored with the thread it was filed on, as
+    /// it does when the session is opened on another branch, and a turn
+    /// on that thread takes it.
     fn require_quiesced(&self) -> Result<(), HostError> {
         let core = &self.session.core;
         let (agents, tasks) = self.running_work();
@@ -1567,16 +1574,6 @@ impl Driver {
                 "a queued message is waiting: withdraw it, or deliver it with Continue \
                  (for a sub-agent, by sending it a message)"
                     .into(),
-            );
-        }
-        if waiting
-            .iter()
-            .any(|(_, waiting)| waiting.notifications() > 0)
-        {
-            blocking.push(
-                "a finished task's notification is waiting: deliver it with Continue \
-                 (for a sub-agent, by sending it a message)"
-                    .to_string(),
             );
         }
         if blocking.is_empty() {
@@ -1619,8 +1616,8 @@ impl Driver {
     ///
     /// Refused unless the session is quiesced (see
     /// [`Self::require_quiesced`]): a mid-turn switch would let the running
-    /// turn persist onto the wrong branch, and work that waits would be
-    /// delivered on a branch it was not accepted on. On success the state
+    /// turn persist onto the wrong branch, and a queued message is not left
+    /// behind on a branch the session is no longer on. On success the state
     /// that belonged to the branch being left is reset, the agent is
     /// reseeded from the new branch, a fresh epoch is minted and `reset`
     /// published.
