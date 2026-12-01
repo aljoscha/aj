@@ -364,8 +364,11 @@ hasnt('stored diff old header suppressed', '--- a/');
 hasnt('stored diff new header suppressed', '+++ b/');
 check('compact diff path renders once', rendered.split('/home/me/y.rs').length - 1 === 1);
 // Tool executions are siblings of the assistant bubble, not nested inside
-// it (matching the TUI). The bubble for a1 must close before its tools.
-const a1box = divRegion(elements['messages'].innerHTML, 'id="entry-a1"');
+// it (matching the TUI). In full mode a1 has one bubble, which must close
+// before its tools. Focus mode splits thinking and prose into separate bubbles.
+const fullView = await renderData(sessionData);
+fire(fullView.headerButtons['toggle-focus'], 'click');
+const a1box = divRegion(fullView.elements['messages'].innerHTML, 'id="entry-a1"');
 check('assistant bubble present for a turn with text', a1box.includes('Reading the file'));
 check('tool execution is a sibling, not nested in the assistant bubble', !!a1box && !a1box.includes('tool-execution'));
 
@@ -725,9 +728,8 @@ for (const name of ['agent', 'oracle']) {
 console.log('focused transcript');
 {
   const view = await renderData(sessionData);
-  fire(view.headerButtons['toggle-focus'], 'click');
   const html = view.elements.messages.innerHTML;
-  check('focus is an explicit transcript mode', view.elements['header-container'].innerHTML.includes('aria-pressed="true">Focus'));
+  check('focus is the default transcript mode', view.elements['header-container'].innerHTML.includes('aria-pressed="true">Focus'));
   check('thinking forms a group before prose', /<summary>thinking ×1<\/summary>[\s\S]*Let me look around.[\s\S]*<\/details>[\s\S]*Reading the file/.test(html));
   check('activity counts calls once and preserves failures and task results',
     html.includes('read_file ×2 · bash ×1 · edit ×1 · edit_file ×3 · agent ×1 · task results ×1 · 1 failed'));
@@ -738,6 +740,7 @@ console.log('focused transcript');
 }
 {
   const view = await renderData(sessionData);
+  fire(view.headerButtons['toggle-focus'], 'click');
   fire(view.headerButtons['toggle-tools'], 'click');
   fire(view.headerButtons['toggle-focus'], 'click');
   check('global expansion carries into focus mode', view.elements.messages.innerHTML.includes('class="activity-group" open'));
@@ -757,7 +760,8 @@ if (process.argv.includes('--browser')) {
     };
     await page.setContent(read('template.html').replace(/{{(\w+)}}/g, (_, key) => replacements[key]));
     await page.locator('#entry-a3').waitFor();
-    await page.locator('[data-action="toggle-focus"]').click();
+    check('browser: focus is selected on load',
+      await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true');
     const groups = page.locator('.activity-group');
     check('browser: focused groups are collapsed', await groups.count() > 0 && await page.locator('.activity-group[open]').count() === 0);
     check('browser: prose visible, thinking hidden',

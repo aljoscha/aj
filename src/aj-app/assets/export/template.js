@@ -1426,7 +1426,7 @@
   // INITIALIZATION
   // ============================================================
 
-  let focused = false;
+  let focused = true;
   let thinkingExpanded = true;
   let toolsExpanded = false;
 
