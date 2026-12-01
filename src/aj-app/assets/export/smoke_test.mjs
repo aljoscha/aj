@@ -5,9 +5,10 @@
 // A cargo test launches this script when Node is available. Rust tests cover
 // the server-side assembly, while this covers the client-side rendering.
 //
-//   node src/aj/assets/export/smoke_test.mjs
+//   node src/aj-app/assets/export/smoke_test.mjs
 //
-// Exits non-zero on the first failed assertion.
+// Add --browser to exercise native details, shortcuts, and navigation with Playwright.
+// Exits non-zero if any assertion fails.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -202,6 +203,8 @@ async function renderData(data) {
   // the real rendered markup so navigation remains observable.
   const scrolledTargets = [];
   const scrollCalls = [];
+  const headerButtons = Object.fromEntries(['toggle-focus', 'toggle-tools', 'toggle-thinking']
+    .map((action) => [action, makeEl('button')]));
   const documentShim = {
     getElementById: (id) => {
       if (elements[id]) return elements[id];
@@ -215,7 +218,11 @@ async function renderData(data) {
       return renderedElement;
     },
     createElement: (tag) => makeEl(tag),
-    querySelector: () => null,
+    querySelector: (sel) => {
+      const button = headerButtons[sel.match(/data-action="([^"]+)"/)?.[1]];
+      if (button) button._on = {};
+      return button || null;
+    },
     querySelectorAll: (sel) => (sel === '[data-entry-filter]' ? entryFilterButtons : []),
     addEventListener: () => {},
   };
@@ -244,7 +251,7 @@ async function renderData(data) {
   if (!elements['messages'].innerHTML) {
     throw new Error('renderer did not produce output (data load failed?)');
   }
-  return { elements, entryFilterButtons, scrolledTargets, scrollCalls };
+  return { elements, entryFilterButtons, scrolledTargets, scrollCalls, headerButtons };
 }
 
 const { elements, entryFilterButtons, scrollCalls } = await renderData(sessionData);
@@ -713,6 +720,85 @@ for (const name of ['agent', 'oracle']) {
   check(name + ' audit delegation is not model inference',
     header.includes('1 user, 2 assistant, 2 tool results') &&
     !header.includes('audit-only-model') && !header.includes('999'));
+}
+
+console.log('focused transcript');
+{
+  const view = await renderData(sessionData);
+  fire(view.headerButtons['toggle-focus'], 'click');
+  const html = view.elements.messages.innerHTML;
+  check('focus is an explicit transcript mode', view.elements['header-container'].innerHTML.includes('aria-pressed="true">Focus'));
+  check('thinking forms a group before prose', /<summary>thinking ×1<\/summary>[\s\S]*Let me look around.[\s\S]*<\/details>[\s\S]*Reading the file/.test(html));
+  check('activity counts calls once and preserves failures and task results',
+    html.includes('read_file ×2 · bash ×1 · edit ×1 · edit_file ×3 · agent ×1 · task results ×1 · 1 failed'));
+  check('activity groups start collapsed', !html.includes('class="activity-group" open') && !html.includes('class="activity-group err" open'));
+  check('prose remains outside activity', /<\/details><div class="msg assistant"[^>]*id="entry-a2"/.test(html));
+  check('delegated transcript remains available', html.includes('sub-agent finding'));
+  check('mixed assistant has unique entry anchor', html.split('id="entry-a1"').length === 2);
+}
+{
+  const view = await renderData(sessionData);
+  fire(view.headerButtons['toggle-tools'], 'click');
+  fire(view.headerButtons['toggle-focus'], 'click');
+  check('global expansion carries into focus mode', view.elements.messages.innerHTML.includes('class="activity-group" open'));
+}
+
+if (process.argv.includes('--browser')) {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH, args: ['--no-sandbox'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const replacements = {
+      TITLE: 'Export test', CSS: read('template.css'), APP_JS: read('template.js'),
+      MARKED_JS: read('vendor/marked.min.js'), LICENSES: '',
+      SESSION_DATA: zlib.gzipSync(JSON.stringify(sessionData)).toString('base64'),
+    };
+    await page.setContent(read('template.html').replace(/{{(\w+)}}/g, (_, key) => replacements[key]));
+    await page.locator('#entry-a3').waitFor();
+    await page.locator('[data-action="toggle-focus"]').click();
+    const groups = page.locator('.activity-group');
+    check('browser: focused groups are collapsed', await groups.count() > 0 && await page.locator('.activity-group[open]').count() === 0);
+    check('browser: prose visible, thinking hidden',
+      await page.getByText('Reading the file.', { exact: true }).isVisible() &&
+      !await page.getByText('Let me look around.', { exact: true }).isVisible());
+    await groups.first().locator(':scope > summary').click();
+    check('browser: individual summary opens thinking', await page.getByText('Let me look around.', { exact: true }).isVisible());
+    await page.keyboard.press('Alt+o');
+    check('browser: Alt+O opens all activity and output',
+      await page.locator('.activity-group[open]').count() === await groups.count() &&
+      await page.locator('.tool-output.expandable:not(.expanded)').count() === 0 &&
+      await page.locator('.subagent:not([open])').count() === 0);
+    await page.keyboard.press('Alt+o');
+    check('browser: Alt+O closes all activity', await page.locator('.activity-group[open]').count() === 0);
+    await page.locator('[data-entry-filter="tools"]').click();
+    await page.locator('.tree-node[data-id="r1"]').click();
+    await page.locator('#tool-call-c1').waitFor({ state: 'visible' });
+    check('browser: tool navigation opens its activity ancestors', await page.locator('#tool-call-c1').isVisible());
+    await page.locator('[data-entry-filter="subagents"]').click();
+    await page.locator('.tree-node[data-id="sm"]').click();
+    await page.locator('#entry-sm').waitFor({ state: 'visible' });
+    check('browser: child navigation opens nested disclosures', await page.locator('#entry-sm').isVisible());
+    await page.locator('#tree-search').fill('o');
+    await page.keyboard.press('Alt+o');
+    check('browser: shortcut leaves search editing alone', await page.locator('#entry-sm').isVisible());
+    await page.locator('#tree-search').fill('');
+    await page.locator('[data-action="toggle-focus"]').click();
+    check('browser: full mode restored without duplicated anchors',
+      await groups.count() === 0 && await page.locator('#entry-a1').count() === 1);
+    await page.locator('[data-action="toggle-focus"]').click();
+    await page.keyboard.press('Alt+o');
+    await page.locator('.tree-node[data-id="u1b"]').click();
+    check('browser: mode and expansion survive branch navigation',
+      await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true' &&
+      await page.locator('.activity-group[open]').count() > 0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    check('browser: mobile transcript fits viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    check('browser: no renderer errors', errors.length === 0);
+  } finally {
+    await browser.close();
+  }
 }
 
 console.log('');

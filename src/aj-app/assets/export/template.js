@@ -488,7 +488,7 @@
       '<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>';
   }
 
-  function renderAssistant(entry) {
+  function renderAssistant(entry, fragment = false, anchor = true) {
     const msg = entry.message;
 
     // Build the message body (text, thinking, error) first. Tool calls
@@ -514,15 +514,16 @@
     // empty "Assistant" box hanging above its tool executions.
     let html = '';
     if (body) {
-      html += '<div class="msg assistant" id="entry-' + escapeHtml(entry.id) + '">' + copyLinkButton(entry.id) +
+      html += '<div class="msg assistant" ' + (anchor ? 'id="entry-' + escapeHtml(entry.id) + '"' : '') + '>' + copyLinkButton(entry.id) +
         '<div class="role">Assistant <span class="model">' + escapeHtml(msg.model || '') + '</span></div>' +
         body + '</div>';
-    } else {
+    } else if (anchor) {
       // Tool-only assistant messages have no bubble, but their sidebar row still
       // needs a stable target immediately before the rendered tool blocks.
       html += '<span class="entry-anchor" id="entry-' + escapeHtml(entry.id) + '"></span>';
     }
 
+    if (fragment) return html;
     for (const block of msg.content || []) {
       if (block.type === 'tool_call') html += renderToolCall(block);
     }
@@ -539,12 +540,10 @@
   }
 
   function renderSubAgent(spawn) {
-    let html = '<details class="subagent" id="subagent-' + escapeHtml(String(spawn.agent_id)) + '"><summary>' +
+    let html = '<details class="subagent" id="subagent-' + escapeHtml(String(spawn.agent_id)) + '"' + (toolsExpanded ? ' open' : '') + '><summary>' +
       '<span class="sub-head">sub-agent #' + escapeHtml(String(spawn.agent_id)) + '</span> ' +
       '<span class="sub-task">' + escapeHtml(normalize(spawn.task || '')) + '</span></summary>';
-    for (const e of subThread.get(spawn.agent_id) || []) {
-      html += renderEntrySafe(e);
-    }
+    html += renderTranscript(subThread.get(spawn.agent_id) || []);
     return html + '</details>';
   }
 
@@ -725,8 +724,9 @@
 
     const firstTs = entries.length ? entries[0].timestamp : null;
     let html = '<div class="header"><h1>Session: ' + escapeHtml(data.session_id || 'unknown') + '</h1>' +
-      '<div class="help-bar"><span class="help-hint">T toggle thinking \u00b7 O toggle tools</span>' +
+      '<div class="help-bar"><span class="help-hint">T toggle thinking \u00b7 Alt+O toggle tools</span>' +
       '<div class="help-actions">' +
+      '<button type="button" class="header-toggle-btn" data-action="toggle-focus" aria-pressed="' + focused + '">Focus</button>' +
       '<button type="button" class="header-toggle-btn" data-action="toggle-thinking">Toggle thinking</button>' +
       '<button type="button" class="header-toggle-btn" data-action="toggle-tools">Toggle tools</button>' +
       '<button type="button" class="download-json-btn" data-action="download-json" title="Download session as JSONL">\u2193 JSONL</button>' +
@@ -750,6 +750,83 @@
 
   function infoItem(label, value) {
     return '<span class="info-label">' + escapeHtml(label) + ':</span><span class="info-value">' + escapeHtml(value) + '</span>';
+  }
+
+  // Like the live focused transcript, prose ends an activity group, even
+  // inside a mixed thinking/text message. Results belong to their call and
+  // never count as another invocation.
+  function renderTranscript(transcript) {
+    if (!focused) return transcript.map(renderEntrySafe).join('');
+    let html = '';
+    let group = null;
+    function activity(body, names = [], failures = 0, outcomes = []) {
+      if (!group) group = { body: '', counts: new Map(), failures: 0, outcomes: [] };
+      group.body += body;
+      for (const name of names) group.counts.set(name, (group.counts.get(name) || 0) + 1);
+      group.failures += failures;
+      group.outcomes.push(...outcomes);
+    }
+    function finish() {
+      if (!group) return;
+      const fields = [...group.counts].map(([name, count]) => name + ' ×' + count);
+      if (!fields.length) fields.push('Activity');
+      if (group.failures) fields.push(group.failures + ' failed');
+      for (const outcome of ['failed', 'stopped']) {
+        const count = group.outcomes.filter((o) => o === outcome).length;
+        if (count) fields.push(count + ' task' + (count === 1 ? '' : 's') + ' ' + outcome);
+      }
+      html += '<details class="activity-group' + (group.failures || group.outcomes.length ? ' err' : '') +
+        '"' + (toolsExpanded ? ' open' : '') + '><summary>' +
+        escapeHtml(fields.join(' · ')) + '</summary>' + group.body + '</details>';
+      group = null;
+    }
+    for (const entry of transcript) {
+      try {
+        const m = entry.type === 'message' && entry.message;
+        if (m && m.role === 'assistant') {
+          let anchor = true;
+          for (const block of m.content || []) {
+            if (block.type !== 'thinking' && block.type !== 'text') continue;
+            if (block.type === 'text' && !block.text) continue;
+            const body = renderAssistant({ ...entry, message: { ...m, content: [block], error: null } }, true, anchor);
+            anchor = false;
+            if (block.type === 'thinking') activity(body, ['thinking']);
+            else if (block.text) { finish(); html += body; }
+          }
+          if (m.error) {
+            finish();
+            html += renderAssistant({ ...entry, message: { ...m, content: [] } }, true, anchor);
+            anchor = false;
+          }
+          const calls = (m.content || []).filter((b) => b.type === 'tool_call');
+          const runs = renderSpawnedRuns(entry);
+          if (calls.length || runs) {
+            activity((anchor ? '<span id="entry-' + escapeHtml(entry.id) + '"></span>' : '') +
+              calls.map(renderToolCall).join('') + runs, calls.map((c) => c.name),
+              calls.filter((c) => resultByCallId.get(c.id)?.is_error).length);
+          }
+        } else if (m && m.role === 'tool_activity') {
+          const body = renderEntrySafe(entry);
+          if (!body) continue;
+          const inner = m.message || {};
+          const calls = (inner.content || []).filter((b) => b.type === 'tool_call');
+          activity(body, calls.map((c) => c.name),
+            calls.filter((c) => activityResults.get(activityKey(entry, c.id))?.is_error).length);
+        } else if (m && m.role === 'task_notification') {
+          const o = m.outcome || {};
+          activity(renderEntrySafe(entry), ['task results'], 0,
+            o.status === 'killed' ? ['stopped'] : o.status === 'failed' && o.code == null ? ['failed'] : []);
+        } else {
+          const body = renderEntrySafe(entry);
+          if (body) { finish(); html += body; }
+        }
+      } catch (e) {
+        finish();
+        html += '<div class="error-text">[failed to render entry ' + escapeHtml(entry.id) + ']</div>';
+      }
+    }
+    finish();
+    return html;
   }
 
   // ============================================================
@@ -1303,13 +1380,9 @@
     attachHeaderHandlers();
 
     const messages = document.getElementById('messages');
-    let html = '';
-    // Sub-agent entries are not rendered in the main flow; they appear in
-    // the collapsible box under the assistant that spawned them.
-    for (const entry of pathTo(leafId)) {
-      if (entry.thread !== 'subagent') html += renderEntrySafe(entry);
-    }
-    messages.innerHTML = html;
+    // Sub-agent entries render inside their owning call, not the main flow.
+    messages.innerHTML = renderTranscript(pathTo(leafId).filter((e) => e.thread !== 'subagent'));
+    applyDisplayState();
 
     // Render the tree last and in isolation: it already rendered the
     // transcript, so a tree failure leaves the content intact.
@@ -1338,6 +1411,9 @@
         }
         const el = document.getElementById(scrollTargetId(scrollToEntryId)) || document.getElementById('entry-' + scrollToEntryId);
         if (el) {
+          for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+            if (parent.tagName === 'DETAILS') parent.open = true;
+          }
           el.scrollIntoView({ block: 'start' });
           el.classList.add('highlight');
           setTimeout(() => el.classList.remove('highlight'), 2000);
@@ -1350,21 +1426,37 @@
   // INITIALIZATION
   // ============================================================
 
+  let focused = false;
   let thinkingExpanded = true;
   let toolsExpanded = false;
 
   function toggleThinking() {
     thinkingExpanded = !thinkingExpanded;
+    applyDisplayState();
+  }
+
+  function applyDisplayState() {
     document.querySelectorAll('.thinking-text').forEach((el) => { el.style.display = thinkingExpanded ? '' : 'none'; });
     document.querySelectorAll('.thinking-collapsed').forEach((el) => { el.style.display = thinkingExpanded ? 'none' : 'block'; });
+    applyToolOutputState();
   }
 
   function toggleTools() {
     toolsExpanded = !toolsExpanded;
+    document.querySelectorAll('.activity-group, .subagent').forEach((el) => { el.open = toolsExpanded; });
+    applyDisplayState();
+  }
+
+  function applyToolOutputState() {
     document.querySelectorAll('.tool-output.expandable').forEach((el) => { el.classList.toggle('expanded', toolsExpanded); });
   }
 
   function attachHeaderHandlers() {
+    const f = document.querySelector('[data-action="toggle-focus"]');
+    if (f) f.addEventListener('click', () => {
+      focused = !focused;
+      navigateTo(currentLeafId, 'none', currentTargetId);
+    });
     const t = document.querySelector('[data-action="toggle-thinking"]');
     const o = document.querySelector('[data-action="toggle-tools"]');
     const d = document.querySelector('[data-action="download-json"]');
@@ -1552,14 +1644,15 @@
   function isEditable(el) {
     if (!el) return false;
     const tag = el.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON';
+    return el.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON';
   }
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { searchInput.value = ''; searchQuery = ''; renderTree(); }
-    if (isEditable(document.activeElement)) return;
-    const key = e.key.toLowerCase();
-    if (key === 't') { e.preventDefault(); toggleThinking(); }
+    if (e.ctrlKey || e.metaKey || e.repeat) return;
+    if (isEditable(document.activeElement) && !(e.altKey && document.activeElement.tagName === 'BUTTON')) return;
+    const key = e.altKey && e.code === 'KeyO' ? 'o' : e.key.toLowerCase();
+    if (key === 't' && !e.altKey) { e.preventDefault(); toggleThinking(); }
     else if (key === 'o') { e.preventDefault(); toggleTools(); }
   });
 

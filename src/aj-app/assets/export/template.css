@@ -286,3 +286,11 @@ pre code { background: none; padding: 0; }
 .subagent[open] > summary { margin-bottom: 10px; }
 .sub-head { color: var(--user); text-transform: uppercase; letter-spacing: .05em; }
 .sub-task { color: var(--muted); font-weight: 400; font-size: 13px; }
+
+/* Focused activity uses native details for mouse and keyboard expansion. */
+.activity-group { margin: 18px 0; }
+.activity-group > summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.activity-group.err > summary { color: var(--err); }
+.activity-group > summary:focus-visible { outline: 2px solid var(--link); outline-offset: 4px; }
+.activity-group[open] { border-left: 1px solid var(--border); padding-left: 12px; }
+.header-toggle-btn[aria-pressed="true"] { border-color: var(--link); color: var(--link); }
