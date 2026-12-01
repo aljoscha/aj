@@ -89,16 +89,20 @@ async fn an_idle_prompt_is_stored_before_it_is_acknowledged() {
 
     // At a fork point a prompt the store refuses is refused, and creates
     // no branch. The fork point is still there for one that can be saved.
-    let (root, _) = root_and_head(&harness, &session).await;
-    switch_to(&harness, &session, &root, false).await;
-    let stored = harness.stored(&session);
+    let (root, tip) = root_and_head(&harness, &session).await;
     harness.persistence.refuse_sqlite_entry_writes(true);
+    // Head-only switches write nothing, even while entry writes are refused.
+    for entry in [&root, &tip, &root] {
+        switch_to(&harness, &session, entry, false).await;
+    }
+    let stored = harness.stored(&session);
     let refused = harness.host.command(&session, prompt("forked")).await;
     let said = refused.expect_err("the save was refused").to_string();
     assert!(said.contains("the prompt could not be saved"), "{said}");
     harness.persistence.refuse_sqlite_entry_writes(false);
     client.pump_until_idle().await;
     assert_eq!(harness.stored(&session), stored);
+    assert_eq!(queued_kind(&handles.journal, AgentId::Main), None);
     {
         let log = handles.log.lock().await;
         assert!(log.is_draft(), "no fork was created");
@@ -114,6 +118,14 @@ async fn an_idle_prompt_is_stored_before_it_is_acknowledged() {
         stored_prompts(&harness, &session),
         ["first", "saved", "forked"]
     );
+    let stored = harness.stored(&session);
+    let forked = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["message"]["content"][0]["text"] == "forked")
+        .unwrap();
+    assert_eq!(forked["parent_id"], root.as_str());
     drop(handles);
     harness.host.shutdown().await;
 }

@@ -307,11 +307,10 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
     revived.host.shutdown().await;
 }
 
-/// Accepting a queued message, withdrawing one and accepting the first
-/// prompt of a branch are stored before they take effect: a refused write
-/// refuses the command and leaves the session as it was.
+/// Accepting or withdrawing queued input commits before taking effect.
+/// A refused write leaves the queue unchanged, including after a restart.
 #[tokio::test]
-async fn a_change_that_cannot_be_saved_is_refused_and_changes_nothing() {
+async fn a_queue_change_that_cannot_be_saved_is_refused_and_changes_nothing() {
     let answer = vec![finalized_text_message("slow enough to queue behind")];
     let harness = Harness::with_provider(scripted(answer, 1, Duration::from_millis(30)));
     let session = harness.create().await;
@@ -343,59 +342,6 @@ async fn a_change_that_cannot_be_saved_is_refused_and_changes_nothing() {
     assert_eq!(queued_text(&handles.journal, AgentId::Main), "queued");
     drop(handles);
     revived.host.shutdown().await;
-
-    // No head switch is saved, so nothing refuses one. The first prompt at
-    // a fork point is: it creates the branch, and a refused save refuses the
-    // prompt and creates nothing.
-    let harness = Harness::new(vec![
-        finalized_text_message("done"),
-        finalized_text_message("on the fork"),
-    ]);
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "first").await;
-    client.pump_until_idle().await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    let (root, tip) = {
-        let log = handles.log.lock().await;
-        let root = log.system_prompt_id().cloned().expect("a root");
-        (root, log.head().cloned().expect("a head"))
-    };
-    let head = |entry: &String| Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(entry.clone()),
-    };
-    harness.persistence.refuse_sqlite_entry_writes(true);
-    for entry in [&root, &tip, &root] {
-        let moved = harness.host.command(&session, head(entry)).await;
-        assert!(moved.is_ok(), "{moved:?}");
-    }
-    let stored = harness.stored(&session);
-    let refused = harness.host.command(&session, prompt("forked")).await;
-    let said = refused.expect_err("the save was refused").to_string();
-    assert!(said.contains("the prompt could not be saved"), "{said}");
-    assert_eq!(harness.stored(&session), stored);
-    assert_eq!(queued_kind(&handles.journal, AgentId::Main), None);
-    {
-        let log = handles.log.lock().await;
-        assert!(log.is_draft(), "no fork was created");
-        assert_eq!(log.head(), Some(&root));
-    }
-    // The fork point is still there for a prompt that can be saved.
-    harness.persistence.refuse_sqlite_entry_writes(false);
-    client.pump_until_idle().await;
-    harness.prompt(&session, "forked").await;
-    client.pump_until_idle().await;
-    assert!(!handles.log.lock().await.is_draft());
-    let stored = harness.stored(&session);
-    let records = stored.as_array().unwrap().iter();
-    let forked: Vec<_> = records
-        .filter(|record| record["message"]["content"][0]["text"] == "forked")
-        .collect();
-    assert_eq!(forked.len(), 1);
-    assert_eq!(forked[0]["parent_id"], root.as_str());
-    drop(handles);
-    harness.host.shutdown().await;
 }
 
 /// A settings change is recorded before it is staged, so one the session
