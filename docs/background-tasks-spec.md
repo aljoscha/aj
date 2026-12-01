@@ -55,7 +55,8 @@ The runner of `bash` commands is described in the module docs of
 ### 2.1 `bash` with `run_in_background: true`
 
 - **Record first.** No command runs before its task record is saved
-  ([principles](principles.md), rule 6). A refused record fails the call.
+  ([principles](principles.md), "Work that outlives the host"). A refused
+  record fails the call.
 - **Files.** Output and exit files are named `aj-bash-XXXXXX.log` and
   `.exit` ([session storage](session-storage.md) says where). The output
   file stays for the model to read until it is 30 days old.
@@ -130,7 +131,7 @@ task:
   account: the output tail with the standard budgets and markers, and
   `Command failed with exit code: N` for a nonzero status.
 - **It ends with the host**, however the host ends
-  ([principles](principles.md), rule 6).
+  ([principles](principles.md), "Work that outlives the host").
 - **Files.** They are removed when the result is built. The output file
   stays when the result names it: as the full output of a truncated tail,
   or because a process the command left behind is still running, which the

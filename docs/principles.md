@@ -2,7 +2,8 @@
 
 How AJ treats state: what survives, who owns it, and what a client sees. This
 page states rules and the reasons for them. It names no functions, tables or
-wire fields. A change that breaks a rule changes this page first, or is wrong.
+wire fields, and it does not record how a single case came out. The specs do
+that. A change that breaks a rule changes this page first, or is wrong.
 
 ## What is durable
 
@@ -31,48 +32,44 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
 ## Rules
 
 1. **The store is the truth.** Memory is a cache of it. Any of it can be
-   dropped and read again. The store assigns order and identity. Memory holds
-   no second model of the session that has to be kept in step.
+   dropped and read again. The store assigns order and identity. Entries are
+   never changed or removed. Reading changes nothing.
 
-2. **Commit, then act.** Accepting something means committing it. The agent
-   holds a message, a client is told, and an effect starts only after the
-   commit. A refused commit refuses the action and leaves memory as it was. A
-   store that fails ends the session, which is then opened again. There is no
-   fallback.
+2. **Commit, then act.** Accepting something means committing it. Nothing is
+   held, announced or started before the commit. A commit that fails fails
+   the action and leaves memory as it was. There is no fallback that goes on
+   without the store.
 
 3. **Writes are explicit, and what changes together commits together.** A
-   component that wants something stored asks the store, names the thread, and
-   is told where it landed. Nothing is stored as a side effect of an
-   announcement. An input that waited becomes its message in one transaction,
-   so it is delivered once. A status that changes with an entry is written
-   with that entry.
+   component that wants something stored asks the store. Nothing is stored as
+   a side effect of an announcement. A change that spans several facts is one
+   transaction, so neither a reader nor a crash sees half of it.
 
-4. **Store once, derive the rest.** No fact is stored twice. Totals are sums
-   over what is stored, not counters kept beside it.
+4. **Store once, derive the rest.** No fact is stored twice. A thread that
+   continues from another copies nothing. Totals are sums over what is
+   stored, not counters kept beside it.
 
 5. **Quit is a crash.** Quitting writes nothing a crash would not have
-   written. Opening is a function of stored state and can be repeated. It
-   settles a turn that was left open. A tool call runs at most once: one
-   without a result is answered "interrupted, may or may not have run".
-   Nothing continues by itself. The client offers to continue.
+   written, so there is one way back in. Opening is a function of stored
+   state and can be repeated. A cancel is not a quit: it is the user's act
+   and is stored as one.
 
-   A cancel is not a quit. It is the user ending a turn, so the turn is
-   closed in the store: every open tool call gets a result, with the output
-   it had, a sub-agent's run that a call waited for gets its end, and the
-   turn is marked as stopped by the user.
+6. **Only the user restarts work.** An agent whose turn was cancelled or cut
+   short waits for the user. What arrives for it meanwhile is stored and
+   starts nothing. An effect runs at most once: a tool call without a result
+   is answered as interrupted and never run again.
 
-6. **Work that outlives the host is recorded before it starts.** Everything
+7. **Work that outlives the host is recorded before it starts.** Everything
    else the host starts dies with it, by a mechanism that needs no cleanup
-   code to run.
+   code to run. It is not resumed, and its owner is told it was lost.
 
-7. **Work belongs to a thread. Views belong to a client.** Inputs, turns,
-   tasks and goals hang off the thread they are for. A client reads committed
-   state from the store by position and adds what is in flight on top. What is
-   in flight is lossy and nothing is rebuilt from it. A client that attaches
-   late converges with one that watched from the start.
+8. **Work belongs to a thread. Views belong to a client.** Inputs, turns,
+   tasks and goals hang off the thread they are for. A client shows committed
+   state plus what is in flight. What is in flight is lossy and nothing is
+   rebuilt from it. A client that attaches late converges with one that
+   watched from the start.
 
-8. **One host per session.** A lock enforces it. Several hosts may share the
-   store, and one that finds it busy waits.
+9. **One host per session.** Several hosts may share the store.
 
 ## Cost
 
@@ -80,38 +77,24 @@ AJ carries the complexity its user experience needs and does the work its
 workload needs. These are aims to weigh, not limits. A design that misses one
 says why.
 
+- Cost follows activity, not size. An idle session does no work. Neither does
+  a quiet task.
+- Opening a session costs what is shown and what the model needs, not what is
+  stored.
 - One commit per entry. A prompt and its answer are two.
-- Opening a session reads the model context and one screen, not the session.
-- An idle session does no work. Neither does a quiet task.
-- The host holds a transcript once.
-- One mechanism per job. A second one needs a reason.
 
 ## Strength
 
 A commit survives a crash of the host. The newest commits can be lost when the
 machine loses power. That is enough.
 
-Task output lives in files outside the store. They are deleted with their
-session, and when they are older than 30 days.
-
-## Not goals
-
-- Two hosts writing one session.
-- Running a tool call again after a crash.
-- Continuing an interrupted turn without the user.
-- Keeping a response that was cut off mid-stream, or counting its usage.
-- Resuming work that lived in the host. Its owner is told it was lost.
-- Limiting what a running task writes.
-
 ## Words
 
 - **Session**: what a user opens, lists and resumes. It holds threads.
 - **Thread**: one line of entries with one agent working on it: the main
   line, a line that continues from an entry of another, or a sub-agent's.
-  A thread that continues from another copies nothing.
 - **Branch**: a thread plus the ones it continues from. The word a user sees.
-- **Entry**: one committed item of a thread. Entries are never changed or
-  removed.
+- **Entry**: one committed item of a thread.
 - **Input**: a prompt the host accepted while its agent was busy. It waits,
   then becomes a message.
 - **Task**: background work with an ID.

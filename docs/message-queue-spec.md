@@ -91,10 +91,11 @@ section 4). A turn that fails with a fatal error is not followed by one, and
 neither is a turn the user cancelled. The input stays, and `continue` or the
 next prompt delivers it.
 
-The store owns inputs ([principles](principles.md), rules 2 and 3). A prompt,
-a steer or a removal takes effect once it is committed, and a refused commit
-refuses the command. Clients show the box from `QueueUpdate` events, which
-carry what the store holds and are not stored themselves.
+The store owns inputs ([principles](principles.md), "Commit, then act" and
+"Writes are explicit"). A prompt, a steer or a removal takes effect once it
+is committed, and a refused commit refuses the command. Clients show the box
+from `QueueUpdate` events, which carry what the store holds and are not
+stored themselves.
 
 ## 3. Cancellation
 

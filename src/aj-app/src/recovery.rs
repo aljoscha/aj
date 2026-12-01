@@ -107,7 +107,8 @@ pub struct RecoveredSubAgent {
 ///
 /// The steps, in order. Each is safe to repeat and to stop after:
 ///
-/// 1. The main agent's tool calls without a result are answered (rule 5).
+/// 1. The main agent's tool calls without a result are answered
+///    (`docs/principles.md`, "Only the user restarts work").
 /// 2. Each sub-agent run left with its turn working is closed, and each
 ///    sub-agent the last host left work for has its open calls answered.
 /// 3. Each task record that ended unwatched has its notification saved and
