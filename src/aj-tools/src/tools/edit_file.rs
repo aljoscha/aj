@@ -23,7 +23,7 @@
 //! [`execution_mode`]: ToolDefinition::execution_mode
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aj_agent::tool::{
     DiffDetails, ExecutionMode, ToolContext, ToolDefinition, ToolDetails, ToolOutcome, WireDiff,
@@ -32,6 +32,9 @@ use aj_agent::tool::{
 use aj_models::types::UserContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use super::file_error;
+use crate::path::display_relative;
 
 const DESCRIPTION: &str = r#"
 Edit files by doing exact string replacement.
@@ -90,14 +93,14 @@ impl ToolDefinition for EditFileTool {
     ) -> Result<ToolOutcome, aj_agent::BoxError> {
         let path = Path::new(&input.path);
         if !path.is_absolute() {
-            return Ok(error_outcome(
+            return Ok(file_error(
                 &input.path,
                 format!("Path must be absolute, got: {}", input.path),
             ));
         }
 
         if !path.exists() {
-            return Ok(error_outcome(
+            return Ok(file_error(
                 &input.path,
                 format!("File '{}' does not exist", input.path),
             ));
@@ -106,7 +109,7 @@ impl ToolDefinition for EditFileTool {
         let original_content = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(e) => {
-                return Ok(error_outcome(
+                return Ok(file_error(
                     &input.path,
                     format!("Failed to read file '{}': {}", input.path, e),
                 ));
@@ -125,7 +128,7 @@ impl ToolDefinition for EditFileTool {
             input.replace_all,
         ) {
             Ok(content) => content,
-            Err(err) => return Ok(error_outcome(&input.path, err.message(&input))),
+            Err(err) => return Ok(file_error(&input.path, err.message(&input))),
         };
 
         let display_path = display_relative(path, &ctx.working_directory());
@@ -135,7 +138,7 @@ impl ToolDefinition for EditFileTool {
         let wire = wire_diff(&display_path, &normalized, &new_content);
 
         if let Err(e) = fs::write(path, &new_content) {
-            return Ok(error_outcome(
+            return Ok(file_error(
                 &input.path,
                 format!("Failed to write file '{}': {}", input.path, e),
             ));
@@ -331,12 +334,6 @@ fn apply_edit(
     Err(EditError::NotFound)
 }
 
-/// Resolve `path` against `cwd` for display, falling back to the raw
-/// path when stripping fails (e.g. the file lives outside the cwd).
-fn display_relative(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
-}
-
 /// Cap on the fenced diff returned to the model. A larger change is
 /// summarized instead so a broad rewrite cannot flood the context.
 const WIRE_DIFF_MAX_BYTES: usize = 16 * 1024;
@@ -355,24 +352,6 @@ fn render_wire_content(path: &str, wire: WireDiff) -> String {
         );
     }
     wire.fenced
-}
-
-/// Build a [`ToolOutcome`] for a recoverable error. The model gets the
-/// human-readable error string as the tool result and `is_error: true`
-/// so it can correct the call; the user sees the same string in the
-/// CLI's error rendering via the bridge. The summary falls back to the
-/// raw path so even non-absolute or otherwise-unusable paths surface
-/// something meaningful in collapsed views.
-fn error_outcome(path: &str, error: String) -> ToolOutcome {
-    ToolOutcome {
-        structured_content: None,
-        content: vec![UserContent::text(error.clone())],
-        details: ToolDetails::Text {
-            summary: PathBuf::from(path).display().to_string(),
-            body: error,
-        },
-        is_error: true,
-    }
 }
 
 #[cfg(test)]

@@ -22,15 +22,16 @@
 //! line-based `offset` / `limit` parameters are rejected on image
 //! paths.
 
-use std::{fs, path::Path, path::PathBuf};
+use std::{fs, path::Path};
 
 use aj_agent::tool::{ToolContext, ToolDefinition, ToolDetails, ToolOutcome};
 use aj_models::types::UserContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::file_error;
 use crate::image::{self, ResizeOptions, ResizedImage};
-use crate::path::resolve_read_path;
+use crate::path::{display_relative, resolve_read_path};
 use crate::truncate::{READ_MAX_BYTES, READ_MAX_LINES, TruncatedBy, format_size, truncate_head};
 
 const DESCRIPTION: &str = r#"
@@ -157,7 +158,7 @@ impl ToolDefinition for ReadFileTool {
             // a placeholder when the target model can't see images, so the model
             // never receives a broken attachment.
             if input.offset.is_some() || input.limit.is_some() {
-                return Ok(error_outcome(
+                return Ok(file_error(
                     &display_path_bare,
                     "offset/limit are not supported for image files".to_string(),
                 ));
@@ -176,7 +177,7 @@ impl ToolDefinition for ReadFileTool {
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(e) => {
-                return Ok(error_outcome(
+                return Ok(file_error(
                     &input.path,
                     format!("Failed to read file '{}': {}", path.display(), e),
                 ));
@@ -334,30 +335,8 @@ impl ToolDefinition for ReadFileTool {
     }
 }
 
-/// Resolve `path` against `cwd` for display, falling back to the raw
-/// path when stripping fails (e.g. the file lives outside the cwd).
-fn display_relative(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
-}
-
 fn shell_quote_path(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
-}
-
-/// Build a `ToolOutcome` for a recoverable error. The model gets the
-/// human-readable error string as the tool result and `is_error: true`
-/// so it can correct the call; the user sees the same string in the
-/// CLI's error rendering via the bridge.
-fn error_outcome(path: &str, error: String) -> ToolOutcome {
-    ToolOutcome {
-        structured_content: None,
-        content: vec![UserContent::text(error.clone())],
-        details: ToolDetails::Text {
-            summary: PathBuf::from(path).display().to_string(),
-            body: error,
-        },
-        is_error: true,
-    }
 }
 
 /// Read an image file from disk, resize it under the inline image
@@ -425,12 +404,12 @@ async fn read_image_outcome(
     match result {
         Ok(BlockingOutcome::Attachment(outcome)) | Ok(BlockingOutcome::Omitted(outcome)) => outcome,
         Ok(BlockingOutcome::Error { path, message }) => {
-            error_outcome(&path, format!("Failed to read file '{path}': {message}"))
+            file_error(&path, format!("Failed to read file '{path}': {message}"))
         }
         // A panic on the blocking pool shouldn't kill the agent.
         // Surface it as a recoverable tool error pinned to the
         // original path.
-        Err(join_err) => error_outcome(
+        Err(join_err) => file_error(
             &path_for_join,
             format!("Failed to read file '{path_for_join}': image decode task failed: {join_err}"),
         ),
@@ -449,7 +428,7 @@ enum BlockingOutcome {
     /// the textual `[Image omitted: ...]` body. Not an error.
     Omitted(ToolOutcome),
     /// Hard failure reading or decoding; the path is returned so the
-    /// async caller can build an `error_outcome` whose body matches
+    /// async caller can build a `file_error` whose body matches
     /// the established `"Failed to read file '{path}': {reason}"`
     /// wording.
     Error { path: String, message: String },

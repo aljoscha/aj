@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
+/// Display a path relative to `cwd`, or unchanged when it is outside `cwd`.
+pub(crate) fn display_relative(path: &Path, cwd: &Path) -> String {
+    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
+}
+
 const NARROW_NO_BREAK_SPACE: char = '\u{202f}';
 
 /// Resolve a user-supplied path against `cwd` without requiring it to exist.

@@ -18,7 +18,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aj_agent::tool::{
     DiffDetails, ExecutionMode, ToolContext, ToolDefinition, ToolDetails, ToolOutcome,
@@ -26,6 +26,9 @@ use aj_agent::tool::{
 use aj_models::types::UserContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use super::file_error;
+use crate::path::display_relative;
 
 const DESCRIPTION: &str = r#"
 Write a file to the local file system.
@@ -75,7 +78,7 @@ impl ToolDefinition for WriteFileTool {
     ) -> Result<ToolOutcome, aj_agent::BoxError> {
         let path = Path::new(&input.path);
         if !path.is_absolute() {
-            return Ok(error_outcome(
+            return Ok(file_error(
                 &input.path,
                 format!("Path must be absolute, got: {}", input.path),
             ));
@@ -88,7 +91,7 @@ impl ToolDefinition for WriteFileTool {
             Ok(file) => Some(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                return Ok(error_outcome(
+                return Ok(file_error(
                     &input.path,
                     format!("Failed to open existing file '{}': {}", input.path, e),
                 ));
@@ -97,7 +100,7 @@ impl ToolDefinition for WriteFileTool {
         let original_content = if let Some(file) = existing_file.as_mut() {
             let mut content = String::new();
             if let Err(e) = file.read_to_string(&mut content) {
-                return Ok(error_outcome(
+                return Ok(file_error(
                     &input.path,
                     format!("Failed to read existing file '{}': {}", input.path, e),
                 ));
@@ -131,7 +134,7 @@ impl ToolDefinition for WriteFileTool {
                 .and_then(|mut file| file.write_all(input.content.as_bytes()))
         };
         if let Err(e) = write_result {
-            return Ok(error_outcome(
+            return Ok(file_error(
                 &input.path,
                 format!("Failed to write file '{}': {}", input.path, e),
             ));
@@ -146,30 +149,6 @@ impl ToolDefinition for WriteFileTool {
             details,
             is_error: false,
         })
-    }
-}
-
-/// Resolve `path` against `cwd` for display, falling back to the raw
-/// path when stripping fails (e.g. the file lives outside the cwd).
-fn display_relative(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
-}
-
-/// Build a [`ToolOutcome`] for a recoverable error. The model gets the
-/// human-readable error string as the tool result and `is_error: true`
-/// so it can correct the call; the user sees the same string in the
-/// CLI's error rendering via the bridge. The summary falls back to the
-/// raw path so even non-absolute or otherwise-unusable paths surface
-/// something meaningful in collapsed views.
-fn error_outcome(path: &str, error: String) -> ToolOutcome {
-    ToolOutcome {
-        structured_content: None,
-        content: vec![UserContent::text(error.clone())],
-        details: ToolDetails::Text {
-            summary: PathBuf::from(path).display().to_string(),
-            body: error,
-        },
-        is_error: true,
     }
 }
 
