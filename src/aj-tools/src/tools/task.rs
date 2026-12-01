@@ -29,6 +29,7 @@ use crate::truncate::{BASH_MAX_BYTES, BASH_MAX_LINES, TruncatedBy, truncate_tail
 
 const OUTPUT_DESCRIPTION: &str = r#"
 Read the current output and status of a background task.
+The main agent can read any session task. Sub-agents can read only their own.
 
 - With block: true (the default) the call waits until the task reaches a
   terminal status or the timeout elapses, whichever comes first; it returns
@@ -45,6 +46,7 @@ const STOP_DESCRIPTION: &str = r#"
 Stop a background task. Kills the task's process group, waits briefly for it
 to terminate, and reports the final status and output tail. Stopping an
 already-finished task is not an error — it reports the terminal status.
+The main agent can stop any session task. Sub-agents can stop only their own.
 "#;
 
 /// Bounded grace `task_stop` waits for the driver to flip the status
@@ -167,20 +169,10 @@ impl ToolDefinition for TaskStopTool {
     }
 }
 
-/// Whether `caller` is allowed to read or stop a task owned by
-/// `owner`. An agent acts only on tasks it started.
-///
-/// Nobody reaches across, in either direction. A sub-agent cannot
-/// touch its parent's or a sibling's work, and a parent cannot
-/// interfere with a running sub-agent's. Ownership needs no notion of
-/// an agent tree, so nothing here has to change if the shape of that
-/// tree ever does.
-///
-/// A task whose owner has finished is therefore unreachable through
-/// these tools. That is deliberate. Its output stays readable in the
-/// owner's transcript and the task picker can kill it.
+/// The main agent may read or stop any task in its session. Sub-agents
+/// may act only on their own tasks, not their parent's or siblings'.
 fn may_resolve(caller: AgentId, owner: AgentId) -> bool {
-    caller == owner
+    caller == AgentId::Main || caller == owner
 }
 
 /// How an id resolves for a given caller.
@@ -866,37 +858,26 @@ mod tests {
         assert_eq!(ctx.task_registry().status(id), Some(TaskStatus::Killed));
     }
 
-    /// Ownership does not reach down either: a parent may not read or
-    /// stop a task its own sub-agent started, and the refusal does not
-    /// leak the task's label.
     #[tokio::test]
-    async fn main_cannot_resolve_a_sub_agents_task() {
-        let mut ctx = DummyToolContext::default();
-        let registry = ctx.task_registry();
-        let (id, cancel) = register_foreign(&registry, AgentId::Sub(1), "child work");
+    async fn main_can_read_and_stop_a_sub_agents_task() {
+        let mut ctx = DummyToolContext::default().with_agent_id(AgentId::Sub(1));
+        let (id, _dir) = start_background(&mut ctx, "sleep 30").await;
+        let mut ctx = ctx.with_agent_id(AgentId::Main);
 
         let read = read_task(&mut ctx, id, false, 30).await;
-        assert!(read.is_error);
-        let wire = extract_text(&read.content);
-        assert!(
-            wire.contains(&format!("Background task #{id} belongs to another agent")),
-            "wire: {wire:?}"
-        );
-        assert!(
-            !wire.contains("child work"),
-            "label must not leak: {wire:?}"
-        );
+        assert!(!read.is_error);
+        assert!(extract_text(&read.content).contains("still running"));
 
         let stop = TaskStopTool
             .execute(&mut ctx, TaskStopInput { id })
             .await
             .expect("task_stop executes");
-        assert!(stop.is_error);
-        assert!(
-            !cancel.is_cancelled(),
-            "the kill must not have been reached"
+        assert!(!stop.is_error);
+        assert_eq!(ctx.task_registry().status(id), Some(TaskStatus::Killed));
+        assert_eq!(
+            ctx.task_registry().summary(id).unwrap().owner,
+            AgentId::Sub(1)
         );
-        assert_eq!(registry.status(id), Some(TaskStatus::Running));
     }
 
     /// The live listing on an error outcome shows the caller's own

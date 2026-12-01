@@ -115,8 +115,11 @@ task is not an error. A stopped sub-agent stays retained and can still be
 prompted.
 
 **Authorization.** IDs are session-wide, so an agent can name a task it did
-not start. Both tools act only for the agent that owns the task. The two
-refusals are error results: `No background task with id {id}.` and
+not start. The main agent can read and stop any task in the session, including
+tasks owned by active or finished sub-agents. Sub-agents can read and stop
+only their own tasks. Ownership and notification routing do not change when
+the main agent stops a task. The two refusals are error results:
+`No background task with id {id}.` and
 `Background task #{id} belongs to another agent.` Both append the caller's
 own live task IDs so the model can correct itself. The picker lists and
 kills tasks of any owner.
