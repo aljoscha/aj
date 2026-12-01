@@ -25,6 +25,10 @@ Unicode escapes. An invalid escape or entry leaves the field open to correct.
 An edit is refused while any agent or task is running. An unchanged value or
 the removal of an absent key stores nothing.
 
+While a branch is being drafted from an earlier message, the command shows a
+notice and opens nothing. The new branch starts with the map at its fork
+point, and the command edits it after the branch's first message.
+
 ## Branches
 
 Each change stores the complete resulting map, and the last change on the

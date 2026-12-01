@@ -1600,6 +1600,8 @@ impl Driver {
         HostError,
     > {
         let env = target.session_env().cloned().unwrap_or_default();
+        aj_session::validate_session_env(&env)
+            .map_err(|err| HostError::Invalid(err.to_string()))?;
         let settings = target.agent_branch(AgentId::Main);
         let settings = settings.map(|branch| branch.settings()).unwrap_or_default();
         let run = self
@@ -1609,7 +1611,8 @@ impl Driver {
             .lock()
             .expect("run config mutex poisoned")
             .clone();
-        super::head::prepare(run, &settings, &self.shared, env, changes).await
+        let run = super::head::prepare(run, &settings, &self.shared, changes).await?;
+        Ok((run, env))
     }
 
     /// Switch the session's head to `target`, in place.
@@ -1709,7 +1712,7 @@ impl Driver {
                             let answered = log.branch(main)?.agent_branch(main);
                             branch = answered.expect("repair keeps a head");
                         }
-                        super::head::append_changes(log, &changes, &prepared, &env)?;
+                        super::head::append_changes(log, &changes, &prepared)?;
                         Ok((goal, branch))
                     })
                 })

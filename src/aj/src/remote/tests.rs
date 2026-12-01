@@ -6498,7 +6498,7 @@ async fn environment_reads_and_edits_are_equal_through_both_control_arms() {
                 }
             }
             for reader in &controls {
-                assert_eq!(reader.environment(&session, None).await.unwrap(), expected);
+                assert_eq!(reader.environment(&session).await.unwrap(), expected);
             }
         }
     }
@@ -6521,7 +6521,7 @@ async fn invalid_environment_requests_leave_the_map_unchanged() {
         )
         .await
         .unwrap();
-    let expected = control.environment(&session, None).await.unwrap();
+    let expected = control.environment(&session).await.unwrap();
     for body in [
         serde_json::json!({"key": "TOKEN", "vaule": "replace"}),
         serde_json::json!({"key": "TOKEN", "value": "replace", "agent": "main"}),
@@ -6545,7 +6545,7 @@ async fn invalid_environment_requests_leave_the_map_unchanged() {
             "invalid_request"
         );
         assert_eq!(
-            control.environment(&session, None).await.unwrap(),
+            control.environment(&session).await.unwrap(),
             expected,
             "{body}"
         );
@@ -6574,7 +6574,7 @@ async fn a_busy_environment_edit_forwards_the_host_refusal() {
         })
         .await;
     let control = Control::remote(fixture.client());
-    let before = control.environment(&session, None).await.unwrap();
+    let before = control.environment(&session).await.unwrap();
     let err = control
         .command(
             &session,
@@ -6586,48 +6586,9 @@ async fn a_busy_environment_edit_forwards_the_host_refusal() {
         .await
         .expect_err("busy edit refused");
     assert!(err.conflict(), "{err}");
-    assert_eq!(control.environment(&session, None).await.unwrap(), before);
+    assert_eq!(control.environment(&session).await.unwrap(), before);
     remote.settle().await;
     fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_host_without_historical_environment_reads_never_returns_the_live_map() {
-    let app = axum::Router::new()
-        .route(
-            "/v1/sessions/session/env",
-            axum::routing::get(|| async {
-                axum::Json(BTreeMap::from([("CURRENT", "not historical")]))
-            }),
-        )
-        .fallback(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                axum::Json(serde_json::json!({
-                    "code": "unknown_endpoint", "message": "no such endpoint"
-                })),
-            )
-        });
-    let listener = tokio::net::TcpListener::bind(addr("127.0.0.1:0"))
-        .await
-        .unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let serving = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let control = Control::remote(RemoteClient::new(&url).unwrap());
-    assert_eq!(
-        control.environment("session", None).await.unwrap()["CURRENT"],
-        "not historical"
-    );
-    assert!(
-        control
-            .environment("session", Some("message"))
-            .await
-            .unwrap_err()
-            .unknown_endpoint()
-    );
-    serving.abort();
 }
 
 #[tokio::test]
@@ -6697,23 +6658,12 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
     let before = serde_json::to_value(controls[0].tree(&session).await.unwrap()).unwrap();
     for control in &controls {
         assert_eq!(
-            control.environment(&session, Some(&message)).await.unwrap(),
-            BTreeMap::from([("BASE".into(), "inherited-secret".into())])
-        );
-        assert_eq!(
-            control.environment(&session, None).await.unwrap()["BASE"],
+            control.environment(&session).await.unwrap()["BASE"],
             "current"
         );
         assert_eq!(
             serde_json::to_value(control.tree(&session).await.unwrap()).unwrap(),
             before
-        );
-        assert!(
-            control
-                .environment(&session, Some("missing/id"))
-                .await
-                .unwrap_err()
-                .unknown_entry()
         );
     }
     for (control, verbosity) in controls.iter().zip(["high", "low"]) {
@@ -6727,19 +6677,16 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
                             verbosity: Some(verbosity.into()),
                             ..Default::default()
                         },
-                        env: BTreeMap::from([
-                            ("BASE".into(), None),
-                            ("EMPTY".into(), Some(String::new())),
-                        ]),
                         ..Default::default()
                     },
                 },
             )
             .await
             .unwrap();
+        // The branch has the environment at its branch point.
         assert_eq!(
-            control.environment(&session, None).await.unwrap(),
-            BTreeMap::from([("EMPTY".into(), String::new())])
+            control.environment(&session).await.unwrap(),
+            BTreeMap::from([("BASE".into(), "inherited-secret".into())])
         );
         assert_eq!(
             fixture
@@ -6753,10 +6700,6 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
                 .settings()
                 .verbosity,
             verbosity
-        );
-        assert_eq!(
-            control.environment(&session, Some(&message)).await.unwrap()["BASE"],
-            "inherited-secret"
         );
     }
     fixture.shutdown().await;
@@ -6790,16 +6733,22 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
         .await
         .unwrap();
     let before = serde_json::to_value(control.tree(&session).await.unwrap()).unwrap();
-    let env = control.environment(&session, None).await.unwrap();
+    let env = control.environment(&session).await.unwrap();
     for settings in [
         serde_json::json!({"account":{"name":"pin"}}),
         serde_json::json!({"thinking_display":"full"}),
         serde_json::json!({"speed":"not a speed"}),
         serde_json::json!({"future":true}),
     ] {
-        let response = http.post(format!("{}/v1/sessions/{session}/head", fixture.server.url()))
-            .json(&serde_json::json!({"entry":target, "changes":{"settings":settings,"env":{"KEEP":null}}}))
-            .send().await.unwrap();
+        let response = http
+            .post(format!(
+                "{}/v1/sessions/{session}/head",
+                fixture.server.url()
+            ))
+            .json(&serde_json::json!({"entry":target, "changes":{"settings":settings}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{settings}");
         assert_eq!(
             response.json::<ErrorResponse>().await.unwrap().code,
@@ -6809,7 +6758,7 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
             serde_json::to_value(control.tree(&session).await.unwrap()).unwrap(),
             before
         );
-        assert_eq!(control.environment(&session, None).await.unwrap(), env);
+        assert_eq!(control.environment(&session).await.unwrap(), env);
     }
     fixture.shutdown().await;
 }

@@ -9,9 +9,8 @@ pub(super) async fn prepare(
     mut run: RunConfigSnapshot,
     historical: &aj_session::SessionSettings,
     shared: &HostShared,
-    mut env: BTreeMap<String, String>,
     changes: &aj_wire::BranchChanges,
-) -> Result<(RunConfigSnapshot, BTreeMap<String, String>), HostError> {
+) -> Result<RunConfigSnapshot, HostError> {
     let auth = &shared.auth;
     run.accounts = crate::model::SessionAccounts::default();
     run.accounts.replace(historical.accounts.clone());
@@ -40,24 +39,8 @@ pub(super) async fn prepare(
             .map_err(HostError::Invalid)?;
         run.accounts.set(provider, account.clone());
     }
-    for (key, value) in &changes.env {
-        aj_session::validate_session_env(&BTreeMap::from([(
-            key.clone(),
-            value.clone().unwrap_or_default(),
-        )]))
-        .map_err(|err| HostError::Invalid(err.to_string()))?;
-        match value {
-            Some(value) => {
-                env.insert(key.clone(), value.clone());
-            }
-            None => {
-                env.remove(key);
-            }
-        }
-    }
-    aj_session::validate_session_env(&env).map_err(|err| HostError::Invalid(err.to_string()))?;
     run.bind_accounts(auth);
-    Ok((run, env))
+    Ok(run)
 }
 
 /// Append the entries of a branch's explicit `changes`. Call inside a
@@ -66,7 +49,6 @@ pub(super) fn append_changes(
     log: &mut aj_session::SessionLog,
     changes: &aj_wire::BranchChanges,
     run: &RunConfigSnapshot,
-    env: &BTreeMap<String, String>,
 ) -> Result<(), aj_session::SessionError> {
     let settings = run.settings();
     if let Some(model) = &changes.settings.oracle_model {
@@ -136,9 +118,6 @@ pub(super) fn append_changes(
                 account: account.as_deref().map(str::to_string),
             },
         )?;
-    }
-    if !changes.env.is_empty() {
-        log.append(AgentId::Main, LogEntryKind::EnvChange { env: env.clone() })?;
     }
     Ok(())
 }

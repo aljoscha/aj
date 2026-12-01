@@ -447,13 +447,11 @@ pub struct BranchChanges {
     pub settings: SessionSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, Option<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, Option<String>>,
 }
 
 impl BranchChanges {
     pub fn is_empty(&self) -> bool {
-        session_settings_empty(&self.settings) && self.accounts.is_empty() && self.env.is_empty()
+        session_settings_empty(&self.settings) && self.accounts.is_empty()
     }
 }
 

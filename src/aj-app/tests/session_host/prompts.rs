@@ -221,12 +221,12 @@ async fn root_and_head(harness: &Harness, session: &str) -> (String, String) {
     (root, log.head().cloned().expect("a head"))
 }
 
-/// Switch the head of `session` to `entry`, setting `BRANCH` in the
-/// environment when `change` says so. That is an entry the switch writes.
+/// Switch the head of `session` to `entry`, setting the thinking effort
+/// when `change` says so. That is an entry the switch writes.
 async fn switch_to(harness: &Harness, session: &str, entry: &str, change: bool) {
     let mut changes = aj_wire::BranchChanges::default();
     if change {
-        changes.env = BTreeMap::from([("BRANCH".into(), Some("set".into()))]);
+        changes.settings.thinking = Some("off".into());
     }
     let target = HeadTarget::Entry(entry.to_owned());
     command(harness, session, Command::Head { changes, target }).await;
@@ -283,7 +283,7 @@ async fn the_first_prompt_at_a_fork_point_survives_a_crash() {
     let change = &records[records.len() - 2];
     assert_eq!(
         (&change["type"], &change["id"]),
-        (&"env_change".into(), &draft.clone().into())
+        (&"thinking_change".into(), &draft.clone().into())
     );
     assert_eq!(change["parent_id"], root.as_str());
     let forked = records.last().unwrap();

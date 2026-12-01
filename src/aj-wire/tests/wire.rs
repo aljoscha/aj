@@ -3188,20 +3188,19 @@ fn environment_requests_distinguish_empty_values_from_removal() {
 
 #[test]
 fn head_changes_round_trip_and_preserve_removals() {
-    let body = br#"{"before":"message","changes":{"settings":{"speed":"fast"},"accounts":{"anthropic":"","openai":null},"env":{"EMPTY":"","REMOVE":null}}}"#;
+    let body = br#"{"before":"message","changes":{"settings":{"speed":"fast"},"accounts":{"anthropic":"","openai":null}}}"#;
     let request = decode_request::<HeadRequest>(body).unwrap();
     assert!(!request.changes.is_empty());
     assert_eq!(request.changes.accounts["openai"], None);
-    assert_eq!(request.changes.env["EMPTY"], Some(String::new()));
+    assert_eq!(request.changes.accounts["anthropic"], Some(String::new()));
     assert_eq!(
         serde_json::to_value(&request).unwrap(),
         serde_json::from_slice::<Value>(body).unwrap()
     );
     assert_public_request_round_trip(request);
-    let empty = decode_request::<HeadRequest>(
-        br#"{"entry":"e","changes":{"settings":{},"accounts":{},"env":{}}}"#,
-    )
-    .unwrap();
+    let empty =
+        decode_request::<HeadRequest>(br#"{"entry":"e","changes":{"settings":{},"accounts":{}}}"#)
+            .unwrap();
     assert!(empty.changes.is_empty());
     assert_eq!(serde_json::to_value(empty).unwrap(), json!({"entry":"e"}));
 }
@@ -3212,7 +3211,8 @@ fn head_changes_schema_is_closed_at_each_settings_boundary() {
         json!({"entry":"e", "changes":{"future":true}}),
         json!({"entry":"e", "changes":{"settings":{"future":true}}}),
         json!({"entry":"e", "changes":{"settings":{"model":{"api":"test","name":"model","future":true}}}}),
-        json!({"entry":"e", "changes":{"env":{"KEY":42}}}),
+        // A head switch carries no environment change.
+        json!({"entry":"e", "changes":{"env":{"KEY":"value"}}}),
         json!({"entry":"e", "changes":{"accounts":{"provider":false}}}),
     ] {
         assert!(

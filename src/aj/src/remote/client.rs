@@ -350,21 +350,8 @@ impl RemoteClient {
     pub(crate) async fn environment(
         &self,
         session: &str,
-        before: Option<&str>,
     ) -> Result<BTreeMap<String, String>, RemoteError> {
-        let mut url = reqwest::Url::parse(&self.base).expect("validated base URL");
-        {
-            let mut path = url.path_segments_mut().expect("HTTP URL has path segments");
-            path.pop_if_empty()
-                .extend(["v1", "sessions", session, "env"]);
-            if let Some(message) = before {
-                // A distinct resource path fails closed on a host that cannot
-                // select history. An older handler may silently ignore a query.
-                path.extend(["before", message]);
-            }
-        }
-        let response = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await?;
-        decode(refusal(response).await?).await
+        self.get(&format!("/v1/sessions/{session}/env")).await
     }
 
     pub(crate) async fn session_previews(

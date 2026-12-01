@@ -4051,28 +4051,19 @@ async fn apply_command_action(
             ActionEffect::OpenedOverlay
         }
         CommandAction::OpenSessionEnv => {
-            let draft = shell.borrow().view().branch_anchor.borrow().clone();
-            match world
-                .control
-                .environment(
-                    world.session(),
-                    draft.as_ref().map(|draft| draft.message.as_str()),
-                )
-                .await
-            {
-                Ok(mut values) => {
-                    if let Some(draft) = draft {
-                        for (key, value) in draft.changes.env {
-                            match value {
-                                Some(value) => {
-                                    values.insert(key, value);
-                                }
-                                None => {
-                                    values.remove(&key);
-                                }
-                            }
-                        }
-                    }
+            // A branch being drafted has no environment of its own yet. Its
+            // first message creates it with the environment at the branch
+            // point, and the editor changes that from then on.
+            if shell.borrow().view().branch_anchor.borrow().is_some() {
+                shell.borrow().show_toast(
+                    "The session environment can be changed after the first message of the \
+                     new branch."
+                        .to_string(),
+                );
+                return ActionEffect::Redraw;
+            }
+            match world.control.environment(world.session()).await {
+                Ok(values) => {
                     open_session_env(
                         shell.borrow().overlay_handles(),
                         world.session().to_string(),
@@ -4516,7 +4507,6 @@ async fn dispatch_selector_activity(
                         | "oracle_thinking"
                         | "oracle_verbosity"
                 ),
-                SelectorActivity::EnvironmentEdit(edit) => edit.session == world.session(),
                 _ => false,
             };
         let opening_owner = match &item {
@@ -4660,21 +4650,6 @@ async fn dispatch_selector_activity(
                 }
             }
             SelectorActivity::EnvironmentEdit(edit) => {
-                if edit.session == world.session()
-                    && shell.borrow().view().branch_anchor.borrow().is_some()
-                {
-                    if let Some(draft) = shell.borrow().view().branch_anchor.borrow_mut().as_mut() {
-                        draft
-                            .changes
-                            .env
-                            .insert(edit.key.clone(), edit.value.clone());
-                    }
-                    edit.applied();
-                    shell.borrow().show_toast(
-                        "Environment change applies when you submit the branch.".to_string(),
-                    );
-                    continue;
-                }
                 match world
                     .control
                     .command(
@@ -22865,7 +22840,7 @@ mod tests {
                 Some(original.thinking.as_str()),
                 "an explicit choice equal to the live value must override historical inheritance"
             );
-            let (mut app, mut writer, root) = app_over(&shell).await;
+            let (mut app, _writer, _root) = app_over(&shell).await;
             let mut watch = inert_theme_watch();
             let selector_owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
             apply_selector_activity(
@@ -22911,54 +22886,28 @@ mod tests {
             });
             apply_auth_request(&mut world, &shell, &mut app, &mut None, &redraw, request).await;
 
+            // The environment editor is not offered for a branch that does
+            // not exist yet: a notice, and no overlay.
             assert!(matches!(
                 apply_command(&mut world, &shell, CommandAction::OpenSessionEnv).await,
-                ActionEffect::OpenedOverlay
+                ActionEffect::Redraw
             ));
-            focus_overlay(&mut app, &root);
-            type_text(&mut app, &mut writer, "REMOVE").await;
-            press(&mut app, &mut writer, b"\x18").await;
-            let activity = shell.borrow().take_activity();
-            apply_selector_activity(&mut world, &shell, &mut watch, activity).await;
-            press(&mut app, &mut writer, CTRL_U).await;
-            type_text(&mut app, &mut writer, "Add variable\rEMPTY\r\r").await;
-            let activity = shell.borrow().take_activity();
-            apply_selector_activity(&mut world, &shell, &mut watch, activity).await;
-            press(&mut app, &mut writer, b"\x03").await;
-
-            assert!(matches!(
-                apply_command(&mut world, &shell, CommandAction::OpenSessionEnv).await,
-                ActionEffect::OpenedOverlay
-            ));
-            focus_overlay(&mut app, &root);
-            let reopened = top_overlay_rows(&shell).join("\n");
+            assert!(!shell.borrow().overlays.borrow().is_open());
+            let toasts = toast_lines(&shell);
             assert!(
-                reopened.contains("EMPTY") && !reopened.contains("REMOVE"),
-                "reopening retains the staged empty value and deletion: {reopened}"
+                toasts.iter().any(|toast| toast
+                    == "The session environment can be changed after the first message of \
+                        the new branch."),
+                "{toasts:?}"
             );
-            press(&mut app, &mut writer, b"\x03").await;
 
             let preview = branch_settings(&shell).unwrap();
             assert_eq!(preview.model.as_ref().unwrap().name, info.id);
             assert_eq!(preview.thinking.as_deref(), Some("high"));
             assert_eq!(preview.speed.as_deref(), Some("fast"));
             assert_eq!(preview.verbosity.as_deref(), Some("high"));
-            let expected_env = BTreeMap::from([("EMPTY".into(), String::new())]);
-            assert_eq!(
-                shell
-                    .borrow()
-                    .view()
-                    .branch_anchor
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .changes
-                    .env,
-                BTreeMap::from([
-                    ("REMOVE".into(), None),
-                    ("EMPTY".into(), Some(String::new()))
-                ])
-            );
+            // The branch gets the environment at its branch point.
+            let expected_env = BTreeMap::from([("REMOVE".into(), "old".into())]);
             sync_editor_chrome(&world, &shell);
             let chrome = editor_top_bar_text(&shell);
             assert!(
@@ -27969,7 +27918,7 @@ mod tests {
             assert_eq!(
                 world
                     .control
-                    .environment(world.session(), None)
+                    .environment(world.session())
                     .await
                     .expect("read env"),
                 BTreeMap::from([
@@ -28042,7 +27991,7 @@ mod tests {
         assert_eq!(
             world
                 .control
-                .environment(world.session(), None)
+                .environment(world.session())
                 .await
                 .expect("read env"),
             BTreeMap::from([("VALUE".into(), " original\tvalue ".into())])

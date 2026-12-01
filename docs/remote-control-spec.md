@@ -857,15 +857,15 @@ Ctrl+C interrupts the viewed child only. Ctrl+K in the picker explicitly kills
 a running or assigned sub-agent, including a foreground assignment. The
 main row is not killable, and background bash task kills use the task endpoint.
 
-Head `changes` is a closed object with optional `settings`, `accounts`, and
-`env` objects. Settings may override model, thinking, speed, and verbosity
+Head `changes` is a closed object with optional `settings` and `accounts`
+objects. Settings may override model, thinking, speed, and verbosity
 together. The host rejects `settings.account` (the accounts map owns pins) and
 `thinking_display` (live-only). Accounts maps provider names to exact labels,
-with null removing a pin and `""` pinning the unnamed account. Env maps keys to
-values, with null removing a session overlay key and `""` retaining an empty
-value. Omitted fields inherit the target baseline. The host validates and
-prepares the changes before switching. These changes never update config files
-or auth defaults.
+with null removing a pin and `""` pinning the unnamed account. Omitted fields
+inherit the target baseline. A switch carries no environment change: the branch
+has the environment at its target, and the `env` command edits it from there.
+The host validates and prepares the changes before switching. These changes
+never update config files or auth defaults.
 
 Branch preparation is client-owned. The editor combines the settings recorded
 before the selected message, which the client derives from the entries it
@@ -873,8 +873,8 @@ holds, with explicit choices, leaving unrecorded axes
 unspecified rather than borrowing the live branch's values. No host request is
 needed to arm a branch or stage session-only inference settings. Saving a
 staged axis into the host's config is an ordinary config edit (section 5.6).
-The environment editor reads the selected branch point only when opened
-(section 5.7). Submission resolves
+The environment editor is not offered while a branch is being prepared. The
+environment is edited after the branch's first message. Submission resolves
 inheritance and validates the requested combination on the host.
 
 Empty `changes` is omitted on the wire so ordinary head requests remain
@@ -960,9 +960,7 @@ for a host setting.
   hosts?}`. Includes every session of the host's working directory,
   stored as well as live, with a liveness flag. Attaching to or
   commanding a session that is not live opens it (lock permitting). A
-  read never does, except for the tree, environment, account and
-  session-info reads, which open it like a command. This is the discovery
-  surface.
+  read never does. This is the discovery surface.
 - `GET /v1/sessions/{id}/tasks/{task_id}/output?offset=N`: `TaskOutput` in
   `aj-wire`, `{id, status, offset, total_bytes, bytes}`. Reads the retained
   task's full interleaved spill output, or a Code Mode cell's append-only
@@ -1143,14 +1141,6 @@ for a host setting.
 - `GET /v1/sessions/{id}/env`: a JSON object mapping strings to strings,
   the full environment map of the selected branch. Values are
   unredacted on the trusted control port. This reads the session overlay, not the host process environment.
-- `GET /v1/sessions/{id}/env/before/{entry}`: the same map at the named entry's
-  parent, with the same target validation as `head.before`. An unknown entry is
-  404 `unknown_entry`, and a parentless entry or invalid parent head is refused.
-  Unlike the reads above, this one opens a session the host does not run.
-  It is available while work runs. It
-  changes neither the head nor runtime state. The entry is one URL-encoded path
-  segment. A host without this resource returns `unknown_endpoint`, rather than
-  ignoring a target query and returning the live map.
 - `GET /v1/sessions/{id}/accounts?provider=...`: `{provider, selected,
   default, accounts, override_active, source}` from the host-local auth store.
   `provider` is URL-encoded by clients. Omitting it selects the session's

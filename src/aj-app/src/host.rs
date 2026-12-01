@@ -1661,42 +1661,6 @@ impl SessionHost {
         Ok(environment)
     }
 
-    /// The environment at the head of what `read` reads, read off the
-    /// async threads.
-    async fn environment_of(
-        read: aj_session::BranchRead,
-    ) -> Result<BTreeMap<String, String>, HostError> {
-        let read = tokio::task::spawn_blocking(move || read.read())
-            .await
-            .map_err(|err| HostError::Internal(Box::new(err)))?
-            .map_err(|err| HostError::Internal(Box::new(err)))?;
-        Ok(read.session_env().cloned().unwrap_or_default())
-    }
-
-    /// The environment overlay before exactly `message`, with the same target
-    /// validation as a head switch. This read is allowed during live work and
-    /// changes neither the head nor the runtime. It opens a session this
-    /// host does not run, because the target is validated by the session's
-    /// log.
-    pub async fn environment_before(
-        &self,
-        session: &str,
-        message: &str,
-    ) -> Result<BTreeMap<String, String>, HostError> {
-        let live = self.live(session).await?;
-        let read = {
-            let log = live.core.log.lock().await;
-            let before = HeadTarget::Before(message.to_string());
-            let entry = driver::resolve_head_target(&log, &before)?;
-            let read = log
-                .branch_read_at(&entry)
-                .map_err(|err| HostError::Internal(Box::new(err)))?;
-            // An entry of the draft the main agent is on is on its branch.
-            read.unwrap_or_else(|| log.branch_read(AgentId::Main))
-        };
-        Self::environment_of(read.state_only()).await
-    }
-
     /// Account names and selection policy on the host, never bearer material.
     ///
     /// The provider asked about defaults to the one of the session's main

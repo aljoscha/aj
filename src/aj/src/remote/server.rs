@@ -216,10 +216,6 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/usage/reset", post(reset_provider_usage))
         .route("/v1/sessions/{id}/env", get(environment).post(env_command))
         .route(
-            "/v1/sessions/{id}/env/before/{entry}",
-            get(environment_before),
-        )
-        .route(
             "/v1/sessions/{id}/credentials",
             get(credential_overview).post(credential_command),
         )
@@ -492,13 +488,6 @@ async fn environment(
     Path(session): Path<String>,
 ) -> Result<Response, ApiError> {
     Ok(Json(state.host.environment(&session).await?).into_response())
-}
-
-async fn environment_before(
-    State(state): State<Arc<ServerState>>,
-    Path((session, entry)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    Ok(Json(state.host.environment_before(&session, &entry).await?).into_response())
 }
 
 async fn env_command(

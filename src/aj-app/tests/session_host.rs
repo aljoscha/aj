@@ -3404,7 +3404,10 @@ async fn what_a_head_switch_appends_is_published_under_the_new_epoch() {
     let switch = Command::Head {
         target: HeadTarget::Entry(head),
         changes: aj_wire::BranchChanges {
-            env: BTreeMap::from([("BRANCH".into(), Some("landed".into()))]),
+            settings: SessionSettings {
+                thinking: Some("off".into()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     };
@@ -3653,18 +3656,6 @@ async fn a_head_switch_before_an_entry_lands_on_its_parent() {
         )
     };
 
-    assert!(matches!(
-        harness
-            .host
-            .environment_before(&session, "no-such-entry")
-            .await,
-        Err(HostError::UnknownEntry(_))
-    ));
-    assert!(matches!(
-        harness.host.environment_before(&session, &root).await,
-        Err(HostError::Invalid(_))
-    ));
-
     harness
         .host
         .command(
@@ -3761,12 +3752,6 @@ async fn a_head_refusal_names_the_entry_the_request_sent() {
         )
     };
     assert_ne!(sub_entry, its_parent);
-    let read_error = harness
-        .host
-        .environment_before(&session, &sub_entry)
-        .await
-        .unwrap_err();
-
     let err = harness
         .host
         .command(
@@ -3778,7 +3763,6 @@ async fn a_head_refusal_names_the_entry_the_request_sent() {
         )
         .await
         .expect_err("a sub-agent entry's parent is not a legal head");
-    assert_eq!(read_error.to_string(), err.to_string());
     let HostError::Invalid(message) = &err else {
         panic!("got {err:?}");
     };
@@ -13868,10 +13852,6 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
             ..Default::default()
         },
         accounts: BTreeMap::from([("openai".into(), None)]),
-        env: BTreeMap::from([
-            ("REMOVE".into(), None),
-            ("EMPTY".into(), Some(String::new())),
-        ]),
     };
     harness
         .host
@@ -13903,9 +13883,10 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
             .is_empty()
     );
     let new_head = handles.log.lock().await.head().unwrap().clone();
+    // A switch lands on the environment at its target and changes none of it.
     let expected_env = BTreeMap::from([
         ("KEEP".into(), "historical".into()),
-        ("EMPTY".into(), String::new()),
+        ("REMOVE".into(), "historical".into()),
     ]);
     assert_eq!(
         harness.host.environment(&session).await.unwrap(),
@@ -13922,8 +13903,8 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
         assert_eq!(old.accounts["openai"], "active");
         assert_eq!(
             log.len() - before.len(),
-            4,
-            "only explicit model, verbosity, account and env entries"
+            3,
+            "only explicit model, verbosity and account entries"
         );
     }
     // The entries wait in the branch's draft. The branch's first message
@@ -14032,11 +14013,6 @@ async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
         accounts: BTreeMap::from([("openai".into(), Some("missing".into()))]),
         ..Default::default()
     });
-    changes.push(aj_wire::BranchChanges {
-        accounts: BTreeMap::from([("openai".into(), None)]),
-        env: BTreeMap::from([("INVALID=KEY".into(), None)]),
-        ..Default::default()
-    });
     for changes in changes {
         assert!(
             harness
@@ -14094,75 +14070,13 @@ async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
 }
 
 #[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: paced streaming on the successful path"
-)]
-async fn environment_before_runs_during_a_turn_without_mutating_branch_state() {
-    let (harness, session, historical, _) = branch_restore_harness().await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    handles.run_config.lock().unwrap().main.provider = scripted(
-        vec![finalized_text_message("a fairly long answer to stream")],
-        1,
-        Duration::from_millis(20),
-    );
-    let mut stream = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "hi").await;
-    assert!(matches!(
-        harness
-            .host
-            .command(
-                &session,
-                Command::Head {
-                    target: HeadTarget::Entry(historical.clone()),
-                    changes: Default::default()
-                }
-            )
-            .await,
-        Err(HostError::Conflict { .. })
-    ));
-    frames_until(&mut stream.stream, "first streamed output", |frame| {
-        matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::MessageUpdate { .. })))
-    }).await;
-    let before = handles.log.lock().await.head().cloned();
-    let epoch = attached_epoch(&harness.host, &session).await;
-    let env = harness
-        .host
-        .environment_before(&session, &historical)
-        .await
-        .unwrap();
-    assert_eq!(
-        env,
-        BTreeMap::from([
-            ("KEEP".into(), "historical".into()),
-            ("REMOVE".into(), "historical".into()),
-        ])
-    );
-    assert_eq!(handles.log.lock().await.head().cloned(), before);
-    assert_eq!(attached_epoch(&harness.host, &session).await, epoch);
-    assert_eq!(
-        harness.host.environment(&session).await.unwrap()["KEEP"],
-        "active"
-    );
-    let run = handles.run_config.lock().unwrap().clone();
-    assert_eq!(run.settings().model_id, "active");
-    assert_eq!(
-        run.main.stream_options.resolve_api_key().await.unwrap().key,
-        "synthetic-active"
-    );
-    stream.pump_until_idle().await;
-    harness.host.shutdown().await;
-}
-
-#[tokio::test]
 async fn branch_draft_can_override_effort_speed_and_account_without_changing_other_axes() {
     let (harness, session, historical, _) = branch_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
-    let baseline_env = harness
-        .host
-        .environment_before(&session, &historical)
-        .await
-        .unwrap();
+    let baseline_env = BTreeMap::from([
+        ("KEEP".into(), "historical".into()),
+        ("REMOVE".into(), "historical".into()),
+    ]);
     harness
         .host
         .command(
@@ -14391,7 +14305,6 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
                         ..Default::default()
                     },
                     accounts: BTreeMap::from([("openai".into(), None)]),
-                    env: BTreeMap::from([("KEEP".into(), Some("branch-secret".into()))]),
                 },
             },
         )
@@ -14415,11 +14328,6 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
     assert_eq!(settings.speed.as_deref(), Some("fast"));
     assert_eq!(settings.verbosity.as_deref(), Some("high"));
     assert!(settings.accounts.is_empty());
-    assert!(
-        !serde_json::to_string(settings)
-            .unwrap()
-            .contains("branch-secret")
-    );
     let replay = Client::attach(&harness.host, &session).await;
     assert_eq!(user_branch_settings(&replay.chat), branched);
     harness.host.shutdown().await;
@@ -14430,16 +14338,15 @@ async fn transcript_settings_keep_unrecorded_axes_unknown_after_materialization(
     let harness = Harness::new(Vec::new());
     let mut log = SessionLog::create(&harness.persistence).unwrap();
     log.set_system_prompt("old session".into()).unwrap();
-    let message = log
-        .append(
-            AgentId::Main,
-            aj_session::LogEntryKind::Message {
-                message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
-                    aj_models::types::UserMessage::text("old prompt"),
-                )),
-            },
-        )
-        .unwrap();
+    log.append(
+        AgentId::Main,
+        aj_session::LogEntryKind::Message {
+            message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+                aj_models::types::UserMessage::text("old prompt"),
+            )),
+        },
+    )
+    .unwrap();
     let session = log.session_id().to_string();
     drop(log);
     let client = Client::attach(&harness.host, &session).await;
@@ -14452,14 +14359,6 @@ async fn transcript_settings_keep_unrecorded_axes_unknown_after_materialization(
         handles.run_config.lock().unwrap().settings().model_id,
         "scripted",
         "a usable runtime does not fill missing historical axes"
-    );
-    assert!(
-        harness
-            .host
-            .environment_before(&session, &message.id)
-            .await
-            .unwrap()
-            .is_empty()
     );
     harness.host.shutdown().await;
 }

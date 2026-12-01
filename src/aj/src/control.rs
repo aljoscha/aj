@@ -412,20 +412,15 @@ impl Control {
         }
     }
 
-    /// The session overlay at the current head or before a named message.
-    /// Reads only when requested and never moves the head. Asking for the
-    /// overlay before a message opens a session the host does not run.
+    /// The session environment at the current head. A read: it opens no
+    /// session and never moves the head.
     pub(crate) async fn environment(
         &self,
         session: &str,
-        before: Option<&str>,
     ) -> Result<BTreeMap<String, String>, ControlError> {
         match self {
-            Self::Local(local) => Ok(match before {
-                Some(message) => local.host.environment_before(session, message).await?,
-                None => local.host.environment(session).await?,
-            }),
-            Self::Remote(remote) => Ok(remote.client.environment(session, before).await?),
+            Self::Local(local) => Ok(local.host.environment(session).await?),
+            Self::Remote(remote) => Ok(remote.client.environment(session).await?),
         }
     }
 

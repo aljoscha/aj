@@ -322,12 +322,9 @@ async fn a_head_switch_that_fails_after_the_head_moved_ends_the_session() {
             log.head().cloned().expect("a head")
         }
     };
-    let switch = |entry: &str, env: Option<&str>| {
-        let env = env.map(|value| ("AJ_BRANCH".to_string(), Some(value.to_string())));
-        let changes = aj_wire::BranchChanges {
-            env: env.into_iter().collect(),
-            ..Default::default()
-        };
+    let switch = |entry: &str, thinking: Option<&str>| {
+        let mut changes = aj_wire::BranchChanges::default();
+        changes.settings.thinking = thinking.map(str::to_string);
         let target = HeadTarget::Entry(entry.to_string());
         harness
             .host
@@ -352,7 +349,7 @@ async fn a_head_switch_that_fails_after_the_head_moved_ends_the_session() {
     // Back to the first branch with a change to record there, which the
     // store refuses. The head has moved by then.
     harness.persistence.refuse_sqlite_entry_writes(true);
-    let refused = switch(&first_tip, Some("refused")).await;
+    let refused = switch(&first_tip, Some("off")).await;
     harness.persistence.refuse_sqlite_entry_writes(false);
     let reason = refused.expect_err("the switch failed").to_string();
     assert!(reason.contains("Switching branches failed"), "{reason}");
@@ -387,7 +384,7 @@ async fn a_head_switch_that_fails_after_the_head_moved_ends_the_session() {
     let mut client = Client::attach(&harness.host, &session).await;
     let shown = assistant_rows(&client.chat, AgentId::Main);
     assert_eq!(shown, ["one", "three"], "the stored branch");
-    switch(&first_tip, Some("recorded")).await.expect("switch");
+    switch(&first_tip, Some("off")).await.expect("switch");
     let mut client_again = Client::attach(&harness.host, &session).await;
     assert_eq!(
         assistant_rows(&client_again.chat, AgentId::Main),
