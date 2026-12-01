@@ -32,6 +32,7 @@ use crate::overlay::{
     OverlayChrome, OverlayPlacement, OverlayStack, close_all, close_key_label, close_top,
     confirm_key_label,
 };
+use crate::session_selector::truncate_chars;
 use crate::settings_ui::push_window;
 
 /// How much of a prompt's first line the row label shows.
@@ -151,19 +152,6 @@ pub(crate) fn build_items(entries: &[PromptEntry]) -> Vec<SelectItem> {
 /// so this is non-blank in practice.
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or(text)
-}
-
-/// Truncate to `max` characters (not bytes), appending an ellipsis when
-/// cut.
-fn truncate_chars(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_string();
-    }
-    let cut = max.saturating_sub(1).min(chars.len());
-    let mut s: String = chars[..cut].iter().collect();
-    s.push('\u{2026}');
-    s
 }
 
 /// The scope-toggle subtitle, resolved from keybinding data: the toggle
