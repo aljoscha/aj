@@ -171,15 +171,8 @@ fn report_outcome(registry: &TaskRegistry, caller: AgentId, id: TaskId) -> ToolO
         };
     }
 
-    let (stdout_str, stdout_truncation) = truncate_stream_tail(&read.stdout_tail);
-    let (stderr_str, stderr_truncation) = truncate_stream_tail(&read.stderr_tail);
-    let block = render_stream_block(
-        &stdout_str,
-        &stderr_str,
-        stdout_truncation.as_ref(),
-        stderr_truncation.as_ref(),
-        read.spill_path.as_deref(),
-    );
+    let (output, truncation) = truncate_stream_tail(&read.output_tail);
+    let block = render_stream_block(&output, truncation.as_ref(), read.spill_path.as_deref());
 
     let mut wire = header;
     if !block.is_empty() {
@@ -202,13 +195,13 @@ fn report_outcome(registry: &TaskRegistry, caller: AgentId, id: TaskId) -> ToolO
         content: vec![UserContent::text(wire)],
         details: ToolDetails::Bash {
             command: summary.label,
-            stdout: stdout_str,
-            stderr: stderr_str,
+            stdout: output,
+            stderr: String::new(),
             exit_code,
-            truncated: stdout_truncation.is_some() || stderr_truncation.is_some(),
+            truncated: truncation.is_some(),
             full_output_path: read.spill_path,
-            stdout_truncation,
-            stderr_truncation,
+            stdout_truncation: truncation,
+            stderr_truncation: None,
             task_id: Some(id),
         },
         is_error: false,

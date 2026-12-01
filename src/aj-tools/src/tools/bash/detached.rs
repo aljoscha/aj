@@ -502,10 +502,8 @@ struct DetachedOutput {
 
 impl TaskOutputSource for DetachedOutput {
     fn snapshot(&self) -> TaskRead {
-        let (stdout_tail, stdout_total_bytes) = tail_snapshot(&Tail::end_of(&self.path).state);
         TaskRead {
-            stdout_tail,
-            stdout_total_bytes,
+            output_tail: tail_snapshot(&Tail::end_of(&self.path).state),
             spill_path: Some(self.path.clone()),
             ..TaskRead::default()
         }
@@ -516,21 +514,20 @@ impl TaskOutputSource for DetachedOutput {
     }
 }
 
-/// Decode a stream's rolling tail plus its exact byte total. Mirrors
+/// Decode the rolling tail. Mirrors
 /// `finalize_stream`'s whole-line policy: a leading partial line left
 /// by a mid-line trim is dropped, except when the tail has no newline
 /// at all (a single huge line stays visible).
-fn tail_snapshot(state: &StreamState) -> (String, u64) {
+fn tail_snapshot(state: &StreamState) -> String {
     let decoded = decode_stream_output(state.tail.clone());
-    let text = if state.tail_starts_at_boundary {
+    if state.tail_starts_at_boundary {
         decoded
     } else {
         match decoded.find('\n') {
             None => decoded,
             Some(idx) => decoded[idx + 1..].to_string(),
         }
-    };
-    (text, state.total_bytes_seen)
+    }
 }
 
 /// How the driver learns that the command ended.
@@ -1296,7 +1293,7 @@ impl End {
                 );
                 block
             }
-            _ => render_stream_block(&output, "", truncation.as_ref(), None, Some(&tail.path)),
+            _ => render_stream_block(&output, truncation.as_ref(), Some(&tail.path)),
         };
         if !block.is_empty() {
             body.push('\n');
@@ -1554,12 +1551,7 @@ mod tests {
         assert_eq!(terminal(&ctx, 1).await, TaskStatus::Exited(Some(0)));
 
         let (_, read) = ctx.task_registry().read(1).expect("readable");
-        assert_eq!(read.stdout_tail, "one\ntwo\nthree\n");
-        assert_eq!(read.stdout_total_bytes, 14);
-        assert_eq!(
-            (read.stderr_tail.as_str(), read.stderr_total_bytes),
-            ("", 0)
-        );
+        assert_eq!(read.output_tail, "one\ntwo\nthree\n");
         let path = read.spill_path.expect("the output path");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
 
@@ -1983,8 +1975,7 @@ mod tests {
         append("late\n");
         let (status, read) = registry.read(id).expect("readable");
         assert_eq!(status, TaskStatus::Running);
-        assert_eq!(read.stdout_tail, "early\nlate\n");
-        assert_eq!(read.stdout_total_bytes, 11);
+        assert_eq!(read.output_tail, "early\nlate\n");
         assert_eq!(polls.load(Relaxed), parked, "a read woke the driver");
 
         append("last\n");
@@ -2126,12 +2117,10 @@ mod tests {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(5), "took {took:?}");
 
-        // What a task output read reports of a task that still runs: whole lines
-        // up to the last, and every byte counted.
-        assert_eq!(read.stdout_total_bytes, total);
+        // A task snapshot keeps whole lines, even when the read starts mid-line.
         let whole_lines = ROLLING_CAP_BYTES / LINE;
         assert_eq!(
-            read.stdout_tail,
+            read.output_tail,
             written[written.len() - whole_lines * LINE..]
         );
 

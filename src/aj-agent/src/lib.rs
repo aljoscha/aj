@@ -3364,8 +3364,7 @@ mod task_registry_tests {
     impl TaskOutputSource for StubOutput {
         fn snapshot(&self) -> TaskRead {
             TaskRead {
-                stdout_tail: "tail".to_string(),
-                stdout_total_bytes: 4,
+                output_tail: "tail".to_string(),
                 ..TaskRead::default()
             }
         }
@@ -3408,8 +3407,7 @@ mod task_registry_tests {
 
         let (status, read) = registry.read(id).expect("registered task is readable");
         assert_eq!(status, TaskStatus::Running);
-        assert_eq!(read.stdout_tail, "tail");
-        assert_eq!(read.stdout_total_bytes, 4);
+        assert_eq!(read.output_tail, "tail");
         assert!(registry.read(999).is_none());
 
         let summaries = registry.snapshot();

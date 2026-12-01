@@ -24,7 +24,7 @@ impl TaskOutputSource for CellReport {
 impl TaskOutputSource for Spill {
     fn snapshot(&self) -> TaskRead {
         TaskRead {
-            stdout_tail: "only the rolling tail".into(),
+            output_tail: "only the rolling tail".into(),
             spill_path: self.0.clone(),
             ..Default::default()
         }
@@ -149,7 +149,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
         let remote = Control::remote(client);
         for control in [&local, &remote] {
             assert_ne!(
-                registry.read(task).unwrap().1.stdout_tail.as_bytes(),
+                registry.read(task).unwrap().1.output_tail.as_bytes(),
                 expected
             );
             let mut collected = Vec::new();

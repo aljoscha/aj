@@ -33469,7 +33469,7 @@ mod tests {
             fn snapshot(&self) -> TaskRead {
                 TaskRead {
                     spill_path: Some(self.0.clone()),
-                    stdout_tail: "TAIL-ONLY".into(),
+                    output_tail: "TAIL-ONLY".into(),
                     ..TaskRead::default()
                 }
             }
@@ -33526,7 +33526,7 @@ mod tests {
                     .read(id)
                     .unwrap()
                     .1
-                    .stdout_tail
+                    .output_tail
                     .contains("EARLY-SCROLLBACK")
             );
             let gateway = RemoteGateway::over(&[&remote]).await;

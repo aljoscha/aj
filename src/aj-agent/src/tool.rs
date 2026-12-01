@@ -895,20 +895,12 @@ pub enum TaskKind {
 /// Status-independent snapshot of a background task's output.
 ///
 /// Stateless: repeated snapshots return overlapping content. The
-/// rolling tails are bounded; `spill_path` points at the canonical
-/// full output on disk (always persisted for background tasks) so
-/// callers can read past the tail with `read_file`. Byte totals are
-/// exact even when the tail has been trimmed.
+/// rolling tail is bounded; `spill_path` points at the canonical full
+/// command output on disk so callers can read past the tail with `read_file`.
 #[derive(Clone, Debug, Default)]
 pub struct TaskRead {
-    /// Rolling tail of standard output.
-    pub stdout_tail: String,
-    /// Rolling tail of standard error.
-    pub stderr_tail: String,
-    /// Total bytes that flowed through stdout.
-    pub stdout_total_bytes: u64,
-    /// Total bytes that flowed through stderr.
-    pub stderr_total_bytes: u64,
+    /// Rolling tail of combined stdout and stderr, in write order.
+    pub output_tail: String,
     /// Path of the spill file carrying the full interleaved output.
     pub spill_path: Option<PathBuf>,
     /// Final report of an agent-backed run, set by the driver right
@@ -922,9 +914,9 @@ pub struct TaskRead {
 /// Keeps `aj-agent` free of process details while the tool crate owns
 /// the buffering implementation.
 pub trait TaskOutputSource: Send + Sync {
-    /// Snapshot of the rolling output tail per stream, exact byte
-    /// totals, and the spill path. Stateless: repeated calls return
-    /// overlapping content; the *caller* applies display truncation.
+    /// Snapshot of the combined output tail and spill path, or an agent's
+    /// report. Repeated calls return overlapping content; the caller applies
+    /// display truncation.
     fn snapshot(&self) -> TaskRead;
 
     /// [`TaskRead::spill_path`] alone, for a caller that reads the file

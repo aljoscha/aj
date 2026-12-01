@@ -734,10 +734,7 @@ struct FixedTaskOutput;
 impl TaskOutputSource for FixedTaskOutput {
     fn snapshot(&self) -> TaskRead {
         TaskRead {
-            stdout_tail: "stdout tail".into(),
-            stderr_tail: "stderr tail".into(),
-            stdout_total_bytes: 50,
-            stderr_total_bytes: 12,
+            output_tail: "combined output tail".into(),
             spill_path: Some("/host/private/spill".into()),
             report: Some("agent report".into()),
         }

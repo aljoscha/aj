@@ -577,7 +577,7 @@ fn build_wire_content(
     timeout_secs: u64,
     full_output_path: Option<&std::path::Path>,
 ) -> String {
-    let mut wire = render_stream_block(output, "", truncation, None, full_output_path);
+    let mut wire = render_stream_block(output, truncation, full_output_path);
     let trailer = match outcome {
         ChildExit::Exited(0) => return wire,
         ChildExit::Exited(code) => format!("Command failed with exit code: {code}"),
@@ -592,31 +592,15 @@ fn build_wire_content(
 
 /// Render output plus its truncation markers: the shared
 /// body of foreground wire content, background task notifications,
-/// and task-stop reports. A bash command has one stream, passed as
-/// stdout.
+/// and task-stop reports. The combined stream uses the stdout truncation label.
 pub(crate) fn render_stream_block(
-    stdout: &str,
-    stderr: &str,
-    stdout_truncation: Option<&BashStreamTruncation>,
-    stderr_truncation: Option<&BashStreamTruncation>,
+    output: &str,
+    truncation: Option<&BashStreamTruncation>,
     full_output_path: Option<&std::path::Path>,
 ) -> String {
-    let mut out = String::new();
-    if !stdout.is_empty() {
-        out.push_str(stdout);
-    }
-    if let Some(t) = stdout_truncation {
+    let mut out = output.to_owned();
+    if let Some(t) = truncation {
         push_marker(&mut out, &stream_marker("stdout", t, full_output_path));
-    }
-    if !stderr.is_empty() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("STDERR:\n");
-        out.push_str(stderr);
-    }
-    if let Some(t) = stderr_truncation {
-        push_marker(&mut out, &stream_marker("stderr", t, full_output_path));
     }
     out
 }

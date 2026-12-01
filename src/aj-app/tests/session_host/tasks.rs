@@ -98,7 +98,7 @@ pub(super) async fn registry(harness: &Harness, session: &str) -> aj_agent::Task
 }
 
 fn tail(registry: &aj_agent::TaskRegistry, task: usize) -> String {
-    registry.read(task).expect("a tracked task").1.stdout_tail
+    registry.read(task).expect("a tracked task").1.output_tail
 }
 
 fn output_path(registry: &aj_agent::TaskRegistry, task: usize) -> PathBuf {
