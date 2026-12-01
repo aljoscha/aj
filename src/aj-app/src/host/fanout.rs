@@ -135,6 +135,8 @@ pub(crate) struct Fanout {
     /// Pinged whenever the session directory changed. The list publisher
     /// coalesces on it.
     list_dirty: Notify,
+    /// User-visible directory changes bypass the background batching window.
+    list_immediate: Notify,
     live_capacity: NonZeroUsize,
 }
 
@@ -166,6 +168,7 @@ impl Fanout {
             }),
             next_id: AtomicU64::new(1),
             list_dirty: Notify::new(),
+            list_immediate: Notify::new(),
             live_capacity: live_capacity.unwrap_or(DEFAULT_LIVE_CAPACITY),
         }
     }
@@ -379,6 +382,16 @@ impl Fanout {
     /// Note that the session directory changed, waking the list publisher.
     pub(crate) fn mark_list_dirty(&self) {
         self.list_dirty.notify_one();
+    }
+
+    /// Publish a user-visible directory change without waiting for a batch.
+    /// Call only after the new state is available to directory readers.
+    pub(crate) fn request_list_publish(&self) {
+        self.list_immediate.notify_one();
+    }
+
+    pub(crate) fn list_immediate(&self) -> &Notify {
+        &self.list_immediate
     }
 
     pub(crate) fn list_dirty(&self) -> &Notify {

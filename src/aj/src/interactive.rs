@@ -3791,8 +3791,8 @@ fn focused_archived(world: &World) -> bool {
 /// One gesture for both directions, off the bit the peer publishes: archiving
 /// is explicit in both directions and nothing else ever changes it, so the
 /// user pressing the same chord twice is how a mistake is undone. What the
-/// peer accepted is recorded on its row, because rows are coalesced on a tick
-/// and the second press must not read the state the first one replaced.
+/// peer accepted is recorded on its row, because the published update can
+/// still be in flight when the user presses the chord again.
 ///
 /// Always spoken, because the strip is not always the answer: it is hidden
 /// under one row and the focused session stays in view either way, so nothing

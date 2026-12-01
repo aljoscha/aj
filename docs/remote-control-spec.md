@@ -1227,8 +1227,11 @@ as having nothing unseen.
 
 `list` frames are lossy (section 5.4). A host queues an initial directory
 for a new subscriber on attach, without waiting for the refresh tick.
-Ongoing updates are debounced on a one-second
-tick, so `last_seq` churn never produces a frame per event. A host
+Session creation and materialization, and successful tag or archive changes
+(including clearing a tag and unarchiving), request immediate publication,
+even when a background refresh timer is already running. Background commit
+and status updates are coalesced over a one-second window, so `last_seq`
+churn never produces a frame per event. A host
 recomposes the directory only when something a row shows may have
 changed, which transient events such as streaming deltas never do. A
 row, and with it a sidebar's working flag and unseen glyph, may trail

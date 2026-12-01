@@ -9916,45 +9916,32 @@ async fn streaming_deltas_alone_do_not_wake_the_list_publisher() {
     harness.host.shutdown().await;
 }
 
-/// How many labels [`distinct_directories_inside_one_window_reach_a_client_as_one_frame`]
-/// sets, one directory change each.
-///
-/// Enough that a publisher chasing every change could not stay under the
-/// frame bound, few enough that the paced burst still fits inside one window.
-const RELABELS: usize = 24;
+/// Append through the live journal, as runtime activity does, rather than a
+/// user metadata command. The driver must project this commit into its row.
+async fn background_directory_commit(journal: &aj_session::Journal) -> u64 {
+    journal
+        .lock()
+        .await
+        .record(|log| {
+            log.append(
+                AgentId::Main,
+                aj_session::LogEntryKind::ThinkingChange {
+                    level: "low".into(),
+                },
+            )
+        })
+        .await
+        .expect("background commit")
+        .seq
+}
 
-/// How long the burst waits between labels.
-///
-/// A directory does not change faster than the work that changes it, so the
-/// burst is paced rather than tight. The pace is also what makes the tick
-/// visible at all: a publisher without one needs a moment per change to run,
-/// and a tight loop starves it into coalescing by accident.
-const RELABEL_STEP: Duration = Duration::from_millis(5);
-
-/// Directory states that differ from one another, arriving inside one
-/// coalescing window, reach a reading client as a single `list` frame
-/// carrying the last of them.
-///
-/// This is the coalescing tick's own contract and nothing else's. Every label
-/// below is distinct, so every directory the publisher composes is a payload
-/// this client has not seen and the unchanged-payload rule turns none of them
-/// away. Relabelling is the cheapest change that moves a row: it appends no
-/// log entry and publishes no `state` frame, so the burst costs two syscalls
-/// and a channel round trip per label rather than a model.
-///
-/// The client has to be reading while the burst runs, which is why the burst
-/// is on a task of its own. A queued `list` frame is superseded in place by
-/// the next one, so a client that only drains at the end sees one frame
-/// whatever the publisher did, and the tick would be unobservable.
-///
-/// Once attach has completed, commands on this live session do their metadata
-/// writes synchronously. Only the burst's pacing and publisher timers remain,
-/// so virtual time can drive them without racing external I/O. The burst must
-/// span far fewer windows than labels or the frame bound proves nothing.
+/// Read throughout a paced burst of real journal commits. Draining only at
+/// the end would let queue replacement hide a publisher sending every change.
 #[tokio::test]
 async fn distinct_directories_inside_one_window_reach_a_client_as_one_frame() {
-    let harness = Harness::new(Vec::new());
-    let session = harness.create().await;
+    const COMMITS: usize = 24;
+    let harness = Harness::new(vec![finalized_text_message("stored")]);
+    let session = stored_session(&harness).await;
     let mut stream = harness
         .host
         .attach(&[attach_request(&session)])
@@ -9964,80 +9951,150 @@ async fn distinct_directories_inside_one_window_reach_a_client_as_one_frame() {
         matches!(frame, Frame::CaughtUp { .. })
     })
     .await;
-    // Creating and attaching marked the directory dirty. Let the publisher
-    // finish with that and park, so the burst opens a window of its own
-    // instead of landing in the tail of one already running.
     list_publisher_windows(&mut stream).await;
+    let journal = harness
+        .host
+        .local_handles(&session)
+        .await
+        .expect("live")
+        .journal;
     tokio::time::pause();
-
-    let host = harness.host.clone();
-    let id = session.clone();
-    let burst = tokio::spawn(async move {
+    let mut burst = tokio::spawn(async move {
         let start = tokio::time::Instant::now();
-        for index in 0..RELABELS {
-            host.command(
-                &id,
-                Command::Tag {
-                    tag: Some(format!("label-{index}")),
-                },
-            )
-            .await
-            .expect("the label is accepted");
-            tokio::time::sleep(RELABEL_STEP).await;
+        let mut last = 0;
+        for _ in 0..COMMITS {
+            last = background_directory_commit(&journal).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        start.elapsed()
+        (last, start.elapsed())
     });
-
-    let last = format!("label-{}", RELABELS - 1);
-    let mut frames = frames_until(&mut stream, "the last label to be published", |frame| {
-        matches!(frame, Frame::List { sessions, .. }
-            if sessions
-                .iter()
-                .any(|row| row.id == session && row.tag.as_deref() == Some(last.as_str())))
+    let mut frames = Vec::new();
+    let (last, elapsed) = bounded("the background burst", async {
+        loop {
+            tokio::select! {
+                result = &mut burst => break result.expect("commit burst"),
+                frame = stream.recv() => frames.push(frame.expect("observer stays open")),
+            }
+        }
     })
     .await;
-    let burst = bounded("the relabelling to finish", burst)
-        .await
-        .expect("the relabelling task");
+    let reports_last = |frame: &Frame| {
+        matches!(frame, Frame::List { sessions, .. }
+            if sessions.iter().any(|row| row.id == session && row.last_seq == Some(last)))
+    };
+    if !frames.iter().any(reports_last) {
+        frames
+            .extend(frames_until(&mut stream, "the final commit's directory", reports_last).await);
+    }
     tokio::time::resume();
     frames.extend(list_publisher_windows(&mut stream).await);
-
-    let labels: Vec<Option<String>> = directories(&frames)
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .find(|row| row.id == session)
-                .and_then(|row| row.tag.clone())
-        })
-        .collect();
-
-    let windows = usize::try_from(burst.as_millis() / LIST_WINDOW.as_millis())
-        .expect("a burst of at most a few hundred windows");
-    // One frame per window the burst spanned, one for the window that carries
-    // its tail, and one for a boundary landing between two labels.
-    let allowed = windows + 2;
-    // Keep the fixture discriminating: too many windows would permit one
-    // frame per label even without coalescing.
     assert!(
-        allowed * 2 <= RELABELS,
-        "setting {RELABELS} labels took {burst:?}, which spans {windows} \
-         coalescing windows and allows {allowed} frames: the burst cannot \
-         distinguish a coalesced publisher from an uncoalesced one",
+        placed(&frames).len() >= COMMITS,
+        "the observer received the actual commits"
+    );
+    let rows = directories(&frames);
+    let windows = usize::try_from(elapsed.as_millis() / LIST_WINDOW.as_millis()).unwrap();
+    let allowed = windows + 2;
+    assert!(
+        allowed * 2 <= COMMITS,
+        "burst took {elapsed:?}, too long to measure batching"
     );
     assert!(
-        labels.len() <= allowed,
-        "{} list frames for {RELABELS} directory changes made in {burst:?}: \
-         a client is being sent a frame per change rather than one per \
-         coalescing window, and these are the labels it got: {labels:?}",
-        labels.len(),
+        rows.len() <= allowed,
+        "{} frames for {COMMITS} commits in {elapsed:?}",
+        rows.len()
     );
     assert_eq!(
-        labels.last(),
-        Some(&Some(last)),
-        "the frame that survives the window reports the directory as it stands \
-         at the end of the window, not as it stood when the tick woke: \
-         {labels:?}",
+        rows.last()
+            .unwrap()
+            .iter()
+            .find(|row| row.id == session)
+            .unwrap()
+            .last_seq,
+        Some(last)
     );
+    harness.host.shutdown().await;
+}
+
+/// User-visible changes bypass even a background timer that is already
+/// sleeping. Each operation starts with a fresh, observed journal commit.
+#[tokio::test]
+async fn user_directory_changes_bypass_a_pending_background_window() {
+    let harness = Harness::new(vec![finalized_text_message("stored")]);
+    let session = stored_session(&harness).await;
+    let journal = harness
+        .host
+        .local_handles(&session)
+        .await
+        .expect("live")
+        .journal;
+    let mut stream = harness
+        .host
+        .attach(&[attach_request(&session)])
+        .await
+        .expect("attach");
+    frames_until(&mut stream, "caught_up", |frame| {
+        matches!(frame, Frame::CaughtUp { .. })
+    })
+    .await;
+    for action in 0..5 {
+        list_publisher_windows(&mut stream).await;
+        tokio::time::pause();
+        let seq = background_directory_commit(&journal).await;
+        frames_until(&mut stream, "background commit", |frame| {
+            matches!(frame, Frame::Entries { .. })
+                && placed(std::slice::from_ref(frame))
+                    .iter()
+                    .any(|entry| entry.seq == seq)
+        })
+        .await;
+        // Give the publisher a scheduling turn to enter its background wait.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            directories(&drained(&mut stream)).is_empty(),
+            "background commit waits for the window"
+        );
+        let start = tokio::time::Instant::now();
+        let added = if action == 4 {
+            Some(harness.create().await)
+        } else {
+            let command = match action {
+                0 => Command::Tag {
+                    tag: Some("immediate".into()),
+                },
+                1 => Command::Tag { tag: None },
+                2 => Command::Archive { archived: true },
+                _ => Command::Archive { archived: false },
+            };
+            harness
+                .host
+                .command(&session, command)
+                .await
+                .expect("metadata accepted");
+            None
+        };
+        frames_until(&mut stream, "immediate user directory", |frame| {
+            matches!(frame, Frame::List { sessions, .. } if {
+                if let Some(added) = &added {
+                    sessions.iter().any(|row| &row.id == added)
+                } else {
+                    sessions.iter().any(|row| row.id == session && match action {
+                        0 => row.tag.as_deref() == Some("immediate"),
+                        1 => row.tag.is_none(),
+                        2 => row.archived,
+                        _ => !row.archived,
+                    })
+                }
+            })
+        })
+        .await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "action {action} waited for the coalescing timer"
+        );
+        tokio::time::resume();
+    }
     harness.host.shutdown().await;
 }
 
@@ -10538,10 +10595,11 @@ async fn attach_serves_its_initial_directory_without_waiting_for_a_refresh() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|row| row.id == session && row.live));
     assert!(rows.iter().any(|row| row.id == cold && !row.live));
-    assert_eq!(harness.host.list_builds(), 0, "no refresh tick fired");
+    list_publisher_windows(&mut resumed).await;
+    let builds = harness.host.list_builds();
     assert!(directories(&drained(&mut resumed)).is_empty());
 
-    let added = harness.create().await;
+    let added = sibling_log(&harness, "2020-01-01-00-00-00-996");
     let mut fresh = harness
         .host
         .attach(&[])
@@ -10553,7 +10611,7 @@ async fn attach_serves_its_initial_directory_without_waiting_for_a_refresh() {
     })
     .await;
     assert_eq!(directories(&frames)[0].len(), 3);
-    assert_eq!(harness.host.list_builds(), 0, "no refresh tick fired");
+    assert_eq!(harness.host.list_builds(), builds, "no refresh tick fired");
     assert!(
         directories(&drained(&mut resumed)).is_empty(),
         "the existing client still waits for its coalesced update",
@@ -10732,6 +10790,8 @@ async fn a_materialization_publishes_the_directory() {
 
     // Attaching it is what makes it live, and nothing about it will ever
     // reach the stream on its own: it runs no turn.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
     let attached = revived
         .host
         .attach(&[AttachRequest {
@@ -10740,12 +10800,16 @@ async fn a_materialization_publishes_the_directory() {
         }])
         .await
         .expect("attach the dormant session");
-    tokio::time::pause();
     let frames = frames_until(&mut stream, "the directory to report it live", |frame| {
         matches!(frame, Frame::List { sessions, .. }
             if sessions.iter().any(|entry| entry.id == dormant && entry.live))
     })
     .await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "materialization waits for no timer"
+    );
     tokio::time::resume();
     assert!(listed(&frames, true), "filtered above");
 

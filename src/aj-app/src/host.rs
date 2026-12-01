@@ -86,6 +86,7 @@ use fanout::Fanout;
 
 /// How long the list publisher coalesces directory changes before emitting
 /// a frame, unless [`HostSetup::list_coalesce`] says otherwise.
+/// Creation, materialization, tags and archive changes bypass this delay.
 ///
 /// `last_seq` churns on every commit of a busy turn, and every frame
 /// carries the whole directory to every subscriber, so a busy host pays for
@@ -306,7 +307,7 @@ pub struct HostSetup {
     /// Tuning, not policy: the bound governs live fan-out only, and eviction
     /// and its recovery behave the same at any value.
     pub live_capacity: Option<NonZeroUsize>,
-    /// How long the list publisher coalesces directory changes, `None` for
+    /// How long the list publisher coalesces background directory changes, `None` for
     /// [`DEFAULT_LIST_COALESCE`].
     ///
     /// Tuning, not policy: frames carry the whole directory, so a shorter tick
@@ -2380,7 +2381,7 @@ impl SessionHost {
         // so every other client's directory reports it as on-disk only. An
         // attached-but-idle session emits no events of its own, so nothing
         // else would correct that.
-        self.inner.shared.fanout.mark_list_dirty();
+        self.inner.shared.fanout.request_list_publish();
         Ok(session)
     }
 
@@ -3167,7 +3168,7 @@ fn spawn_lock_probe(inner: &Arc<HostInner>) {
     });
 }
 
-/// Publish `list` frames on a coalescing tick.
+/// Batch background directory updates, but publish user changes promptly.
 ///
 /// Holds a weak reference so a host whose last handle is gone lets this
 /// task exit rather than keeping the session map alive.
@@ -3177,8 +3178,20 @@ fn spawn_list_publisher(inner: &Arc<HostInner>) {
     let coalesce = inner.list_coalesce;
     tokio::spawn(async move {
         loop {
-            fanout.list_dirty().notified().await;
-            tokio::time::sleep(coalesce).await;
+            tokio::select! {
+                biased;
+                _ = fanout.list_immediate().notified() => {}
+                _ = fanout.list_dirty().notified() => {
+                    // A user action also interrupts a window already opened
+                    // by background activity. One publisher keeps snapshots
+                    // ordered regardless of which kind of change woke it.
+                    tokio::select! {
+                        biased;
+                        _ = fanout.list_immediate().notified() => {}
+                        _ = tokio::time::sleep(coalesce) => {}
+                    }
+                }
+            }
             let Some(inner) = weak.upgrade() else { return };
             let host = SessionHost { inner };
             // A shut-down host has drained its session map, so a directory

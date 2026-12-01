@@ -1151,7 +1151,7 @@ impl Driver {
     ///
     /// A tag is display metadata and nothing else, so it appends no log entry
     /// and publishes no `state` frame. The session list is where it surfaces,
-    /// which is what the dirty mark is for.
+    /// which is why it requests an immediate directory publish.
     async fn tag(&self, tag: Option<String>) -> Result<CommandOutcome, HostError> {
         let journal = &self.session.core.journal;
         let set = journal.record(|log| log.set_tag(tag.as_deref())).await;
@@ -1159,7 +1159,7 @@ impl Driver {
         // After the write, so a label that would not be written leaves the
         // row saying what the store still says.
         self.session.status().tag = tag;
-        self.shared.fanout.mark_list_dirty();
+        self.shared.fanout.request_list_publish();
         Ok(CommandOutcome::Accepted)
     }
 
@@ -1181,7 +1181,7 @@ impl Driver {
         // After the write, so a bit that would not be written leaves the
         // row saying what the store still says.
         self.session.status().archived = archived;
-        self.shared.fanout.mark_list_dirty();
+        self.shared.fanout.request_list_publish();
         Ok(CommandOutcome::Accepted)
     }
 
