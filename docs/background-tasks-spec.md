@@ -1,11 +1,11 @@
 # Background tasks
 
 The model can run `bash` commands and sub-agents in the background. The tool
-call returns at once with a task ID. The model observes the task with
-`task_output` and `task_stop`, and receives a task notification in its
-transcript when the task ends. A task notification that arrives while the
-owning agent is idle wakes it, unless the agent waits for the user
-(section 4).
+call returns at once with a task ID. The model can stop it with `task_stop`
+and receives a task notification in its transcript when it ends. Command
+output can be read from the returned file path with `read_file`. A task
+notification that arrives while the owning agent is idle wakes it, unless
+the agent waits for the user (section 4).
 
 A background `bash` command is a process of its own. It outlives the host and
 is found again by the next host that opens the session (section 7).
@@ -18,9 +18,8 @@ The runner of `bash` commands is described in the module docs of
 
 1. A `run_in_background` parameter on `bash` and `agent` selects the mode.
    There are no separate background tools.
-2. `task_output` and `task_stop` are the rest of the model-facing surface.
-   There is no list tool and no multi-task wait. IDs arrive in started
-   results and in task notifications.
+2. `task_stop` is the task-control tool. There is no task polling, list tool,
+   or multi-task wait. IDs arrive in started results and task notifications.
 3. One ID space covers bash tasks, background agent runs and Code Mode
    cells. IDs are minted per session from 1 and shown as `#1`, `#2`. An ID
    is not used twice, also across restarts.
@@ -30,24 +29,22 @@ The runner of `bash` commands is described in the module docs of
    read the output. It is stored like any other message. The model sees it
    as a user message wrapped in `<task-notification>`, which marks it as
    injected by the harness.
-6. `task_output` is stateless. It returns the status and the end of the
-   output as it is at the call, so repeated calls return overlapping
-   content. The output file is the full output, and the model reads it in
-   slices with `read_file`.
+6. The output file holds the full command output. The model reads it in
+   slices with `read_file`, using offsets to avoid repeating earlier output.
 7. A task outlives the turn that started it. Cancelling a turn does not
    stop a task. A background `bash` command also outlives the host. A
    background agent run and a Code Mode cell end with the host.
 8. Sub-agents may start background `bash` tasks. Only the main agent can
    spawn agents, in the background or not.
-9. A task belongs to the agent that started it. The task notification goes
-   to that agent, and only that agent can read or stop the task with the
-   tools.
+9. A task’s completion notification goes to the agent that started it.
+   The main agent may stop any session task. Sub-agents may stop only their
+   own tasks.
 10. Task events (`TaskStart`, `TaskEnd`) are not stored. They carry the
     `call_id` of the launching tool call, so a client updates that call's
     cell in place.
 11. A running task costs its host nothing ([principles](principles.md),
     "Cost"). The host waits for the task's end and reads no output until
-    someone asks: `task_output`, `task_stop`, the task notification, or
+    someone asks: `read_file`, `task_stop`, the task notification, or
     an open task viewer (section 6).
 
 ## 2. Tools
@@ -93,21 +90,10 @@ that completed has exit code 0 and one that failed has code 1.
 run. Cancelling the parent's turn does not. The sub-agent shows as running
 and the footer counts it.
 
-### 2.3 `task_output` and `task_stop`
+### 2.3 `task_stop`
 
-Both may overlap a sequential tool call, so a read or a stop is never
-blocked by the work it controls.
-
-**`task_output { id, block = true, timeout = 30 }`**. With `block`, the call
-returns when the task reaches a terminal status or the timeout passes. A
-timeout is not an error. It is a normal "still running" report. Cancelling
-the turn cancels the wait, not the task. With `block: false` the call reports
-at once.
-
-For a bash task the result is the status, the end of the output file as it
-is at the call with the standard bash truncation budgets and markers, and
-the output path. For an agent task it is the status while the run is live
-and the final report once it is done.
+A stop may overlap a sequential tool call, so it is never blocked by the
+work it controls.
 
 **`task_stop { id }`** stops the task, waits up to 5 seconds for a terminal
 status and returns the final status and output tail. Stopping a finished
@@ -115,9 +101,9 @@ task is not an error. A stopped sub-agent stays retained and can still be
 prompted.
 
 **Authorization.** IDs are session-wide, so an agent can name a task it did
-not start. The main agent can read and stop any task in the session, including
-tasks owned by active or finished sub-agents. Sub-agents can read and stop
-only their own tasks. Ownership and notification routing do not change when
+not start. The main agent can stop any task in the session, including tasks
+owned by active or finished sub-agents. Sub-agents can stop only their own
+tasks. Ownership and notification routing do not change when
 the main agent stops a task. The two refusals are error results:
 `No background task with id {id}.` and
 `Background task #{id} belongs to another agent.` Both append the caller's
@@ -213,8 +199,8 @@ was opened again does not wake such an agent either
 
 A user's cancel (Ctrl+C on a turn, `task_stop`, the picker's kill) writes
 its results: the aborted message, the cancelled tool results, the `killed`
-task notification. Cancelling a turn cancels a blocking `task_output` and
-leaves the task running. It also cancels a sub-agent that one of the turn's
+task notification. Cancelling a turn leaves background tasks running. It
+cancels a sub-agent that one of the turn's
 tool calls waits for, which writes its own results first
 ([sub-agent steering](subagent-steering-spec.md), section 2). A background
 sub-agent is a task and runs on.

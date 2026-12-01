@@ -2126,7 +2126,7 @@ mod tests {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(5), "took {took:?}");
 
-        // What `task_output` reports of a task that still runs: whole lines
+        // What a task output read reports of a task that still runs: whole lines
         // up to the last, and every byte counted.
         assert_eq!(read.stdout_total_bytes, total);
         let whole_lines = ROLLING_CAP_BYTES / LINE;

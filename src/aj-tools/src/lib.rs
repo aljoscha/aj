@@ -35,7 +35,7 @@ pub use tools::edit_file::EditFileTool;
 pub use tools::goal::{CreateGoalTool, GetGoalTool, UpdateGoalTool};
 pub use tools::oracle::OracleTool;
 pub use tools::read_file::ReadFileTool;
-pub use tools::task::{TaskOutputTool, TaskStopTool};
+pub use tools::task::TaskStopTool;
 pub use tools::wait::WaitTool;
 pub use tools::write_file::WriteFileTool;
 
@@ -86,7 +86,6 @@ pub fn get_builtin_tools(options: &BuiltinToolOptions) -> Vec<ErasedToolDefiniti
         ReadFileTool::with_auto_resize(options.image_auto_resize).into(),
         WriteFileTool.into(),
         EditFileTool.into(),
-        TaskOutputTool.into(),
         TaskStopTool.into(),
         WaitTool.into(),
         CreateGoalTool.into(),
@@ -173,7 +172,8 @@ mod tests {
     #[test]
     fn builtin_tools_ignores_unknown_disabled_names() {
         let opts = BuiltinToolOptions::default();
-        let tools = builtin_tools_for_model(&opts, &["no_such_tool".to_string()], None);
+        let disabled = ["no_such_tool".to_string(), "task_output".to_string()];
+        let tools = builtin_tools_for_model(&opts, &disabled, None);
         assert_eq!(tools.len(), builtin_tools_for_model(&opts, &[], None).len());
     }
 

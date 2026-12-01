@@ -827,7 +827,7 @@ pub enum SpawnResult {
     Completed(SpawnedAgent),
     /// A background spawn started the child's run on a detached
     /// driver; the report arrives later through the task's completion
-    /// notification (and `task_output` once terminal).
+    /// notification (and `task_stop` once terminal).
     Started {
         /// The `n` from this sub-agent's [`AgentId::Sub`] id.
         agent_id: usize,

@@ -4362,7 +4362,7 @@ impl ToolContext for SessionContextWrapper {
 ///
 /// Agent runs have no process streams to tail; the only output is the
 /// final report, which the driver stores here right before flipping
-/// the task terminal so a terminal `task_output` read always sees it.
+/// the task terminal so a terminal task read always sees it.
 #[derive(Default)]
 struct AgentTaskOutput {
     report: StdMutex<Option<String>>,
@@ -4486,7 +4486,7 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
     }
 
     // Store the report before the status flips terminal so a
-    // terminal `task_output` read never observes a finished task
+    // terminal task read never observes a finished task
     // without its report. A killed run stores none: the status line
     // already says everything.
     if let Some(text) = report_text {
@@ -7462,8 +7462,7 @@ mod event_protocol_tests {
         // pump's running set covered it, so user submits to the
         // sub-agent stayed gated exactly like a blocking spawn's.
         assert_eq!(*sub_lifecycle.lock().unwrap(), vec!["start", "end"]);
-        // The terminal read surfaces the report — what task_output
-        // renders for finished agent tasks.
+        // A terminal task read surfaces the stored report.
         let (_, read) = tasks.read(1).expect("task readable");
         assert_eq!(read.report.as_deref(), Some("sub report"));
 

@@ -482,7 +482,7 @@ async fn independent_oracle_bundle_runs_an_advisory_isolated_child() {
         oracle_model_name: Some("unavailable-startup-oracle".into()),
         oracle_thinking: Some(ConfigThinkingLevel::Max),
         oracle_verbosity: Some(ConfigVerbosity::Low),
-        disabled_tools: vec!["task_output".into()],
+        disabled_tools: vec!["task_stop".into()],
         ..Config::default()
     };
     let mut agent = build(&config, &run);
@@ -548,7 +548,7 @@ async fn independent_oracle_bundle_runs_an_advisory_isolated_child() {
         "apply_patch",
         "edit_file",
         "write_file",
-        "task_output",
+        "task_stop",
     ] {
         assert!(
             !child.context.tools.iter().any(|tool| tool.name == name),

@@ -460,7 +460,7 @@ impl StreamState {
 }
 
 /// Human-readable terminal-status phrase shared by task notifications
-/// and `task_output` / `task_stop` reports.
+/// and `task_stop` reports.
 pub(crate) fn task_status_text(status: TaskStatus) -> String {
     match status {
         TaskStatus::Running => "still running".to_string(),
@@ -592,7 +592,7 @@ fn build_wire_content(
 
 /// Render output plus its truncation markers: the shared
 /// body of foreground wire content, background task notifications,
-/// and `task_output` reports. A bash command has one stream, passed as
+/// and task-stop reports. A bash command has one stream, passed as
 /// stdout.
 pub(crate) fn render_stream_block(
     stdout: &str,
