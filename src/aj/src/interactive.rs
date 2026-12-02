@@ -1449,6 +1449,14 @@ fn fold_selected_startup(world: &mut World, startup: PendingStartup) {
     }
 }
 
+/// Show the state-derived interruption after startup warnings, before the
+/// host's post-Caught recovery events can arrive.
+fn fold_attach_interruption(world: &mut World) {
+    if let Some(notice) = world.client_mut().take_attach_interruption_notice() {
+        fold_notice(world, notice);
+    }
+}
+
 /// Complete the pending user transition after the selected target's Caught.
 /// With no action pending this is passive recovery, never delayed action success.
 /// A retained model keeps its reading position. A rebuilt one opens at the tail.
@@ -1482,9 +1490,11 @@ async fn complete_pending_transition(
         if !launched {
             fold_notice(world, reattached_notice(&world.control));
         }
+        fold_attach_interruption(world);
         app.request_redraw();
         return;
     };
+    fold_attach_interruption(world);
     match transition {
         PendingTransition::Create { session, partial } => {
             if let Some(message) = partial {
@@ -3250,14 +3260,7 @@ async fn handle_submit(world: &mut World, text: String) -> bool {
     let target = world.chat.borrow().active_view();
     // The user's message row arrives back as its entry, so nothing is
     // inserted into the model here.
-    prompt_host(
-        world,
-        Command::Prompt {
-            agent: target,
-            content: vec![UserContent::text(trimmed)],
-        },
-    )
-    .await
+    prompt_host(world, target, vec![UserContent::text(trimmed)]).await
 }
 
 /// Send a prompt command and fold the host's reason when it refuses.
@@ -3266,11 +3269,15 @@ async fn handle_submit(world: &mut World, text: String) -> bool {
 /// selected branch does not show, an attachment that cannot be queued
 /// behind a busy agent. Its wording is user-facing, and a remote client
 /// shows the same string.
-async fn prompt_host(world: &mut World, command: Command) -> bool {
-    match world.control.command(world.session(), command).await {
+async fn prompt_host(world: &mut World, agent: AgentId, content: Vec<UserContent>) -> bool {
+    match world
+        .control
+        .command(world.session(), Command::Prompt { agent, content })
+        .await
+    {
         Ok(_) => true,
         Err(err) => {
-            fold_notice(world, &err.to_string());
+            fold_agent_notice(world, agent, &err.to_string());
             false
         }
     }
@@ -3321,14 +3328,7 @@ async fn submit_prepared_editor(
     if prompt.content.is_empty() {
         return;
     }
-    let accepted = prompt_host(
-        world,
-        Command::Prompt {
-            agent: target,
-            content: prompt.content,
-        },
-    )
-    .await;
+    let accepted = prompt_host(world, target, prompt.content).await;
     if accepted {
         shell
             .borrow()
@@ -3353,14 +3353,7 @@ async fn auto_submit_launch(world: &mut World, content: Vec<UserContent>) {
     if content.is_empty() {
         return;
     }
-    prompt_host(
-        world,
-        Command::Prompt {
-            agent: AgentId::Main,
-            content,
-        },
-    )
-    .await;
+    prompt_host(world, AgentId::Main, content).await;
 }
 
 /// Submit the launch turn this run was started with, if it carries one.
@@ -3542,7 +3535,10 @@ async fn handle_steer(world: &mut World, shell: &Rc<RefCell<Shell>>) {
                 .resume_follow_tail();
         }
         Ok(_) => {}
-        Err(err) => fold_notice(world, &err.to_string()),
+        Err(err) => {
+            replace_editor_preserving_draft(&shell.borrow().view().editor, &draft);
+            fold_agent_notice(world, target, &err.to_string());
+        }
     }
 }
 
@@ -11047,6 +11043,82 @@ mod tests {
         assert_eq!(complete.len(), 5, "unexpected notice in the ordered block");
     }
 
+    #[tokio::test]
+    async fn startup_keeps_recovery_notices_together() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut original = scripted_world(&dir, "streaming-text").await;
+        host_stores(
+            &mut original,
+            aj_app::test_support::Sent::message(
+                AgentId::Main,
+                aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+                    aj_models::types::UserMessage::text("interrupted delegation"),
+                )),
+            ),
+        )
+        .await;
+        seed_sub_and_task(&mut original).await;
+        for agent in [AgentId::Main, AgentId::Sub(1)] {
+            original
+                .handles()
+                .journal
+                .set_turn(agent, aj_session::TurnState::Working)
+                .await
+                .unwrap();
+        }
+        let session = original.session().to_string();
+        shut_down(&original).await;
+
+        let args = Args::parse_from(["aj", "--scripted", "streaming-text", "continue", &session]);
+        let auth = AuthStorage::for_test(dir.path().join("auth.json"));
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let mut resumed = build_world(&args, default_layers(), &[], &auth, &persistence, None)
+            .await
+            .unwrap();
+        resumed
+            .startup
+            .get_mut(&session)
+            .unwrap()
+            .launch
+            .as_mut()
+            .unwrap()
+            .rows = vec![warning_event(aj_app::notices::SANDBOX_WARNING)];
+        let mut resumed = launched(resumed).await;
+        fold_until(&mut resumed, "child interruption notice", |world| {
+            main_notices(world)
+                .iter()
+                .any(|text| text.starts_with("Sub-agent 1's last turn"))
+        })
+        .await;
+        let notices = main_notices(&resumed);
+        let main = notices
+            .iter()
+            .position(|text| text == aj_app::session_setup::TURN_INTERRUPTED_NOTICE)
+            .unwrap();
+        assert_eq!(notices[main - 1], aj_app::notices::SANDBOX_WARNING);
+        assert!(notices[main + 1].starts_with("Sub-agent 1's last turn"));
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|text| text.as_str() == aj_app::session_setup::TURN_INTERRUPTED_NOTICE)
+                .count(),
+            1
+        );
+        let shell = shell_for(&resumed);
+        let rendered = painted_rows(&shell, 160, 60).join("\n");
+        assert!(
+            rendered
+                .find("AJ has no sandboxing")
+                .unwrap_or_else(|| panic!("{rendered}"))
+                < rendered.find("The last turn did not finish").unwrap()
+        );
+        assert!(
+            rendered.find("The last turn did not finish").unwrap()
+                < rendered.find("Sub-agent 1's last turn").unwrap()
+        );
+        shut_down(&resumed).await;
+    }
+
     /// A created session receives the same leading notice block as the initial
     /// one, while a resume neither repeats its context nor the process-side
     /// warnings. The context opens the transcript in both cases, as the log's
@@ -13320,6 +13392,7 @@ mod tests {
         if let Some(startup) = world.startup.remove(&session) {
             fold_selected_startup(&mut world, startup);
         }
+        fold_attach_interruption(&mut world);
         world
     }
 
@@ -23863,6 +23936,60 @@ mod tests {
         shut_down(&world).await;
     }
 
+    #[tokio::test]
+    async fn inherited_child_refusals_are_visible_and_preserve_the_draft() {
+        use aj_agent::message::AgentMessage;
+        use aj_models::types::{Message, UserMessage};
+
+        let dir = TempDir::new().expect("tempdir");
+        let (mut world, shell, mut app, _writer, _root) =
+            world_shell_app(&dir, "parallel-agents", default_layers()).await;
+        install_unpaced_demo(&world, "parallel-agents");
+        run_prompt(&mut world, "delegate").await;
+        let marker = host_stores(
+            &mut world,
+            aj_app::test_support::Sent::message(
+                AgentId::Main,
+                AgentMessage::wire(Message::User(UserMessage::text("fork marker"))),
+            ),
+        )
+        .await;
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::Branch {
+                target: HeadTarget::Before(marker.id),
+                prompt: None,
+            },
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        let child = AgentId::Sub(1);
+        assert!(world.chat.borrow().transcript(child).is_some());
+        assert!(!world.handles().log.lock().await.owns_sub_agent(1));
+        world.chat.borrow_mut().set_active_view(child);
+        let main_before = main_notices(&world);
+        handle_editor_submit(&mut world, &shell, "inspect this".into()).await;
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "inspect this");
+        let notices = notices_for(&world.chat.borrow(), child);
+        assert!(
+            notices
+                .iter()
+                .any(|text| text.contains("not owned by this branch"))
+        );
+        handle_steer(&mut world, &shell).await;
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "inspect this");
+        assert_eq!(
+            notices_for(&world.chat.borrow(), child).len(),
+            notices.len() + 1
+        );
+        assert_eq!(main_notices(&world), main_before);
+        let rendered = painted_rows(&shell, 120, 50).join("\n");
+        assert!(rendered.contains("not owned by this branch"), "{rendered}");
+        shut_down(&world).await;
+    }
+
     /// A branch onto a stale head is refused by the host, so the session stays
     /// where it is, the failure notice names the reason, and the pending prompt
     /// is restored into the editor rather than run against a head that did not
@@ -30068,48 +30195,85 @@ mod tests {
     /// consulted: inference for this session runs on the host.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_connected_client_reports_the_hosts_credential_warning() {
-        let dir = TempDir::new().expect("tempdir");
-        let remote = RemoteHost::start(&dir, "streaming-text").await;
-        let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
-        let target = "host-without-credentials".to_string();
-        let warning = "Heads up: the host has no credentials for this provider";
-        let peer = WarmPeer::start(
-            vec![
-                block_opening_with_warning(&target, "auth-epoch", Some(warning)),
-                block_fresh(&target, "auth-epoch"),
-                block_end(&target, "auth-epoch", 0),
-            ],
-            Duration::from_millis(10),
-        )
-        .await;
-        redirect_to(&mut world, &peer, Duration::from_secs(5));
-        let (mut app, writer, _root) = app_over(&shell).await;
-        assert!(matches!(
-            apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(target),).await,
-            Focus::Moved,
-        ));
-        drop(writer);
+        for passive in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let remote = RemoteHost::start(&dir, "streaming-text").await;
+            let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
+            let target = "host-without-credentials".to_string();
+            let warning = "Heads up: the host has no credentials for this provider";
+            let mut opening: serde_json::Value = serde_json::from_str(&block_opening_with_warning(
+                &target,
+                "auth-epoch",
+                Some(warning),
+            ))
+            .unwrap();
+            opening["turn_interrupted"] = true.into();
+            let child_notice = "Sub-agent 1's last turn did not finish.";
+            let child_event = serde_json::to_string(&aj_wire::Frame::Event {
+                session: target.clone(),
+                epoch: "auth-epoch".into(),
+                event: notice_event(child_notice).into(),
+            })
+            .unwrap();
+            let peer = WarmPeer::start(
+                vec![
+                    opening.to_string(),
+                    block_fresh(&target, "auth-epoch"),
+                    block_end(&target, "auth-epoch", 0),
+                    child_event,
+                ],
+                Duration::from_millis(10),
+            )
+            .await;
+            redirect_to(&mut world, &peer, Duration::from_secs(5));
+            let (mut app, writer, _root) = app_over(&shell).await;
+            assert!(matches!(
+                apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(target),)
+                    .await,
+                Focus::Moved,
+            ));
+            if passive {
+                // A failed initial selection can recover without a pending action.
+                world.transition = None;
+            }
+            drop(writer);
 
-        let status = Rc::clone(&world.status);
-        let chat = Rc::clone(&world.chat);
-        let (exit, seen) = drive_until(&mut world, &shell, move |writer| async move {
-            let seen = settled(Duration::from_secs(3), || {
-                let connected = status.borrow().connection == Connection::Connected;
-                let warnings = notices_of(&chat.borrow())
-                    .iter()
-                    .filter(|notice| notice.as_str() == warning)
-                    .count();
-                (connected && warnings == 1).then_some(warnings)
+            let status = Rc::clone(&world.status);
+            let chat = Rc::clone(&world.chat);
+            let (exit, seen) = drive_until(&mut world, &shell, move |writer| async move {
+                let seen = settled(Duration::from_secs(3), || {
+                    let connected = status.borrow().connection == Connection::Connected;
+                    let warnings = notices_of(&chat.borrow())
+                        .iter()
+                        .filter(|notice| notice.as_str() == warning)
+                        .count();
+                    (connected
+                        && warnings == 1
+                        && notices_of(&chat.borrow())
+                            .iter()
+                            .any(|text| text == child_notice))
+                    .then_some(warnings)
+                })
+                .await;
+                drop(writer);
+                seen
             })
             .await;
-            drop(writer);
-            seen
-        })
-        .await;
 
-        assert!(matches!(exit, Ok(SessionExit::Quit)));
-        assert_eq!(seen, Some(1), "the host warning was not shown exactly once");
-        remote.shutdown().await;
+            assert!(matches!(exit, Ok(SessionExit::Quit)));
+            assert_eq!(seen, Some(1), "the host warning was not shown exactly once");
+            let notices = main_notices(&world);
+            let main = notices
+                .iter()
+                .position(|text| text == aj_app::session_setup::TURN_INTERRUPTED_NOTICE)
+                .unwrap();
+            assert!(notices.iter().position(|text| text == warning).unwrap() < main);
+            if passive {
+                assert_eq!(notices[main - 1], reattached_notice(&world.control));
+            }
+            assert_eq!(notices[main + 1], child_notice);
+            remote.shutdown().await;
+        }
     }
 
     /// A launch is folded by the drive loop like any other attach: the world

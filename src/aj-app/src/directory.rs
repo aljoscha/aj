@@ -307,6 +307,19 @@ impl SessionDirectory {
         let asked_before = attached.client.withheld();
         let mut chat = attached.chat.borrow_mut();
         let mut redraw = attached.client.apply(&mut chat, frame);
+        // A parked session has no foreground startup presentation to wait
+        // for. Show its interruption at Caught, before later recovery events.
+        if index != 0
+            && let Some(text) = attached.client.take_attach_interruption_notice()
+        {
+            let _ = attached.client.apply_local(
+                &mut chat,
+                AgentEvent::Notice {
+                    agent_id: AgentId::Main,
+                    text: text.to_string(),
+                },
+            );
+        }
         // The client raises this when a refusal lands, so this asks the
         // one place that decides what a refusal is rather than matching the
         // frame kind a second time.
@@ -917,6 +930,44 @@ mod tests {
         assert_eq!(
             notices(&directory.chat().borrow()),
             vec!["in the foreground"]
+        );
+    }
+
+    #[test]
+    fn parked_interruption_notice_precedes_post_attach_events() {
+        let mut directory = two_sessions();
+        let mut state = opening(OTHER);
+        if let Frame::State {
+            turn_interrupted, ..
+        } = &mut state
+        {
+            *turn_interrupted = true;
+        }
+        let _ = directory.apply(state);
+        let _ = directory.apply(crate::test_support::fresh_block(OTHER, EPOCH));
+        let _ = directory.apply(caught_up(OTHER, 0));
+        let _ = directory.apply(Frame::Event {
+            session: OTHER.to_string(),
+            epoch: EPOCH.to_string(),
+            event: AgentEvent::Notice {
+                agent_id: AgentId::Main,
+                text: "child interruption".into(),
+            }
+            .into(),
+        });
+        directory.focus(OTHER, || panic!("already attached"));
+        assert_eq!(
+            notices(&directory.chat().borrow()),
+            vec![
+                crate::session_setup::TURN_INTERRUPTED_NOTICE,
+                "child interruption",
+            ]
+        );
+        assert!(
+            directory
+                .client_mut()
+                .take_attach_interruption_notice()
+                .is_none()
         );
     }
 

@@ -1143,6 +1143,16 @@ impl Client {
     fn apply(&mut self, frame: Frame) {
         self.applied.push(frame.clone());
         let _ = self.client.apply(&mut self.chat, frame);
+        // This frontend has no startup warnings to place before the notice.
+        if let Some(text) = self.client.take_attach_interruption_notice() {
+            let _ = self.client.apply_local(
+                &mut self.chat,
+                AgentEvent::Notice {
+                    agent_id: AgentId::Main,
+                    text: text.to_string(),
+                },
+            );
+        }
     }
 
     fn canonical(&self) -> CanonicalState {

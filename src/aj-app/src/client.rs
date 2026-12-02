@@ -148,6 +148,9 @@ pub struct SessionClient {
     first_attach_credential_warning: Option<String>,
     /// Whether the block being applied opened on an interrupted turn.
     opening_turn_interrupted: bool,
+    /// A committed fresh block owes interruption presentation after the
+    /// frontend's startup warnings, before it applies post-Caught events.
+    attach_interruption_notice: bool,
     saw_first_attach: bool,
     needs_reattach: bool,
     /// A refusal cleared the epoch while leaving last-known chat visible. The
@@ -187,6 +190,7 @@ impl SessionClient {
             first_attach_settings: None,
             first_attach_credential_warning: None,
             opening_turn_interrupted: false,
+            attach_interruption_notice: false,
             saw_first_attach: false,
             needs_reattach: false,
             refusal_error: None,
@@ -214,7 +218,9 @@ impl SessionClient {
     ///
     /// The frame is consumed so its payloads move into the model instead
     /// of being cloned, as [`reduce`] does. Frames for another session or
-    /// from another epoch are dropped.
+    /// from another epoch are dropped. After a successful CaughtUp, present
+    /// [`Self::take_attach_interruption_notice`] after any frontend startup
+    /// rows and before applying the next frame.
     pub fn apply(&mut self, chat: &mut ChatState, frame: Frame) -> Redraw {
         match frame {
             Frame::Event {
@@ -472,12 +478,8 @@ impl SessionClient {
                 }
                 // The notice is not an entry, so a transcript built afresh
                 // lacks it. One continued from a position still shows it.
-                if fresh.is_some() && self.opening_turn_interrupted {
-                    let event = AgentEvent::Notice {
-                        agent_id: AgentId::Main,
-                        text: crate::session_setup::TURN_INTERRUPTED_NOTICE.to_string(),
-                    };
-                    let _ = reduce(chat, &mut self.lifecycle, event);
+                if fresh.is_some() {
+                    self.attach_interruption_notice = self.opening_turn_interrupted;
                 }
                 Redraw(true)
             }
@@ -687,6 +689,14 @@ impl SessionClient {
     /// Absent when unresolved or when the host has no Oracle support.
     pub fn oracle_settings(&self) -> Option<&AgentSettings> {
         self.oracle_settings.as_ref()
+    }
+
+    /// The interruption notice owed by a committed fresh attach block, once.
+    /// Fold it after frontend startup rows and before applying post-Caught
+    /// events so the host's recovery notices stay beside it.
+    pub fn take_attach_interruption_notice(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.attach_interruption_notice)
+            .then_some(crate::session_setup::TURN_INTERRUPTED_NOTICE)
     }
 
     /// Takes the settings carried by the first attach state exactly once.
@@ -2639,6 +2649,38 @@ mod tests {
             client.take_first_attach_credential_warning().as_deref(),
             Some("current warning"),
         );
+    }
+
+    #[test]
+    fn interruption_presentation_requires_a_committed_fresh_block() {
+        let mut client = SessionClient::new(SESSION.to_string());
+        let mut chat = chat();
+        let mut interrupted = opening(EPOCH, false);
+        if let Frame::State {
+            turn_interrupted, ..
+        } = &mut interrupted
+        {
+            *turn_interrupted = true;
+        }
+        let _ = client.apply(&mut chat, interrupted.clone());
+        assert!(client.take_attach_interruption_notice().is_none());
+        // Retry replaces an uncommitted opening state.
+        let _ = client.apply(&mut chat, opening(EPOCH, false));
+        let _ = client.apply(&mut chat, fresh(EPOCH));
+        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+        assert!(client.take_attach_interruption_notice().is_none());
+        let _ = client.apply(&mut chat, interrupted.clone());
+        let _ = client.apply(&mut chat, fresh(EPOCH));
+        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+        assert_eq!(
+            client.take_attach_interruption_notice(),
+            Some(crate::session_setup::TURN_INTERRUPTED_NOTICE)
+        );
+        assert!(client.take_attach_interruption_notice().is_none());
+        // Incremental reattach retains the transcript and must not repeat it.
+        let _ = client.apply(&mut chat, interrupted);
+        let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
+        assert!(client.take_attach_interruption_notice().is_none());
     }
 
     /// Neither task nor queue events are replayable, so `caught_up` carries
