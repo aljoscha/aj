@@ -15,10 +15,6 @@
     "assignment_pending": true
   },
   {
-    "type": "round_start",
-    "agent_id": "main"
-  },
-  {
     "type": "message_start",
     "agent_id": "main"
   },

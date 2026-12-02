@@ -1512,7 +1512,7 @@ async fn goal_main_cancel_pauses_but_attaching_to_live_work_does_not() {
     })
     .await;
     action(&h.host, &session, create()).await;
-    frames_until(&mut stream, "goal inference", |frame| matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::RoundStart { .. })))).await;
+    frames_until(&mut stream, "goal inference", |frame| matches!(frame, Frame::Event { event, .. } if matches!(event.known(), Some(AgentEvent::MessageStart { .. })))).await;
     let mut second = h.host.attach(&[attach_request(&session)]).await.unwrap();
     let attached = frames_until(&mut second, "live reattach", |frame| {
         matches!(frame, Frame::CaughtUp { .. })

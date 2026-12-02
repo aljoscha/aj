@@ -29833,7 +29833,7 @@ mod tests {
         serde_json::to_string(&aj_wire::Frame::Event {
             session: session.to_string(),
             epoch: epoch.to_string(),
-            event: AgentEvent::RoundStart {
+            event: AgentEvent::MessageStart {
                 agent_id: AgentId::Main,
             }
             .into(),

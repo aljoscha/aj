@@ -193,12 +193,6 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         assignment_pending: bool,
     },
-    /// Beginning of a round (one inference + any tool calls it
-    /// triggers). A retry of the round's inference announces no second
-    /// one. Nothing announces a round's end: its response and tool
-    /// results are entries, and the next round or the turn's end follows.
-    RoundStart { agent_id: AgentId },
-
     // --- Message lifecycle -------------------------------------------------
     /// A response begins. The agent announces it once at the top of a
     /// streaming inference, before any content. The response's entry
@@ -337,7 +331,6 @@ impl AgentEvent {
         match self {
             Self::AgentStart { agent_id, .. }
             | Self::AgentEnd { agent_id, .. }
-            | Self::RoundStart { agent_id }
             | Self::MessageStart { agent_id }
             | Self::MessageUpdate { agent_id, .. }
             | Self::ToolExecutionStart { agent_id, .. }
@@ -363,7 +356,7 @@ mod tests {
 
     #[test]
     fn agent_id_names_the_agent_an_event_is_about() {
-        let main_evt = AgentEvent::RoundStart {
+        let main_evt = AgentEvent::MessageStart {
             agent_id: AgentId::Main,
         };
         assert_eq!(main_evt.agent_id(), AgentId::Main);

@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 const EVENT_TYPES: &[&str] = &[
     "agent_start",
     "agent_end",
-    "round_start",
     "message_start",
     "message_update",
     "tool_execution_start",
@@ -2967,7 +2966,6 @@ fn agent_event_type(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::AgentStart { .. } => "agent_start",
         AgentEvent::AgentEnd { .. } => "agent_end",
-        AgentEvent::RoundStart { .. } => "round_start",
         AgentEvent::MessageStart { .. } => "message_start",
         AgentEvent::MessageUpdate { .. } => "message_update",
         AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",

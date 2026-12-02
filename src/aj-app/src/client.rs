@@ -2068,7 +2068,6 @@ mod tests {
     /// attaches afterwards shows: nothing of the partial.
     #[test]
     fn a_response_cut_off_mid_stream_leaves_nothing_once_entries_arrive() {
-        let round = |agent_id| AgentEvent::RoundStart { agent_id };
         let prompt = |seq, text: &str| {
             let message = AgentMessage::wire(Message::User(UserMessage::text(text)));
             crate::test_support::message_entry(SESSION, EPOCH, seq, message)
@@ -2078,21 +2077,40 @@ mod tests {
         // is committed, with what it ended as and not what was painted.
         let (mut client, mut chat) = attached();
         let _ = client.apply(&mut chat, prompt(2, "question"));
-        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
         let _ = client.apply(&mut chat, live(EPOCH, streaming_text("half an ans")));
-        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
+        assert_eq!(assistant_rows(&chat), [("half an ans".into(), false)]);
+        let _ = client.apply(
+            &mut chat,
+            live(
+                EPOCH,
+                AgentEvent::StreamRetry {
+                    agent_id: AgentId::Main,
+                    attempt: 1,
+                    delay: std::time::Duration::from_millis(100),
+                    error: "stream interrupted".into(),
+                },
+            ),
+        );
+        let _ = client.apply(
+            &mut chat,
+            live(
+                EPOCH,
+                AgentEvent::MessageStart {
+                    agent_id: AgentId::Main,
+                },
+            ),
+        );
         let _ = client.apply(&mut chat, live(EPOCH, streaming_text("the ans")));
         assert_eq!(
             assistant_rows(&chat),
-            [("half an ans".into(), false), ("the ans".into(), false)],
-            "the fixture shows both attempts streaming",
+            [("the ans".into(), false)],
+            "the retry replaces the first attempt's partial response",
         );
         let _ = client.apply(&mut chat, response(3, "the answer"));
         assert_eq!(assistant_rows(&chat), [("the answer".into(), true)]);
 
         // A response that is cut off with nothing committed for it: the
         // turn's next entry is the next prompt.
-        let _ = client.apply(&mut chat, live(EPOCH, round(AgentId::Main)));
         let _ = client.apply(&mut chat, live(EPOCH, streaming_text("never fin")));
         assert!(streaming(&chat));
         let _ = client.apply(&mut chat, prompt(4, "again"));

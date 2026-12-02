@@ -2474,7 +2474,6 @@ fn is_known_event_type(event_type: &str) -> bool {
         event_type,
         "agent_start"
             | "agent_end"
-            | "round_start"
             | "message_start"
             | "message_update"
             | "tool_execution_start"

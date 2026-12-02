@@ -267,7 +267,7 @@ internally tagged with `kind`:
   An event frame carries what is in flight: stream deltas, tool
   progress, the start and end of a turn, retries, task starts and ends,
   notices. Nothing is rebuilt from one. The event types are `agent_start`, `agent_end`,
-  `round_start`, `message_start`, `message_update`,
+  `message_start`, `message_update`,
   `tool_execution_start`, `tool_execution_update`,
   `tool_execution_end`, `task_start`,
   `task_end`, `notice`, `warning`, `error`,
@@ -287,10 +287,8 @@ internally tagged with `kind`:
   call's result, a client shows nothing for it, and a host counts tool
   activity by it.
   `message_start` is sent when a response's stream begins and carries
-  only the agent. `round_start` opens a round, one inference and the
-  tool calls it makes, and nothing announces a round's end. A stream's
-  row is finalized by the entry of its response. `agent_start` and
-  `agent_end` say the moment a turn of an agent starts and ends, and a
+  only the agent. A stream's row is finalized by the entry of its response.
+  `agent_start` and `agent_end` say the moment a turn of an agent starts and ends, and a
   client keeps no running state from them: which agents run is `state`'s
   to say. A host wakes an agent with pending work at its `agent_end`,
   unless the agent waits for the user (section 4). A
@@ -861,9 +859,10 @@ agent" locally take an optional `agent` field (default: the main agent).
 | `.../{id}/head` | `{entry, changes?}` or `{before: <entry_id>, changes?}` | Switch the session head. 409 `conflict` unless the session is quiesced (section 4). New epoch, `reset` frame. `before` resolves the named entry to its parent server-side, atomically with the switch. An unknown entry is 404 `unknown_entry`, an entry with no parent is refused. Exactly one target. Optional `changes` applies session-scoped overrides to its inherited baseline (see below). |
 | `.../{id}/tasks/{task_id}/kill` | `{}` (absent or blank is equivalent) | Kill a background task. Any field or non-object value is refused before the task is touched. |
 
-`agent_start` marks a running turn and `agent_end` marks it idle. `round_start`
-opens each round inside it. The `assignment_pending` field of `agent_start` and `agent_end` is an optional boolean, defaulting to false,
-that says the foreground caller still owns the assignment. It does not change
+`agent_start` marks a running turn and `agent_end` marks it idle.
+The `assignment_pending` field of `agent_start` and `agent_end` is an optional
+boolean, defaulting to false, that says the foreground caller still owns the
+assignment. It does not change
 turn activity or inhibit ordinary wakes. The entry that ends a sub-agent's
 run carries the final assignment conclusion. Assigned children stay in the active agents picker
 between turns, without a separate interrupted state. Attach repairs ownership

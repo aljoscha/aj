@@ -1382,14 +1382,6 @@ impl Agent {
         let mut retry_attempt: u32 = 0;
         let mut retry_strategy = None;
 
-        // A round is one inference plus the tool batch it triggers,
-        // announced by `RoundStart`. A transient-error
-        // retry re-enters the loop for the *same* round, so it must not
-        // re-emit `RoundStart`: `retrying` is set on the retry path and
-        // suppresses the emit on that one re-entry. A fresh round (the
-        // first, or a tool-continuation) emits it.
-        let mut retrying = false;
-
         'outer: loop {
             self.check_code_mode_store()?;
             // Pre-iteration cancel check (cheap atomic). Lets us
@@ -1398,15 +1390,6 @@ impl Agent {
             if self.cancellation.is_cancelled() {
                 return Err(TurnError::Aborted);
             }
-
-            if !retrying {
-                self.bus
-                    .emit(AgentEvent::RoundStart {
-                        agent_id: self.agent_id,
-                    })
-                    .await;
-            }
-            retrying = false;
 
             // Admission precedes the context drain. A racing edit can deliver
             // newer text with an older revision, never authorize tools against
@@ -1651,7 +1634,6 @@ impl Agent {
                             _ = cancel.cancelled() => return Err(TurnError::Aborted),
                             _ = tokio::time::sleep(retry_sleep) => {}
                         }
-                        retrying = true;
                         continue 'outer;
                     }
                 }
@@ -5046,7 +5028,6 @@ mod event_protocol_tests {
     enum EventLabel {
         AgentStart(AgentId),
         AgentEnd(AgentId),
-        RoundStart(AgentId),
         Notice(AgentId, String),
         Warning(AgentId, String),
         Error(AgentId, String),
@@ -5175,7 +5156,6 @@ mod event_protocol_tests {
         match event {
             AgentEvent::AgentStart { agent_id, .. } => EventLabel::AgentStart(*agent_id),
             AgentEvent::AgentEnd { agent_id, .. } => EventLabel::AgentEnd(*agent_id),
-            AgentEvent::RoundStart { agent_id } => EventLabel::RoundStart(*agent_id),
             AgentEvent::Notice { agent_id, text } => EventLabel::Notice(*agent_id, text.clone()),
             AgentEvent::Warning { agent_id, text } => EventLabel::Warning(*agent_id, text.clone()),
             AgentEvent::Error { agent_id, text } => EventLabel::Error(*agent_id, text.clone()),
@@ -5527,7 +5507,6 @@ mod event_protocol_tests {
                 agent_id: AgentId::Sub(1),
                 kind: "User",
             },
-            EventLabel::RoundStart(AgentId::Sub(1)),
             // First inference: MessageStart opens the assistant
             // slot, the streaming protocol's Start event flows
             // through MessageUpdate (script step 0 emits Start
@@ -5564,8 +5543,6 @@ mod event_protocol_tests {
                 tool: "ping".to_string(),
                 is_error: false,
             },
-            // The next round opens with a fresh `RoundStart`.
-            EventLabel::RoundStart(AgentId::Sub(1)),
             // Second inference: same start, stream and stored
             // response as the first; the model returned plain text this time.
             EventLabel::MessageStart(AgentId::Sub(1)),
@@ -5990,7 +5967,6 @@ mod event_protocol_tests {
                     agent_id: AgentId::Sub(7),
                     kind: "User",
                 },
-                EventLabel::RoundStart(AgentId::Sub(7)),
                 EventLabel::MessageStart(AgentId::Sub(7)),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Sub(7),
@@ -6037,7 +6013,6 @@ mod event_protocol_tests {
                     agent_id: AgentId::Main,
                     kind: "User",
                 },
-                EventLabel::RoundStart(AgentId::Main),
                 EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,
@@ -6139,7 +6114,6 @@ mod event_protocol_tests {
                 // No stored User message here — that's the
                 // distinguishing feature of `continue_turn` vs
                 // `prompt`.
-                EventLabel::RoundStart(AgentId::Main),
                 EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,
@@ -6557,15 +6531,12 @@ mod event_protocol_tests {
             .collect();
         assert_eq!(retries, vec![1], "expected exactly one stream retry");
 
-        // The retry re-runs the same round's inference, so it must not
-        // announce the round again: exactly one `RoundStart` despite the
-        // two inference attempts.
         let recorded = recorded.lock().unwrap();
-        let round_starts = recorded
+        let inferences = recorded
             .iter()
-            .filter(|l| matches!(l, EventLabel::RoundStart(_)))
+            .filter(|l| matches!(l, EventLabel::MessageStart(_)))
             .count();
-        assert_eq!(round_starts, 1, "a retry must not emit a second RoundStart");
+        assert_eq!(inferences, 2, "the failed inference is attempted again");
         drop(recorded);
 
         // Only the recovered response — not the truncated one — landed on
@@ -7981,7 +7952,7 @@ mod event_protocol_tests {
 
     /// A wake drains the queued notifications and runs a full turn with the
     /// same event bracketing every turn gets: AgentStart,
-    /// the stored notification, RoundStart, the assistant
+    /// the stored notification, the assistant
     /// stream and its stored response, AgentEnd.
     #[tokio::test]
     async fn wake_drains_notices_and_runs_bracketed_turn() {
@@ -8010,7 +7981,6 @@ mod event_protocol_tests {
                     agent_id: AgentId::Main,
                     kind: "TaskNotification",
                 },
-                EventLabel::RoundStart(AgentId::Main),
                 EventLabel::MessageStart(AgentId::Main),
                 EventLabel::MessageStream {
                     agent_id: AgentId::Main,

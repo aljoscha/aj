@@ -55,14 +55,6 @@ pub fn reduce(state: &mut ChatState, lifecycle: &mut AgentLifecycle, event: Agen
             }
             Redraw(false)
         }
-        AgentEvent::RoundStart { agent_id } => {
-            // Each new round opens a fresh assistant entry.
-            if let Some(render) = state.render.get_mut(&agent_id) {
-                render.current_assistant = None;
-            }
-            Redraw(false)
-        }
-
         // ---- Message lifecycle ----------------------------------------------
         AgentEvent::MessageStart { .. } => {
             // The first `MessageUpdate` that paints opens the entry.
@@ -154,9 +146,7 @@ pub fn reduce(state: &mut ChatState, lifecycle: &mut AgentLifecycle, event: Agen
             delay,
             ..
         } => {
-            // The failed attempt's error already rendered in-band from
-            // its entry, so this line carries only the retry
-            // cadence.
+            // Report the retry cadence without finalizing the in-flight response.
             let text = format!(
                 "Retrying inference (attempt {attempt}, in {}ms)…",
                 delay.as_millis()
@@ -2464,7 +2454,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_update_pings_redraw_and_turn_events_do_not() {
+    fn queue_update_pings_redraw_without_appending_an_entry() {
         let mut s = state();
         let mut host = Watcher::default();
         let redraw = host.announce(
@@ -2477,14 +2467,6 @@ mod tests {
         );
         assert!(redraw.0, "QueueUpdate is a redraw ping");
         assert!(entries(&s, AgentId::Main).is_empty(), "no entry appended");
-
-        let redraw = host.announce(
-            &mut s,
-            AgentEvent::RoundStart {
-                agent_id: AgentId::Main,
-            },
-        );
-        assert!(!redraw.0, "RoundStart is bookkeeping only");
     }
 
     /// End-to-end: drive a real scripted agent and give a client what its
