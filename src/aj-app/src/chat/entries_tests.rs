@@ -288,16 +288,18 @@ fn empty_chat() -> ChatState {
     ChatState::new(fallback_settings())
 }
 
-/// What a client shows of `log`'s selected branch when it shows it from
-/// the entry after `cursor`, or from where the block says: it is given
-/// the block a host reads from the store for a client without a cursor,
-/// holds it, and shows what it holds.
-fn collect_suffix(log: &SessionLog, cursor: Option<u64>, live_subs: &BTreeSet<usize>) -> Walked {
+/// Project the stored display window, optionally showing only entries after
+/// a valid position. This selects a display boundary, not an attachment cursor:
+/// cursor acceptance is exercised through the session host.
+fn collect_suffix(log: &SessionLog, after: Option<u64>, live_subs: &BTreeSet<usize>) -> Walked {
     let block = log.client_read().block(None).expect("read the block");
     let mut start = block.start.expect("a block that starts afresh");
-    // A position beyond the session's last names nothing.
-    if let Some(cursor) = cursor.filter(|cursor| *cursor <= block.last_seq) {
-        start.shown_from = start.shown_from.max(cursor + 1);
+    if let Some(after) = after {
+        assert!(
+            after <= block.last_seq,
+            "display position must be in the log"
+        );
+        start.shown_from = start.shown_from.max(after + 1);
     }
     let mut view = ClientView::new(log.session_id().to_string(), &start);
     view.hold(block.entries).expect("entries of known threads");
@@ -3622,15 +3624,6 @@ fn a_view_from_inside_an_interleaved_live_run_opens_its_box_from_its_spawn() {
 }
 
 #[test]
-fn a_view_from_position_zero_shows_everything() {
-    let (_dir, log) = open_sub_log();
-    assert_eq!(
-        canonical(&collect_suffix(&log, Some(0), &live([1]))),
-        canonical(&collect_suffix(&log, None, &live([1]))),
-    );
-}
-
-#[test]
 fn a_view_from_the_last_position_shows_nothing() {
     let (_dir, log) = open_sub_log();
     let snapshot = log.all();
@@ -3640,37 +3633,14 @@ fn a_view_from_the_last_position_shows_nothing() {
     assert!(backfill.boxes().is_empty());
 }
 
-/// A cursor beyond `last_seq` cannot name a position in this
-/// materialization, so it reads as no cursor at all. Silently
-/// serving an empty suffix instead would lose the client's whole
-/// history.
-#[test]
-fn a_view_from_beyond_the_last_position_shows_everything() {
-    let (_dir, log) = open_sub_log();
-    let snapshot = log.all();
-    let full = canonical(&collect_suffix(&log, None, &live([1])));
-    for cursor in [snapshot.last_seq() + 1, u64::MAX] {
-        assert_eq!(
-            canonical(&collect_suffix(&log, Some(cursor), &live([1]))),
-            full,
-            "cursor {cursor} must fall back to a full backfill"
-        );
-    }
-}
-
 #[test]
 fn an_empty_log_shows_nothing() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
     let log = SessionLog::create(&persistence).expect("create log");
-    for cursor in [None, Some(0), Some(1), Some(u64::MAX)] {
-        let backfill = collect_suffix(&log, cursor, &BTreeSet::new());
-        assert!(
-            backfill.lines(AgentId::Main).is_empty(),
-            "cursor {cursor:?}"
-        );
-        assert!(backfill.open_subs.is_empty(), "cursor {cursor:?}");
-    }
+    let backfill = collect_suffix(&log, None, &BTreeSet::new());
+    assert!(backfill.lines(AgentId::Main).is_empty());
+    assert!(backfill.open_subs.is_empty());
 }
 
 #[test]
