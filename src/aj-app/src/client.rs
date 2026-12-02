@@ -900,8 +900,6 @@ impl SessionClient {
         // its footer and usage state describe the past and go with that
         // model. Only its transcripts are kept.
         let mut older = ChatState::new(settings);
-        // Entries show expanded or collapsed by the view they are read in.
-        older.set_active_view(chat.active_view());
         let view = self.view.as_mut();
         let Some(view) = view else {
             return false;

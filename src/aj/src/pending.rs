@@ -208,7 +208,7 @@ impl Widget for PendingBox {
         // box, and the box sits flush above the editor (no spacer).
         Bubble {
             text: spans,
-            bg: Some(self.styles.user_message_bg),
+            bg: self.styles.user_message_bg,
             base: self.styles.text,
             softwrap: false,
             trailing_spacer: false,

@@ -112,10 +112,8 @@ pub(crate) struct BubbleImage {
 pub(crate) struct Bubble {
     /// The content, flattened with `\n` hard-break separator spans.
     pub(crate) text: Vec<TextSpan>,
-    /// The bubble's background tint. `None` renders the bare wrapped
-    /// text with no bubble (the `header_only` mode used inside
-    /// sub-agent boxes).
-    pub(crate) bg: Option<Color>,
+    /// The bubble's background tint.
+    pub(crate) bg: Color,
     /// Style used for the trailing spacer row and the plain
     /// fallback paths.
     pub(crate) base: Style,
@@ -139,7 +137,7 @@ pub(crate) struct Bubble {
 impl Bubble {
     /// A transcript-entry bubble: wrapped content plus the trailing
     /// untinted spacer row every transcript entry carries.
-    pub(crate) fn entry(text: Vec<TextSpan>, bg: Option<Color>, base: Style) -> Bubble {
+    pub(crate) fn entry(text: Vec<TextSpan>, bg: Color, base: Style) -> Bubble {
         Bubble {
             text,
             bg,
@@ -159,7 +157,7 @@ impl Bubble {
     }
 
     /// Attach an inline image block reserved below the text. Only the tinted
-    /// bubble path draws it. The plain (`header_only`) fallback ignores it.
+    /// bubble path draws it. The narrow-width fallback ignores it.
     pub(crate) fn with_image(mut self, image: BubbleImage) -> Bubble {
         self.image = Some(image);
         self
@@ -167,8 +165,7 @@ impl Bubble {
 
     /// Plain fallback: wrapped text with no bubble or background,
     /// plus the one-blank-row spacer every transcript entry carries.
-    /// Used for `header_only` cells and for degenerate widths where
-    /// the bubble framing can't paint.
+    /// Used for degenerate widths where the bubble framing can't paint.
     fn draw_plain(&self, ctx: &DrawContext) -> Surface {
         let mut spans = self.text.clone();
         // A trailing "\n\n" adds one empty hard line, which the wrap
@@ -188,9 +185,7 @@ impl Bubble {
 impl Widget for Bubble {
     fn draw(&mut self, ctx: &DrawContext) -> Surface {
         let width = ctx.max.width.unwrap_or(ctx.min.width);
-        let Some(bg) = self.bg else {
-            return self.draw_plain(ctx);
-        };
+        let bg = self.bg;
         if width < MIN_BUBBLE_WIDTH {
             return self.draw_plain(ctx);
         }
@@ -468,7 +463,7 @@ mod tests {
             text: "hi".into(),
             ..TextSpan::default()
         }];
-        let mut bubble = Bubble::entry(text, Some(Color::Rgb([1, 2, 3])), Style::default())
+        let mut bubble = Bubble::entry(text, Color::Rgb([1, 2, 3]), Style::default())
             .with_image(BubbleImage { px, img_id });
         bubble.draw(&draw_ctx(60, None))
     }
@@ -523,8 +518,8 @@ mod tests {
             text: "hi".into(),
             ..TextSpan::default()
         }];
-        let mut bubble = Bubble::entry(text, Some(Color::Rgb([1, 2, 3])), Style::default())
-            .with_image(BubbleImage {
+        let mut bubble =
+            Bubble::entry(text, Color::Rgb([1, 2, 3]), Style::default()).with_image(BubbleImage {
                 px: (400, 400),
                 img_id: Some(3),
             });

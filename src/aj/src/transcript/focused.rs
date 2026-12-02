@@ -360,7 +360,7 @@ impl FocusedTranscript {
         ctx: &DrawContext,
     ) -> Surface {
         let Some(parts) = self.parts.get(&entry.id) else {
-            return build_entry_widget(entry, chat, display, styles, false, focus, image)
+            return build_entry_widget(entry, chat, display, styles, focus, image)
                 .into_indented_boxed()
                 .draw(ctx);
         };
@@ -392,7 +392,7 @@ impl FocusedTranscript {
                         ..TextSpan::default()
                     }])))
                 }
-                Part::Body => build_entry_widget(entry, chat, display, styles, false, focus, image)
+                Part::Body => build_entry_widget(entry, chat, display, styles, focus, image)
                     .into_indented_boxed(),
                 Part::Assistant(range) => {
                     let EntryKind::Assistant(a) = &entry.kind else {

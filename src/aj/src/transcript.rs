@@ -889,7 +889,7 @@ fn assistant_fingerprint(a: &AssistantEntry, hasher: &mut DefaultHasher) {
     a.finalized.hash(hasher);
 }
 
-/// Tool-cell fields: the status (plus `is_error`), `header_only`, the details
+/// Tool-cell fields: the status (plus `is_error`), the details
 /// presence, the details variant discriminant with a per-variant size proxy,
 /// and the badge task's live status (which drives the badge text and the cell
 /// tint and changes over the cell's life). `tools_expanded` is a global clear.
@@ -908,7 +908,6 @@ fn tool_fingerprint(t: &ToolEntry, chat: &ChatState, hasher: &mut DefaultHasher)
             is_error.hash(hasher);
         }
     }
-    t.header_only.hash(hasher);
     match &t.details {
         None => 0u8.hash(hasher),
         Some(details) => {
@@ -1156,13 +1155,7 @@ fn indent_entry<W: Widget + 'static>(widget: W) -> Padding {
     }
 }
 
-/// Build the widget for one transcript entry. Shared between the
-/// top-level list and the sub-agent box's inner layout.
-///
-/// `nested` is true when building inside a sub-agent box: a nested
-/// `SubAgent` entry then renders as the dim stub line instead of
-/// recursing. Sub-agents can't spawn sub-agents (the `agent` tool is
-/// excluded from their tool list), so that arm is defensive only.
+/// Build the widget for one transcript entry.
 ///
 /// `focus` carries the pre-styled copy-key hint when this entry is the focused
 /// user message, marking its bubble with the focus border.
@@ -1176,7 +1169,6 @@ pub(crate) fn build_entry_widget(
     chat: &ChatState,
     display: TranscriptDisplay,
     styles: &TranscriptStyles,
-    nested: bool,
     focus: Option<&[TextSpan]>,
     image: ImageRender,
 ) -> EntryWidget {
@@ -1194,16 +1186,14 @@ pub(crate) fn build_entry_widget(
         EntryKind::TaskNotification(n) => {
             EntryWidget::Bubble(build_task_notification(n, display.tools_expanded, styles))
         }
-        EntryKind::SubAgent(s) if !nested => EntryWidget::SubAgent(build_subagent_box(
+        EntryKind::SubAgent(s) => EntryWidget::SubAgent(build_subagent_box(
             s,
             display.tools_expanded,
             display.syntax_highlight,
             styles,
         )),
         // Assistant prose and the expanded compaction summary render as
-        // markdown through the width-aware `MarkdownView`. A nested assistant
-        // entry (inside a sub-agent box) takes this path too, so a child's
-        // messages render as markdown just like the top-level ones.
+        // markdown through the width-aware `MarkdownView`.
         EntryKind::Assistant(a) => EntryWidget::Markdown(build_assistant_markdown(
             a,
             display.show_thinking_block,
@@ -1251,7 +1241,7 @@ fn build_user_bubble(
         }
         spans.push(span(line.to_string(), styles.user));
     }
-    let bubble = Bubble::entry(spans, Some(styles.user_message_bg), styles.text);
+    let bubble = Bubble::entry(spans, styles.user_message_bg, styles.text);
     match focus {
         Some(label) => bubble.with_border(BubbleBorder {
             color: styles.border_accent,
@@ -1301,7 +1291,7 @@ fn build_task_notification(
         spans.push(span(hint, styles.dim));
     }
     let bg = task_notification_bg(&notification.outcome, styles);
-    Bubble::entry(spans, Some(bg), styles.text)
+    Bubble::entry(spans, bg, styles.text)
 }
 
 /// The bubble tint for a task notification's outcome, matching the
@@ -1378,12 +1368,10 @@ fn branch_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
 }
 
 /// Build the styled spans for one entry that renders through [`RichText`]
-/// (notices, usage, the defensive nested sub-agent stub), ending in a blank
-/// spacer row so consecutive entries don't visually collide.
+/// (notices and usage), ending in a blank spacer row so consecutive entries
+/// don't visually collide.
 ///
-/// Assistant, compaction, tool, and user entries render through their own
-/// widgets (see [`build_entry_widget`]); their arms here return no content and
-/// exist only to keep the match total.
+/// Other entries use dedicated widgets and return no content here.
 fn entry_spans(entry: &Entry, styles: &TranscriptStyles) -> Vec<TextSpan> {
     let span = |text: String, style: Style| TextSpan {
         text,
@@ -1399,11 +1387,8 @@ fn entry_spans(entry: &Entry, styles: &TranscriptStyles) -> Vec<TextSpan> {
         | EntryKind::Assistant(_)
         | EntryKind::Tool(_)
         | EntryKind::TaskNotification(_)
-        | EntryKind::Compaction(_) => Vec::new(),
-        // The `SubAgent` arm is only reachable as the nested-inside-a-box
-        // fallback, which can't occur live (sub-agents don't spawn
-        // sub-agents), so a dim stub is enough.
-        EntryKind::SubAgent(s) => vec![span(format!("[sub-agent {}]", s.child), styles.dim)],
+        | EntryKind::Compaction(_)
+        | EntryKind::SubAgent(_) => Vec::new(),
         // Notice and usage rows render as plain rich text. The shared
         // one-column left indent is applied when the entry is boxed (see
         // `into_indented_boxed`), so it covers wrapped continuation lines too
@@ -6965,7 +6950,6 @@ mod tests {
             &chat,
             *builder.display.borrow(),
             &builder.styles,
-            false,
             None,
             ImageRender::Disabled,
         )
@@ -8721,10 +8705,22 @@ mod tests {
         let mut host = Watcher::default();
         apply(&chat, &mut host, notice("main-marker"));
         spawn_sub(&chat, &mut host);
+        apply(&chat, &mut host, calling(AgentId::Sub(0), "c1", "bash"));
+        apply(
+            &chat,
+            &mut host,
+            tool_end(
+                AgentId::Sub(0),
+                "c1",
+                "bash",
+                bash("printf 'child-%s' output", "child-output", Some(0), None),
+            ),
+        );
         let mut view = transcript_view(&chat);
         let ctx = draw_ctx(60, 24);
         let main = crate::test_support::rows(&view.draw(&ctx)).join("\n");
         assert!(main.contains("main-marker"), "{main}");
+        assert!(!main.contains("child-output"), "{main}");
 
         chat.borrow_mut().set_active_view(AgentId::Sub(0));
         let _ = view.draw(&ctx);
@@ -8734,6 +8730,7 @@ mod tests {
             child.contains("starting") && !child.contains("main-marker"),
             "{child}"
         );
+        assert!(child.contains("child-output"), "{child}");
         assert!(
             view.cache.borrow().hits > hits_before,
             "child surface warmed"
@@ -8742,6 +8739,7 @@ mod tests {
         chat.borrow_mut().set_active_view(AgentId::Main);
         let main = crate::test_support::rows(&view.draw(&ctx)).join("\n");
         assert!(main.contains("main-marker"), "{main}");
+        assert!(!main.contains("child-output"), "{main}");
         apply(
             &chat,
             &mut host,
@@ -8757,6 +8755,7 @@ mod tests {
             "{child}"
         );
         assert!(!child.contains("main-marker"), "{child}");
+        assert!(child.contains("child-output"), "{child}");
     }
 
     #[test]

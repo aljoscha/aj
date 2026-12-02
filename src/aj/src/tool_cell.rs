@@ -3,9 +3,7 @@
 //! Renders a [`aj_app::chat::ToolEntry`] as a full-width tinted
 //! [`Bubble`]: the `{glyph} {tool}({args})` header, an optional task
 //! badge, and a body dispatched on the entry's
-//! [`aj_agent::tool::ToolDetails`] variant. Sub-agent tool entries
-//! flagged `header_only` render as a bare wrapped header line
-//! instead, so they compose inside the sub-agent box.
+//! [`aj_agent::tool::ToolDetails`] variant.
 //!
 //! The cell is a plain function of the entry plus the global
 //! `tools_expanded` flag: the transcript's builder constructs a fresh
@@ -718,13 +716,6 @@ pub(crate) fn build_tool_cell(
     let status = derive_status(entry, tasks);
     let header = header_line(entry, status, tasks, styles);
 
-    if entry.header_only {
-        // Header-only: just the wrapped header line, no bubble,
-        // background, or body, so the tool composes inside the
-        // sub-agent box's own painted background.
-        return Bubble::entry(flatten_lines(vec![header], styles), None, styles.text);
-    }
-
     let bg = match status {
         VisualStatus::Pending => styles.tool_pending_bg,
         VisualStatus::Succeeded | VisualStatus::Exited => styles.tool_success_bg,
@@ -756,7 +747,7 @@ pub(crate) fn build_tool_cell(
             ImageRender::Disabled | ImageRender::Failed => None,
         };
         if let Some(bubble_image) = img {
-            return Bubble::entry(flatten_lines(vec![header], styles), Some(bg), styles.text)
+            return Bubble::entry(flatten_lines(vec![header], styles), bg, styles.text)
                 .with_image(bubble_image);
         }
     }
@@ -773,7 +764,7 @@ pub(crate) fn build_tool_cell(
     } else {
         if entry.tool == "exec" {
             lines.extend(exec_body(entry, expanded, syntax_highlight, styles));
-            return Bubble::entry(flatten_lines(lines, styles), Some(bg), styles.text);
+            return Bubble::entry(flatten_lines(lines, styles), bg, styles.text);
         }
         if expanded && entry.tool == "apply_patch" {
             lines.extend(apply_patch_input_lines(&entry.args, styles));
@@ -786,7 +777,7 @@ pub(crate) fn build_tool_cell(
             }
         }
     }
-    Bubble::entry(flatten_lines(lines, styles), Some(bg), styles.text)
+    Bubble::entry(flatten_lines(lines, styles), bg, styles.text)
 }
 
 #[cfg(test)]
@@ -850,7 +841,6 @@ mod tests {
             details: None,
             content: Vec::new().into(),
             task: None,
-            header_only: false,
         }
     }
 
@@ -1899,43 +1889,6 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("… (5 more lines, Alt+O to expand)")),
             "{texts:?}",
-        );
-    }
-
-    // ---- header_only ------------------------------------------------------------
-
-    #[test]
-    fn header_only_renders_a_bare_wrapped_header() {
-        let mut e = done_entry(
-            "read_file",
-            ToolDetails::Text {
-                summary: "/tmp/foo.txt".into(),
-                body: "secret body line".into(),
-            },
-            false,
-        );
-        e.header_only = true;
-        let mut cell = build_tool_cell(
-            &e,
-            &no_tasks(),
-            false,
-            false,
-            false,
-            &styles_with_distinct_tints(),
-            ImageRender::Disabled,
-        );
-        let surface = draw(&mut cell, 60);
-        let r = rows(&surface);
-        // First row is the header, not a bg-painted pad, and there
-        // is exactly one trailing spacer row.
-        assert_eq!(r[0], "✓ read_file()");
-        assert_eq!(r.len(), 2, "{r:?}");
-        assert!(!r.iter().any(|l| l.contains("secret body line")));
-        assert!(
-            flatten(&surface)
-                .iter()
-                .flatten()
-                .all(|c| c.style.bg == Color::Default)
         );
     }
 

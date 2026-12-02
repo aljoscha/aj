@@ -424,7 +424,6 @@ fn append_tool_entry(
     tool: String,
     args: Value,
 ) -> EntryId {
-    let header_only = state.header_only_for(agent_id);
     let kind = EntryKind::Tool(ToolEntry {
         call_id: call_id.clone(),
         tool,
@@ -433,7 +432,6 @@ fn append_tool_entry(
         details: None,
         content: Arc::from(Vec::<UserContent>::new()),
         task: None,
-        header_only,
     });
     let slot = take_slot(state, agent_id, &call_id);
     let transcript = state.transcripts.entry(agent_id).or_default();
@@ -1370,11 +1368,6 @@ mod tests {
             1,
             "the box represents the sub-agent in the parent transcript",
         );
-        let cell = only_tool(&s, AgentId::Sub(1));
-        assert!(
-            cell.header_only,
-            "sub tools are header-only while unobserved"
-        );
         let b = sub_box(&s, 1);
         assert_eq!(b.status, SubAgentStatus::Done);
         assert_eq!(b.report.as_deref(), Some("done"));
@@ -1458,41 +1451,6 @@ mod tests {
             assert_eq!(joined_user_text(&error.content), "unknown model");
             sub_box(&s, 1);
         }
-    }
-
-    #[test]
-    fn set_active_view_reconciles_header_only_hints() {
-        let mut s = state();
-        let mut host = Watcher::default();
-        spawn(&mut s, &mut host, 1, sub_settings("scripted", "scripted"));
-        apply(
-            &mut s,
-            &mut host,
-            tool_start(AgentId::Sub(1), "c1", "read_file"),
-        );
-
-        let header_only = |s: &ChatState| match &entries(s, AgentId::Sub(1))[0].kind {
-            EntryKind::Tool(t) => t.header_only,
-            other => panic!("unexpected kind: {other:?}"),
-        };
-        assert!(header_only(&s), "collected on Main: header-only");
-
-        s.set_active_view(AgentId::Sub(1));
-        assert!(!header_only(&s), "observing the sub expands its tools");
-
-        // A tool collected while observing arrives with a full body.
-        apply(
-            &mut s,
-            &mut host,
-            tool_start(AgentId::Sub(1), "c2", "read_file"),
-        );
-        match &entries(&s, AgentId::Sub(1))[1].kind {
-            EntryKind::Tool(t) => assert!(!t.header_only),
-            other => panic!("unexpected kind: {other:?}"),
-        }
-
-        s.set_active_view(AgentId::Main);
-        assert!(header_only(&s), "returning to Main re-collapses");
     }
 
     #[test]

@@ -172,11 +172,6 @@ pub struct ToolEntry {
     /// or from the `ToolDetails::Bash` payload's `task_id` on a
     /// resumed cell with no task tracking.
     pub task: Option<TaskId>,
-    /// Sub-agent tools render header-only unless the sub is being
-    /// observed. A display hint the view reads. The reducer sets it
-    /// from `active_view` at append time and
-    /// [`ChatState::set_active_view`] reconciles it on a view switch.
-    pub header_only: bool,
 }
 
 /// Assignment or independent continuation status of a sub-agent box.
@@ -844,25 +839,9 @@ impl ChatState {
         })
     }
 
-    /// Switch the viewed transcript to `id`, reconciling the
-    /// `header_only` hints: a sub-agent's tool entries render
-    /// header-only exactly when that sub is not the active full view.
+    /// Switch the viewed transcript to `id`.
     pub fn set_active_view(&mut self, id: AgentId) {
-        let previous = self.active_view;
         self.active_view = id;
-        for agent in [previous, id] {
-            if !matches!(agent, AgentId::Sub(_)) {
-                continue;
-            }
-            let header_only = agent != id;
-            if let Some(transcript) = self.transcripts.get_mut(&agent) {
-                for entry in &mut transcript.entries {
-                    if let EntryKind::Tool(tool) = &mut entry.kind {
-                        tool.header_only = header_only;
-                    }
-                }
-            }
-        }
     }
 
     /// The tracked background tasks, in id order.
@@ -1027,13 +1006,6 @@ impl ChatState {
     /// all, check the lifecycle's `compacting` set for that).
     pub fn compaction_phase(&self, id: AgentId) -> Option<CompactionPhase> {
         self.compaction_phase.get(&id).copied()
-    }
-
-    /// Whether a freshly appended tool entry for `agent_id` should
-    /// render header-only: sub-agent tools live inside the compact
-    /// box unless that sub is the observed full view.
-    pub(crate) fn header_only_for(&self, agent_id: AgentId) -> bool {
-        matches!(agent_id, AgentId::Sub(_)) && self.active_view != agent_id
     }
 
     /// Mutable access to the `Sub(n)` box entry, if one exists.
@@ -1270,7 +1242,6 @@ mod tests {
                 details: None,
                 content: Arc::from(Vec::new()),
                 task: None,
-                header_only: false,
             }));
     }
 

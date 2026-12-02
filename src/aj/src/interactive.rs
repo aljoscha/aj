@@ -10046,9 +10046,9 @@ mod tests {
     /// A richer projection of a transcript entry than its kind alone, for
     /// parity comparisons between the eager and lazily materialized paths. It
     /// captures the payload fields those paths could diverge on: assistant
-    /// text and its `finalized` flag, tool name / args / status / `header_only`.
-    /// Comparing shapes (not just kinds) catches a bug in tool args, message
-    /// text, or `header_only` that a kind-only comparison would pass.
+    /// text and its `finalized` flag, tool name / args / status.
+    /// Comparing shapes (not just kinds) catches a bug in tool args or message
+    /// text that a kind-only comparison would pass.
     #[derive(Debug, PartialEq)]
     enum EntryShape {
         User {
@@ -10062,7 +10062,6 @@ mod tests {
             tool: String,
             args: serde_json::Value,
             status: ToolStatus,
-            header_only: bool,
         },
         SubAgent {
             child: usize,
@@ -10111,7 +10110,6 @@ mod tests {
                 tool: t.tool.clone(),
                 args: t.args.clone(),
                 status: t.status,
-                header_only: t.header_only,
             },
             EntryKind::SubAgent(s) => EntryShape::SubAgent {
                 child: s.child,
@@ -10141,29 +10139,10 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The `header_only` flag of each tool cell in `id`'s transcript, in
-    /// append order. Used to check the view-switch reconcile.
-    fn tool_header_only(chat: &ChatState, id: AgentId) -> Vec<bool> {
-        chat.transcript(id)
-            .map(|t| {
-                t.entries()
-                    .iter()
-                    .filter_map(|e| match &e.kind {
-                        EntryKind::Tool(tool) => Some(tool.header_only),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// The chat state the eager (full-replay) path builds for `world`'s log,
-    /// with `view` set active so `header_only` reconciles exactly as a
-    /// lazily materialized world viewing `view` does. Settings only drive
-    /// footer chrome, not transcript entries, so a dummy chat suffices for
-    /// the entry-shape, report, and `header_only` comparisons these tests
-    /// make.
-    async fn eager_chat(world: &World, view: AgentId) -> ChatState {
+    /// The chat state the eager (full-replay) path builds for `world`'s log.
+    /// Settings only drive footer chrome, not transcript entries, so a dummy
+    /// chat suffices for the entry-shape and report comparisons.
+    async fn eager_chat(world: &World) -> ChatState {
         let mut eager = ChatState::new(aj_agent::events::AgentSettings {
             context_window: 0,
             provider: "scripted".into(),
@@ -10188,7 +10167,6 @@ mod tests {
             shown.hold(block.entries).expect("entries of known threads");
             let _ = shown.show(&mut eager, &mut life, &Default::default());
         }
-        eager.set_active_view(view);
         eager
     }
 
@@ -10261,14 +10239,10 @@ mod tests {
         let shell = shell_for(&resumed);
         let n = first_sub(&resumed.chat.borrow());
 
-        // What the eager path produces for Sub(n): full `replay` reduced into
-        // a throwaway chat over the same log, with Sub(n) set active so its
-        // tool cells reconcile to `header_only == false` exactly as the
-        // attached world will once observe makes Sub(n) active. Comparing
-        // the richer shape (not just the kind) catches a divergence in tool
-        // args, message text, `finalized`, or `header_only`.
+        // Compare with a full replay of the same log. The richer shape
+        // catches divergence in tool args, message text, and finalization.
         let (eager_shape, eager_report) = {
-            let eager = eager_chat(&resumed, AgentId::Sub(n)).await;
+            let eager = eager_chat(&resumed).await;
             let report = sub_boxes(&eager)
                 .into_iter()
                 .find(|(m, _, _, _)| *m == n)
@@ -10328,15 +10302,12 @@ mod tests {
                 .any(|e| matches!(e.kind, EntryKind::Assistant(_))),
             "the sub-agent's assistant messages materialized"
         );
-        // Parity with the eager path: same entries and payloads, with
-        // `header_only` reconciled the same way now that both views point at
-        // Sub(n). So the backfilled transcript equals what a full replay
-        // would build.
+        // The backfilled transcript equals what a full replay would build.
         assert_eq!(
             transcript_shape(&chat, AgentId::Sub(n)),
             eager_shape,
             "the backfilled transcript matches the eager replay on kind, \
-             header_only, finalized, and payload"
+             finalized and payload"
         );
         // Observe is a pure view switch: the report is unchanged, so it still
         // equals both its attach-time value and the eager replay's.
@@ -10410,70 +10381,6 @@ mod tests {
         assert_eq!(
             count_after_first, count_after_second,
             "re-observe touches no transcript, so it is intact"
-        );
-        shut_down(&resumed).await;
-    }
-
-    /// Switching the active view away from a resumed sub-agent and back flips
-    /// its tool cells' `header_only` flags exactly as the eager path leaves
-    /// them with the sub active. This pins the reconcile in
-    /// `set_active_view` for a backfilled transcript.
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "slow: paced parallel-agents replay fixture"
-    )]
-    #[tokio::test]
-    async fn header_only_reconciles_across_view_switches() {
-        let dir = TempDir::new().expect("tempdir");
-        let mut world = scripted_world(&dir, "parallel-agents").await;
-        drive_demo_to_completion(&mut world).await;
-        let session_id = world.session().to_string();
-        shut_down(&world).await;
-
-        let mut resumed = resumed_world(&dir, "parallel-agents", &session_id).await;
-        let shell = shell_for(&resumed);
-        let n = first_sub(&resumed.chat.borrow());
-
-        // Eager reference: Sub(n) active, so its tool cells are expanded.
-        let eager_header_only = {
-            let eager = eager_chat(&resumed, AgentId::Sub(n)).await;
-            tool_header_only(&eager, AgentId::Sub(n))
-        };
-        assert!(
-            !eager_header_only.is_empty(),
-            "the sub-agent has tool cells to reconcile"
-        );
-
-        // Observe makes Sub(n) active, expanding its tool cells.
-        apply_picker_outcome(
-            &mut resumed,
-            &shell,
-            AgentPickerOutcome::Observe(AgentId::Sub(n)),
-        )
-        .await;
-        assert!(
-            tool_header_only(&resumed.chat.borrow(), AgentId::Sub(n))
-                .iter()
-                .all(|h| !h),
-            "observing the sub expands its tool cells"
-        );
-
-        // Switch to Main: the sub's tool cells collapse.
-        resumed.chat.borrow_mut().set_active_view(AgentId::Main);
-        assert!(
-            tool_header_only(&resumed.chat.borrow(), AgentId::Sub(n))
-                .iter()
-                .all(|h| *h),
-            "viewing Main collapses the sub's tool cells"
-        );
-
-        // Switch back to Sub(n): the flags must land exactly where the eager
-        // path leaves them.
-        resumed.chat.borrow_mut().set_active_view(AgentId::Sub(n));
-        assert_eq!(
-            tool_header_only(&resumed.chat.borrow(), AgentId::Sub(n)),
-            eager_header_only,
-            "returning to the sub reconciles header_only to the eager result"
         );
         shut_down(&resumed).await;
     }
@@ -10625,7 +10532,7 @@ mod tests {
         // The eager (full-replay) resume over the SAME truncated, repaired log,
         // with Sub(n) set active. This is the reference a non-lazy resume would
         // build.
-        let eager = eager_chat(&resumed, AgentId::Sub(n)).await;
+        let eager = eager_chat(&resumed).await;
         let eager_shape = transcript_shape(&eager, AgentId::Sub(n));
         let eager_report = sub_boxes(&eager)
             .into_iter()
@@ -10654,7 +10561,7 @@ mod tests {
 
         // The backfill projected the actual flushed history from the repaired
         // log: the transcript equals the eager resume's, entry for entry,
-        // including tool args and `header_only`.
+        // including tool args.
         assert_eq!(
             transcript_shape(&resumed.chat.borrow(), AgentId::Sub(n)),
             eager_shape,
@@ -19026,7 +18933,6 @@ mod tests {
                 details: None,
                 content: content.into(),
                 task: None,
-                header_only: false,
             }));
             (t, id)
         };
