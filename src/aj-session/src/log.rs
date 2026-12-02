@@ -1693,10 +1693,9 @@ pub(crate) struct Held {
     pub main: Option<crate::sqlite::ThreadId>,
     /// The state of the main agent's turn on `main`. Idle on a draft.
     pub turn: crate::TurnState,
-    /// The stored thread of each sub-agent's run on the selected
-    /// branch, by sub-agent number, as the log resolves it (see
-    /// [`SessionLog::runs`]). The log replaces it when a run starts and
-    /// when the head is switched.
+    /// Runs owned by the selected Main thread, by sub-agent number (see
+    /// [`SessionLog::runs`]). Inherited history grants no execution ownership.
+    /// The log replaces this when a run starts and when the head is switched.
     pub sub_runs: HashMap<usize, crate::sqlite::ThreadId>,
     /// The state of a sub-agent's turn as this writer stored or read it,
     /// by the thread of its run. One it has not read is idle here:
@@ -2980,15 +2979,19 @@ impl SessionLog {
         }
     }
 
-    /// The thread of every sub-agent's run on the selected branch, by
-    /// sub-agent number (see [`crate::threads::Threads::runs`]).
+    /// Runs owned by the selected Main thread, not merely visible in history.
     fn runs(&self) -> HashMap<usize, usize> {
-        self.threads.runs(&self.threads.path(self.head_at()))
+        self.threads.owned_runs(self.main_thread())
     }
 
-    /// Hold the stored thread of every sub-agent's run on the selected
-    /// branch, by sub-agent number, where a read that must not wait for
-    /// the log finds it (see [`Held::sub_runs`]). Called, with the
+    /// Whether the selected branch owns this sub-agent's execution. Inherited
+    /// runs remain readable, but a new fork owns none of its ancestor's work.
+    pub fn owns_sub_agent(&self, n: usize) -> bool {
+        self.held().sub_runs.contains_key(&n)
+    }
+
+    /// Hold the runs owned by the selected Main thread where a read that
+    /// must not wait for the log finds them (see [`Held::sub_runs`]). Called, with the
     /// connection in hand, by whatever changes which runs the branch
     /// shows: an open, a head switch, and a write that starts a run or
     /// creates a branch.
@@ -3087,11 +3090,27 @@ impl SessionLog {
         };
         let mut saved = None;
         if let Some(item) = input {
-            let thread = created
-                .as_ref()
-                .map(|(thread, _)| *thread)
+            // A child report belongs to the Main thread that spawned it,
+            // not whichever branch the user happens to be viewing now.
+            let parent = match entry {
+                Some((entry, Target::Thread(run)))
+                    if matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) =>
+                {
+                    let parent = self
+                        .threads
+                        .get(run)
+                        .and_then(|run| run.parent)
+                        .ok_or_else(|| {
+                            SqliteError::Invalid("a sub-agent run has no parent".into())
+                        })?;
+                    Some(stored(parent.0))
+                }
+                _ => None,
+            };
+            let thread = parent
+                .or_else(|| created.as_ref().map(|(thread, _)| *thread))
                 .or_else(|| shared.held().main)
-                .expect("pending work has an owning thread");
+                .ok_or_else(|| SqliteError::NoThread("the main agent".into()))?;
             let row = crate::pending::row(&item)?;
             let thread = write.save_pending((AgentId::Main, thread), &row)?;
             saved = thread.map(|thread| (thread, item));
@@ -3610,7 +3629,7 @@ impl SessionLog {
         }
     }
 
-    /// The sub-agents with a run on the selected branch whose thread
+    /// The sub-agents owned by the selected Main thread whose thread
     /// holds something an earlier process left: a task record, saved
     /// pending work, an unfinished run, or a turn stored as working. In ascending order.
     pub fn sub_agents_with_work(&self) -> Result<Vec<LeftSubAgent>, SessionError> {
@@ -3844,7 +3863,16 @@ impl SessionLog {
         let branch = snapshot.agent_branch(agent);
         let branch =
             branch.unwrap_or_else(|| BranchView::from_entries(self.session_id.clone(), Vec::new()));
-        if crate::repair::turn_unanswered(&branch)
+        // The spawn commits before the child's first prompt. That gap is
+        // unfinished work too, not an idle turn with nothing to continue.
+        let unfinished_run = matches!(agent, AgentId::Sub(_))
+            && branch.agent_messages().is_empty()
+            && !branch
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }));
+        if unfinished_run
+            || crate::repair::turn_unanswered(&branch)
             || !crate::repair::unanswered_tool_calls(&branch).is_empty()
         {
             return Ok(crate::TurnState::Interrupted);
@@ -3864,7 +3892,7 @@ impl SessionLog {
     /// run of that sub-agent.
     pub fn pick_up_turn(&mut self, agent_id: usize) -> Result<crate::TurnState, SessionError> {
         let agent = AgentId::Sub(agent_id);
-        if self.threads.run_of(self.head_at(), agent_id).is_none() {
+        if !self.owns_sub_agent(agent_id) {
             return Ok(crate::TurnState::Idle);
         }
         let read = self.branch_read(agent);
@@ -4162,8 +4190,9 @@ impl SessionLog {
     }
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,
-    /// at the end of its thread, with `notification` waiting for the main
-    /// agent in the same commit. `None` when the branch shows no such run.
+    /// at the end of its thread, with `notification` waiting for its originating
+    /// Main thread in the same commit, not the selected branch. `None` when
+    /// the branch shows no such run.
     ///
     /// A run has one end record. A second one is refused as
     /// [`SessionError::InvalidAppend`] by the transaction that would have

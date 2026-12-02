@@ -35,7 +35,8 @@ The runner of `bash` commands is described in the module docs of
    slices with `read_file`, using offsets to avoid repeating earlier output.
 7. A task outlives the turn that started it. Cancelling a turn does not
    stop a task. A background `bash` command also outlives the host. A
-   background agent run and a Code Mode cell end with the host.
+   background agent turn stops with the host, but its unfinished run is
+   preserved for Continue. A Code Mode cell is lost.
 8. Sub-agents may start background `bash` tasks. Only the main agent can
    spawn agents, in the background or not.
 9. A task’s completion notification goes to the agent that started it.
@@ -192,10 +193,18 @@ waits when the user cancelled its turn, when a host that ended cut its turn
 short, when a compaction of its context failed
 ([compaction](compaction-spec.md), section 5), and, for a sub-agent, when its
 run ended failed. Its task notifications and inputs are stored and wait. The
-user's next prompt to it, or `continue` for the main agent, starts a turn
-that takes them. The wait is stored, so a task that ends after the session
-was opened again does not wake such an agent either
+user's next prompt to it starts a turn that takes them. Session `continue`
+resumes all interrupted agents on the selected branch, including initial
+child runs, but does not resume finished or explicitly stopped children.
+It also retains its explicit-resume behavior for a cancelled main-agent turn. The
+wait is stored, so a task that ends after the session was opened again does
+not wake such an agent either
 ([session storage](session-storage.md), "Turn state").
+
+Forking does not transfer task or sub-agent ownership. A fork may show their
+historical tool calls, but it does not resume their work or receive their
+notifications. Those stay with the originating thread. Switching back to an
+existing branch restores its own pending work.
 
 ## 5. Cancellation and shutdown
 
@@ -215,8 +224,8 @@ died leaves:
 - A foreground `bash` command ends. Its call stays without a result, and
   the next open answers it as interrupted.
 - A Code Mode cell ends. The next open delivers its loss (section 7).
-- A background agent run stops without a task notification. The next open
-  closes it as interrupted
+- A background agent turn stops without a task notification. The next open
+  preserves its unfinished run for Continue
   ([sub-agent steering](subagent-steering-spec.md), section 4).
 
 The quit hint counts running work
@@ -245,9 +254,11 @@ An open starts no turn ([session storage](session-storage.md), "What an open
 settles").
 
 A `bash` call without a result that launched a recorded task is answered
-`The command is still running, as background task #3: ...`. Every other call
-without a result gets the generic "interrupted" result. That includes a
-foreground `bash` call, whose command ended with the host.
+`The command is still running, as background task #3: ...`. Other interrupted
+tools receive error results in their own agents,
+including foreground `bash`, whose command ended with the host. A lost
+foreground agent call instead gets a non-error outstanding-assignment
+placeholder ([sub-agent steering](subagent-steering-spec.md), section 4).
 
 A recorded `bash` task, by its command:
 
@@ -264,13 +275,18 @@ A task found at an open is read and reported like one this host started
 (section 3).
 
 A background agent's end record and parent notification commit together.
-A refused commit stores neither and announces no completion. Recovery closes
-an unfinished run using the same atomic write.
+A refused commit stores neither and announces no completion. Restored
+foreground assignments use the same atomic delivery: their reports arrive
+once as task notifications rather than through lost tool calls.
 
-A background agent run that was cut short is closed
-([sub-agent steering](subagent-steering-spec.md), section 4). Its parent
-gets a task notification that says the run was interrupted and that the
-user can continue it by sending the sub-agent a message.
+An unfinished child run is preserved without a terminal parent notification.
+Session Continue resumes its interrupted turn, whether it began in the
+foreground or background. Finished and explicitly stopped children are not
+auto-resumed. Preserved background runs do not block parent inference.
+If a completed child response lacks only its end record, recovery finalizes
+the run and queues its report without rerunning the child. Repeated recovery
+does not duplicate either the end record or the notification
+([sub-agent steering](subagent-steering-spec.md), section 4).
 
 A Code Mode cell that yielded and was open when the host ended is reported
 to its owner once:

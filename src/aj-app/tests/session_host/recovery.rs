@@ -93,15 +93,23 @@ async fn a_second_recovery_equals_the_first() {
         (recovered, waiting, stored_state(&revived, &session))
     };
     let (first, waiting_first, stored_first) = settle();
-    assert_eq!(first.interrupted, [AgentId::Main]);
+    assert_eq!(first.interrupted, [AgentId::Main, AgentId::Sub(1)]);
     assert!(waiting_first.input().is_some(), "the queued prompt");
-    assert_eq!(waiting_first.notifications(), 2, "the command and the run");
-    assert!(first.main.tasks.is_empty(), "the command ended unwatched");
-    assert!(
-        first.sub_agents.is_empty(),
-        "the run left nothing to install"
+    assert_eq!(
+        waiting_first.notifications(),
+        1,
+        "only the completed command has a notification"
     );
-    assert!(first.notices.is_empty(), "{:?}", first.notices);
+    assert!(first.main.tasks.is_empty(), "the command ended unwatched");
+    assert_eq!(first.sub_agents.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        revived
+            .stored(&session)
+            .to_string()
+            .matches("sub_agent_end")
+            .count(),
+        0
+    );
 
     let (second, waiting_second, stored_second) = settle();
     assert_eq!(format!("{second:?}"), format!("{first:?}"));
@@ -111,17 +119,31 @@ async fn a_second_recovery_equals_the_first() {
     // A host that opens it now holds the same, and delivers each thing once.
     let handles = revived.host.local_handles(&session).await.unwrap();
     assert_eq!(stored_state(&revived, &session), stored_first);
-    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 2);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 1);
     assert!(handles.task_registry.snapshot().is_empty());
     let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert!(said(&child).contains(&"look into it".to_owned()));
     let inference = next(&mut requests).await;
     let told = said(&inference);
     let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
-    assert_eq!(count("Background agent 1 was interrupted"), 1, "{told:?}");
+    assert_eq!(count("Background agent 1 was interrupted"), 0, "{told:?}");
     assert_eq!(count("Background task #"), 1, "{told:?}");
     assert_eq!(count("queued behind the turn"), 1, "{told:?}");
     inference.answer(finalized_text_message("carrying on"));
+    client.pump_until_idle().await;
+    child.answer(finalized_text_message("recovered child report"));
+    let parent = next(&mut requests).await;
+    assert_eq!(
+        said(&parent)
+            .iter()
+            .filter(|text| text.contains("recovered child report"))
+            .count(),
+        1
+    );
+    parent.answer(finalized_text_message("report received"));
     client.pump_until_idle().await;
     drop(handles);
 
@@ -293,7 +315,10 @@ async fn a_shutdown_mid_turn_leaves_what_a_dead_host_leaves() {
     assert_eq!(reopened[0], reopened[1]);
     let (tasks, notices, queued, _) = &reopened[0];
     assert_eq!(tasks.len(), 1, "the recorded task is watched again");
-    assert_eq!(*notices, 1, "the interrupted run");
+    assert_eq!(
+        *notices, 0,
+        "an unfinished background run has no notification"
+    );
     assert_eq!(queued, "queued behind the turn");
     revived_stopped.host.shutdown().await;
     revived_died.host.shutdown().await;

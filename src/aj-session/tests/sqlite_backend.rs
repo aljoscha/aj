@@ -2763,3 +2763,97 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
         10
     );
 }
+
+/// Inherited history is not execution ownership. Both a run's report and a
+/// recorded command's notification retain their original destination.
+#[test]
+fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
+    use aj_agent::events::{
+        AgentId::{Main, Sub},
+        AgentSettings, SubAgentConclusion,
+    };
+    use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
+    use aj_session::TaskRecord;
+    for materialized in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = project(root.path(), "p");
+        let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+        let mut log = log.try_lock().unwrap();
+        let fork_at = append(&mut log, "delegate here");
+        let settings = AgentSettings {
+            context_window: 0,
+            provider: "p".into(),
+            model_id: "m".into(),
+            thinking: "off".into(),
+            thinking_display: String::new(),
+            speed: "default".into(),
+            verbosity: "default".into(),
+        };
+        log.append_subagent_spawn(1, fork_at.clone(), "task", "agent", None, true, &settings)
+            .unwrap();
+        journal
+            .start_task(&TaskRecord {
+                id: 1,
+                owner: Sub(1),
+                call_id: "bash".into(),
+                command: "make".into(),
+                pid: 4242,
+                process_start: 99,
+                output_path: "/tmp/out.log".into(),
+                exit_path: "/tmp/out.exit".into(),
+                started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            })
+            .unwrap();
+        let original_tip = append(&mut log, "original later message");
+        assert!(log.owns_sub_agent(1));
+        log.set_head(fork_at).unwrap();
+        assert!(log.is_draft());
+        assert!(!log.owns_sub_agent(1));
+        assert!(log.sub_agents_with_work().unwrap().is_empty());
+        assert!(log.restore_tasks(Sub(1)).unwrap().is_empty());
+        assert!(
+            log.branch(Sub(1)).unwrap().agent_branch(Sub(1)).is_some(),
+            "history remains readable"
+        );
+        let fork_tip = materialized.then(|| append(&mut log, "independent fork"));
+        let report = AgentMessage::task_notification(TaskNotification::new(
+            "agent 1".into(),
+            TaskNotificationKind::Agent,
+            TaskOutcome::Succeeded,
+            "original report".into(),
+        ));
+        log.append_subagent_end(
+            1,
+            SubAgentConclusion::Completed,
+            "original report",
+            Some(&report),
+        )
+        .unwrap();
+        let command = AgentMessage::task_notification(TaskNotification::new(
+            "make".into(),
+            TaskNotificationKind::Bash,
+            TaskOutcome::Succeeded,
+            "command ended".into(),
+        ));
+        log.finish_task(1, Sub(1), &command).unwrap();
+        assert_eq!(
+            log.is_draft(),
+            !materialized,
+            "a report to the original branch does not materialize the fork"
+        );
+        assert!(log.waiting(Main).is_empty());
+        assert!(log.waiting(Sub(1)).is_empty());
+        let fork_tip = fork_tip.unwrap_or_else(|| append(&mut log, "independent fork"));
+        assert!(!log.owns_sub_agent(1));
+        assert!(log.waiting(Main).is_empty());
+        log.set_head(original_tip).unwrap();
+        assert!(log.owns_sub_agent(1));
+        assert_eq!(log.waiting(Main).iter().count(), 1);
+        assert_eq!(log.waiting(Main).iter().next().unwrap().id(), report.id());
+        assert_eq!(log.waiting(Sub(1)).iter().count(), 1);
+        assert!(log.restore_tasks(Sub(1)).unwrap().is_empty());
+        log.set_head(fork_tip).unwrap();
+        assert!(log.waiting(Main).is_empty());
+        assert!(log.waiting(Sub(1)).is_empty());
+    }
+}

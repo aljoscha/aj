@@ -308,6 +308,7 @@ pub struct SessionCore {
 
 /// A sub-agent's stored run, as an agent is built from it.
 struct SubAgentRun {
+    pending_run: Option<crate::recovery::PendingRun>,
     spawned_by_oracle: bool,
     settings: aj_session::SessionSettings,
     transcript: Vec<AgentMessage>,
@@ -555,8 +556,10 @@ impl SessionCore {
             let RecoveredSubAgent {
                 mut agent,
                 spawned_by_oracle,
+                pending_run,
             } = sub;
             let run = SubAgentRun {
+                pending_run,
                 spawned_by_oracle,
                 settings: std::mem::take(&mut agent.settings),
                 transcript: std::mem::take(&mut agent.transcript),
@@ -624,6 +627,7 @@ impl SessionCore {
     ) -> Option<SharedAgent> {
         let sub = crate::recovery::read_sub_agent_run(runs, n)?;
         let run = SubAgentRun {
+            pending_run: sub.pending_run,
             spawned_by_oracle: sub.spawned_by_oracle,
             settings: sub.agent.settings,
             transcript: sub.agent.transcript,
@@ -646,8 +650,8 @@ impl SessionCore {
     ///
     /// Not rebuilt: what the spawning agent held in
     /// memory only when it spawned (the `image_block` setting comes from
-    /// `config` instead). The parent's tool call no longer waits for the
-    /// sub-agent, so it has no foreground assignment.
+    /// `config` instead). An unfinished foreground assignment is rebuilt,
+    /// but its report goes through the host rather than the lost tool call.
     fn build_sub_agent(
         &self,
         n: usize,
@@ -697,8 +701,14 @@ impl SessionCore {
             code_mode_store: run.code_mode_store,
         });
         agent.seed_usage(usage);
+        let assignment = run
+            .pending_run
+            .as_ref()
+            .filter(|run| !run.background)
+            .map(|_| agent.restore_foreground_assignment());
         let agent: SharedAgent = Arc::new(TokioMutex::new(agent));
-        self.registry.insert(n, Arc::clone(&agent));
+        self.registry
+            .insert_with_assignment(n, Arc::clone(&agent), assignment);
         agent
     }
 

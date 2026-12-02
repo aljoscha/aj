@@ -277,9 +277,8 @@ impl Threads {
     /// number: the run the branch shows. Another branch may hold a run of
     /// the same number, which is not it.
     ///
-    /// This is the one rule for "the thread of sub-agent N". Appends
-    /// to a sub-agent's thread, its turn state, its pending work and its
-    /// task records all go where it says.
+    /// This is a history lookup. Execution, pending work and task recovery
+    /// use [`Self::owned_runs`] instead.
     pub(crate) fn runs(&self, path: &Path) -> HashMap<usize, usize> {
         let mut runs: HashMap<usize, usize> = HashMap::new();
         // In the order the threads started, so of two runs of one number
@@ -287,6 +286,23 @@ impl Threads {
         for (index, thread) in self.threads.iter().enumerate() {
             if let AgentId::Sub(agent) = thread.owner
                 && path.holds(index, thread.tip)
+            {
+                runs.insert(agent, index);
+            }
+        }
+        runs
+    }
+
+    /// Runs created by this Main thread. History ancestry does not grant
+    /// ownership: a fork can display a run without being allowed to drive it.
+    pub(crate) fn owned_runs(&self, main: Option<usize>) -> HashMap<usize, usize> {
+        let Some(main) = main else {
+            return HashMap::new();
+        };
+        let mut runs = HashMap::new();
+        for (index, thread) in self.threads.iter().enumerate() {
+            if let AgentId::Sub(agent) = thread.owner
+                && thread.parent.is_some_and(|(parent, _)| parent == main)
             {
                 runs.insert(agent, index);
             }

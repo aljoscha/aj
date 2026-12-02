@@ -72,8 +72,7 @@ Each thread stores the state of its agent's turn. It is one of three:
 - **Working.** A turn runs. The turn's first entry stores this.
 - **Stopped.** No turn runs and the agent waits for the user. The user
   cancelled its turn, a compaction of its context failed, or its run as a
-  sub-agent ended failed, which includes a run that was cancelled or cut
-  short.
+  sub-agent ended failed. A host ending does not itself fail a child run.
 
 The state changes in the commit of the entry that changes it, where there is
 one: a prompt, the last message of a turn, the aborted message of a
@@ -88,17 +87,35 @@ so every later open reads the same until a turn starts there.
 A cancelled turn that waits for a sub-agent cancels it first, so the
 sub-agent's thread is closed by its own cancelled turn. A turn of a living
 host that ends without cancelling it, by a panic for example, leaves the
-sub-agent's run working. The host closes that run when it joins the turn,
-as an open closes one
-([sub-agent steering](subagent-steering-spec.md), section 2).
+sub-agent's run working. The live host closes that abandoned call's run
+once its caller is gone. Host shutdown instead preserves unfinished runs
+([sub-agent steering](subagent-steering-spec.md), sections 2 and 4).
 
 An agent that is stopped or interrupted waits for the user. Inputs and task
 notifications for it are accepted and stored as always, and nothing starts a
 turn for it by itself: not a task that ends, not an input that waits, not a
 goal. The user ends the wait with a prompt, with `continue`, or by resuming
-the goal. For a sub-agent it is a message sent to it. The turn that starts
-then takes everything that waited. The wait is stored with the thread, so it
-holds across hosts and belongs to the branch.
+the goal. Session Continue resumes every interrupted agent on the selected
+branch, including initial foreground and background child runs, but not
+finished or explicitly stopped children. Continue still explicitly resumes
+a cancelled main-agent turn. A prompt can start a stopped child.
+The turn that starts then takes everything that waited. The wait is stored
+with the thread, so it holds across hosts and belongs to the branch.
+
+## Branch ownership
+
+History ancestry and execution ownership are separate. A sub-agent's stored
+thread points to the Main thread that spawned it. Only that Main thread owns
+its execution, pending inputs and unfinished assignments. A new fork can
+show the inherited child history, but does not restore or control that work.
+Historical child transcripts remain shared views, not frozen copies.
+
+A child's final report is queued for its originating Main thread in the same
+transaction as the run's end, even if another branch is selected. Recorded
+commands likewise deliver to the thread in their task row. Switching back
+and continuing the original branch delivers what waited there. A draft owns
+no inherited work and is not created by a report belonging to another branch.
+The existing requirement to quiesce work before switching branches remains.
 
 ## Commit strength
 
@@ -187,10 +204,14 @@ while that prompt waits.
 Every exit of a host looks the same to the store, so there is one way back
 in. An open writes what settles the session, in this order:
 
-1. The main agent's tool calls without a result are answered as interrupted.
-2. A sub-agent's run that was left with its turn open is closed, which
-   leaves the sub-agent stopped, and the open tool calls of every
-   sub-agent that was left work are answered
+1. Unanswered tools receive interrupted error results in their own agents.
+   Recorded background bash launches retain their task results. A lost
+   foreground agent call for an unfinished run instead gets a non-error
+   outstanding-assignment placeholder, not a terminal report.
+2. Unfinished child runs and foreground assignments are preserved. No child
+   is failed merely because its host ended. A completed response without
+   its run's end record is finalized without rerunning the child. Its
+   `SubAgentEnd` and parent task notification commit atomically
    ([sub-agent steering](subagent-steering-spec.md), section 4).
 3. A recorded task whose command ended unwatched has its task notification
    saved and its record removed
@@ -200,8 +221,12 @@ in. An open writes what settles the session, in this order:
 Each write is safe to repeat and to stop after, so a host that dies during
 an open leaves a session the next open settles to the same result. An open
 starts no turn. Inputs and undelivered task notifications stay stored, and
-their agent takes them at its next turn. An interrupted turn of the main
-agent waits for the user's `continue`.
+their agent takes them at its next turn. Session Continue resumes all
+interrupted agents on the selected branch. Before inference, the parent
+waits for preserved foreground assignments, including stopped children
+that need a prompt or kill. Background assignments do not block it. Eventual
+child reports are delivered once as task notifications committed atomically
+with `SubAgentEnd`, not through lost calls. Code Mode cells remain lost.
 
 A recorded task that is still running is watched again. When it ends, its
 task notification is saved. It wakes its agent only if that agent is idle. An

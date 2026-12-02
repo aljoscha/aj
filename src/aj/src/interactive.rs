@@ -10424,15 +10424,15 @@ mod tests {
         );
     }
 
-    /// A torn imported run is closed as failed, while completed siblings
-    /// keep their conclusions. Lazy and eager views show the same repaired
-    /// transcript and report, including after observing the child.
+    /// A torn end record after a saved final response is recovered as
+    /// completed, without another child inference. Lazy and eager views show
+    /// the same recovered transcript and report, including after observing it.
     #[cfg_attr(
         not(feature = "slow-tests"),
         ignore = "slow: paced parallel-agents replay fixture"
     )]
     #[tokio::test]
-    async fn aborted_session_resume_loads_and_observes() {
+    async fn torn_completion_resume_loads_and_observes() {
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from(["aj", "--scripted", "parallel-agents"]);
         let auth = AuthStorage::for_test(dir.path().join("auth.json"));
@@ -10465,11 +10465,8 @@ mod tests {
             .join(format!("{session_id}.jsonl"));
         std::fs::copy(exported, &log_path).expect("a JSONL session");
 
-        // Truncate mid sub-agent run: keep every complete line up to the last
-        // sub-agent line, then tear that line in half. `SessionLog::resume`
-        // repairs the log by dropping the torn final line, so that sub-agent's
-        // run is cut short with only its earlier messages flushed. This is the
-        // aborted shape the spec wants (no terminal record, torn final line).
+        // Tear the last child's end record after its final response was
+        // saved. Recovery must deliver that response, not rerun or fail it.
         let bytes = std::fs::read(&log_path).expect("read persisted log");
         let (keep, torn_sub) = {
             let text = std::str::from_utf8(&bytes).expect("log is utf8");
@@ -10491,6 +10488,11 @@ mod tests {
                 }
             }
             let (start, end, agent) = last_sub.expect("the demo persisted sub-agent lines");
+            let torn: serde_json::Value = serde_json::from_str(&text[start..end]).unwrap();
+            assert_eq!(
+                torn["type"], "sub_agent_end",
+                "the fixture tears the end, not the response"
+            );
             (start + (end - start) / 2, agent)
         };
         std::fs::write(&log_path, &bytes[..keep]).expect("truncate persisted log");
@@ -10506,15 +10508,11 @@ mod tests {
                 .is_some_and(|t| !t.entries().is_empty()),
             "the main transcript resumes from the truncated log"
         );
-        for (n, status, _, _) in sub_boxes(&resumed.chat.borrow()) {
+        for (_, status, _, _) in sub_boxes(&resumed.chat.borrow()) {
             assert_eq!(
                 status,
-                if n == torn_sub {
-                    SubAgentStatus::Failed
-                } else {
-                    SubAgentStatus::Done
-                },
-                "only the torn run is closed as failed"
+                SubAgentStatus::Done,
+                "saved final responses stay completed"
             );
         }
 
@@ -10548,7 +10546,7 @@ mod tests {
             .expect("resumed box for Sub(n)");
         assert_eq!(
             resumed_report, eager_report,
-            "the aborted box report matches the eager resume"
+            "the recovered box report matches the eager resume"
         );
 
         let shell = shell_for(&resumed);

@@ -22,7 +22,7 @@ use aj_agent::events::{AgentId, SubAgentConclusion};
 use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::AgentMessage;
 use aj_agent::queue::Waiting;
-use aj_models::types::ToolResultMessage;
+use aj_models::types::{AssistantContent, Message, StopReason, ToolResultMessage, UserMessage};
 use aj_session::{
     LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
     answer_tool_call, repair_interrupted_tool_uses, unanswered_spawns, unanswered_tool_calls,
@@ -64,12 +64,9 @@ pub struct Recovered {
     pub session_env: Option<BTreeMap<String, String>>,
     /// Whether the session ever recorded a goal.
     pub goal_history: bool,
-    /// The agents whose turn the last host left unfinished and that wait
-    /// for the user's `continue`: the main agent, and a sub-agent that was
-    /// in a turn after its run. Their turns stay stored as working, which
-    /// is what the next open reads this from. A sub-agent's run that was
-    /// cut short is not among them. The open closed it and told its parent
-    /// once that the user can continue it by sending the sub-agent a message.
+    /// Agents whose turns the last host left unfinished. Their working
+    /// marks remain stored, so repeated opens preserve the same Continue set.
+    /// A stopped agent is not in this set, even if its assignment is pending.
     pub interrupted: Vec<AgentId>,
     /// What the user is told once, by the first client of this open.
     pub notices: Vec<String>,
@@ -97,6 +94,36 @@ pub struct RecoveredSubAgent {
     pub agent: RecoveredAgent,
     /// The tool that spawned it, which decides its tools and model.
     pub spawned_by_oracle: bool,
+    /// A run still owes its parent one report. No process-local caller survives.
+    pub(crate) pending_run: Option<PendingRun>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingRun {
+    pub background: bool,
+    pub task: String,
+}
+
+pub(crate) fn pending_run(branch: &aj_session::BranchView) -> Option<PendingRun> {
+    if branch
+        .entries()
+        .iter()
+        .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }))
+    {
+        return None;
+    }
+    branch
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            LogEntryKind::SubAgentSpawn {
+                background, task, ..
+            } => Some(PendingRun {
+                background: *background,
+                task: task.clone(),
+            }),
+            _ => None,
+        })
 }
 
 /// Settle the session `log` was just opened on and say what a live
@@ -107,8 +134,8 @@ pub struct RecoveredSubAgent {
 ///
 /// 1. The main agent's tool calls without a result are answered
 ///    (`docs/principles.md`, "Only the user restarts work").
-/// 2. Each sub-agent run left with its turn working is closed, and each
-///    sub-agent the last host left work for has its open calls answered.
+/// 2. Unfinished sub-agent runs are preserved and their open calls answered.
+///    A saved final response awaiting its report is finalized without inference.
 /// 3. Each task record that ended unwatched has its notification saved and
 ///    its record removed, in one transaction.
 /// 4. A goal that was being pursued is paused.
@@ -120,8 +147,9 @@ pub struct RecoveredSubAgent {
 /// reads it again, which only a session its host abandoned mid-turn needs.
 /// A sub-agent's run is read only when the last host left work for it.
 ///
-/// Step 1 comes before step 2 so that an `agent` call is answered as
-/// interrupted, not with the end record step 2 appends.
+/// Step 1 comes before step 2 so a spawning call is repaired before the
+/// child's recovered report is queued. A lost call cannot receive a later
+/// return, so its outstanding assignment reports by notification instead.
 ///
 /// A sub-agent that cannot be settled does not fail the open. It is left
 /// as stored for the next open, and [`Recovered::notices`] names it. An
@@ -137,11 +165,11 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     let mut left = Vec::new();
     for sub in log.sub_agents_with_work()? {
         let n = sub.agent_id;
-        let settled = settle_sub_agent(log, n);
+        let settled = restore_sub_agent(log, n);
         match settled {
             Ok(turn) => left.push((n, turn == TurnState::Interrupted)),
             Err(error) => {
-                skip_or_fail(n, error)?;
+                skip_or_fail(n, error.into())?;
                 skipped.push(n);
             }
         }
@@ -163,6 +191,7 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
         match runs.map(|runs| read_sub_agent(&runs, n, agent)) {
             Ok(Some(sub))
                 if interrupted
+                    || sub.pending_run.is_some()
                     || !sub.agent.tasks.is_empty()
                     || !log.waiting(AgentId::Sub(n)).is_empty() =>
             {
@@ -179,16 +208,7 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
         }
     }
 
-    recovered.notices = skipped
-        .into_iter()
-        .map(|n| {
-            format!(
-                "Sub-agent {n} could not be restored when this session was opened, so its \
-                 interrupted or pending work was not picked up. The rest of the session is \
-                 unaffected."
-            )
-        })
-        .collect();
+    recovered.notices = skipped.into_iter().map(skipped_notice).collect();
     let waiting = recovered
         .interrupted
         .iter()
@@ -229,6 +249,7 @@ fn read_sub_agent(
     Some(RecoveredSubAgent {
         agent,
         spawned_by_oracle,
+        pending_run: pending_run(&run),
     })
 }
 
@@ -337,9 +358,8 @@ pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
 /// A bash call that launched a recorded background task is answered with
 /// the task's id: the host ended between recording the task and reporting
 /// the launch. A call that spawned a sub-agent, as the sub-agent's spawn
-/// record names it, is told the sub-agent was interrupted and can be
-/// continued, or is given the report of a run that ended without the call
-/// receiving it. Every other call gets the generic result of
+/// record names it, is told the assignment remains outstanding, or is given
+/// the report of a run that ended without the call receiving it. Every other call gets the generic result of
 /// [`repair_interrupted_tool_uses`]. That includes a bash call that waited
 /// for its command, which ended with the host, and a Code Mode `exec`
 /// whose cell ended with it.
@@ -350,7 +370,10 @@ pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
 ///
 /// Returns the read of what `agent` continues from, as it is once the
 /// calls are answered. A thread without an open call is read once.
-fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogSnapshot> {
+pub(crate) fn settle_interrupted_calls(
+    log: &mut SessionLog,
+    agent: AgentId,
+) -> Result<LogSnapshot, SessionError> {
     let read = log.branch(agent)?;
     let Some(branch) = read.agent_branch(agent) else {
         return Ok(read);
@@ -367,7 +390,7 @@ fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogS
             continue;
         }
         let outcome = still_running_outcome(saved.command, saved.id, saved.output_path)
-            .map_err(anyhow::Error::from_boxed)?;
+            .map_err(|error| SessionError::InvalidAppend(error.to_string()))?;
         let result = ToolResultMessage {
             tool_call_id: saved.call_id,
             tool_name: "bash".into(),
@@ -378,13 +401,26 @@ fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogS
         };
         answer_tool_call(log, agent, result)?;
     }
-    let answered = |log: &mut SessionLog| -> Result<_> {
+    let answered = |log: &mut SessionLog| -> Result<_, SessionError> {
         let read = log.branch(agent)?;
         let branch = read.agent_branch(agent);
         Ok((branch.expect("answering keeps the branch"), read))
     };
     let (branch, read) = answered(log)?;
     for (call, tool, sub_agent) in unanswered_spawns(&read, &branch) {
+        if !log.owns_sub_agent(sub_agent) {
+            answer_tool_call(
+                log,
+                agent,
+                ToolResultMessage::text(
+                    call,
+                    tool,
+                    "This delegation belongs to another branch. Its work and report were not inherited by this fork.",
+                    true,
+                ),
+            )?;
+            continue;
+        }
         let (text, is_error) = match sub_agent_end(log, sub_agent) {
             // The run ended and only its report did not reach the call.
             Some((conclusion, report)) => (
@@ -397,11 +433,12 @@ fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogS
             ),
             None => (
                 format!(
-                    "Sub-agent {sub_agent} was interrupted before it reported: the session \
-                     ended while this call waited for it. It keeps its branch, and the \
-                     user can continue it by sending it a message."
+                    "Sub-agent {sub_agent}'s assignment remains outstanding on its originating branch. \
+                     Session Continue there resumes its unfinished turn and receives its final report \
+                     as a notification. A fork inherits neither the work nor its report. \
+                     Do not delegate this task again on its owning branch."
                 ),
-                true,
+                false,
             ),
         };
         let result = ToolResultMessage::text(call, tool, text, is_error);
@@ -409,7 +446,7 @@ fn settle_interrupted_calls(log: &mut SessionLog, agent: AgentId) -> Result<LogS
     }
     let (branch, _) = answered(log)?;
     repair_interrupted_tool_uses(log, agent, &branch)?;
-    Ok(log.branch(agent)?)
+    log.branch(agent)
 }
 
 /// How sub-agent `n`'s run on the selected branch ended, if it has its end
@@ -428,11 +465,18 @@ fn sub_agent_end(log: &SessionLog, n: usize) -> Option<(SubAgentConclusion, Stri
     })
 }
 
+pub(crate) fn skipped_notice(n: usize) -> String {
+    format!(
+        "Sub-agent {n} could not be restored on this branch, so its interrupted or pending \
+             work was not picked up. The rest of the session is unaffected."
+    )
+}
+
 /// Decide what an error while settling sub-agent `n` means. A session is
 /// usable without one sub-agent, so the error is logged and the caller
 /// skips the sub-agent. An error that says this writer cannot write the
 /// session any more is returned, and fails the open.
-fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
+pub(crate) fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
     let fatal = error.chain().any(|cause| {
         cause
             .downcast_ref::<SessionError>()
@@ -445,7 +489,173 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
     Ok(())
 }
 
-/// [`settle_sub_agent`] as one write of a live session, for the
+// A report belongs to the durable run, not its compacted model context.
+// Ignore audit-only messages, but not input delivered after a final response.
+fn last_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
+    run.entries()
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.entry {
+            LogEntryKind::Message { message } if message.to_projected_wire().is_some() => {
+                Some(message)
+            }
+            _ => None,
+        })
+}
+
+fn completed_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
+    last_run_message(run).filter(|message| matches!(message.as_stored_wire(),
+        Some(Message::Assistant(response))
+            if matches!(response.stop_reason, StopReason::Stop | StopReason::Length)
+                && !response.content.iter().any(|block| matches!(block, AssistantContent::ToolCall(_)))))
+}
+
+/// Finish a restored run and queue its report in the same commit. The end
+/// record is the durable once-only guard, including a reopen before delivery.
+/// Returns whether the run is terminal, including one already ended. A wake
+/// that ran no inference must not manufacture a terminal report.
+pub(crate) fn finish_restored_run(
+    log: &mut SessionLog,
+    n: usize,
+    failure: Option<&str>,
+) -> Result<bool, SessionError> {
+    use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
+    let read = log.branch(AgentId::Sub(n))?;
+    let Some(run) = read.agent_branch(AgentId::Sub(n)) else {
+        return Ok(false);
+    };
+    if pending_run(&run).is_none() {
+        return Ok(true);
+    }
+    if failure.is_none() && completed_run_message(&run).is_none() {
+        return Ok(false);
+    }
+    let (conclusion, report) = match failure {
+        Some(error) => (SubAgentConclusion::Failed, error.to_owned()),
+        None => match last_run_message(&run)
+            .ok_or_else(|| aj_agent::BoxError::from("sub-agent produced no report"))
+            .and_then(|message| aj_agent::sub_agent_outcome(std::slice::from_ref(message)))
+        {
+            Ok(outcome) => (outcome.conclusion, outcome.text),
+            Err(error) => (SubAgentConclusion::Failed, error.to_string()),
+        },
+    };
+    let mut notice = AgentMessage::task_notification(TaskNotification::new(
+        format!("agent {n}"),
+        TaskNotificationKind::Agent,
+        if conclusion == SubAgentConclusion::Failed {
+            TaskOutcome::Failed { code: None }
+        } else {
+            TaskOutcome::Succeeded
+        },
+        format!(
+            "Sub-agent {n} finished: {}",
+            aj_agent::delivered_report(conclusion, &report)
+        ),
+    ));
+    notice.set_id(format!("agent-{n}-run-end"));
+    let saved = log
+        .waiting(AgentId::Main)
+        .iter()
+        .find_map(|item| match item {
+            Waiting::TaskNotification(saved) if saved.id() == notice.id() => Some(saved.clone()),
+            _ => None,
+        });
+    log.append_subagent_end(
+        n,
+        conclusion,
+        &report,
+        Some(saved.as_ref().unwrap_or(&notice)),
+    )?;
+    Ok(true)
+}
+
+/// Pick up an abandoned turn without ending its assignment. A completed
+/// response whose report was not committed needs delivery, not more inference.
+pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState, SessionError> {
+    if !log.owns_sub_agent(n) {
+        return Ok(TurnState::Idle);
+    }
+    let read = log.branch(AgentId::Sub(n))?;
+    let Some(run) = read.agent_branch(AgentId::Sub(n)) else {
+        return Ok(TurnState::Idle);
+    };
+    let pending = pending_run(&run);
+    let mut turn = log.pick_up_turn(n)?;
+    if let Some(pending) = pending {
+        // Older writers could commit the report before the end record.
+        // The saved terminal notice is authoritative, not unfinished work.
+        let notice_id = format!("agent-{n}-run-end");
+        let saved = log
+            .waiting(AgentId::Main)
+            .iter()
+            .find_map(|item| match item {
+                Waiting::TaskNotification(saved) if saved.id() == notice_id => Some(saved.clone()),
+                _ => None,
+            });
+        if let Some(saved) = saved {
+            settle_interrupted_calls(log, AgentId::Sub(n))?;
+            log.append_subagent_end(n, SubAgentConclusion::Failed, FINISHED_RUN, Some(&saved))?;
+            return Ok(TurnState::Stopped);
+        }
+        let messages = run.agent_messages();
+        let completed = completed_run_message(&run).is_some();
+        if pending.background && turn == TurnState::Stopped {
+            finish_restored_run(log, n, Some("sub-agent cancelled by user"))?;
+            return Ok(TurnState::Stopped);
+        }
+        if completed && turn != TurnState::Stopped {
+            finish_restored_run(log, n, None)?;
+            return Ok(log.turn(AgentId::Sub(n)));
+        }
+        // A failed turn can save its idle mark before its caller/host saves
+        // the run's end. Deliver a recorded terminal error without rerunning
+        // it. With no terminal response, idle still leaves an unfinished run.
+        if turn == TurnState::Idle {
+            if let Some(Message::Assistant(response)) =
+                last_run_message(&run).and_then(AgentMessage::as_stored_wire)
+                && response.stop_reason == StopReason::Error
+            {
+                let error = response
+                    .error
+                    .as_ref()
+                    .map(|error| error.message.as_str())
+                    .unwrap_or("sub-agent turn failed before reporting");
+                finish_restored_run(log, n, Some(error))?;
+                return Ok(TurnState::Stopped);
+            }
+            turn = TurnState::Interrupted;
+            log.set_turn(AgentId::Sub(n), turn)?;
+        }
+        // A spawn is durable before the initial prompt. Restore the original
+        // assignment, not a context-free Continue, if the host ended in between.
+        if messages.is_empty() && turn != TurnState::Stopped {
+            log.append(
+                AgentId::Sub(n),
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::User(UserMessage::text(pending.task))),
+                },
+            )?;
+        }
+        if !pending.background {
+            let mut hint = AgentMessage::internal_context(format!(
+                "Sub-agent {n}'s assignment remains outstanding on its originating branch. \
+             Session Continue there resumes it and receives its final report as a notification. \
+             A fork inherits neither the work nor its report. Do not delegate it again on its owning branch."
+            ));
+            hint.set_id(format!("agent-{n}-pending-run"));
+            log.save_task_notification(AgentId::Main, &hint)?;
+        }
+    }
+    // A user-stopped turn was settled by cancellation already. Do not write
+    // recovery input that would turn its durable stopped mark into working.
+    if turn != TurnState::Stopped {
+        settle_interrupted_calls(log, AgentId::Sub(n))?;
+    }
+    Ok(turn)
+}
+
+/// [`close_abandoned_run`] as one write of a live session, for the
 /// host that finds a run of its own that nothing will end.
 ///
 /// A busy database is waited out as for every write of the journal (see
@@ -454,7 +664,7 @@ fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -> Result<()> {
     let mut failed = None;
     let recorded = journal.record(|log| {
-        let settled = settle_sub_agent(log, n).map(drop);
+        let settled = close_abandoned_run(log, n).map(drop);
         match settled.map_err(anyhow::Error::downcast) {
             Ok(()) => Ok(()),
             Err(Ok(error)) => Err(error),
@@ -468,11 +678,10 @@ pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -
     failed.map_or(Ok(()), Err)
 }
 
-/// Close an abandoned run, answering its open calls before committing its
-/// failed end, stopped turn and parent notification together. A run with an
-/// end record keeps its turn state. Older writers could leave a notification without an end
-/// record, so keep that notification rather than replacing its report.
-pub(crate) fn settle_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState> {
+/// Close a live run whose caller was dropped, answering its open calls
+/// before committing its failed end. Shutdown uses restoration instead:
+/// losing the host must not manufacture a terminal report.
+pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<TurnState> {
     let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
@@ -530,6 +739,47 @@ mod tests {
     use aj_session::{Journal, ProjectSessions, lock_database};
 
     use super::*;
+
+    #[test]
+    fn an_empty_wake_cannot_complete_an_unanswered_or_cancelled_assignment() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sessions = ProjectSessions::new(dir.path().join("sessions"));
+        let mut log = SessionLog::create(&sessions).unwrap();
+        let at = log
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::User(UserMessage::text("delegate it"))),
+                },
+            )
+            .unwrap()
+            .id;
+        let settings = AgentSettings {
+            context_window: 0,
+            provider: "p".into(),
+            model_id: "m".into(),
+            thinking: "off".into(),
+            thinking_display: String::new(),
+            speed: "default".into(),
+            verbosity: "default".into(),
+        };
+        log.append_subagent_spawn(1, at, "look", "agent", None, false, &settings)
+            .unwrap();
+        assert!(!finish_restored_run(&mut log, 1, None).unwrap());
+        let mut response = aj_models::types::AssistantMessage::empty();
+        response.stop_reason = StopReason::Aborted;
+        log.append(
+            AgentId::Sub(1),
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::Assistant(response)),
+            },
+        )
+        .unwrap();
+        assert!(!finish_restored_run(&mut log, 1, None).unwrap());
+        assert!(log.waiting(AgentId::Main).is_empty());
+        assert!(sub_agent_end(&log, 1).is_none());
+        assert_eq!(log.turn(AgentId::Sub(1)), TurnState::Stopped);
+    }
 
     /// Closing a run waits out a database another writer holds, as every
     /// write of a live session does, and closes the run once.

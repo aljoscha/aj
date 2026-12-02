@@ -643,6 +643,15 @@ impl Agent {
         self.session_state.account_usage(delta);
     }
 
+    /// Rebuild the lifetime of a foreground assignment whose caller was lost.
+    /// The host must commit its final report and call `report_committed`.
+    /// Install only while constructing a restored agent, before any turn runs.
+    pub fn restore_foreground_assignment(&mut self) -> Arc<ForegroundAssignment> {
+        let assignment = ForegroundAssignment::restored();
+        self.assignment = Some(Arc::clone(&assignment));
+        assignment
+    }
+
     /// Borrow the agent's in-memory transcript. The binary uses
     /// this on shutdown to decide whether to print the resume hint
     /// (only when the agent observed at least one message) and on
@@ -1282,6 +1291,25 @@ impl Agent {
             }
         }
 
+        // Accept and store input before waiting, so the host can process a
+        // prompt/kill aimed at a stopped child while its parent waits. The
+        // assignment, not a second application-level waiter, owns this gate.
+        let assignments = self.sub_agent_registry.restored_assignments();
+        if !assignments.is_empty() {
+            for (_, assignment) in &assignments {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation.cancelled() => {
+                        for (_, pending) in &assignments { pending.cancel(); }
+                        for (_, pending) in &assignments { pending.wait_report().await; }
+                        return Err(TurnError::Aborted);
+                    }
+                    _ = assignment.wait_report() => {}
+                }
+            }
+            // The child reports were committed while this turn waited.
+            self.drain_task_notices().await?;
+        }
         self.execute_turn().await
     }
 
@@ -1299,50 +1327,7 @@ impl Agent {
     }
 
     fn sub_agent_outcome(&self) -> Result<SubAgentOutcome, BoxError> {
-        // Extract the last assistant message text from the
-        // sub-agent's own transcript.
-        let last_assistant = self
-            .transcript
-            .iter()
-            .rev()
-            .find_map(|m| match m.as_stored_wire() {
-                Some(Message::Assistant(a)) => Some(a),
-                _ => None,
-            })
-            .ok_or("sub-agent produced no assistant text output")?;
-
-        let last_assistant_text: String = last_assistant
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                AssistantContent::Text(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect();
-
-        // Classify the terminal from the final message's stop reason rather
-        // than assuming a returned `Ok` is a clean success. `Error`/`Aborted`
-        // never reach here (they short-circuit through `execute_turn`'s `?`),
-        // so the only degraded terminal that lands on this path is a
-        // token-cap `Length`, which we flag as truncated. The partial text is
-        // still delivered so the parent can use it.
-        //
-        // NOTE: a returned `Ok` always carries a `Stop` or `Length` terminal.
-        // `ToolUse` would only surface as an `Ok` terminal via the
-        // `should_stop_after_round` hook, which no sub-agent installs. If one
-        // ever did, this `_ => Completed` would disagree with a client,
-        // which shows a run without an end record whose last response
-        // stopped on `ToolUse` as interrupted and failed. So a sub-agent
-        // must not install that hook.
-        let conclusion = match last_assistant.stop_reason {
-            StopReason::Length => SubAgentConclusion::Truncated,
-            _ => SubAgentConclusion::Completed,
-        };
-
-        Ok(SubAgentOutcome {
-            text: last_assistant_text,
-            conclusion,
-        })
+        sub_agent_outcome(&self.transcript)
     }
 
     /// Execute the rounds of one turn against the in-memory
@@ -2327,13 +2312,20 @@ impl SubAgentRegistry {
     /// host that built the agent from a stored run. A handle already
     /// retained under `n` is replaced.
     pub fn insert(&self, n: usize, agent: SharedAgent) {
-        self.inner.lock().expect("registry mutex poisoned").insert(
-            n,
-            RetainedAgent {
-                agent,
-                assignment: None,
-            },
-        );
+        self.insert_with_assignment(n, agent, None);
+    }
+
+    /// Retain an agent with the foreground assignment its host restored.
+    pub fn insert_with_assignment(
+        &self,
+        n: usize,
+        agent: SharedAgent,
+        assignment: Option<Arc<ForegroundAssignment>>,
+    ) {
+        self.inner
+            .lock()
+            .expect("registry mutex poisoned")
+            .insert(n, RetainedAgent { agent, assignment });
     }
 
     /// Resolve the live handle for `Sub(n)`, if one is retained.
@@ -2353,6 +2345,42 @@ impl SubAgentRegistry {
             .get(&n)
             .and_then(|entry| entry.assignment.clone())
             .filter(|assignment| assignment.is_pending())
+    }
+
+    /// Restored foreground assignments still owing a durable report, including
+    /// cancelled ones whose host has not recorded the end yet.
+    pub fn restored_assignments(&self) -> Vec<(usize, Arc<ForegroundAssignment>)> {
+        self.inner
+            .lock()
+            .expect("registry mutex poisoned")
+            .iter()
+            .filter_map(|(n, retained)| {
+                retained
+                    .assignment
+                    .as_ref()
+                    .filter(|a| a.needs_host_report())
+                    .map(|a| (*n, Arc::clone(a)))
+            })
+            .collect()
+    }
+
+    pub fn restored_assignment(&self, n: usize) -> Option<Arc<ForegroundAssignment>> {
+        self.inner
+            .lock()
+            .expect("registry mutex poisoned")
+            .get(&n)
+            .and_then(|retained| retained.assignment.clone())
+            .filter(|a| a.needs_host_report())
+    }
+
+    /// Whether a foreground tool call still owns this run's end record.
+    pub fn has_caller(&self, n: usize) -> bool {
+        self.inner
+            .lock()
+            .expect("registry mutex poisoned")
+            .get(&n)
+            .and_then(|retained| retained.assignment.as_ref())
+            .is_some_and(|assignment| assignment.has_caller())
     }
 
     /// Whether `Sub(n)` is a foreground child whose caller's tool call is
@@ -4477,7 +4505,7 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
 
     // A token that fired without a kill is the session ending under the
     // run. The run is then left as a host that died leaves it: without an
-    // end record, for the next open to close. A run that completed before
+    // end record, for the next open to preserve for Continue. A run that completed before
     // the token fired still ends as completed below.
     if result.is_err() && cancel.is_cancelled() && !events.kill_requested() {
         return;
@@ -4541,6 +4569,54 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
         output.set_report(text);
     }
     events.publish_end(status).await;
+}
+
+/// Extract the terminal report of a completed sub-agent turn. The caller must
+/// establish that the turn finished successfully, not while awaiting tools.
+pub fn sub_agent_outcome(transcript: &[AgentMessage]) -> Result<SubAgentOutcome, BoxError> {
+    // Extract the last assistant message text from the
+    // sub-agent's own transcript.
+    let last_assistant = transcript
+        .iter()
+        .rev()
+        .find_map(|m| match m.as_stored_wire() {
+            Some(Message::Assistant(a)) => Some(a),
+            _ => None,
+        })
+        .ok_or("sub-agent produced no assistant text output")?;
+
+    let last_assistant_text: String = last_assistant
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            AssistantContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    // Classify the terminal from the final message's stop reason rather
+    // than assuming a returned `Ok` is a clean success. `Error`/`Aborted`
+    // never reach here (they short-circuit through `execute_turn`'s `?`),
+    // so the only degraded terminal that lands on this path is a
+    // token-cap `Length`, which we flag as truncated. The partial text is
+    // still delivered so the parent can use it.
+    //
+    // NOTE: a returned `Ok` always carries a `Stop` or `Length` terminal.
+    // `ToolUse` would only surface as an `Ok` terminal via the
+    // `should_stop_after_round` hook, which no sub-agent installs. If one
+    // ever did, this `_ => Completed` would disagree with a client,
+    // which shows a run without an end record whose last response
+    // stopped on `ToolUse` as interrupted and failed. So a sub-agent
+    // must not install that hook.
+    let conclusion = match last_assistant.stop_reason {
+        StopReason::Length => SubAgentConclusion::Truncated,
+        _ => SubAgentConclusion::Completed,
+    };
+
+    Ok(SubAgentOutcome {
+        text: last_assistant_text,
+        conclusion,
+    })
 }
 
 /// Inspect a freshly-seeded transcript for `tool_call` blocks that

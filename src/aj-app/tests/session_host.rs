@@ -38,6 +38,8 @@ use aj_wire::{Frame, ModelSelection, SessionSettings, SessionSummary};
 use tempfile::TempDir;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[path = "session_host/branch_ownership.rs"]
+mod branch_ownership;
 #[cfg(target_os = "linux")]
 #[path = "session_host/cell_delegation.rs"]
 mod cell_delegation;

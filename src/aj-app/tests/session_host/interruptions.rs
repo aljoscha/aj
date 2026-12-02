@@ -17,6 +17,18 @@ pub(super) struct Inference {
 }
 
 impl Inference {
+    /// Complete a bus-silent request as a provider that observed cancellation
+    /// does. Ordinary agent inference also has its own cancellation select.
+    pub(super) fn finish_cancelled(&self) {
+        assert!(self.cancel.is_cancelled());
+        let mut message = AssistantMessage::empty();
+        message.stop_reason = StopReason::Aborted;
+        for step in aj_models::scripted::script_from_message(message, 0, Duration::ZERO).steps {
+            self.stream.push(step.event);
+        }
+        self.stream.end();
+    }
+
     pub(super) fn answer(&self, message: AssistantMessage) {
         assert!(
             !self.cancel.is_cancelled(),

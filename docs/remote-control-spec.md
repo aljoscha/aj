@@ -118,7 +118,7 @@ interface and the same commands.
   `persistence_failed` error, and the client's next attach opens it on the
   branch the store has. On success the host drops the finished tasks of
   the branch it left, mints a new epoch, and emits `reset`. A command that
-  names a sub-agent the new branch does not show is refused with 409
+  controls a sub-agent the new branch does not own is refused with 409
   `conflict`
   ([sub-agent steering](subagent-steering-spec.md), section 4).
 - **Queue updates.** The host publishes a `QueueUpdate` on every change of
@@ -171,7 +171,10 @@ interface and the same commands.
   notifications for it are stored as always, and the host starts no turn
   for it by itself, not for a task that ends, an input that waits or a
   goal. A prompt, a steer that starts a turn, `continue` and resuming the
-  goal end the wait, and the turn that starts takes what waited. An input
+  goal end the wait, and the turn that starts takes what waited. Session
+  `continue` resumes interrupted agents on the selected branch, not finished
+  or explicitly stopped children. It still explicitly resumes a cancelled
+  main-agent turn. An input
   sent after a cancel, while the cancelled turn is still ending, starts a
   turn once it has ended. The wait is stored with the thread
   ([session storage](session-storage.md), "Turn state"). A stopped agent
@@ -844,13 +847,13 @@ agent" locally take an optional `agent` field (default: the main agent).
 | Command | Body | Semantics |
 |---|---|---|
 | `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag is part of the creation and is stored with the session's first input. The first prompt is applied afterwards under the session's own lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
-| `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. One the selected branch shows no run of is 409 `conflict`, here and for `steer` and `settings`. |
+| `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. A sub-agent not owned by the selected branch is 409 `conflict`, here and for `steer` and `settings`, even when its inherited history is visible. |
 | `.../{id}/steer` | `{text, agent?}` | Queue steering, or promote the waiting follow-up when `text` is empty. |
-| `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. The agent is stopped: a prompt starts its next turn, and inputs queued before the cancel and task notifications wait for one (section 4). A foreground child stays assigned while its parent delegation remains pending. Its final report completes the original call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
+| `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. The agent is stopped: a prompt starts its next turn, and inputs queued before the cancel and task notifications wait for one (section 4). A foreground child stays assigned while its parent delegation remains pending. Its final report completes the live original call, or arrives once as a task notification if restart lost that call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
 | `.../{id}/kill-agent` | `{agent}` | Explicitly terminate a sub-agent assignment, or a running independent continuation. The main agent is not a kill target. |
 | `.../{id}/queue` | `{op: "remove", agent?}` or `{op: "clear"}` | Withdraw one agent's input, or clear the session's inputs. A withdrawal answers 200 `{text?}` with the text it took, which is what makes the dequeue-into-the-editor gesture work. An input with image content, which a restart or a failed turn can leave, is not withdrawn: 409 `conflict`. A clear discards it. One agent holds at most one input, so there is no index. A clear answers 202. |
 | `.../{id}/compact` | `{instructions?}` | Manual compaction. |
-| `.../{id}/continue` | `{}` | Resume the main agent's interrupted turn without a new user message. A turn is interrupted when the selected branch does not end on a completed assistant message, as after a crash, a restart, a cancellation or a provider error. The model is told the turn was interrupted and that a tool call whose result was not saved may or may not have run. It also resumes each sub-agent whose own turn, one after its run, was cut short by a host that ended, the same way. A sub-agent run that was cut short is not resumed: it was closed at the open, and its parent told ([sub-agent steering](subagent-steering-spec.md), section 4). With no interrupted turn, it delivers the main agent's input and task notifications instead. 409 `conflict` while the main agent's turn is running and nothing was resumed, or when the last turn finished and nothing is pending. |
+| `.../{id}/continue` | `{}` | Resume all previously running (`Interrupted`) agents owned by the selected branch without a new user message, including initial foreground and background children and later child turns. Finished and explicitly stopped children are not auto-resumed. Continue retains its explicit-resume behavior for a cancelled main-agent turn. Restart itself starts no agents and preserves unfinished child runs. Interrupted tools receive error results in their own agents. A lost foreground agent call gets a non-error outstanding-assignment placeholder. Before inference, the parent waits for preserved foreground assignments, including stopped children until the user prompts or kills them. Background assignments do not block it. The eventual child report arrives once as a task notification committed atomically with `SubAgentEnd`, not through the lost call. Open Code Mode cells remain lost. With no interrupted turn, Continue delivers the main agent's pending input and task notifications instead. 409 `conflict` while the main agent's turn is running and nothing was resumed, or when the last turn finished and nothing is pending. See [sub-agent steering](subagent-steering-spec.md), section 4. |
 | `.../{id}/settings` | exactly one of `model`, `thinking`, `thinking_display`, `speed`, `verbosity`, `oracle_model`, `oracle_thinking`, `oracle_verbosity`, optional `agent`, `persist` | The host applies the change, stores a settings entry and publishes `state`. Naming zero or two axes is 400. `account` is rejected, including null, and must use the account route. `persist` defaults to `none`, or is `user`, `project_set`, or `project_clear`, and also writes the value into that host config layer. Oracle axes reject sub-agent targets. Persistence is main-agent only. |
 | `.../{id}/account` | `{provider, account?}` | Select an account for this session and provider from the host-local auth store. Missing or null `account` resets to Provider default, `""` pins the unnamed account, any other string pins that exact label. Does not change the provider's auth-store default. Read the result through `accounts`. |
 | `.../{id}/env` | `{key, value}` | Set one session environment value, including the empty string. Null or an absent `value` removes the key from the map, not from the inherited process environment. Idle-only: 409 `conflict` while a turn or a task runs. Validates before it changes anything and stores the full resulting map of the branch. |
@@ -859,10 +862,16 @@ agent" locally take an optional `agent` field (default: the main agent).
 | `.../{id}/head` | `{entry, changes?}` or `{before: <entry_id>, changes?}` | Switch the session head. 409 `conflict` unless the session is quiesced (section 4). New epoch, `reset` frame. `before` resolves the named entry to its parent server-side, atomically with the switch. An unknown entry is 404 `unknown_entry`, an entry with no parent is refused. Exactly one target. Optional `changes` applies session-scoped overrides to its inherited baseline (see below). |
 | `.../{id}/tasks/{task_id}/kill` | `{}` (absent or blank is equivalent) | Kill a background task. Any field or non-object value is refused before the task is touched. |
 
+A branch owns the child runs spawned by its Main thread, not runs merely
+visible through history ancestry. Forks inherit no executable child work or
+pending task state. An inherited child's transcript stays readable, but
+control requests for it are refused. Reports remain addressed to the
+originating Main thread and cannot be redirected by a head switch.
+
 `agent_start` marks a running turn and `agent_end` marks it idle.
 The `assignment_pending` field of `agent_start` and `agent_end` is an optional
-boolean, defaulting to false, that says the foreground caller still owns the
-assignment. It does not change
+boolean, defaulting to false, that says the foreground assignment remains
+unfinished, even if a restart lost its caller. It does not change
 turn activity or inhibit ordinary wakes. The entry that ends a sub-agent's
 run carries the final assignment conclusion. Assigned children stay in the active agents picker
 between turns, without a separate interrupted state. Attach repairs ownership
@@ -1596,7 +1605,12 @@ It also carries `call_id`, the id of the parent's tool call that spawned the
 sub-agent. The field is optional, and a receiver treats an absent `call_id`
 as unknown. A host that opens a session uses it to answer a spawning call
 the last host left without a result: with the sub-agent's report when its
-run ended, and otherwise with the news that the sub-agent was interrupted.
+run ended, and otherwise with a non-error placeholder saying the assignment
+is outstanding, must not be delegated again, and will report by task
+notification. Restart sends no premature terminal parent notice. If a child
+saved its completed response but not its end record, recovery finalizes the
+run and queues its report atomically without rerunning it. Repeated recovery
+does not duplicate results, end records or notifications.
 A call whose spawn entry names no `call_id` gets the generic interrupted
 result.
 

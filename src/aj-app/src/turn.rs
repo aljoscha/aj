@@ -274,7 +274,7 @@ const OVERFLOW_GIVEUP: &str =
 #[derive(Default)]
 pub struct Turns {
     set: JoinSet<(AgentId, Result<(), TurnError>)>,
-    cancels: HashMap<AgentId, CancellationToken>,
+    cancels: HashMap<AgentId, DrivenTurn>,
     /// Which agent each spawned task drives.
     ///
     /// A panicked task returns no value, so this is the only way to
@@ -282,6 +282,11 @@ pub struct Turns {
     /// cancel entry and read busy forever, wedging the session (see
     /// [`Joined`]).
     tasks: HashMap<tokio::task::Id, AgentId>,
+}
+
+struct DrivenTurn {
+    cancel: CancellationToken,
+    compaction_only: bool,
 }
 
 /// One turn the host was driving, as its join set reported it.
@@ -317,12 +322,20 @@ impl Turns {
         self.cancels.contains_key(&id)
     }
 
+    /// Whether cancelling this driven turn also ends its foreground work.
+    /// Manual compaction does not enter the agent's assignment gate.
+    pub fn owns_assignments(&self, id: AgentId) -> bool {
+        self.cancels
+            .get(&id)
+            .is_some_and(|turn| !turn.compaction_only)
+    }
+
     /// Fire `id`'s cancel token if the host is driving it. Returns
     /// whether a token was fired.
     pub fn cancel(&self, id: AgentId) -> bool {
         match self.cancels.get(&id) {
-            Some(token) => {
-                token.cancel();
+            Some(turn) => {
+                turn.cancel.cancel();
                 true
             }
             None => false,
@@ -335,8 +348,8 @@ impl Turns {
     /// then drains [`Self::join_next`]. A host that lets a session go
     /// uses [`Self::shutdown`] instead, which writes nothing.
     pub fn cancel_all(&self) {
-        for token in self.cancels.values() {
-            token.cancel();
+        for turn in self.cancels.values() {
+            turn.cancel.cancel();
         }
     }
 
@@ -384,7 +397,13 @@ impl Turns {
                 .unwrap_or_default(),
             AgentId::Main => CancellationToken::new(),
         };
-        self.cancels.insert(target, turn_cancel.clone());
+        self.cancels.insert(
+            target,
+            DrivenTurn {
+                cancel: turn_cancel.clone(),
+                compaction_only: matches!(start, TurnStart::Compact { .. }),
+            },
+        );
         let handle = self.set.spawn(async move {
             let _cleanup = cleanup;
             let mut a = handle.lock().await;
@@ -1286,7 +1305,13 @@ mod turns_tests {
     fn cancel_fires_token_and_reports_misses() {
         let mut turns = Turns::new();
         let token = CancellationToken::new();
-        turns.cancels.insert(AgentId::Main, token.clone());
+        turns.cancels.insert(
+            AgentId::Main,
+            super::DrivenTurn {
+                cancel: token.clone(),
+                compaction_only: false,
+            },
+        );
 
         assert!(turns.cancel(AgentId::Main));
         assert!(token.is_cancelled());
@@ -1298,9 +1323,13 @@ mod turns_tests {
     #[tokio::test]
     async fn shutdown_clears_the_cancel_map() {
         let mut turns = Turns::new();
-        turns
-            .cancels
-            .insert(AgentId::Main, CancellationToken::new());
+        turns.cancels.insert(
+            AgentId::Main,
+            super::DrivenTurn {
+                cancel: CancellationToken::new(),
+                compaction_only: false,
+            },
+        );
 
         turns.shutdown().await;
 

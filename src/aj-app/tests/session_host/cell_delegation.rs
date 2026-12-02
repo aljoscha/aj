@@ -333,3 +333,197 @@ async fn a_run_a_cells_call_dropped_is_closed_when_the_cell_ends() {
     drop(handles);
     delegated.harness.host.shutdown().await;
 }
+
+/// The cell cannot be recovered, but its assignment can. Continue waits for
+/// the child and delivers its report before the parent's first inference.
+#[tokio::test]
+async fn continue_after_restart_keeps_a_lost_cells_assignment() {
+    for yields in [false, true] {
+        let delegated = delegated(yields).await;
+        let session = &delegated.session;
+        delegated.harness.host.shutdown().await;
+        eventually("foreground command to stop", || {
+            !process_running(delegated.pid)
+        })
+        .await;
+        let (revived, mut requests) = super::interruptions::held_over(&delegated.harness);
+        let handles = revived.host.local_handles(session).await.unwrap();
+        assert_eq!(
+            handles.journal.turn(AgentId::Sub(1)),
+            TurnState::Interrupted
+        );
+        assert!(!entries(&revived, session).iter().any(is_end));
+        assert!(requests.try_recv().is_err(), "open must not infer");
+        let mut client = Client::attach(&revived.host, session).await;
+        command(&revived, session, Command::Continue).await;
+        let child = next(&mut requests).await;
+        assert!(said(&child).contains(&TASK.to_owned()));
+        let context = serde_json::to_string(&child.context.messages).unwrap();
+        assert!(
+            context.contains("Previous session was interrupted"),
+            "{context}"
+        );
+        assert!(requests.try_recv().is_err(), "parent must await the report");
+        child.answer(finalized_text_message("recovered child report"));
+        let parent = next(&mut requests).await;
+        let context = serde_json::to_string(&parent.context.messages).unwrap();
+        assert!(context.contains("recovered child report"), "{context}");
+        assert!(!context.contains("Sub-agent 1 was interrupted before it reported"));
+        parent.answer(finalized_text_message("parent used the report"));
+        client.pump_until_idle().await;
+        let (_, conclusion, report) = run_end(&entries(&revived, session), 1);
+        assert_eq!(conclusion, SubAgentConclusion::Completed);
+        assert_eq!(report, "recovered child report");
+        assert_eq!(
+            entries(&revived, session)
+                .iter()
+                .filter(|e| is_end(e))
+                .count(),
+            1
+        );
+        revived.host.shutdown().await;
+        let (again, mut requests) = super::interruptions::held_over(&revived);
+        again.host.local_handles(session).await.unwrap();
+        assert!(
+            again
+                .host
+                .command(session, Command::Continue)
+                .await
+                .is_err()
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "a finished run cannot be continued again"
+        );
+        again.host.shutdown().await;
+    }
+}
+
+/// Cancelling the child's turn keeps its recovered assignment and parent
+/// waiting. Another restart must not promote that explicit stop to Continue.
+#[tokio::test]
+async fn a_stopped_restored_child_stays_assigned_until_killed() {
+    let delegated = delegated(false).await;
+    let session = &delegated.session;
+    delegated.harness.host.shutdown().await;
+    let (revived, mut requests) = super::interruptions::held_over(&delegated.harness);
+    let mut client = Client::attach(&revived.host, session).await;
+    command(&revived, session, Command::Continue).await;
+    let _child = next(&mut requests).await;
+    command(
+        &revived,
+        session,
+        Command::Cancel {
+            agent: AgentId::Sub(1),
+        },
+    )
+    .await;
+    frames_until(
+        &mut client.stream,
+        "child stopped while main waits",
+        |frame| {
+            matches!(frame, Frame::State { sub_agents, .. }
+            if !sub_agents.running.contains(&1) && sub_agents.assigned.contains(&1))
+        },
+    )
+    .await;
+    assert!(requests.try_recv().is_err());
+    revived.host.shutdown().await;
+    let (again, mut requests) = super::interruptions::held_over(&revived);
+    let handles = again.host.local_handles(session).await.unwrap();
+    assert_eq!(handles.journal.turn(AgentId::Sub(1)), TurnState::Stopped);
+    let mut client = Client::attach(&again.host, session).await;
+    command(&again, session, Command::Continue).await;
+    assert!(requests.try_recv().is_err());
+    command(
+        &again,
+        session,
+        Command::KillAgent {
+            agent: AgentId::Sub(1),
+        },
+    )
+    .await;
+    let parent = next(&mut requests).await;
+    let context = serde_json::to_string(&parent.context.messages).unwrap();
+    assert!(
+        context.contains("assignment cancelled by user"),
+        "{context}"
+    );
+    parent.answer(finalized_text_message("child was stopped"));
+    client.pump_until_idle().await;
+    let (_, conclusion, _) = run_end(&entries(&again, session), 1);
+    assert_eq!(conclusion, SubAgentConclusion::Failed);
+    again.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_restored_parent_ends_its_assignments_before_it_stops() {
+    let delegated = delegated(false).await;
+    let session = &delegated.session;
+    delegated.harness.host.shutdown().await;
+    let (revived, mut requests) = super::interruptions::held_over(&delegated.harness);
+    let mut client = Client::attach(&revived.host, session).await;
+    command(&revived, session, Command::Continue).await;
+    let _child = next(&mut requests).await;
+    command(
+        &revived,
+        session,
+        Command::Cancel {
+            agent: AgentId::Main,
+        },
+    )
+    .await;
+    client.pump_until_idle().await;
+    let (_, conclusion, report) = run_end(&entries(&revived, session), 1);
+    assert_eq!(conclusion, SubAgentConclusion::Failed);
+    assert!(report.contains("cancelled by user"), "{report}");
+    let handles = revived.host.local_handles(session).await.unwrap();
+    assert_eq!(handles.journal.turn(AgentId::Main), TurnState::Stopped);
+    assert_eq!(handles.journal.turn(AgentId::Sub(1)), TurnState::Stopped);
+    assert!(handles.registry.assignment(1).is_none());
+    assert!(
+        requests.try_recv().is_err(),
+        "cancel must not run the parent model"
+    );
+    revived.host.shutdown().await;
+    let (again, mut requests) = super::interruptions::held_over(&revived);
+    let mut client = Client::attach(&again.host, session).await;
+    command(&again, session, Command::Continue).await;
+    let parent = next(&mut requests).await;
+    assert_ne!(
+        parent.cache_key,
+        Some(format!("{session}:sub:1")),
+        "Continue resumes Main, not the killed child"
+    );
+    parent.answer(finalized_text_message("continued after cancellation"));
+    client.pump_until_idle().await;
+    assert!(requests.try_recv().is_err());
+    again.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_prompt_to_a_waiting_parent_is_accepted_before_the_child_continues() {
+    let delegated = delegated(false).await;
+    let session = &delegated.session;
+    delegated.harness.host.shutdown().await;
+    let (revived, mut requests) = super::interruptions::held_over(&delegated.harness);
+    let mut client = Client::attach(&revived.host, session).await;
+    // Acceptance cannot wait for the child's report: the same driver must
+    // remain free to accept Continue (or a prompt/kill aimed at the child).
+    revived.prompt(session, "use the existing assignment").await;
+    assert!(requests.try_recv().is_err());
+    command(&revived, session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert!(said(&child).contains(&TASK.to_owned()));
+    child.answer(finalized_text_message("existing assignment report"));
+    let parent = next(&mut requests).await;
+    let said = said(&parent);
+    assert!(said.contains(&"use the existing assignment".to_owned()));
+    assert!(
+        said.iter()
+            .any(|text| text.contains("existing assignment report"))
+    );
+    parent.answer(finalized_text_message("used it"));
+    client.pump_until_idle().await;
+    revived.host.shutdown().await;
+}

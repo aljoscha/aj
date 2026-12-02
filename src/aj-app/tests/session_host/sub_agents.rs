@@ -574,63 +574,22 @@ fn left(harness: &Harness, session: &str) -> Vec<aj_session::LeftSubAgent> {
     left.expect("read what was left")
 }
 
-/// Open `session` on `harness`'s host and assert that the open built no
-/// sub-agent and left none with a turn stored as working or other work.
-/// The run an open closed as interrupted leaves its sub-agent stopped:
-/// it waits for a message.
-async fn opens_with_nothing_to_pick_up(harness: &Harness, session: &str) {
-    let handles = harness.host.local_handles(session).await.unwrap();
-    assert!(handles.registry.ids().is_empty(), "built on first use");
-    let mut log = handles.log.lock().await;
-    assert_eq!(log.sub_agents_with_work().unwrap(), []);
-    assert_eq!(log.pick_up_turn(1).unwrap(), aj_session::TurnState::Stopped);
-}
-
-/// Prompt sub-agent 1, which `harness`'s host holds no agent for, and
-/// answer it. It is built to take the prompt and continues its run.
-async fn takes_a_prompt(
-    harness: &Harness,
-    requests: &mut tokio::sync::mpsc::UnboundedReceiver<Inference>,
-    session: &str,
-) {
-    let mut client = Client::attach(&harness.host, session).await;
-    resume(harness, session, 1, "carry on").await;
-    let inference = next(requests).await;
-    let said = said(&inference);
-    assert_eq!(said.first().map(String::as_str), Some("look into it"));
-    assert_eq!(said.last().map(String::as_str), Some("carry on"));
-    inference.answer(finalized_text_message("found it"));
-    sub_idle(harness, &mut client, 1).await;
-    let handles = harness.host.local_handles(session).await.unwrap();
-    assert_eq!(handles.registry.ids(), [1]);
-    assert_eq!(stored_count(harness, session, "sub_agent_end"), 1);
-}
-
-/// A background run whose process died is closed by the next host: one end
-/// record says it was interrupted, and its parent gets one notice saying it
-/// can be continued. A refused close stores neither, and a later open
-/// repeats neither.
+/// Interrupted background assignments survive repeated opens and report only
+/// after Continue finishes the child. Recovery also finalizes a saved response
+/// whose atomic completion write failed, without asking the model again.
 #[tokio::test]
-async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
+async fn a_background_run_resumes_or_delivers_its_saved_response_once() {
     for completion_refused in [false, true] {
         let (harness, session, running) = background_run().await;
         let persistence = harness.persistence.clone();
-        let mut running = Some(running);
         if completion_refused {
             let handles = harness.host.local_handles(&session).await.unwrap();
             persistence.refuse_sqlite_pending_writes();
-            running
-                .take()
-                .unwrap()
-                .answer(finalized_text_message("finished checklist"));
+            running.answer(finalized_text_message("finished checklist"));
             eventually("the completion write to fail", || {
                 handles.journal.is_closed()
             })
             .await;
-            assert_eq!(
-                handles.journal.turn(AgentId::Sub(1)),
-                aj_session::TurnState::Idle
-            );
             assert!(
                 harness
                     .stored(&session)
@@ -641,61 +600,74 @@ async fn a_background_run_left_working_is_closed_and_its_parent_told_once() {
             assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
             persistence.allow_sqlite_pending_writes();
         }
-        let pending = |harness: &Harness| {
-            let (host, session) = (harness.host.clone(), session.clone());
-            async move {
-                let handles = host.local_handles(&session).await.expect("live session");
-                waiting_notices(&handles.journal, AgentId::Main)
-            }
-        };
-
-        // A refused recovery must not leave the notification behind.
         let (revived, mut requests, _store) = crashed(harness, &session).await;
-        persistence.refuse_sqlite_entry_writes(true);
-        let refused = revived.host.local_handles(&session).await;
-        assert!(refused.is_err(), "the open could not close the run");
-        persistence.refuse_sqlite_entry_writes(false);
-        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
-        assert!(
-            !revived
-                .persistence
-                .stored_rows(&session)
-                .iter()
-                .any(|row| row.starts_with("pending"))
+        if completion_refused {
+            persistence.refuse_sqlite_entry_writes(true);
+            assert!(revived.host.local_handles(&session).await.is_err());
+            persistence.refuse_sqlite_entry_writes(false);
+            assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+            assert!(
+                !persistence
+                    .stored_rows(&session)
+                    .iter()
+                    .any(|row| row.starts_with("pending"))
+            );
+        }
+        let _client = Client::attach(&revived.host, &session).await;
+        assert_eq!(
+            stored_count(&revived, &session, "sub_agent_end"),
+            usize::from(completion_refused)
         );
-
-        assert_eq!(pending(&revived).await, 1);
-        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-        let (status, report) = concluded(&revived, &session, 1).await;
-        assert_eq!(status, "Failed");
-        assert!(report.contains("interrupted"), "{report}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(requests.try_recv().is_err(), "the open starts no turn");
+        assert!(main_notices(&revived, &session).await.is_empty());
+        assert!(requests.try_recv().is_err(), "reopen starts no inference");
         revived.host.shutdown().await;
 
-        // A second open closes nothing and has the same one notice.
         let (again, mut requests) = held_over(&revived);
-        assert_eq!(pending(&again).await, 1);
-        assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
         let mut client = Client::attach(&again.host, &session).await;
+        assert!(
+            requests.try_recv().is_err(),
+            "repeat reopen starts no inference"
+        );
         command(&again, &session, Command::Continue).await;
-        let inference = next(&mut requests).await;
-        let told: Vec<_> = said(&inference)
-            .into_iter()
-            .filter(|text| text.contains("Background agent 1 was interrupted"))
-            .collect();
-        assert_eq!(told.len(), 1, "{:?}", said(&inference));
-        assert!(told[0].contains("the user can continue it by sending it a message"));
-        inference.answer(finalized_text_message("noted"));
+        if !completion_refused {
+            let child = next(&mut requests).await;
+            assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+            assert!(said(&child).contains(&"look into it".to_owned()));
+            assert!(
+                requests.try_recv().is_err(),
+                "no parent turn before a background report"
+            );
+            child.answer(finalized_text_message("finished checklist"));
+        }
+        let parent = next(&mut requests).await;
+        assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+        assert_eq!(
+            said(&parent)
+                .iter()
+                .filter(|text| text.contains("finished checklist"))
+                .count(),
+            1
+        );
+        parent.answer(finalized_text_message("noted"));
         client.pump_until_idle().await;
-        assert_eq!(pending(&again).await, 0);
+        assert_eq!(main_notices(&again, &session).await.len(), 1);
         again.host.shutdown().await;
 
-        let third = again.revive(Vec::new());
-        assert_eq!(pending(&third).await, 0, "delivered once");
+        let (third, mut requests) = held_over(&again);
+        let _client = Client::attach(&third.host, &session).await;
+        assert_eq!(stored_count(&third, &session, "sub_agent_spawn"), 1);
         assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
-        let notices = main_notices(&third, &session).await;
-        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(main_notices(&third, &session).await.len(), 1);
+        assert_eq!(notices_waiting(&third, &session, AgentId::Main).await, 0);
+        assert!(
+            third
+                .host
+                .command(&session, Command::Continue)
+                .await
+                .is_err()
+        );
+        assert!(requests.try_recv().is_err(), "no duplicate execution");
         third.host.shutdown().await;
     }
 }
@@ -797,14 +769,132 @@ async fn a_run_whose_completion_was_saved_without_its_end_keeps_the_report() {
     revived.host.shutdown().await;
 }
 
-/// A foreground run whose process died is closed by the next host too. Its
-/// parent's tool call is answered with what happened, and the sub-agent
-/// takes a prompt and continues its thread.
+/// A lost direct call gets a non-error placeholder, not a report. Continue
+/// runs the child first and the parent's provider sees its durable report once.
 #[tokio::test]
-async fn a_foreground_run_left_working_answers_its_call_and_takes_a_prompt() {
+async fn a_foreground_assignment_survives_restart_and_reports_before_parent_inference() {
+    for stopped in [false, true] {
+        let (harness, mut requests) = held();
+        let session = harness.create().await;
+        harness.prompt(&session, "delegate it").await;
+        next(&mut requests).await.answer(calling(
+            "delegating",
+            "call-sub",
+            "agent",
+            serde_json::json!({"task": "look into it"}),
+        ));
+        let _running = next(&mut requests).await;
+        if stopped {
+            command(
+                &harness,
+                &session,
+                Command::Cancel {
+                    agent: AgentId::Sub(1),
+                },
+            )
+            .await;
+            let handles = harness.host.local_handles(&session).await.unwrap();
+            eventually("child stopped", || {
+                handles.journal.turn(AgentId::Sub(1)) == aj_session::TurnState::Stopped
+            })
+            .await;
+        }
+        // Shutdown has the same recovery contract as a dead process.
+        harness.host.shutdown().await;
+        let (revived, mut requests) = held_over(&harness);
+        let handles = revived.host.local_handles(&session).await.unwrap();
+        let entries = super::delegation_cancel::entries(&revived, &session);
+        let (at, placeholder) = super::delegation_cancel::result_of(&entries, "call-sub");
+        for needle in [
+            "assignment remains outstanding",
+            "report",
+            "notification",
+            "Do not delegate",
+        ] {
+            assert!(placeholder.contains(needle), "{placeholder}");
+        }
+        assert!(
+            matches!(&entries[at].entry, aj_session::LogEntryKind::Message { message }
+            if matches!(message.as_stored_wire(), Some(Message::ToolResult(result)) if !result.is_error))
+        );
+        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+        assert_eq!(
+            concluded(&revived, &session, 1).await,
+            ("Running".to_owned(), String::new())
+        );
+        assert!(main_notices(&revived, &session).await.is_empty());
+        assert!(requests.try_recv().is_err(), "open starts no inference");
+        drop(handles);
+        revived.host.shutdown().await;
+
+        let (again, mut requests) = held_over(&revived);
+        let mut client = Client::attach(&again.host, &session).await;
+        command(&again, &session, Command::Continue).await;
+        if stopped {
+            // Continue must neither resume an explicitly stopped child nor
+            // let the parent replace its outstanding assignment.
+            assert!(
+                requests.try_recv().is_err(),
+                "stopped assignment stays assigned"
+            );
+            assert_eq!(stored_count(&again, &session, "sub_agent_end"), 0);
+            resume(&again, &session, 1, "carry on").await;
+        }
+        let child = next(&mut requests).await;
+        assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+        assert!(said(&child).contains(&"look into it".to_owned()));
+        if stopped {
+            assert!(
+                said(&child).iter().any(|text| text.contains("carry on")),
+                "only the explicit prompt resumes a stopped child"
+            );
+        }
+        assert!(
+            requests.try_recv().is_err(),
+            "parent cannot infer before report"
+        );
+        child.answer(finalized_text_message("found the evidence"));
+        let parent = next(&mut requests).await;
+        assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+        assert_eq!(
+            said(&parent)
+                .iter()
+                .filter(|text| text.contains("found the evidence"))
+                .count(),
+            1
+        );
+        let notices = main_notices(&again, &session).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("found the evidence"));
+        parent.answer(finalized_text_message("done"));
+        client.pump_until_idle().await;
+        again.host.shutdown().await;
+
+        let (third, mut requests) = held_over(&again);
+        let _client = Client::attach(&third.host, &session).await;
+        assert_eq!(stored_count(&third, &session, "sub_agent_spawn"), 1);
+        assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
+        assert_eq!(main_notices(&third, &session).await.len(), 1);
+        assert_eq!(notices_waiting(&third, &session, AgentId::Main).await, 0);
+        assert!(
+            third
+                .host
+                .command(&session, Command::Continue)
+                .await
+                .is_err()
+        );
+        assert!(requests.try_recv().is_err(), "no duplicate execution");
+        third.host.shutdown().await;
+    }
+}
+
+/// A recovered direct call has no live tool waiter. Its report still shares
+/// the end transaction, and a failed commit cannot release parent inference.
+#[tokio::test]
+async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
     let (harness, mut requests) = held();
     let session = harness.create().await;
-    let _client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "delegate it").await;
     next(&mut requests).await.answer(calling(
         "delegating",
@@ -812,140 +902,60 @@ async fn a_foreground_run_left_working_answers_its_call_and_takes_a_prompt() {
         "agent",
         serde_json::json!({"task": "look into it"}),
     ));
-    // The sub-agent's first inference stays open.
     let _running = next(&mut requests).await;
-
     let (revived, mut requests, _store) = crashed(harness, &session).await;
     let handles = revived.host.local_handles(&session).await.unwrap();
-    // Every stored answer to the parent's call.
-    let answers = |harness: &Harness| -> Vec<String> {
-        let stored = harness.stored(&session);
-        let records = stored.as_array().expect("records").iter();
-        records
-            .map(|record| record.to_string())
-            .filter(|record| record.contains(r#""tool_call_id":"call-sub""#))
-            .collect()
-    };
-    let answer = answers(&revived);
-    assert_eq!(answer.len(), 1, "{answer:?}");
-    assert!(
-        answer[0].contains("Sub-agent 1 was interrupted")
-            && answer[0].contains("the user can continue it by sending it a message"),
-        "{answer:?}"
-    );
-    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    let (status, report) = concluded(&revived, &session, 1).await;
-    assert_eq!(status, "Failed");
-    assert!(report.contains("interrupted"), "{report}");
-
-    let mut client = Client::attach(&revived.host, &session).await;
-    resume(&revived, &session, 1, "carry on").await;
-    let inference = next(&mut requests).await;
-    assert_eq!(said(&inference), ["look into it", "carry on"]);
-    inference.answer(finalized_text_message("found it"));
-    sub_idle(&revived, &mut client, 1).await;
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    drop(handles);
-    revived.host.shutdown().await;
-
-    // The turn the sub-agent ran since ended, so nothing is left to close.
-    let third = revived.revive(Vec::new());
-    let handles = third.host.local_handles(&session).await.unwrap();
-    assert_eq!(answers(&third).len(), 1, "answered once");
-    assert_eq!(stored_count(&third, &session, "sub_agent_end"), 1);
-    assert!(handles.registry.ids().is_empty(), "nothing to pick up");
-    drop(handles);
-    third.host.shutdown().await;
-}
-
-/// A run an open closed is not picked up again. The open that closes it
-/// stores its turn as stopped, so that open and every later one build no
-/// agent for it, and the sub-agent is built when it is prompted.
-#[tokio::test]
-async fn a_closed_run_is_stored_stopped_and_built_on_first_use() {
-    let (harness, session, _running) = background_run().await;
-    let (revived, mut requests, _store) = crashed(harness, &session).await;
-    assert_eq!(
-        left(&revived, &session),
-        [aj_session::LeftSubAgent {
-            agent_id: 1,
-            working: true
-        }],
-        "the dead process left the run working"
-    );
-    opens_with_nothing_to_pick_up(&revived, &session).await;
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    // The parent is told, so nothing of the close is left to deliver.
-    let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
-    let inference = next(&mut requests).await;
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    revived.persistence.refuse_sqlite_pending_writes();
+    child.answer(finalized_text_message("durable direct evidence"));
+    eventually("the report transaction to fail", || {
+        handles.journal.is_closed()
+    })
+    .await;
     assert!(
-        said(&inference)
+        revived
+            .stored(&session)
+            .to_string()
+            .contains("durable direct evidence")
+    );
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+    assert!(
+        !revived
+            .persistence
+            .stored_rows(&session)
             .iter()
-            .any(|text| text.contains("Background agent 1 was interrupted")),
-        "{:?}",
-        said(&inference)
+            .any(|row| row.starts_with("pending") && row.contains("durable direct evidence"))
     );
-    inference.answer(finalized_text_message("noted"));
-    client.pump_until_idle().await;
-    revived.host.shutdown().await;
-
-    assert_eq!(left(&revived, &session), []);
-    let (again, mut requests) = held_over(&revived);
-    opens_with_nothing_to_pick_up(&again, &session).await;
-    takes_a_prompt(&again, &mut requests, &session).await;
-    again.host.shutdown().await;
-}
-
-/// A host that shuts down ends a running background run as a process that
-/// died does: the run records no end and no notice and stays stored as
-/// working. The next open closes it as interrupted and tells its parent
-/// once, and no open builds its sub-agent before it is prompted.
-#[tokio::test]
-async fn a_run_a_shutdown_stopped_is_closed_as_interrupted_by_the_next_open() {
-    let (harness, session, _running) = background_run().await;
-    harness.host.shutdown().await;
-    assert_eq!(stored_count(&harness, &session, "sub_agent_end"), 0);
-    assert_eq!(
-        left(&harness, &session),
-        [aj_session::LeftSubAgent {
-            agent_id: 1,
-            working: true
-        }],
-        "the shutdown left the run working"
-    );
-
-    let (revived, mut requests) = held_over(&harness);
-    opens_with_nothing_to_pick_up(&revived, &session).await;
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    let (status, report) = concluded(&revived, &session, 1).await;
-    assert_eq!(status, "Failed");
-    assert!(report.contains("interrupted"), "{report}");
-    let mut client = Client::attach(&revived.host, &session).await;
-    command(&revived, &session, Command::Continue).await;
-    let inference = next(&mut requests).await;
-    // Every notice about the run, a `killed` one included.
-    let told: Vec<_> = said(&inference)
-        .into_iter()
-        .filter(|text| text.contains("agent 1"))
-        .collect();
-    assert_eq!(told.len(), 1, "{:?}", said(&inference));
     assert!(
-        told[0].contains("Background agent 1 was interrupted")
-            && told[0].contains("the user can continue it by sending it a message"),
-        "{told:?}"
+        requests.try_recv().is_err(),
+        "a refused report cannot release the parent"
     );
-    inference.answer(finalized_text_message("noted"));
-    client.pump_until_idle().await;
+    revived.persistence.allow_sqlite_pending_writes();
+    drop(handles);
     revived.host.shutdown().await;
 
     let (again, mut requests) = held_over(&revived);
-    opens_with_nothing_to_pick_up(&again, &session).await;
+    let mut client = Client::attach(&again.host, &session).await;
     assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
-    let notices = main_notices(&again, &session).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    takes_a_prompt(&again, &mut requests, &session).await;
+    assert!(
+        requests.try_recv().is_err(),
+        "finalizing a saved response needs no inference"
+    );
+    command(&again, &session, Command::Continue).await;
+    let parent = next(&mut requests).await;
+    assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        said(&parent)
+            .iter()
+            .filter(|text| text.contains("durable direct evidence"))
+            .count(),
+        1
+    );
+    assert_eq!(main_notices(&again, &session).await.len(), 1);
+    parent.answer(finalized_text_message("done"));
+    client.pump_until_idle().await;
     again.host.shutdown().await;
 }
 
@@ -997,6 +1007,18 @@ async fn an_open_skips_a_damaged_sub_agent_and_restores_the_others() {
         let handles = harness.host.local_handles(&session).await.unwrap();
         later_compacted(&mut *handles.log.lock().await);
     }
+    let stored = harness.stored(&session);
+    let before = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| {
+            record["message"]["role"] == "user" && record.to_string().contains("delegate it twice")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     harness.host.shutdown().await;
     harness.persistence.damage_sub_agent(&session, 1);
     let working = |left: &aj_session::LeftSubAgent| (left.agent_id, left.working);
@@ -1058,13 +1080,39 @@ async fn an_open_skips_a_damaged_sub_agent_and_restores_the_others() {
     let ended = bounded("the task to end", tasks.wait_terminal(task)).await;
     assert_eq!(ended, Some(TaskStatus::Exited(Some(0))));
     super::tasks::quiet(&revived, &session).await;
+    let tip = handles.log.lock().await.head().cloned().unwrap();
+    command(
+        &revived,
+        &session,
+        Command::Head {
+            target: HeadTarget::Before(before),
+            changes: Default::default(),
+        },
+    )
+    .await;
+    command(
+        &revived,
+        &session,
+        Command::Head {
+            target: HeadTarget::Entry(tip),
+            changes: Default::default(),
+        },
+    )
+    .await;
+    assert!(
+        !handles.journal.is_closed(),
+        "the damaged child must not stop a branch switch"
+    );
+    assert!(handles.registry.get(1).is_none());
     drop(handles);
     revived.host.shutdown().await;
 
-    // Told once: the rest of the stream, up to the shutdown, repeats nothing.
+    // The branch restoration warns once more, not on unrelated events.
+    let mut warned = 0;
     while let Some(frame) = bounded("the stream to close", stream.recv()).await {
-        assert!(!unrestored(&frame), "{frame:?}");
+        warned += usize::from(unrestored(&frame));
     }
+    assert_eq!(warned, 1);
 }
 
 /// A run cancelled with its parent's turn was ended by its host: it has
@@ -1280,8 +1328,7 @@ async fn a_wake_with_nothing_to_deliver_writes_nothing() {
 /// process dies while the first still runs, and after the end of the
 /// second's run is stored but before its call has its result. The next
 /// host answers each call for the sub-agent that call spawned: the one
-/// whose run ended gets its report, and the other is told its sub-agent
-/// was interrupted.
+/// whose run ended gets its report, and the other retains its outstanding assignment.
 ///
 /// A host stores a run's end and its call's result one after the other,
 /// with nothing a test can hold between them. So the host here dies
@@ -1371,12 +1418,12 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     );
     let interrupted = answer(&spawned_by[&1]);
     assert!(
-        interrupted.contains("Sub-agent 1 was interrupted")
-            && interrupted.contains("the user can continue it by sending it a message")
+        interrupted.contains("Sub-agent 1's assignment remains outstanding")
+            && interrupted.contains("Do not delegate")
             && !interrupted.contains("Sub-agent 2"),
         "{interrupted}"
     );
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 2);
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
     drop((handles, first));
     revived.host.shutdown().await;
 }
@@ -1473,4 +1520,452 @@ async fn a_sub_agent_turn_costs_a_bounded_number_of_state_frames() {
         // turn's start, its turn's end, and the end of its assignment.
         assert!(states <= 2 + 3 * subs, "{states} for {subs} sub-agents");
     }
+}
+
+#[tokio::test]
+async fn continue_resumes_foreground_and_background_children_together() {
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    harness.prompt(&session, "delegate both").await;
+    let mut calls = calling(
+        "delegate",
+        "foreground",
+        "agent",
+        serde_json::json!({"task":"foreground task"}),
+    );
+    calls.content.extend(
+        calling(
+            "",
+            "background",
+            "agent",
+            serde_json::json!({"task":"background task", "run_in_background":true}),
+        )
+        .content
+        .into_iter()
+        .filter(|block| matches!(block, AssistantContent::ToolCall(_))),
+    );
+    next(&mut requests).await.answer(calls);
+    let _first = next(&mut requests).await;
+    let _second = next(&mut requests).await;
+    harness.host.shutdown().await;
+    let (revived, mut requests) = held_over(&harness);
+    let mut client = Client::attach(&revived.host, &session).await;
+    assert!(requests.try_recv().is_err());
+    command(&revived, &session, Command::Continue).await;
+    let first = next(&mut requests).await;
+    let second = next(&mut requests).await;
+    let (foreground, background) = if said(&first).contains(&"foreground task".to_owned()) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(said(&foreground).contains(&"foreground task".to_owned()));
+    assert!(said(&background).contains(&"background task".to_owned()));
+    // Foreground completion releases the parent without waiting for the
+    // background child. The latter still owes its independent notification.
+    foreground.answer(finalized_text_message("foreground report"));
+    let parent = next(&mut requests).await;
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("foreground report"))
+    );
+    parent.answer(finalized_text_message("foreground handled"));
+    client.pump_until_idle().await;
+    background.answer(finalized_text_message("background report"));
+    let parent = next(&mut requests).await;
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("background report"))
+    );
+    parent.answer(finalized_text_message("both handled"));
+    client.pump_until_idle().await;
+    assert_eq!(stored_count(&revived, &session, "sub_agent_spawn"), 2);
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 2);
+    assert_eq!(main_notices(&revived, &session).await.len(), 2);
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn continue_recovers_a_spawn_before_its_first_prompt() {
+    let (harness, _) = held();
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    {
+        let mut log = handles.log.lock().await;
+        let entry = log
+            .append(
+                AgentId::Main,
+                aj_session::LogEntryKind::Message {
+                    message: aj_agent::message::AgentMessage::wire(Message::User(
+                        aj_models::types::UserMessage::text("delegate"),
+                    )),
+                },
+            )
+            .unwrap();
+        log.append_subagent_spawn(
+            1,
+            entry.id,
+            "original assignment",
+            "agent",
+            None,
+            true,
+            &settings(),
+        )
+        .unwrap();
+    }
+    harness.host.shutdown().await;
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    assert_eq!(
+        handles.journal.turn(AgentId::Sub(1)),
+        aj_session::TurnState::Interrupted
+    );
+    assert!(requests.try_recv().is_err());
+    command(&revived, &session, Command::Continue).await;
+    let first = next(&mut requests).await;
+    let second = next(&mut requests).await;
+    let (child, parent) = if first.cache_key == Some(format!("{session}:sub:1")) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(said(&child).contains(&"original assignment".to_owned()));
+    parent.answer(finalized_text_message("waiting for child"));
+    child.answer(finalized_text_message("assignment done"));
+    let report = next(&mut requests).await;
+    assert!(
+        said(&report)
+            .iter()
+            .any(|text| text.contains("assignment done"))
+    );
+    report.answer(finalized_text_message("done"));
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_delivers_the_saved_report_even_after_context_compaction() {
+    let (harness, session, _running) = background_run().await;
+    harness.host.shutdown().await;
+    {
+        let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
+        log.append(
+            AgentId::Sub(1),
+            aj_session::LogEntryKind::Message {
+                message: aj_agent::message::AgentMessage::wire(Message::Assistant(
+                    finalized_text_message("the original report"),
+                )),
+            },
+        )
+        .unwrap();
+        let kept = log
+            .append(
+                AgentId::Sub(1),
+                aj_session::LogEntryKind::ThinkingChange {
+                    level: "off".into(),
+                },
+            )
+            .unwrap();
+        log.append_compaction(
+            AgentId::Sub(1),
+            "summary without the report".into(),
+            kept.id,
+            vec![],
+            1,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let run = log
+            .branch(AgentId::Sub(1))
+            .unwrap()
+            .agent_branch(AgentId::Sub(1))
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&run.agent_messages())
+                .unwrap()
+                .contains("the original report"),
+            "the report is outside model context"
+        );
+    }
+    let (revived, mut requests) = held_over(&harness);
+    let mut client = Client::attach(&revived.host, &session).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
+    command(&revived, &session, Command::Continue).await;
+    let parent = next(&mut requests).await;
+    assert_ne!(
+        parent.cache_key,
+        Some(format!("{session}:sub:1")),
+        "the child must not run again"
+    );
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("the original report"))
+    );
+    parent.answer(finalized_text_message("report received"));
+    client.pump_until_idle().await;
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_completed_stop_reason_with_a_tool_call_is_still_interrupted_work() {
+    let (harness, session, _running) = background_run().await;
+    harness.host.shutdown().await;
+    {
+        let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
+        let mut call = calling(
+            "checking",
+            "unfinished",
+            "bash",
+            serde_json::json!({"command":"echo do-not-repeat"}),
+        );
+        call.stop_reason = StopReason::Stop;
+        log.append(
+            AgentId::Sub(1),
+            aj_session::LogEntryKind::Message {
+                message: aj_agent::message::AgentMessage::wire(Message::Assistant(call)),
+            },
+        )
+        .unwrap();
+    }
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    assert_eq!(
+        handles.journal.turn(AgentId::Sub(1)),
+        aj_session::TurnState::Interrupted
+    );
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+    let mut client = Client::attach(&revived.host, &session).await;
+    command(&revived, &session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert!(
+        child
+            .context
+            .messages
+            .iter()
+            .any(|message| matches!(message,
+        Message::ToolResult(result) if result.tool_call_id == "unfinished" && result.is_error))
+    );
+    child.answer(finalized_text_message("checked effects"));
+    let parent = next(&mut requests).await;
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("checked effects"))
+    );
+    parent.answer(finalized_text_message("done"));
+    client.pump_until_idle().await;
+    revived.host.shutdown().await;
+}
+
+async fn interrupted_foreground() -> (Harness, String) {
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "first thought").await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("thought"));
+    client.pump_until_idle().await;
+    harness.prompt(&session, "delegate it").await;
+    next(&mut requests).await.answer(calling(
+        "delegating",
+        "call-sub",
+        "agent",
+        serde_json::json!({"task":"look into it"}),
+    ));
+    let _child = next(&mut requests).await;
+    harness.host.shutdown().await;
+    (harness, session)
+}
+
+#[tokio::test]
+async fn a_head_switch_restores_assignments_before_any_parent_prompt() {
+    let (harness, session) = interrupted_foreground().await;
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    let tip = handles.log.lock().await.head().cloned().unwrap();
+    let stored = revived.stored(&session);
+    let before = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|record| {
+            record["message"]["role"] == "user" && record.to_string().contains("delegate it")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    command(
+        &revived,
+        &session,
+        Command::Cancel {
+            agent: AgentId::Main,
+        },
+    )
+    .await;
+    assert!(
+        handles.registry.assignment(1).is_some(),
+        "cancelling an idle Main is a no-op"
+    );
+    command(
+        &revived,
+        &session,
+        Command::Head {
+            target: HeadTarget::Before(before),
+            changes: Default::default(),
+        },
+    )
+    .await;
+    assert!(handles.registry.assignment(1).is_none());
+    command(
+        &revived,
+        &session,
+        Command::Head {
+            target: HeadTarget::Entry(tip),
+            changes: Default::default(),
+        },
+    )
+    .await;
+    assert!(
+        handles.registry.assignment(1).is_some(),
+        "the branch restores ownership before Continue"
+    );
+    assert!(requests.try_recv().is_err());
+    let mut client = Client::attach(&revived.host, &session).await;
+    revived.prompt(&session, "use the existing child").await;
+    assert!(requests.try_recv().is_err());
+    command(&revived, &session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    child.answer(finalized_text_message("branch report"));
+    let parent = next(&mut requests).await;
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("branch report"))
+    );
+    parent.answer(finalized_text_message("received"));
+    client.pump_until_idle().await;
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_delivers_a_failed_turn_whose_run_end_was_not_saved() {
+    let (harness, session) = interrupted_foreground().await;
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    command(&revived, &session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    revived.persistence.refuse_sqlite_pending_writes();
+    let mut failed = finalized_text_message("partial");
+    failed.stop_reason = StopReason::Error;
+    failed.error = Some(AssistantError::new(
+        ErrorCategory::InvalidRequest,
+        "provider refused the request",
+    ));
+    child.answer(failed);
+    eventually("the report transaction to fail", || {
+        handles.journal.is_closed()
+    })
+    .await;
+    revived.persistence.allow_sqlite_pending_writes();
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+    revived.host.shutdown().await;
+    let (again, mut requests) = held_over(&revived);
+    let mut client = Client::attach(&again.host, &session).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+    command(&again, &session, Command::Continue).await;
+    let parent = next(&mut requests).await;
+    assert_ne!(
+        parent.cache_key,
+        Some(format!("{session}:sub:1")),
+        "a recorded terminal failure is delivered, not rerun"
+    );
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("provider refused the request"))
+    );
+    parent.answer(finalized_text_message("failure received"));
+    client.pump_until_idle().await;
+    assert_eq!(main_notices(&again, &session).await.len(), 1);
+    again.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_background_assignment_can_be_killed_without_resuming_it() {
+    let (harness, session, _running) = background_run().await;
+    harness.host.shutdown().await;
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    assert_eq!(
+        handles.journal.turn(AgentId::Sub(1)),
+        aj_session::TurnState::Interrupted
+    );
+    let mut client = Client::attach(&revived.host, &session).await;
+    command(
+        &revived,
+        &session,
+        Command::KillAgent {
+            agent: AgentId::Sub(1),
+        },
+    )
+    .await;
+    let parent = next(&mut requests).await;
+    assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+    assert!(
+        said(&parent)
+            .iter()
+            .any(|text| text.contains("cancelled by user"))
+    );
+    parent.answer(finalized_text_message("killed"));
+    client.pump_until_idle().await;
+    assert_eq!(
+        handles.journal.turn(AgentId::Sub(1)),
+        aj_session::TurnState::Stopped
+    );
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_manual_compaction_keeps_restored_foreground_assignments() {
+    let (harness, session) = interrupted_foreground().await;
+    let (revived, mut requests) = held_over(&harness);
+    revived.config.lock().unwrap().compact_keep_recent = 1;
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    let mut client = Client::attach(&revived.host, &session).await;
+    assert!(handles.registry.assignment(1).is_some());
+    command(&revived, &session, Command::Compact { instructions: None }).await;
+    let compaction = next(&mut requests).await;
+    command(
+        &revived,
+        &session,
+        Command::Cancel {
+            agent: AgentId::Main,
+        },
+    )
+    .await;
+    compaction.finish_cancelled();
+    client.pump_until_idle().await;
+    assert!(
+        handles.registry.assignment(1).is_some(),
+        "compaction never owned the assignment"
+    );
+    assert_eq!(
+        handles.journal.turn(AgentId::Sub(1)),
+        aj_session::TurnState::Interrupted
+    );
+    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
+    assert!(requests.try_recv().is_err());
+    revived.host.shutdown().await;
 }

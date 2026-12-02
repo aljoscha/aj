@@ -1,7 +1,7 @@
 # Sub-agent steering
 
-A sub-agent's view is interactive. When the chat view shows a sub-agent, a
-submitted prompt goes to that sub-agent and its turn runs concurrently with
+A sub-agent's view is interactive on its owning branch. When the chat view
+shows an owned sub-agent, a submitted prompt goes to that sub-agent and its turn runs concurrently with
 the main agent and with other sub-agents. The view behaves like the main view
 in every respect except which agent it is wired to.
 
@@ -16,10 +16,13 @@ in every respect except which agent it is wired to.
    sub-agent run.
 4. **The parent hears from a sub-agent once.** A blocking `agent` call
    returns one report, and a background spawn delivers one task notification.
+   After a restart, a preserved run delivers its report as a task notification
+   instead of returning through the lost call.
    Turns the sub-agent runs after that are a side exchange with the user.
    Nothing they produce reaches the parent model.
-5. **A sub-agent is its thread.** Any sub-agent whose run the selected
-   branch shows can be prompted, whichever host spawned it. See section 4.
+5. **A sub-agent is its thread.** Its spawning Main thread owns its work,
+   whichever host runs it. Inherited history is readable on a fork, but does
+   not give the fork control of the child. See section 4.
 6. **Sub-agents do not nest.** A sub-agent has no `agent` tool.
 
 ## 2. Foreground assignments
@@ -31,8 +34,9 @@ waits for one terminal report from the child.
   cancelled, the parent keeps waiting, and the user can continue the child
   with ordinary prompts. The first turn that ends without being cancelled
   delivers the report, or the error, to the parent.
-- Killing the assignment ends it. The parent's tool call fails with
-  `sub-agent assignment cancelled by user`.
+- Killing the assignment ends it. The parent's live tool call fails with
+  `sub-agent assignment cancelled by user`. A restored assignment delivers
+  its failure as a task notification instead.
 - Cancelling the parent's turn ends the assignment and reaches the child:
   its initial turn, or a continuation the host is driving. The child ends as
   any cancelled agent does. Its running tools are stopped, each of its open
@@ -49,10 +53,10 @@ waits for one terminal report from the child.
   cancel of the parent's turn does.
 - A call that ends without storing the run's end, by a panic or with a turn
   that panicked for example, drops the child where it stands. The host
-  closes the run once the call is gone, as an open closes a run cut short
-  (section 4), and builds the sub-agent from the store when it is next used.
-  It looks when it joins a turn and when a task ends. A run whose call lives
-  is never closed by the host.
+  closes the run once the call is gone and builds the sub-agent from the
+  store when it is next used. It looks when it joins a turn and when a task
+  ends. A run whose call lives is never closed by the host. This differs
+  from host shutdown, which preserves unfinished runs (section 4).
 - A run has one end record. The store refuses a second.
 - A store that refuses the start or the end of a run fails the parent's
   turn. It is not a tool error.
@@ -134,41 +138,61 @@ back to the current one of the tool that spawned it (`agent` or `oracle`).
 Its tools are the ones that tool gives a new sub-agent under the current
 configuration.
 
-**What is not.** The foreground assignment: the restored sub-agent reports
-to nobody. Open Code Mode cells.
+**What stays assigned.** Unfinished foreground assignments and background
+runs survive. An open starts no agent and does not fail a run or send its
+parent a terminal notice merely because the host ended. Open Code Mode cells
+are lost, even when a child they spawned remains assigned.
 
-**An interrupted turn.** A sub-agent's turn that the user had started after
-its run, and that the last host left unfinished, waits for `continue` like
-the main agent's. The first client of the open gets a notice naming it. A
-message to the sub-agent continues it as well.
+**Continue.** Session Continue resumes all agents on the selected branch
+whose turns were left running (`Interrupted`), including initial foreground
+and background child runs and later user-started turns. Its session-wide sweep does not resume
+finished or explicitly stopped children. Continue still explicitly resumes
+an unfinished or cancelled main-agent turn. A prompt to a child also starts its
+next turn. The first client of the open gets a notice naming interrupted
+children. Interrupted agents wait for user action, not queued inputs or task
+notifications.
 
-**A run cut short.** A sub-agent's run, its first turn, is not resumed. The
-next open closes it as failed with the report
-`sub-agent interrupted: its run was cut short before it reported. The user can continue it by sending it a message.`
-and answers its open tool calls. The parent is told once: a foreground run's
-`agent` call is answered with that news, and a background run's parent gets
-a task notification ([background tasks](background-tasks-spec.md),
-section 7). What the parent's model is told says that the user can continue
-the sub-agent: the model has no tool that messages one.
+**Open calls.** Interrupted tools, including foreground bash, receive error
+results in their own agent's thread. A lost foreground spawning call for an
+unfinished run receives a non-error placeholder saying the assignment is
+outstanding and must not be delegated again. Its eventual report arrives
+once as a task notification, committed atomically with `SubAgentEnd`, not
+as a return through the lost call.
 
-A sub-agent whose run ended failed, by a cancel, a kill, a cut or an error,
-is stopped, and so is one whose turn the user cancelled. Nothing starts a
-turn for it by itself, not a command of its own that ends later. A message
-sent to it starts a turn that takes what waited
-([background tasks](background-tasks-spec.md), section 4).
+**Parent waiting.** Before inference, a resumed parent waits for every
+preserved foreground assignment to end. This includes a child explicitly
+stopped between turns: Continue leaves it stopped and the parent waits until
+the user prompts or kills it. Cancelling the child's turn parks it without
+ending its foreground assignment. Killing it ends the assignment.
+Cancelling the parent ends its foreground assignments. Background runs
+never block parent inference.
 
-A run that the user or its parent stops while the host lives (`task_stop`,
-the picker's kill, a cancel aimed at the sub-agent) is closed as failed with
-`turn aborted by client`, and a background run's parent gets a `killed` task
-notification.
+**Completion and repeated recovery.** If the child finished its turn but
+its end record was not saved, recovery delivers its saved final response
+or terminal error without rerunning the child. An unfinished run with no
+terminal response remains available to Continue. Recovery is idempotent: reopening never
+duplicates an end record, tool result or parent notification.
+
+A sub-agent whose run ended failed, or whose turn the user cancelled, is
+stopped. A prompt to it starts a turn that takes what waited
+([background tasks](background-tasks-spec.md), section 4). After a run ends,
+later turns remain side exchanges with the user.
+
+A live background run stopped by `task_stop`, the picker's kill or a cancel
+aimed at that sub-agent ends failed with `turn aborted by client`, and its
+parent gets a `killed` task notification.
 
 A sub-agent that cannot be settled does not fail the open. It is left as
 stored, and the first client of the open gets a notice naming it.
 
-**Head switches.** A sub-agent the new branch shows can be prompted there. A
-prompt to one it does not show is refused with
-`sub-agent N has no run on this branch`. A sub-agent spawned before a fork
-point is shown by both branches and is the same thread on both.
+**Head switches.** A stored branch restores only the runs its Main thread
+spawned. A new fork inherits history, not unfinished assignments, tasks or
+pending inputs. Prompt, steer, settings, cancel and kill requests for an
+inherited child are refused with 409 `conflict`, naming the ownership
+restriction. Switch to its owning branch to control it. Its historical
+transcript may remain visible and may show later activity on the original
+branch, but that does not make the child runnable on the fork.
 
-Quitting with turns running is covered in
-[background tasks](background-tasks-spec.md), section 5.
+Reports are delivered only to the spawning Main thread. Selecting a fork
+cannot redirect them or make its Main wait for them. The original branch
+retains its own work and receives queued reports when continued.

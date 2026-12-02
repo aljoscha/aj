@@ -422,11 +422,16 @@ impl Driver {
     /// Handle one completed turn: end the turns its task left open, wake
     /// on pending work, and surface the outcome.
     async fn on_join(&mut self, joined: Joined) {
-        // A producer can emit its final events and finish after the select
-        // loop polled an empty event channel but before it polls this join.
-        // Fold those events before goal accounting and what this publishes.
-        self.drain_events();
         let Joined { agent, outcome } = joined;
+        // Commit a restored child's report before folding its AgentEnd: that
+        // event can wake queued input on the child and change its last message.
+        if let AgentId::Sub(n) = agent
+            && let Err(error) = self.finish_joined_run(n, &outcome).await
+        {
+            self.stop_with(turn_end_unsaved_message(&error)).await;
+        }
+        // Fold a turn's final events before goal accounting and publication.
+        self.drain_events();
         if agent == AgentId::Main {
             self.goal.finish(&outcome);
         }
@@ -505,6 +510,94 @@ impl Driver {
         self.shared.fanout.mark_list_dirty();
     }
 
+    /// A restored run has no tool future to deliver its report. The host
+    /// owns that delivery, but never takes it from a still-live caller/task.
+    async fn finish_joined_run(
+        &mut self,
+        n: usize,
+        outcome: &Result<Result<(), TurnError>, tokio::task::JoinError>,
+    ) -> anyhow::Result<()> {
+        let registry = &self.session.core.registry;
+        let restored = registry.restored_assignment(n);
+        if registry.has_caller(n) {
+            return Ok(());
+        }
+        if self
+            .session
+            .core
+            .task_registry
+            .latest_agent_task(n)
+            .is_some_and(|(_, status)| status == TaskStatus::Running)
+        {
+            return Ok(());
+        }
+        let pending = self.pending_run(n).await?;
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let killed = restored.is_some_and(|assignment| assignment.is_cancelled());
+        if !pending.background && !killed && matches!(outcome, Ok(Err(TurnError::Aborted))) {
+            return Ok(());
+        }
+        let failure = if killed {
+            Some("sub-agent assignment cancelled by user".to_owned())
+        } else {
+            match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(format!("sub-agent task panicked: {error}")),
+            }
+        };
+        Ok(self.finish_restored(n, failure.as_deref()).await?)
+    }
+
+    async fn pending_run(&self, n: usize) -> anyhow::Result<Option<crate::recovery::PendingRun>> {
+        let read = self
+            .session
+            .core
+            .log
+            .lock()
+            .await
+            .branch_read(AgentId::Sub(n));
+        let read = tokio::task::spawn_blocking(move || read.read()).await??;
+        Ok(read
+            .agent_branch(AgentId::Sub(n))
+            .and_then(|branch| crate::recovery::pending_run(&branch)))
+    }
+
+    async fn finish_restored(
+        &mut self,
+        n: usize,
+        failure: Option<&str>,
+    ) -> Result<(), aj_session::SessionError> {
+        let finished = self
+            .session
+            .core
+            .journal
+            .record(|log| crate::recovery::finish_restored_run(log, n, failure))
+            .await?;
+        if finished && let Some(assignment) = self.session.core.registry.restored_assignment(n) {
+            assignment.report_committed();
+        }
+        if finished && self.may_start_unasked(AgentId::Main) {
+            self.wake(AgentId::Main);
+        }
+        Ok(())
+    }
+
+    async fn kill_restored(&mut self, n: usize) -> Result<(), HostError> {
+        let Some(assignment) = self.session.core.registry.restored_assignment(n) else {
+            return Ok(());
+        };
+        assignment.cancel();
+        if !self.turns.cancel(AgentId::Sub(n)) {
+            self.finish_restored(n, Some("sub-agent assignment cancelled by user"))
+                .await
+                .map_err(internal)?;
+        }
+        Ok(())
+    }
+
     /// Whether a turn may start for `agent` that the user did not ask
     /// for: for a task that ended, for input that waited, for a goal's
     /// continuation. Everything that starts a turn in reaction to
@@ -566,8 +659,8 @@ impl Driver {
     ///   having ended it (see
     ///   [`aj_agent::SubAgentRegistry::caller_gone`]): the call panicked,
     ///   it was dropped with a turn that did, or a failure of the store
-    ///   ended it. The run is closed as the next open closes one a dead
-    ///   host left (see [`crate::recovery::settle_sub_agent`]): it
+    ///   ended it. The run is closed (see
+    ///   [`crate::recovery::close_abandoned_run`]): it
     ///   gets its end record, its open tool calls are answered, and it is
     ///   stored as stopped.
     ///
@@ -583,7 +676,7 @@ impl Driver {
     /// A draining session is closed for writing (see [`Self::wind_down`]),
     /// so nothing is stored for it. A turn the host stops stays marked
     /// working, as after a host that died. The next open reads the main
-    /// agent's as interrupted and closes a sub-agent's run.
+    /// agent's and unfinished sub-agent turns as interrupted.
     ///
     /// A write that finds the database busy is made again (see
     /// [`aj_session::Journal::set_turn`] and
@@ -685,7 +778,7 @@ impl Driver {
                 .iter()
                 .any(|task| task.status == TaskStatus::Running);
         let turn_interrupted =
-            self.session.core.journal.turn(AgentId::Main) == TurnState::Interrupted;
+            !working && self.session.core.journal.turn(AgentId::Main) == TurnState::Interrupted;
         let mut changed = false;
         self.session.publish_state(&self.shared.fanout, |status| {
             changed = status.session_working != session_working;
@@ -828,9 +921,32 @@ impl Driver {
                 self.steer(agent, text).await
             }
             Command::Cancel { agent } => {
+                if let AgentId::Sub(n) = agent
+                    && self
+                        .session
+                        .core
+                        .log
+                        .lock()
+                        .await
+                        .sub_agent_ids()
+                        .contains(&n)
+                {
+                    self.require_owned_agent(agent).await?;
+                }
                 // The cancel touches no store and comes first, so nothing
                 // the store refuses can keep the turn running.
                 let outcome = self.cancel(agent);
+                if agent == AgentId::Main && self.turns.owns_assignments(agent) {
+                    for (n, _) in self.session.core.registry.restored_assignments() {
+                        if let Err(error) = self.kill_restored(n).await {
+                            self.stop_with(format!(
+                                "Could not end a cancelled assignment: {error}"
+                            ))
+                            .await;
+                            return Err(error);
+                        }
+                    }
+                }
                 if outcome.is_ok() && self.is_busy(agent) {
                     self.cancelling.entry(agent).or_insert(false);
                 }
@@ -839,7 +955,27 @@ impl Driver {
                 }
                 outcome
             }
-            Command::KillAgent { agent } => self.kill_agent(agent),
+            Command::KillAgent { agent } => {
+                if let AgentId::Sub(n) = agent
+                    && self
+                        .session
+                        .core
+                        .log
+                        .lock()
+                        .await
+                        .sub_agent_ids()
+                        .contains(&n)
+                {
+                    self.require_owned_agent(agent).await?;
+                }
+                if let AgentId::Sub(n) = agent
+                    && self.session.core.registry.restored_assignment(n).is_some()
+                {
+                    self.kill_restored(n).await?;
+                    return Ok(CommandOutcome::Accepted);
+                }
+                self.kill_agent(agent).await
+            }
             Command::Queue(op) => self.queue_op(op).await,
             Command::Compact { instructions } => self.compact(instructions),
             Command::Settings(change) => self.settings(change).await,
@@ -853,11 +989,29 @@ impl Driver {
         }
     }
 
+    async fn require_owned_agent(&self, agent: AgentId) -> Result<(), HostError> {
+        if let AgentId::Sub(n) = agent {
+            let log = self.session.core.log.lock().await;
+            if !log.owns_sub_agent(n) {
+                let reason = if log.latest_leaf(AgentId::Sub(n)).is_some() {
+                    format!(
+                        "Sub-agent {n} is not owned by this branch. Switch to its owning branch to control it."
+                    )
+                } else {
+                    format!("Sub-agent {n} has no run on this branch")
+                };
+                return Err(HostError::Conflict { reason });
+            }
+        }
+        Ok(())
+    }
+
     /// Make `agent` one this process can drive. The main agent always is.
     /// A sub-agent it holds no live agent for, one spawned by an earlier
     /// process or dropped at a head switch, is built from its stored run.
     /// One the selected branch shows no run of is refused.
     async fn pick_up(&self, agent: AgentId) -> Result<(), HostError> {
+        self.require_owned_agent(agent).await?;
         let AgentId::Sub(n) = agent else {
             return Ok(());
         };
@@ -1003,7 +1157,7 @@ impl Driver {
         Ok(CommandOutcome::Accepted)
     }
 
-    fn kill_agent(&self, agent: AgentId) -> Result<CommandOutcome, HostError> {
+    async fn kill_agent(&mut self, agent: AgentId) -> Result<CommandOutcome, HostError> {
         let AgentId::Sub(n) = agent else {
             return Err(HostError::Invalid(
                 "the main agent is not a kill target".into(),
@@ -1011,6 +1165,18 @@ impl Driver {
         };
         if let Some(assignment) = self.session.core.registry.assignment(n) {
             assignment.cancel();
+            return Ok(CommandOutcome::Accepted);
+        }
+        if self.session.core.journal.turn(agent) == TurnState::Interrupted
+            && self
+                .pending_run(n)
+                .await
+                .map_err(|error| HostError::Internal(error.into_boxed_dyn_error()))?
+                .is_some_and(|run| run.background)
+        {
+            self.finish_restored(n, Some("sub-agent assignment cancelled by user"))
+                .await
+                .map_err(internal)?;
             return Ok(CommandOutcome::Accepted);
         }
         self.cancel(agent)
@@ -1057,7 +1223,11 @@ impl Driver {
     /// started.
     async fn resume_interrupted(&mut self) -> Result<bool, HostError> {
         let mut resumed = false;
-        for agent in self.session.core.journal.interrupted() {
+        let mut interrupted = self.session.core.journal.interrupted();
+        // Child turns may finish before the parent starts, but no parent
+        // inference can run until its foreground reports are committed.
+        interrupted.sort_by_key(|agent| matches!(agent, AgentId::Main));
+        for agent in interrupted {
             if self.is_busy(agent) {
                 continue;
             }
@@ -1066,6 +1236,44 @@ impl Driver {
             resumed = true;
         }
         Ok(resumed)
+    }
+
+    /// Rebuild the selected branch's outstanding work while it is quiesced.
+    async fn restore_branch_runs(&self) -> Result<Vec<String>, HostError> {
+        let left = self
+            .session
+            .core
+            .log
+            .lock()
+            .await
+            .sub_agents_with_work()
+            .map_err(internal)?;
+        let mut notices = Vec::new();
+        for sub in left {
+            if self.session.core.registry.get(sub.agent_id).is_some() {
+                continue;
+            }
+            let restored = self
+                .session
+                .core
+                .journal
+                .record(|log| crate::recovery::restore_sub_agent(log, sub.agent_id))
+                .await
+                .map_err(anyhow::Error::from);
+            let restored = match restored {
+                Ok(_) => self
+                    .pick_up(AgentId::Sub(sub.agent_id))
+                    .await
+                    .map_err(anyhow::Error::from),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = restored {
+                crate::recovery::skip_or_fail(sub.agent_id, error)
+                    .map_err(|error| HostError::Internal(error.into_boxed_dyn_error()))?;
+                notices.push(crate::recovery::skipped_notice(sub.agent_id));
+            }
+        }
+        Ok(notices)
     }
 
     /// Whether the main thread leaves input the model never
@@ -1772,6 +1980,15 @@ impl Driver {
             status.note_activity();
         }
         drop(log);
+        let restored_notices = match self.restore_branch_runs().await {
+            Ok(notices) => notices,
+            Err(error) => {
+                self.stop_with(format!("Could not restore the selected branch: {error}"))
+                    .await;
+                return Err(error);
+            }
+        };
+        self.drain_events();
 
         // The position each live stream filters against, the last one
         // its attach block covered, is left alone. The store is
@@ -1792,7 +2009,7 @@ impl Driver {
                 .lock()
                 .expect("run config mutex poisoned"),
         );
-        for text in notices {
+        for text in restored_notices.into_iter().chain(notices) {
             self.publish_event(AgentEvent::Notice {
                 agent_id: AgentId::Main,
                 text,
@@ -1890,7 +2107,7 @@ impl Driver {
     /// 3. The task drivers are let go. A task record keeps running
     ///    under its row. An agent run and a Code Mode cell end. The loss
     ///    a cell announced when it started stays stored, and the next
-    ///    open closes an agent's run and tells its parent.
+    ///    open preserves unfinished agent runs for Continue.
     ///
     /// Nothing is recorded about any of it: not that a turn ended, not a
     /// sub-agent's end, not a goal's pause. The next open settles what is
