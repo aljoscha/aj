@@ -33,7 +33,7 @@ fn version_names_the_cargo_version_and_the_current_revision() {
             .current_dir(env!("CARGO_MANIFEST_DIR")),
     );
     match head {
-        Some(head) => assert_eq!(revision.trim_end_matches("-dirty"), head.trim()),
+        Some(head) => assert_eq!(revision, head.trim()),
         // Built outside a git checkout, where there is no revision to name.
         None => assert_eq!(revision, "unknown"),
     }

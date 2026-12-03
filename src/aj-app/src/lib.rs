@@ -60,13 +60,9 @@ pub mod test_support;
 
 pub use system_prompt::SYSTEM_PROMPT;
 
-/// What this build calls itself: the cargo version, then the git revision it
-/// was built from, as in `0.1.0 (8cff8cc1abcd)`.
-///
-/// The revision ends in `-dirty` when the tree had uncommitted changes, and
-/// is `unknown` for a build made outside a git checkout. Display only: the
-/// cargo version does not move between builds, so the revision is the part
-/// that tells two of them apart.
+/// Display version: the Cargo version and Git's `HEAD` at build time, as in
+/// `0.1.0 (8cff8cc1abcd)`. Uncommitted changes are not reported. The
+/// revision is `unknown` when Git can't resolve `HEAD`.
 pub const VERSION: &str = env!("AJ_VERSION");
 
 /// Bounded grace both modes give task drivers to observe the root
