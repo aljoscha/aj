@@ -287,11 +287,11 @@ impl Journal {
     /// told nothing was saved.
     pub fn close(&self) {
         // Every write holds this lock, so none is mid-write now.
-        self.writer().closed = true;
+        self.writer().close();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.writer().closed
+        self.writer().is_closed()
     }
 
     /// The session's write connection, locked for one write.
@@ -472,9 +472,7 @@ impl JournalGuard<'_> {
         // A write that reaches the store is refused there once the
         // session is closed. This refuses the ones that would not: an
         // entry that joins a draft, for example.
-        if self.journal.is_closed() {
-            return Err(SessionError::Closed);
-        }
+        self.journal.writer().ensure_writable()?;
         let value = write(&mut self.log);
         self.journal.publish(&mut self.log);
         value
@@ -517,7 +515,7 @@ impl SessionStore for Journal {
     /// first entry is still stopped.
     ///
     /// A write the store refuses, after a busy database was waited out,
-    /// ends the session (see [`SessionLog::fail_turn_end`]). A session
+    /// ends the session by stopping its writer. A session
     /// that is closed for writing is ending already.
     fn turn_ended(&self, agent: AgentId, end: TurnEnd) -> StoreFuture<'_, ()> {
         Box::pin(async move {
@@ -528,11 +526,21 @@ impl SessionStore for Journal {
                 TurnEnd::Finished | TurnEnd::Failed => TurnState::Idle,
                 TurnEnd::Cancelled => TurnState::Stopped,
             };
-            let ended = self.set_turn(agent, turn).await;
-            if let Err(error) = &ended
-                && !self.is_closed()
-            {
-                self.0.log.lock().await.fail_turn_end(error);
+            let ended = retry_busy(|| {
+                let mut writer = self.writer();
+                let ended = writer.set_turn(agent, turn);
+                if let Err(error) = &ended
+                    && !error.is_busy()
+                {
+                    writer.fail(format!("the end of a turn could not be stored ({error})"));
+                }
+                ended
+            })
+            .await;
+            // Exhausting the busy retry budget also ends the session.
+            if let Err(error) = &ended {
+                self.writer()
+                    .fail(format!("the end of a turn could not be stored ({error})"));
             }
             Ok(ended?)
         })
@@ -773,7 +781,6 @@ mod tests {
             .lock()
             .await
             .write_failure()
-            .cloned()
             .expect("log fused before listener returned");
         assert_eq!(
             reported, fused,
@@ -786,7 +793,7 @@ mod tests {
             .expect_err("later append sees the fuse");
         assert_eq!(
             log.lock().await.write_failure(),
-            Some(&fused),
+            Some(fused.clone()),
             "the first failure stays the log's failure"
         );
     }
@@ -1023,7 +1030,7 @@ mod tests {
             "failed commit must not be forwarded"
         );
         let guard = log.lock().await;
-        let fused = guard.write_failure().cloned().expect("the log fused");
+        let fused = guard.write_failure().expect("the log fused");
         assert_eq!(
             guard.head(),
             Some(&seeded),
@@ -1034,7 +1041,7 @@ mod tests {
             .code_mode_store(AgentId::Main, &writes)
             .await
             .expect_err("fused");
-        assert_eq!(log.lock().await.write_failure(), Some(&fused));
+        assert_eq!(log.lock().await.write_failure(), Some(fused.clone()));
     }
 
     fn count_string(value: &serde_json::Value, target: &str) -> usize {
@@ -1212,8 +1219,28 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         persistence.refuse_sqlite_turn_end_writes(true);
 
-        let ended = agent.journal.turn_ended(main, TurnEnd::Failed).await;
+        // A terminal write and its failure fence need no async log lock.
+        let mut guard = log.lock().await;
+        let ended = tokio::select! {
+            biased;
+            ended = agent.journal.turn_ended(main, TurnEnd::Failed) => ended,
+            _ = std::future::ready(()) => panic!("turn end waited for the log lock"),
+        };
         let error = ended.expect_err("the end is refused").to_string();
+        persistence.refuse_sqlite_turn_end_writes(false);
+        // Before the host handles the failure notice, every writer is stopped.
+        assert!(agent.journal.is_closed());
+        let first = guard.write_failure().expect("writer stopped");
+        for refused in [
+            guard.set_tag(Some("after-failure")),
+            agent.journal.set_turn(main, crate::TurnState::Idle).await,
+            agent.journal.allocate_task().map(drop),
+        ] {
+            assert_eq!(refused.unwrap_err().persistence_failure(), Some(&first));
+        }
+        agent.journal.close();
+        assert_eq!(guard.write_failure(), Some(first));
+        drop(guard);
         assert!(error.contains("injected turn write failure"), "{error}");
         assert_eq!(agent.journal.turn(main), crate::TurnState::Working);
         let failure = failures.try_recv().expect("the owner is told");

@@ -494,11 +494,31 @@ fn a_failed_commit_fuses_the_log_and_reopening_sees_only_committed_records() {
         assert_eq!((log.head(), log.last_seq()), (head.as_ref(), 1));
     }
     // Every later mutation refuses with that first failure.
-    let first = log.write_failure().cloned();
-    let refused = log.set_head(head.clone().unwrap()).unwrap_err();
-    assert_eq!(refused.persistence_failure(), first.as_ref());
+    let first = log.write_failure();
+    let refused = [
+        log.set_head(head.clone().unwrap()),
+        log.set_tag(Some("after-failure")),
+        log.set_archived(true),
+        log.set_turn(AgentId::Main, aj_session::TurnState::Idle),
+        log.edit_input(
+            AgentId::Main,
+            aj_agent::queue::QueueEdit::FollowUp(&[UserContent::text("after-failure")]),
+        )
+        .map(drop),
+    ];
+    for result in refused {
+        assert_eq!(result.unwrap_err().persistence_failure(), first.as_ref());
+    }
     drop(log);
-    assert_eq!(SessionLog::resume(&store, &id).unwrap().last_seq(), 1);
+    let reopened = SessionLog::resume(&store, &id).unwrap();
+    assert_eq!(reopened.last_seq(), 1);
+    assert_eq!(
+        reopened.turn(AgentId::Main),
+        aj_session::TurnState::Interrupted
+    );
+    assert!(reopened.waiting(AgentId::Main).input().is_none());
+    assert_eq!(store.read_tag(&id).unwrap(), None);
+    assert!(!store.read_archived(&id).unwrap());
 }
 
 /// An append waits for another writer for the busy wait every write

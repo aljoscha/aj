@@ -215,13 +215,14 @@ impl std::error::Error for PersistenceFailure {
 }
 
 /// The sending half of one hosted session's first-write-failure signal. The
-/// log fires it exactly once, from the fuse, so the owning driver learns of a
+/// writer fires it exactly once when it stops, so the owning driver learns of a
 /// failure whether the writer was a foreground turn or a detached task.
 pub type PersistenceFailureSender = tokio::sync::oneshot::Sender<PersistenceFailure>;
 
 #[derive(Debug)]
 enum WriteState {
     Writable,
+    Closed,
     WriteFailed(PersistenceFailure),
 }
 
@@ -1643,11 +1644,11 @@ pub(crate) struct StoreHandle {
     /// Whether the database holds the session. It does from the session's
     /// first commit on.
     pub stored: bool,
-    /// Set when the session's owner lets go of it (see
-    /// [`crate::Journal::close`]). Every later write is refused. This is
-    /// the session's one such mark: it is set and read under the
-    /// connection's lock, so setting it returns with no write in progress.
-    pub closed: bool,
+    /// One gate for every write, including failure and owner shutdown.
+    /// Changed under the connection lock, so stopping returns with no write
+    /// in progress. A failure retains its original cause even after close.
+    write_state: WriteState,
+    failure_signal: Option<PersistenceFailureSender>,
     /// What the host holds of the threads it runs.
     held: SharedHeld,
 }
@@ -1656,12 +1657,40 @@ impl StoreHandle {
     /// The store, for a write of the stored session. A session that is
     /// not stored is refused, and so is every write once the writer is
     /// closed.
-    pub(crate) fn writable(&self) -> Result<&crate::sqlite::SqliteStore, SqliteError> {
-        if self.closed {
-            return Err(SqliteError::Closed);
-        }
+    pub(crate) fn writable(&self) -> Result<&crate::sqlite::SqliteStore, SessionError> {
+        self.ensure_writable()?;
         let store = self.store.as_ref().filter(|_| self.stored);
-        store.ok_or_else(|| SqliteError::SessionNotFound(self.session_id.clone()))
+        store.ok_or_else(|| SqliteError::SessionNotFound(self.session_id.clone()).into())
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), SessionError> {
+        match &self.write_state {
+            WriteState::Writable => Ok(()),
+            WriteState::Closed => Err(SessionError::Closed),
+            WriteState::WriteFailed(failure) => Err(SessionError::WriteFailed(failure.clone())),
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        if matches!(self.write_state, WriteState::Writable) {
+            self.write_state = WriteState::Closed;
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        !matches!(self.write_state, WriteState::Writable)
+    }
+
+    pub(crate) fn fail(&mut self, error: impl std::fmt::Display) -> SessionError {
+        if let Err(stopped) = self.ensure_writable() {
+            return stopped;
+        }
+        let failure = PersistenceFailure::new(std::io::Error::other(error.to_string()));
+        self.write_state = WriteState::WriteFailed(failure.clone());
+        if let Some(signal) = self.failure_signal.take() {
+            let _ = signal.send(failure.clone());
+        }
+        SessionError::WriteFailed(failure)
     }
 
     /// What the host holds of its threads, to read or to change after a
@@ -1840,8 +1869,8 @@ pub const DISPLAY_TAIL: u64 = 400;
 ///
 /// A write the database was too busy to take changed nothing and can be
 /// made again (see [`SessionError::is_busy`]). A returned
-/// [`SessionError::WriteFailed`] fuses this object: no later append or
-/// head mutation can retry the uncertain operation. Recovery belongs to a
+/// [`SessionError::WriteFailed`] stops the shared writer: no later write or
+/// head mutation can proceed. Recovery belongs to a
 /// newly opened object under the session lock.
 pub struct SessionLog {
     session_id: String,
@@ -1872,11 +1901,6 @@ pub struct SessionLog {
     draft: Option<Draft>,
     /// Whether work appended at a draft joins it (see [`Self::in_draft`]).
     holding: bool,
-    /// A persistence error is terminal for this live object.
-    write_state: WriteState,
-    /// Installed only by a hosted composition. The log reports from `fuse`, so
-    /// an agent's writes and the driver's own share one notification edge.
-    failure_signal: Option<PersistenceFailureSender>,
     #[cfg(any(test, feature = "test-support"))]
     sqlite_commit_fault: bool,
     /// How long a write waits for another connection's lock (see
@@ -2522,7 +2546,8 @@ impl SessionLog {
             session_id: session_id.clone(),
             store: None,
             stored: false,
-            closed: false,
+            write_state: WriteState::Writable,
+            failure_signal: None,
             held: SharedHeld::default(),
         };
         Ok(Self::open(persistence, writer))
@@ -2545,8 +2570,6 @@ impl SessionLog {
             project_id: persistence.project_id().to_owned(),
             draft,
             holding: false,
-            write_state: WriteState::Writable,
-            failure_signal: None,
             #[cfg(any(test, feature = "test-support"))]
             sqlite_commit_fault: false,
             busy_wait: crate::sqlite::BUSY_TIMEOUT,
@@ -2655,7 +2678,8 @@ impl SessionLog {
             session_id: session_id.to_owned(),
             store: Some(store),
             stored,
-            closed: false,
+            write_state: WriteState::Writable,
+            failure_signal: None,
             held: Arc::new(std::sync::Mutex::new(held)),
         };
         let mut log = Self::open(persistence, writer);
@@ -2900,6 +2924,9 @@ impl SessionLog {
             if adopted.is_some() && self.where_is(&id)?.is_some() {
                 return Err(duplicate());
             }
+            let writer = Arc::clone(&self.store);
+            let writer = writer.lock().expect("SQLite mutex poisoned");
+            writer.ensure_writable()?;
             if entry.thread == ThreadKind::Main {
                 self.head = Some(id.clone());
             }
@@ -2909,26 +2936,18 @@ impl SessionLog {
         }
         // The write creates the draft when it is for it, and when the
         // draft holds entries (see [`Self::write`]).
-        let draft = self.draft.as_ref();
-        let creates = draft.is_some_and(|draft| on_draft || !draft.entries.is_empty());
         match self.write(
             Some((&entry, target)),
             notification.map(|notice| aj_agent::queue::Waiting::TaskNotification(notice.clone())),
         ) {
             Ok(()) => {}
-            Err(SqliteError::EntryExists { .. }) => return Err(duplicate()),
+            Err(SessionError::Sqlite(SqliteError::EntryExists { .. })) => return Err(duplicate()),
             // Whoever asked ended a run that had ended. Nothing was
             // written, and the log is as good as before.
-            Err(error @ SqliteError::RunEnded { .. }) => {
+            Err(SessionError::Sqlite(error @ SqliteError::RunEnded { .. })) => {
                 return Err(SessionError::InvalidAppend(error.to_string()));
             }
-            // Nothing was written, so the log stays as it was. A
-            // creation the store refused also left the draft as it
-            // was, so it fails the action it was for and the log
-            // stays writable. A new session has nothing stored that
-            // a reopen could come back to.
-            Err(error) if creates || error.is_busy() => return Err(error.into()),
-            Err(error) => return Err(self.fuse(std::io::Error::other(error))),
+            Err(error) => return Err(error),
         }
         Ok(EntryRef {
             seq: self.count,
@@ -3029,12 +3048,32 @@ impl SessionLog {
         &mut self,
         entry: Option<(&Arc<LogEntry>, Target)>,
         input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<(), SqliteError> {
+    ) -> Result<(), SessionError> {
         let shared = Arc::clone(&self.store);
         let mut shared = shared.lock().expect("SQLite mutex poisoned");
-        if shared.closed {
-            return Err(SqliteError::Closed);
+        shared.ensure_writable()?;
+        let creates = self.draft.as_ref().is_some_and(|draft| {
+            matches!(entry, Some((_, Target::Draft))) || !draft.entries.is_empty()
+        });
+        let appending = entry.is_some();
+        match self.write_locked(&mut shared, entry, input) {
+            Ok(()) => Ok(()),
+            Err(error @ (SqliteError::EntryExists { .. } | SqliteError::RunEnded { .. })) => {
+                Err(error.into())
+            }
+            // A rejected draft or pending-input edit fails only that action.
+            // Busy appends can be retried without ending the session.
+            Err(error) if !appending || creates || error.is_busy() => Err(error.into()),
+            Err(error) => Err(shared.fail(error)),
         }
+    }
+
+    fn write_locked(
+        &mut self,
+        shared: &mut StoreHandle,
+        entry: Option<(&Arc<LogEntry>, Target)>,
+        input: Option<aj_agent::queue::Waiting>,
+    ) -> Result<(), SqliteError> {
         let for_draft = input
             .as_ref()
             .is_some_and(|item| matches!(item, aj_agent::queue::Waiting::Input(..)))
@@ -3178,7 +3217,7 @@ impl SessionLog {
         if started {
             // A new branch shows the runs of its own path, and a run
             // that started is one of them.
-            self.note_runs(&shared);
+            self.note_runs(shared);
         }
         Ok(())
     }
@@ -3678,9 +3717,7 @@ impl SessionLog {
     /// session's first input, so an abandoned session leaves nothing behind.
     pub fn set_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
         let writer = self.store.lock().expect("SQLite mutex poisoned");
-        if writer.closed {
-            return Err(SqliteError::Closed.into());
-        }
+        writer.ensure_writable()?;
         if let Some(store) = writer.store.as_ref().filter(|_| writer.stored) {
             store.set_tag(&self.session_id, tag)?;
         } else {
@@ -3698,9 +3735,7 @@ impl SessionLog {
     /// [`Self::set_tag`] stores a label.
     pub fn set_archived(&mut self, archived: bool) -> Result<(), SessionError> {
         let writer = self.store.lock().expect("SQLite mutex poisoned");
-        if writer.closed {
-            return Err(SqliteError::Closed.into());
-        }
+        writer.ensure_writable()?;
         if let Some(store) = writer.store.as_ref().filter(|_| writer.stored) {
             store.set_archived(&self.session_id, archived)?;
         } else {
@@ -3714,19 +3749,7 @@ impl SessionLog {
     }
 
     fn ensure_writable(&self) -> Result<(), SessionError> {
-        match &self.write_state {
-            WriteState::Writable => Ok(()),
-            WriteState::WriteFailed(failure) => Err(SessionError::WriteFailed(failure.clone())),
-        }
-    }
-
-    fn fuse(&mut self, error: std::io::Error) -> SessionError {
-        let failure = PersistenceFailure::new(error);
-        self.write_state = WriteState::WriteFailed(failure.clone());
-        if let Some(signal) = self.failure_signal.take() {
-            let _ = signal.send(failure.clone());
-        }
-        SessionError::WriteFailed(failure)
+        self.writer().ensure_writable()
     }
 
     /// Mint a fresh entry id: a random 128-bit value as 32 hex digits.
@@ -3817,6 +3840,7 @@ impl SessionLog {
         let read = self.read_at(&id, (thread, seq));
         let writer = Arc::clone(&self.store);
         let writer = writer.lock().expect("SQLite mutex poisoned");
+        writer.ensure_writable()?;
         let turn = match main {
             Some(stored) => {
                 let store = writer.store.as_ref().expect("a stored thread");
@@ -3855,7 +3879,7 @@ impl SessionLog {
         read: BranchRead,
         agent: AgentId,
         stored: (crate::TurnState, crate::sqlite::ThreadId),
-    ) -> Result<crate::TurnState, SqliteError> {
+    ) -> Result<crate::TurnState, SessionError> {
         let (crate::TurnState::Working, thread_id) = stored else {
             return Ok(stored.0);
         };
@@ -3927,34 +3951,23 @@ impl SessionLog {
         Ok(found)
     }
 
-    /// End the session because the end of a turn could not be stored:
-    /// refuse every later write and tell the session's driver, as a
-    /// failed write of an entry does. The stored state is what says
-    /// whether an agent is busy, so a host that went on would hold an
-    /// agent busy that no turn will ever end.
-    pub(crate) fn fail_turn_end(&mut self, error: &SessionError) {
-        if self.write_failure().is_none() {
-            let text = format!("the end of a turn could not be stored ({error})");
-            self.fuse(std::io::Error::other(text));
-        }
-    }
-
-    /// The first persistence error that fused this live object, if any.
-    pub fn write_failure(&self) -> Option<&PersistenceFailure> {
-        match &self.write_state {
-            WriteState::Writable => None,
-            WriteState::WriteFailed(failure) => Some(failure),
+    /// The first persistence error that stopped this writer, if any.
+    pub fn write_failure(&self) -> Option<PersistenceFailure> {
+        match &self.writer().write_state {
+            WriteState::WriteFailed(failure) => Some(failure.clone()),
+            _ => None,
         }
     }
 
     /// Install the hosted driver's one-shot failure sender before the first
     /// live event. A construction-time failure is reported immediately.
     pub fn install_failure_signal(&mut self, signal: PersistenceFailureSender) {
-        match self.write_failure().cloned() {
-            Some(failure) => {
-                let _ = signal.send(failure);
+        let mut writer = self.writer();
+        match &writer.write_state {
+            WriteState::WriteFailed(failure) => {
+                let _ = signal.send(failure.clone());
             }
-            None => self.failure_signal = Some(signal),
+            _ => writer.failure_signal = Some(signal),
         }
     }
 

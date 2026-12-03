@@ -405,8 +405,6 @@ pub enum SqliteError {
     Leftover(std::path::PathBuf),
     #[error("invalid session storage data: {0}")]
     Invalid(String),
-    #[error("the session is closed, so nothing more is written to it")]
-    Closed,
     #[error("{0:?} is not a session id")]
     InvalidSessionId(String),
     #[error("session {0:?} already exists")]

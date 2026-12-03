@@ -199,6 +199,7 @@ impl crate::log::StoreHandle {
         // write from coming between the read of what is held and the
         // change of it. What is held is locked for each of the two only,
         // not across the write.
+        self.ensure_writable()?;
         let id = &self.session_id;
         match agent {
             AgentId::Main => {
