@@ -121,16 +121,6 @@ pub(crate) fn persistence_failure_message(failure: &PersistenceFailure) -> Strin
     )
 }
 
-/// How often the host re-probes the sessions it publishes as locked.
-///
-/// Keeps the advisory directory bit current when a rival releases or crashes.
-/// Rising edges come from acquire refusals and enumeration, so this tick only
-/// clears. Attachment refusals remain settled until an explicit user retry.
-///
-/// Independent of the idle grace because they pace unrelated things. A tick
-/// over a host with no rival holds touches only memory.
-pub const LOCK_PROBE_TICK: Duration = Duration::from_secs(2);
-
 /// File in the session store holding this store's stable host id.
 ///
 /// It names the store, not the process: session ids are unique within a
@@ -760,7 +750,6 @@ impl SessionHost {
             tracing::warn!("could not read the session store at startup: {err}");
         }
         spawn_list_publisher(&inner);
-        spawn_lock_probe(&inner);
         spawn_idle_sweeper(&inner);
         Ok(Self { inner })
     }
@@ -1253,7 +1242,6 @@ impl SessionHost {
                         host: None,
                         unreachable: false,
                         archived: session.archived,
-                        locked: session.locked,
                     },
                 )
             })
@@ -1318,27 +1306,6 @@ impl SessionHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_live_frame_for_test(&self, frame: Frame) {
         self.inner.shared.fanout.publish(frame);
-    }
-
-    /// How many times the host has read its session store's `locks/`
-    /// directory.
-    ///
-    /// The enumeration's second read, for the axis whose fact belongs to
-    /// another writer. It transfers no bytes, so no byte budget can see it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn store_lock_directory_reads(&self) -> u64 {
-        self.inner.cold.lock_directory_reads()
-    }
-
-    /// How many session locks the host has probed.
-    ///
-    /// The per-file half of the lock axis's budget: the holder record filters
-    /// which locks are worth asking about, so this is the only way to tell a
-    /// settled store probing nothing from one asking per lock file it ever
-    /// minted. A probe transfers no bytes either.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn store_lock_probes(&self) -> u64 {
-        self.inner.cold.lock_probes()
     }
 
     /// How many membership questions the host has put to its session store.
@@ -2069,14 +2036,9 @@ impl SessionHost {
 
     /// Take a session's advisory lock, refusing when another writer holds
     /// it.
-    ///
-    /// Either answer records the session's `locked` bit: a refusal
-    /// says a rival holds it, and a won lock clears any stale rival bit.
     fn acquire(&self, id: &str) -> Result<SessionLock, HostError> {
         let taken = SessionLock::try_acquire(&self.inner.persistence, id, &self.inner.host_id)
             .map_err(|err| HostError::Internal(Box::new(err)))?;
-        self.inner.cold.note_locked(id, taken.is_none());
-        self.inner.shared.fanout.mark_list_dirty();
         taken.ok_or_else(|| HostError::Locked {
             session: id.to_string(),
             // Read only on the refusal path, and the record is cleared on
@@ -2943,9 +2905,6 @@ fn summarize(session: &Arc<LiveSession>) -> SessionSummary {
         host: None,
         unreachable: false,
         archived: status.archived,
-        // Never locked: the bit names a rival, and this host holds this
-        // session's lock for as long as it is live.
-        locked: false,
     }
 }
 
@@ -3105,64 +3064,6 @@ fn spawn_idle_sweeper(inner: &Arc<HostInner>) {
                 if !host.release_if_idle(&session).await {
                     idle_since.remove(&session);
                 }
-            }
-        }
-    });
-}
-
-/// Clear the `locked` bit of any session whose rival has let go.
-///
-/// Rising edges come from acquire refusals and enumeration. A clean release
-/// truncates the holder record, but a crash only closes a descriptor, so the
-/// advisory bit needs a flock probe rather than filesystem notifications.
-///
-/// Both release paths are bounded by the same constant, because a probe asks
-/// whether the lock is held rather than waiting to be told that it was dropped.
-///
-/// Costs nothing on a settled host: the set of published locks is read first and
-/// almost always empty, so a tick is a set check, and the session map is not
-/// even locked. A non-empty set costs one probe per member, which is a few
-/// microseconds each.
-///
-/// Holds a weak reference, so a host whose last handle is gone lets this task
-/// exit rather than probing for one nobody holds.
-fn spawn_lock_probe(inner: &Arc<HostInner>) {
-    let weak = Arc::downgrade(inner);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(LOCK_PROBE_TICK).await;
-            let Some(inner) = weak.upgrade() else { return };
-            let host = SessionHost { inner };
-            if host.alive().is_err() {
-                return;
-            }
-            let published = host.inner.cold.locked();
-            if published.is_empty() {
-                continue;
-            }
-            // A session this host holds is never published as locked, so this
-            // filters nothing in the normal case. It is here because the one
-            // way the set could hold a live session is a bug elsewhere, and the
-            // probe would then read this host's own flock as a rival's and pin
-            // the bit true for as long as the session lived.
-            let live: HashSet<String> = host.inner.sessions.lock().await.keys().cloned().collect();
-            let mut freed = false;
-            for session in published {
-                if live.contains(&session) {
-                    continue;
-                }
-                match host.inner.cold.probe_lock(&session) {
-                    Ok(true) => {}
-                    Ok(false) => freed |= host.inner.cold.note_unlocked(&session),
-                    // The lock is unreadable, which says nothing about who
-                    // holds it. The bit stands and the next tick asks again.
-                    Err(err) => {
-                        tracing::warn!("could not probe the lock of {session}: {err}")
-                    }
-                }
-            }
-            if freed {
-                host.inner.shared.fanout.mark_list_dirty();
             }
         }
     });

@@ -11485,12 +11485,7 @@ mod tests {
             .sessions()
             .await
             .expect("the directory after release");
-        assert!(
-            released
-                .sessions
-                .iter()
-                .any(|row| row.id == held && !row.locked)
-        );
+        assert!(released.sessions.iter().any(|row| row.id == held));
         let _ = world.directory.apply(aj_wire::Frame::List {
             sessions: released.sessions,
             hosts: released.hosts,
@@ -31926,27 +31921,13 @@ mod tests {
             host: None,
             unreachable: false,
             archived: false,
-            locked: false,
         }
     }
 
     /// A `list` frame carrying exactly `sessions`.
     fn list_of(sessions: &[&str]) -> String {
-        let rows: Vec<(&str, bool)> = sessions.iter().map(|session| (*session, false)).collect();
-        list_holding(&rows)
-    }
-
-    /// A `list` frame whose rows carry the `locked` bit each pair names, which
-    /// is what a peer publishes about a session a rival writer holds.
-    fn list_holding(sessions: &[(&str, bool)]) -> String {
         serde_json::to_string(&aj_wire::Frame::List {
-            sessions: sessions
-                .iter()
-                .map(|(session, locked)| aj_wire::SessionSummary {
-                    locked: *locked,
-                    ..listed_row(session)
-                })
-                .collect(),
+            sessions: sessions.iter().map(|session| listed_row(session)).collect(),
             hosts: Vec::new(),
         })
         .expect("a list frame")
@@ -31954,12 +31935,11 @@ mod tests {
 
     /// The same at durable position `last_seq`, so two otherwise identical
     /// lists can be told apart by what the client ends up holding.
-    fn list_holding_at(sessions: &[(&str, bool)], last_seq: u64) -> String {
+    fn list_at(sessions: &[&str], last_seq: u64) -> String {
         serde_json::to_string(&aj_wire::Frame::List {
             sessions: sessions
                 .iter()
-                .map(|(session, locked)| aj_wire::SessionSummary {
-                    locked: *locked,
+                .map(|session| aj_wire::SessionSummary {
                     last_seq: Some(last_seq),
                     ..listed_row(session)
                 })
@@ -31979,7 +31959,7 @@ mod tests {
         .expect("an error frame")
     }
 
-    /// A locked refusal stays settled through release and disappearance/return
+    /// A locked refusal stays settled through activity and disappearance/return
     /// updates, without retrying or repeating the notice while the loop runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_locked_refusal_stays_settled_through_directory_updates() {
@@ -32000,9 +31980,9 @@ mod tests {
         })
         .expect("the returned row");
         let script = vec![
-            list_holding(&[(&session, true)]),
+            list_of(&[&session]),
             refusal_frame(&session, "locked", refusal),
-            list_holding_at(&[(&session, false)], 1),
+            list_at(&[&session], 1),
             list_of(&[]),
             returned,
         ];
@@ -32071,7 +32051,7 @@ mod tests {
                 .directory
                 .rows()
                 .iter()
-                .any(|row| row.id == session && !row.locked && row.last_seq == Some(2)),
+                .any(|row| row.id == session && row.last_seq == Some(2)),
             "the client did not fold the last of the peer's lists, so the two \
              it sent after the refusal are not what this test measured, and a \
              peer that said nothing new is not what it watched: {:?}",

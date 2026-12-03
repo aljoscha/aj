@@ -174,37 +174,6 @@ impl SessionLock {
             Err((_, errno)) => Err(SessionError::Io(errno.into())),
         }
     }
-
-    /// Every lock file the store holds, one directory read plus a `stat` each.
-    ///
-    /// The sweep that keeps a directory's `locked` bits current.
-    /// [`LockMetadata::has_holder_record`] is the filter for which of them are
-    /// worth a [`Self::is_held`] probe: a record is written under the won lock
-    /// and truncated by a clean release, so an empty file is a lock nobody has
-    /// taken since the last release of it. The record is never the answer, only
-    /// the filter, because a holder that failed to write one leaves it empty
-    /// while holding the lock.
-    pub fn enumerate_locks(
-        persistence: &ProjectSessions,
-    ) -> Result<Vec<LockMetadata>, SessionError> {
-        let files = persistence.session_files(&locks_dir(persistence.sessions_dir()), LOCK_FILE)?;
-        Ok(files
-            .into_iter()
-            .map(|(session_id, metadata)| LockMetadata {
-                session_id,
-                has_holder_record: metadata.len() > 0,
-            })
-            .collect())
-    }
-}
-
-/// One lock file in the store, as a sweep sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LockMetadata {
-    pub session_id: String,
-    /// Whether the file carries a holder record, which is what a sweep filters
-    /// on rather than probing every lock a store ever minted.
-    pub has_holder_record: bool,
 }
 
 /// Stamp `pid host_id` onto a lock file we just won, replacing whatever the
@@ -663,82 +632,5 @@ mod tests {
             !dir.path().join("sessions").exists(),
             "a refused probe made a directory",
         );
-    }
-
-    /// The sweep's filter: one entry per lock file the store ever minted, and
-    /// the record flag says which of them are worth a probe. A settled store
-    /// carries records for nothing, so it is swept without probing at all.
-    #[test]
-    fn a_sweep_flags_the_locks_whose_records_are_worth_probing() {
-        let dir = TempDir::new().expect("temp dir");
-        let persistence = ProjectSessions::new(dir.path().join("sessions"));
-
-        assert_eq!(
-            SessionLock::enumerate_locks(&persistence).expect("sweep a store with no locks"),
-            Vec::new(),
-            "a store nobody has locked has no locks directory to read",
-        );
-
-        // A minted id with no holder: the claim creates the file empty.
-        claim_session_id(persistence.sessions_dir(), "s-1").expect("claim");
-        let held = SessionLock::try_acquire(&persistence, "s-2", "host-a")
-            .expect("acquire")
-            .expect("nobody holds it yet");
-
-        let swept = |persistence: &ProjectSessions| {
-            let mut locks = SessionLock::enumerate_locks(persistence).expect("sweep");
-            locks.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-            locks
-        };
-        assert_eq!(
-            swept(&persistence),
-            vec![
-                LockMetadata {
-                    session_id: "s-1".to_string(),
-                    has_holder_record: false,
-                },
-                LockMetadata {
-                    session_id: "s-2".to_string(),
-                    has_holder_record: true,
-                },
-            ],
-            "a claim leaves an empty file, a hold leaves a record",
-        );
-
-        drop(held);
-        assert!(
-            swept(&persistence)
-                .iter()
-                .all(|lock| !lock.has_holder_record),
-            "a clean release truncates its record, so a settled store probes nothing",
-        );
-    }
-
-    /// The sweep reads the lock directory and only the lock directory: a
-    /// stray file in there is not a lock, and neither is one whose name is not
-    /// a session id.
-    #[test]
-    fn a_sweep_ignores_what_is_not_a_lock() {
-        let dir = TempDir::new().expect("temp dir");
-        let persistence = ProjectSessions::new(dir.path().join("sessions"));
-        let held = acquire(&persistence, "s-1")
-            .expect("acquire")
-            .expect("nobody holds it yet");
-        let locks = locks_dir(persistence.sessions_dir());
-
-        fs::write(locks.join("notes.txt"), "not a lock").expect("write");
-        fs::write(locks.join("../stray.lock"), "outside the locks dir").expect("write");
-        fs::write(locks.join("with space.lock"), "not a session id").expect("write");
-        fs::create_dir_all(locks.join("s-2.lock")).expect("a directory named like a lock");
-
-        assert_eq!(
-            SessionLock::enumerate_locks(&persistence)
-                .expect("sweep")
-                .into_iter()
-                .map(|lock| lock.session_id)
-                .collect::<Vec<_>>(),
-            vec!["s-1".to_string()],
-        );
-        drop(held);
     }
 }

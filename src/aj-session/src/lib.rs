@@ -63,7 +63,7 @@ pub use compaction::{
 };
 pub use id::is_valid_session_id;
 pub use journal::{Committed, Journal, JournalGuard};
-pub use lock::{LockHolder, LockMetadata, SessionLock};
+pub use lock::{LockHolder, SessionLock};
 #[cfg(any(test, feature = "test-support"))]
 pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{

@@ -30,17 +30,12 @@
 //! before the session's last writes. Each release is numbered for that, and
 //! an enumeration leaves alone the rows released after its read (see
 //! [`Row::released`]).
-//!
-//! The locks are a second read, of `locks/`, for the one fact that belongs
-//! to another writer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Mutex as StdMutex, MutexGuard};
 
-use aj_session::{
-    LockMetadata, ProjectSessions, SessionError, SessionListing, SessionLock, SessionMetadata,
-};
+use aj_session::{ProjectSessions, SessionError, SessionListing, SessionMetadata};
 
 use crate::host::live::ReleasedRow;
 use chrono::{DateTime, Utc};
@@ -57,8 +52,6 @@ pub(crate) struct ColdSession {
     pub(crate) tag: Option<String>,
     /// Whether the user has put the session away.
     pub(crate) archived: bool,
-    /// Whether a writer that is not this host holds the session's lock.
-    pub(crate) locked: bool,
 }
 
 /// The store's sessions as the host last saw them.
@@ -70,8 +63,6 @@ pub(crate) struct ColdSessions {
     enumerating: StdMutex<()>,
     listings: AtomicU64,
     membership_lookups: AtomicU64,
-    lock_directory_reads: AtomicU64,
-    lock_probes: AtomicU64,
 }
 
 /// A stored session's identity for caching: one whose modification time and
@@ -116,22 +107,6 @@ struct Cache {
     rows: HashMap<String, Row>,
     /// How many releases this host has recorded.
     releases: u64,
-    /// The sessions a rival writer holds, as the host last established. Its
-    /// members are the rows that read `locked`.
-    ///
-    /// A set rather than a map of bits, because membership is the bit and the
-    /// unheld answer is the overwhelmingly common one: a store whose sessions
-    /// nobody else holds keeps this empty rather than an entry per lock file
-    /// it has ever minted.
-    ///
-    /// Never contains a session this host holds live. A probe of one would
-    /// read held, since `flock` belongs to the open file description, so the
-    /// sweep skips them and a won acquire clears the entry a refusal left.
-    locked: HashSet<String>,
-    /// Identity of the current lock publication. A sweep may publish only if
-    /// no acquire or probe updated the cache while it read the filesystem.
-    /// One identity for the whole sweep is sufficient for this advisory axis.
-    lock_publication: Arc<()>,
 }
 
 /// One read of the store, with what orders it against the releases.
@@ -149,8 +124,6 @@ impl ColdSessions {
             enumerating: StdMutex::new(()),
             listings: AtomicU64::new(0),
             membership_lookups: AtomicU64::new(0),
-            lock_directory_reads: AtomicU64::new(0),
-            lock_probes: AtomicU64::new(0),
         }
     }
 
@@ -168,7 +141,6 @@ impl ColdSessions {
                 last_activity: row.last_activity,
                 tag: row.tag.clone(),
                 archived: row.archived,
-                locked: cache.locked.contains(id),
             })
             .collect()
     }
@@ -212,17 +184,6 @@ impl ColdSessions {
         let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
         let listed = self.read()?;
         self.publish(listed, &live);
-        // The second read, over `locks/`. A stat per lock file, and a probe
-        // only of the ones a stat shows a holder record on.
-        //
-        // A directory this host cannot read costs the axis its refresh and
-        // nothing else: the bit is a hint, and one that cannot be
-        // re-established must not take a row down with it.
-        let locks_before = Arc::clone(&self.cache().lock_publication);
-        match self.enumerate_locks() {
-            Ok(locks) => self.record_locked(&self.probe(&locks, &live), &locks_before),
-            Err(err) => tracing::warn!("could not read the store's session locks: {err}"),
-        }
         Ok(())
     }
 
@@ -274,87 +235,6 @@ impl ColdSessions {
         );
     }
 
-    /// Ask which of `locks` a rival holds, probing as few of them as possible.
-    fn probe(&self, locks: &[LockMetadata], live: &impl Fn(&str) -> bool) -> Vec<(String, bool)> {
-        let mut verdicts = Vec::new();
-        for lock in locks {
-            // A session this host holds is never locked on its own rows, and
-            // asking would say held anyway: `flock` belongs to the open file
-            // description, so this host's own lock refuses this host's probe.
-            if live(&lock.session_id) {
-                continue;
-            }
-            if !lock.has_holder_record {
-                // Nobody has taken this lock since the last release of it, so
-                // it reads free unprobed and a settled store is swept without
-                // a single probe. The one misread this permits is a holder that
-                // failed to write its record, which reads free until an attempt
-                // is refused and sets the bit, the answer that was always the
-                // authority.
-                verdicts.push((lock.session_id.clone(), false));
-                continue;
-            }
-            match self.probe_lock(&lock.session_id) {
-                Ok(held) => verdicts.push((lock.session_id.clone(), held)),
-                // No verdict rather than a guess: the entry keeps whatever it
-                // held, and the next attempt or sweep asks again.
-                Err(err) => {
-                    tracing::warn!("could not probe the lock of {}: {err}", lock.session_id)
-                }
-            }
-        }
-        verdicts
-    }
-
-    /// Record what a sweep established about the locks it probed.
-    ///
-    /// A concurrent publication outranks this sweep, even if the bit returned
-    /// to its starting value. Skipping the sweep leaves an advisory snapshot
-    /// until the next enumeration or probe, not permission to take a lock.
-    fn record_locked(&self, verdicts: &[(String, bool)], locks_before: &Arc<()>) {
-        let mut cache = self.cache();
-        if !Arc::ptr_eq(&cache.lock_publication, locks_before) {
-            return;
-        }
-        for (session_id, held) in verdicts {
-            if *held {
-                cache.locked.insert(session_id.clone());
-            } else {
-                cache.locked.remove(session_id);
-            }
-        }
-        cache.lock_publication = Arc::new(());
-    }
-
-    /// Publish an acquire's authoritative answer, including repeated bits.
-    pub(crate) fn note_locked(&self, session_id: &str, locked: bool) {
-        let mut cache = self.cache();
-        if locked {
-            cache.locked.insert(session_id.to_string());
-        } else {
-            cache.locked.remove(session_id);
-        }
-        cache.lock_publication = Arc::new(());
-    }
-
-    /// Record a probe's falling edge.
-    pub(crate) fn note_unlocked(&self, session_id: &str) -> bool {
-        let mut cache = self.cache();
-        let changed = cache.locked.remove(session_id);
-        if changed {
-            cache.lock_publication = Arc::new(());
-        }
-        changed
-    }
-
-    /// The sessions this host currently publishes as locked.
-    ///
-    /// Touches no filesystem. What the probe tick asks about, and empty in the
-    /// normal state, which is what makes a tick over a settled host free.
-    pub(crate) fn locked(&self) -> Vec<String> {
-        self.cache().locked.iter().cloned().collect()
-    }
-
     /// How many times this has read the store's listing.
     ///
     /// The refresh contract is about the store reads a refresh does *not*
@@ -376,25 +256,6 @@ impl ColdSessions {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn membership_lookups(&self) -> u64 {
         self.membership_lookups.load(Ordering::Relaxed)
-    }
-
-    /// How many times this has read the store's lock directory.
-    ///
-    /// One read per enumeration point, never one per session: the number
-    /// the `locked` axis's cost budget is about.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn lock_directory_reads(&self) -> u64 {
-        self.lock_directory_reads.load(Ordering::Relaxed)
-    }
-
-    /// How many locks this has probed.
-    ///
-    /// The cost that the holder record filters, and the one a byte budget
-    /// cannot see: a probe transfers nothing. A settled store's sweep leaves
-    /// this where it was.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn lock_probes(&self) -> u64 {
-        self.lock_probes.load(Ordering::Relaxed)
     }
 
     /// Whether the store holds a session under `id`.
@@ -444,19 +305,6 @@ impl ColdSessions {
             released: cache.releases,
         };
         cache.rows.insert(file.session_id.clone(), row);
-    }
-
-    fn enumerate_locks(&self) -> Result<Vec<LockMetadata>, SessionError> {
-        self.lock_directory_reads.fetch_add(1, Ordering::Relaxed);
-        SessionLock::enumerate_locks(&self.store)
-    }
-
-    /// Ask the filesystem whether a rival holds one session's lock.
-    ///
-    /// Counted, because a probe transfers no bytes and no budget can see it.
-    pub(crate) fn probe_lock(&self, session_id: &str) -> Result<bool, SessionError> {
-        self.lock_probes.fetch_add(1, Ordering::Relaxed);
-        SessionLock::is_held(&self.store, session_id)
     }
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
@@ -550,10 +398,7 @@ mod tests {
         assert_eq!(cold.listings(), 2, "one read per enumeration");
         let listed = row(&cold, &second).expect("the new session's row");
         assert_eq!(listed.last_activity, modified(&store, &second));
-        assert_eq!(
-            (listed.tag, listed.archived, listed.locked),
-            (None, false, false)
-        );
+        assert_eq!((listed.tag, listed.archived), (None, false));
         assert_eq!(cold.stamp(&second), Some(modified(&store, &second)));
     }
 
@@ -727,56 +572,5 @@ mod tests {
         std::fs::create_dir(&database).expect("a directory in its place");
         assert!(cold.enumerate(|_| false).is_err());
         assert!(row(&cold, &id).is_some());
-    }
-
-    /// The lock sweep finds a rival's hold with one probe, and reads a lock
-    /// nobody holds as free without probing it. A session this host holds is
-    /// never asked about.
-    #[test]
-    fn a_sweep_finds_a_rivals_hold_and_probes_nothing_else() {
-        let (_dir, store, cold) = fixture();
-        let held = stored(&store);
-        let free = stored(&store);
-        let rival = SessionLock::try_acquire(&store, &held, "rival")
-            .expect("take the lock")
-            .expect("nobody holds it");
-
-        cold.enumerate(|_| false).expect("enumerate");
-        assert!(row(&cold, &held).expect("a row").locked);
-        assert!(!row(&cold, &free).expect("a row").locked);
-        assert_eq!(cold.locked(), vec![held.clone()]);
-        assert_eq!(cold.lock_probes(), 1, "only the lock with a holder record");
-        assert_eq!(cold.lock_directory_reads(), 1);
-
-        cold.enumerate(|id| id == held).expect("enumerate");
-        assert_eq!(cold.lock_probes(), 1, "its own lock is not probed");
-
-        drop(rival);
-        cold.enumerate(|_| false).expect("enumerate");
-        assert!(!row(&cold, &held).expect("a row").locked);
-        assert_eq!(cold.lock_probes(), 1, "a released lock carries no record");
-    }
-
-    /// An acquire's answer that lands while a sweep reads the locks outranks
-    /// what the sweep found, also when it repeats the bit the sweep started
-    /// from.
-    #[test]
-    fn a_sweep_does_not_override_a_newer_lock_publication() {
-        let (_dir, store, cold) = fixture();
-        let id = stored(&store);
-        for locked in [true, false] {
-            cold.note_locked(&id, locked);
-            let before = Arc::clone(&cold.cache().lock_publication);
-            cold.note_locked(&id, !locked);
-            cold.note_locked(&id, locked);
-            cold.record_locked(&[(id.clone(), !locked)], &before);
-            assert_eq!(cold.locked().contains(&id), locked);
-        }
-        let before = Arc::clone(&cold.cache().lock_publication);
-        cold.record_locked(&[(id.clone(), true)], &before);
-        assert!(
-            cold.locked().contains(&id),
-            "an undisturbed sweep publishes"
-        );
     }
 }

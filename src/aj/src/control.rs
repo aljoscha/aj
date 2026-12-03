@@ -1101,14 +1101,7 @@ mod preview_tests {
         let before = host.sessions().await.expect("directory");
         assert_eq!(before.sessions.len(), 2);
         assert!(before.sessions.iter().all(|row| !row.live));
-        assert!(
-            before
-                .sessions
-                .iter()
-                .find(|row| row.id == id)
-                .expect("row")
-                .locked
-        );
+        assert!(SessionLock::is_held(&persistence, &id).expect("rival holds the session"));
         let ids: Vec<String> = before.sessions.iter().map(|row| row.id.clone()).collect();
         let local = collect(&Control::local(host.clone()), &ids).await;
         let remote = collect(&Control::remote(client.clone()), &ids).await;

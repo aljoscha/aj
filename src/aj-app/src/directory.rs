@@ -809,7 +809,6 @@ mod tests {
             host: None,
             unreachable: false,
             archived: false,
-            locked: false,
         }
     }
 
@@ -819,18 +818,6 @@ mod tests {
         SessionSummary {
             last_seq: None,
             live: false,
-            ..row(id, false, 0)
-        }
-    }
-
-    /// A row for a session a rival writer holds, so asking this peer for it
-    /// would be refused right now.
-    ///
-    /// No generation, which is what a peer that publishes none says. The
-    /// generation-carrying rows are [`held_at`] and [`free_at`].
-    fn held_row(id: &str) -> SessionSummary {
-        SessionSummary {
-            locked: true,
             ..row(id, false, 0)
         }
     }
@@ -1757,7 +1744,7 @@ mod tests {
             let _ = directory.apply(refusal(session, "locked"));
         }
         for rows in [
-            vec![held_row(FOCUSED), held_row(OTHER)],
+            vec![cold_row(FOCUSED), cold_row(OTHER)],
             vec![row(FOCUSED, false, 0), row(OTHER, false, 0)],
             vec![],
             vec![row(FOCUSED, false, 0), row(OTHER, false, 0)],

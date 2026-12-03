@@ -15,7 +15,7 @@
 //! read and a `stat` transfer no bytes, so a refresh that enumerates the store
 //! on every tick stays inside a byte budget, which is why the enumeration
 //! counts are asserted beside it: an enumeration point reads the store's
-//! listing once and its lock directory once, and a refresh reads neither.
+//! listing once, and a refresh does not enumerate.
 
 #![cfg(target_os = "linux")]
 
@@ -71,21 +71,12 @@ fn read_bytes() -> u64 {
 /// as an accidental content read.
 fn seed_cold_logs(sessions_dir: &std::path::Path) {
     let body = vec![0xff; LOG_BYTES];
-    // Every session ever minted has a lock file, and a released one carries no
-    // holder record, so this is the shape the lock sweep meets on a settled
-    // store: a dense directory, a stat each, and nothing to probe. Without
-    // these files the sweep would find an empty directory and the probe count
-    // below would be zero whatever the filter did.
-    let locks = sessions_dir.join("locks");
-    std::fs::create_dir_all(&locks).expect("locks dir");
     for i in 0..COLD_LOGS {
         std::fs::write(
             sessions_dir.join(format!("2020-01-01-00-00-00-{i:03}.jsonl")),
             &body,
         )
         .expect("write a cold log");
-        std::fs::write(locks.join(format!("2020-01-01-00-00-00-{i:03}.lock")), b"")
-            .expect("write a released lock file");
     }
 }
 
@@ -182,17 +173,6 @@ async fn jsonl_directory_io() {
         "composing a host is one enumeration point, which reads the store's \
          listing once: stamps, labels and archived bits come from that read",
     );
-    assert_eq!(
-        host.store_lock_directory_reads(),
-        1,
-        "and reads the lock directory once, not once per session",
-    );
-    assert_eq!(
-        host.store_lock_probes(),
-        0,
-        "a store whose sessions nobody holds is swept without a probe: all \
-         {COLD_LOGS} lock files are there and none carries a holder record",
-    );
 
     let listed = host.sessions().await.expect("sessions").sessions;
     assert_eq!(
@@ -222,8 +202,6 @@ async fn jsonl_directory_io() {
     let before = read_bytes();
     let builds = host.list_builds();
     let enumerations = host.store_listings();
-    let lock_enumerations = host.store_lock_directory_reads();
-    let lock_probes = host.store_lock_probes();
     // Every explicit listing below is an enumeration point, so the count is
     // attributable: what must not appear in it is a refresh.
     let mut polls = 0_u64;
@@ -259,8 +237,6 @@ async fn jsonl_directory_io() {
     }
     let read = read_bytes() - before;
     let enumerated = host.store_listings() - enumerations;
-    let locks_enumerated = host.store_lock_directory_reads() - lock_enumerations;
-    let probed = host.store_lock_probes() - lock_probes;
     assert!(polls > 1, "the measurement spans multiple live refreshes");
     assert!(
         host.list_builds() > builds,
@@ -283,16 +259,6 @@ async fn jsonl_directory_io() {
         enumerated, polls,
         "the host read its store's listing {enumerated} times over {polls} \
          explicit listings: an enumeration is one read, and a refresh is none",
-    );
-    assert_eq!(
-        locks_enumerated, polls,
-        "the host read the lock directory {locks_enumerated} times over {polls} \
-         explicit listings: the refresh is sweeping the locks",
-    );
-    assert_eq!(
-        probed, 0,
-        "the host probed {probed} locks over {polls} listings of a store nobody \
-         else holds: the record filter is not filtering",
     );
 }
 
@@ -366,7 +332,6 @@ async fn sqlite_directory_io() {
     );
     let builds = host.list_builds();
     let listings = host.store_listings();
-    let locks = host.store_lock_directory_reads();
     let before = read_bytes();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let refreshed = read_bytes() - before;
@@ -375,7 +340,6 @@ async fn sqlite_directory_io() {
         "the publisher ran in the measured window"
     );
     assert_eq!(host.store_listings(), listings);
-    assert_eq!(host.store_lock_directory_reads(), locks);
     assert!(
         refreshed < BUDGET,
         "automatic refreshes read {refreshed} bytes"

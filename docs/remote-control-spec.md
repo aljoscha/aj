@@ -1211,12 +1211,6 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   (`meta/<session id>.archived`), which the host reads and never writes: the
   archive command opens the session, which imports it. Absent reads false.
   Changed only by the archive command, deliberately with no create-time field.
-- `locked`: the session's advisory lock (section 4) is held by a writer
-  other than the publishing host. A session live in this host is never
-  `locked` on its own rows: the bit names a rival. A hint, never a gate:
-  the lock is the only authority and the bit may lag it in either
-  direction, so a client acts by attempting and reading the answer.
-  Absent reads false. A gateway relays it untouched.
 - `host`: which enrolled host the row belongs to, filled by a gateway
   and absent from a plain host's rows. Clients group by it and must not
   derive it from the id.
@@ -1742,8 +1736,9 @@ no preview text. The promises the host relies on:
 
 A host's group header reads the host's name (section 5.1), else its id,
 else its address. Rows show the session's tag where one is set, else an
-id-derived label. A row reported as `locked` can still be selected and
-attached.
+id-derived label. Lock availability is not listed. Selecting a session
+attempts attachment. If another writer holds it, the host returns `locked`
+with holder details when available (section 4).
 
 ## 9. Testing
 
