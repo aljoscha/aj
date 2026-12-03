@@ -8,8 +8,8 @@
 //! cannot be read yields no prompts and does not end the scan.
 //!
 //! [`recent_history_streaming`] ranks prompts by their recorded timestamps for
-//! history search. The session-ordered [`workspace_history`] collector serves the
-//! editor ring's bounded bootstrap. Both share the same prompt extraction rules.
+//! server-side history search. Editor recall uses client-local history and
+//! already-loaded session entries instead of scanning stored sessions.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -167,94 +167,6 @@ fn scan_recent(
         }
     }
     Ok(())
-}
-
-/// Collect the current workspace's submitted prompts, newest-first and
-/// deduplicated, capped at `max`.
-pub fn workspace_history(
-    persistence: &ProjectSessions,
-    max: usize,
-    cancel: &dyn Fn() -> bool,
-) -> Vec<PromptEntry> {
-    let mut out = Vec::new();
-    workspace_history_streaming(persistence, max, cancel, &mut |batch| out.extend(batch));
-    out
-}
-
-/// Stream the current workspace's submitted prompts to `emit`, one
-/// per-session batch at a time, in the same newest-first, deduplicated,
-/// `max`-capped order as [`workspace_history`].
-///
-/// A batch carries a single session's new (not-yet-seen) prompts so
-/// a UI rendering the list incrementally can append rows as the scan
-/// walks the on-disk logs rather than blocking on the whole walk. Empty
-/// batches (a session with no new prompts) are not emitted.
-pub fn workspace_history_streaming(
-    persistence: &ProjectSessions,
-    max: usize,
-    cancel: &dyn Fn() -> bool,
-    emit: &mut dyn FnMut(Vec<PromptEntry>),
-) {
-    let mut seen = HashSet::new();
-    let mut remaining = max;
-    collect_dir(persistence, &mut seen, &mut remaining, cancel, emit);
-}
-
-/// Walk sessions newest identity first, emitting each session's unseen prompts
-/// newest first. SQLite owns an identity once imported, even if its source file
-/// remains in the directory.
-fn collect_dir(
-    persistence: &ProjectSessions,
-    seen: &mut HashSet<String>,
-    remaining: &mut usize,
-    cancel: &dyn Fn() -> bool,
-    emit: &mut dyn FnMut(Vec<PromptEntry>),
-) {
-    if *remaining == 0 || cancel() {
-        return;
-    }
-    let sessions = match persistence.list_sessions() {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::debug!(
-                "could not list sessions in {}: {e}",
-                persistence.sessions_dir().display()
-            );
-            return;
-        }
-    };
-
-    for session in sessions {
-        if *remaining == 0 || cancel() {
-            return;
-        }
-        let prompts = scan_session_prompts(persistence, &session.session_id, cancel);
-        // A cancelled read is incomplete. Reversing it would expose older
-        // prompts before the unread newer ones.
-        if cancel() {
-            return;
-        }
-        let prompts = prompts.into_iter().rev().filter_map(|prompt| {
-            let text = prompt.entry.text.trim();
-            (!text.is_empty()).then(|| text.to_string())
-        });
-        let mut batch = Vec::new();
-        for text in prompts {
-            if *remaining == 0 {
-                break;
-            }
-            if seen.insert(text.clone()) {
-                batch.push(PromptEntry {
-                    text,
-                    project: None,
-                });
-                *remaining -= 1;
-            }
-        }
-        if !batch.is_empty() {
-            emit(batch);
-        }
-    }
 }
 
 fn scan_session_prompts(
@@ -421,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_history_uses_sqlite_authority_and_preserves_both_orders() {
+    fn recent_history_uses_sqlite_authority_across_projects() {
         let root = scratch_dir("mixed");
         let project = root.path().join("project");
         let other = root.path().join("other");
@@ -473,20 +385,6 @@ mod tests {
         assert!(persistence.in_database(newer).unwrap());
         assert!(project.join(format!("{newer}.jsonl")).exists());
 
-        let workspace = workspace_history(&persistence, 10, &|| false);
-        assert_eq!(
-            workspace
-                .iter()
-                .map(|p| p.text.as_str())
-                .collect::<Vec<_>>(),
-            ["sqlite", "shared", "latest recorded"]
-        );
-        assert!(workspace.iter().all(|p| p.project.is_none()));
-        assert_eq!(
-            workspace_history(&persistence, 1, &|| false),
-            workspace[..1]
-        );
-
         let mut recent = Vec::new();
         recent_history_streaming(&persistence, true, 10, &|| false, &mut |p| recent = p).unwrap();
         assert_eq!(
@@ -505,6 +403,11 @@ mod tests {
             recent[2].timestamp,
             crate::persistence::parse_session_id_created_at(newer).unwrap()
         );
+
+        recent_history_streaming(&persistence, false, 1, &|| false, &mut |p| recent = p).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].entry.text, "latest recorded");
+        assert!(recent[0].entry.project.is_none());
     }
 
     #[test]
@@ -516,20 +419,24 @@ mod tests {
             .collect();
         write_sqlite(dir.path(), "session", &lines);
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let history = workspace_history(&persistence, count, &|| false);
+        let mut history = Vec::new();
+        recent_history_streaming(&persistence, false, count, &|| false, &mut |p| history = p)
+            .unwrap();
         assert_eq!(history.len(), count);
         assert_eq!(
-            history.first().unwrap().text,
+            history.first().unwrap().entry.text,
             format!("prompt {}", count - 1)
         );
-        assert_eq!(history.last().unwrap().text, "prompt 0");
+        assert_eq!(history.last().unwrap().entry.text, "prompt 0");
 
         let polls = std::cell::Cell::new(0);
         let cancel = || {
             polls.set(polls.get() + 1);
             polls.get() >= 4
         };
-        let partial = workspace_history(&persistence, count, &cancel);
+        let mut partial = Vec::new();
+        recent_history_streaming(&persistence, false, count, &cancel, &mut |p| partial = p)
+            .unwrap();
         assert!(polls.get() >= 4, "must poll within a session");
         assert!(
             partial.is_empty(),
@@ -658,99 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_history_is_newest_first_and_deduped() {
-        let dir = scratch_dir("workspace");
-        write_sqlite(
-            dir.path(),
-            "2024-01-01-00-00-00",
-            &[user_line("first", "1"), user_line("second", "2")],
-        );
-        write_sqlite(
-            dir.path(),
-            "2024-02-01-00-00-00",
-            // `second` repeats. The newer occurrence wins and the older
-            // one is dropped.
-            &[user_line("second", "1"), user_line("third", "2")],
-        );
-
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let entries = workspace_history(&persistence, 2000, &|| false);
-        let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
-        // Newest file first, prompts within a file newest-first, then
-        // older files; `second` deduped to its newest position.
-        assert_eq!(texts, vec!["third", "second", "first"]);
-        assert!(entries.iter().all(|e| e.project.is_none()));
-    }
-
-    #[test]
-    fn workspace_history_streaming_emits_per_file_batches_deduped() {
-        let dir = scratch_dir("workspace-stream");
-        write_sqlite(
-            dir.path(),
-            "2024-01-01-00-00-00",
-            &[user_line("first", "1"), user_line("second", "2")],
-        );
-        write_sqlite(
-            dir.path(),
-            "2024-02-01-00-00-00",
-            // `second` repeats. The newer file's batch drops it as seen.
-            &[user_line("second", "1"), user_line("third", "2")],
-        );
-
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut batches: Vec<Vec<String>> = Vec::new();
-        workspace_history_streaming(&persistence, 2000, &|| false, &mut |batch| {
-            batches.push(batch.into_iter().map(|e| e.text).collect());
-        });
-        // One batch per file (newest file first); within a batch newest
-        // prompt first; `second` deduped out of the older file's batch.
-        assert_eq!(batches, vec![vec!["third", "second"], vec!["first"]]);
-    }
-
-    #[test]
-    fn workspace_history_streaming_stops_when_cancelled() {
-        let dir = scratch_dir("workspace-cancel");
-        write_sqlite(
-            dir.path(),
-            "2024-01-01-00-00-00",
-            &[user_line("first", "1")],
-        );
-        write_sqlite(
-            dir.path(),
-            "2024-02-01-00-00-00",
-            &[user_line("second", "1")],
-        );
-
-        // Trip the predicate after the first file's batch: the between-files
-        // check must break before reading the older file.
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let seen = std::cell::Cell::new(0usize);
-        let mut batches: Vec<Vec<String>> = Vec::new();
-        workspace_history_streaming(&persistence, 2000, &|| seen.get() > 0, &mut |batch| {
-            seen.set(seen.get() + 1);
-            batches.push(batch.into_iter().map(|e| e.text).collect());
-        });
-        assert_eq!(batches, vec![vec!["second"]]);
-    }
-
-    #[test]
-    fn workspace_history_respects_the_cap() {
-        let dir = scratch_dir("workspace-cap");
-        write_sqlite(
-            dir.path(),
-            "2024-01-01-00-00-00",
-            &[
-                user_line("a", "1"),
-                user_line("b", "2"),
-                user_line("c", "3"),
-            ],
-        );
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let entries = workspace_history(&persistence, 2, &|| false);
-        assert_eq!(entries.len(), 2, "cap honored: {entries:?}");
-    }
-
-    #[test]
     fn task_notifications_are_excluded() {
         let dir = scratch_dir("notices");
         write_sqlite(
@@ -762,8 +576,8 @@ mod tests {
             ],
         );
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let entries = workspace_history(&persistence, 2000, &|| false);
-        let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        let entries = read_session_prompts(&persistence, "2024-01-01-00-00-00", &|| false).unwrap();
+        let texts: Vec<&str> = entries.iter().map(|e| e.entry.text.as_str()).collect();
         assert_eq!(texts, vec!["real prompt"], "harness notice excluded");
     }
 }

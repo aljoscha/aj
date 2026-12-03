@@ -74,7 +74,7 @@ pub use log::{
     validate_session_env,
 };
 pub use persistence::{ProjectSessions, SessionListing, SessionMetadata, SessionPreview};
-pub use prompt_history::{PromptEntry, workspace_history, workspace_history_streaming};
+pub use prompt_history::PromptEntry;
 pub use repair::{
     answer_tool_call, repair_interrupted_tool_uses, turn_unanswered, unanswered_spawns,
     unanswered_tool_calls,

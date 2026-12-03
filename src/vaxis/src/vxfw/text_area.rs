@@ -33,7 +33,7 @@
 //! so a flex-0 host slot grows with content up to the cap and scrolls beyond.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -521,7 +521,7 @@ struct AtomicSegment<'a> {
     start_index: usize,
 }
 
-/// Shared submitted/workspace prompts for [`TextArea`] recall. Cloning this
+/// Shared submitted/replayed prompts for [`TextArea`] recall. Cloning this
 /// handle shares entries, not editing state or unsent drafts. A default handle
 /// starts empty. Each standalone editor creates its own handle.
 #[derive(Clone, Default)]
@@ -1038,7 +1038,7 @@ impl TextArea {
 
     // -- History --
 
-    /// Uses `history` for submitted/workspace prompt recall. Reattaching the
+    /// Uses `history` for submitted/replayed prompt recall. Reattaching the
     /// same handle is a no-op. Changing handles ends recall browsing without
     /// changing the document or undo state. Remembered drafts remain private
     /// and are placed after the new history's existing entries.
@@ -1109,13 +1109,36 @@ impl TextArea {
         self.history_draft.clear();
     }
 
+    /// Adds previously unknown replayed entries to recent recall, oldest first.
+    /// Existing entries keep their positions so another editor's browse and
+    /// private return draft remain valid. The document is unchanged.
+    pub fn replay_history(&mut self, entries: &[String]) {
+        let mut history = self.history.0.borrow_mut();
+        for text in entries.iter().filter(|text| !text.trim().is_empty()) {
+            if history.entries.values().any(|entry| entry == text) {
+                continue;
+            }
+            let position = history.reserve_position();
+            history.entries.insert(position, text.clone());
+        }
+        trim_history(&mut history.entries);
+    }
+
     /// Prepends older shared entries, oldest-first and verbatim. Existing
-    /// prompts remain newest, with no duplicate or whitespace filtering.
+    /// prompts remain newest. Duplicate texts and whitespace-only entries are
+    /// skipped, keeping the newest occurrence of each seeded text.
     /// Browsing editors retain their position and private pre-recall draft,
     /// and can navigate into seeded entries. Only the oldest shared entries
     /// are dropped to enforce [`Self::HISTORY_LIMIT`].
     pub fn seed_history(&mut self, entries: &[String]) {
         let mut history = self.history.0.borrow_mut();
+        let mut seen: HashSet<&str> = history.entries.values().map(String::as_str).collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .rev()
+            .filter(|text| !text.trim().is_empty() && seen.insert(text.as_str()))
+            .cloned()
+            .collect();
         // Bootstrap precedes even private drafts reserved before any submission.
         let end = history
             .entries
@@ -1124,9 +1147,10 @@ impl TextArea {
         let start = end - i64::try_from(entries.len()).expect("history count fits i64");
         history.entries.extend(
             entries
-                .iter()
+                .into_iter()
+                .rev()
                 .zip(start..end)
-                .map(|(text, position)| (position, text.clone())),
+                .map(|(text, position)| (position, text)),
         );
         trim_history(&mut history.entries);
     }
@@ -5016,6 +5040,68 @@ mod tests {
                 assert_eq!(ed.text(), expected, "browse exit: {exit}");
             }
         }
+    }
+
+    #[test]
+    fn replay_and_file_history_merge_without_duplicate_prompts_or_lost_drafts() {
+        for file_first in [true, false] {
+            let mut ed = editor();
+            let file = ["old".into(), "same".into(), "old".into(), " ".into()];
+            if file_first {
+                ed.seed_history(&file);
+            }
+            ed.remember_draft("private draft");
+            ed.replay_history(&["same".into(), "session tail".into()]);
+            ed.add_to_history("live submission");
+            if !file_first {
+                ed.seed_history(&file);
+            }
+            let expected = if file_first {
+                [
+                    "live submission",
+                    "session tail",
+                    "private draft",
+                    "old",
+                    "same",
+                    "same",
+                ]
+            } else {
+                [
+                    "live submission",
+                    "session tail",
+                    "same",
+                    "private draft",
+                    "old",
+                    "old",
+                ]
+            };
+            for expected in expected {
+                send(&mut ed, &key(Key::UP, Modifiers::empty()));
+                assert_eq!(ed.text(), expected, "file first: {file_first}");
+            }
+        }
+    }
+
+    #[test]
+    fn replay_in_another_editor_preserves_a_parked_browse() {
+        let history = EditorHistory::default();
+        let mut a = editor();
+        let mut b = editor();
+        a.set_history(history.clone());
+        b.set_history(history);
+        a.add_to_history("older");
+        a.add_to_history("newer");
+        a.set_text("private draft");
+        send(&mut a, &ctrl('a'));
+        send(&mut a, &key(Key::UP, Modifiers::empty()));
+        assert_eq!(a.text(), "newer");
+        b.replay_history(&["older".into(), "newer".into()]);
+        send(&mut a, &key(Key::UP, Modifiers::empty()));
+        assert_eq!(a.text(), "older");
+        send(&mut a, &key(Key::DOWN, Modifiers::empty()));
+        assert_eq!(a.text(), "newer");
+        send(&mut a, &key(Key::DOWN, Modifiers::empty()));
+        assert_eq!(a.text(), "private draft");
     }
 
     #[test]

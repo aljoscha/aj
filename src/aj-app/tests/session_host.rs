@@ -1690,7 +1690,15 @@ async fn continue_resumes_an_interrupted_turn_once() {
         assistant_text(&client.pump_until_idle().await),
         "the thing is done"
     );
-    let prompts = aj_session::workspace_history(&revived.persistence, 10, &|| false);
+    let mut prompts = Vec::new();
+    aj_session::prompt_history::recent_history_streaming(
+        &revived.persistence,
+        false,
+        10,
+        &|| false,
+        &mut |p| prompts = p,
+    )
+    .unwrap();
     assert_eq!(prompts.len(), 1, "continuing adds no user message");
     assert!(matches!(
         revived.host.command(&session, Command::Continue).await,
@@ -1776,9 +1784,18 @@ async fn queued_input_survives_a_restart_and_is_delivered_once() {
     harness.prompt(&session, "queued").await;
     harness.host.shutdown().await;
     let prompts = |harness: &Harness| {
-        let mut texts: Vec<_> = aj_session::workspace_history(&harness.persistence, 10, &|| false)
+        let mut history = Vec::new();
+        aj_session::prompt_history::recent_history_streaming(
+            &harness.persistence,
+            false,
+            10,
+            &|| false,
+            &mut |p| history = p,
+        )
+        .unwrap();
+        let mut texts: Vec<_> = history
             .into_iter()
-            .map(|entry| entry.text)
+            .map(|prompt| prompt.entry.text)
             .collect();
         texts.reverse();
         texts

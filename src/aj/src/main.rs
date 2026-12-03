@@ -70,6 +70,7 @@ mod gateway;
 mod goal_ui;
 mod host_picker;
 mod image_store;
+mod input_history;
 mod interactive;
 mod keymap;
 mod login;

@@ -1124,6 +1124,21 @@ for a host setting.
   it could not read once in `incomplete` `[{host, message}]`, keeping the other
   hosts' rows. Owning hosts are read concurrently within one batch deadline,
   so stalled hosts do not delay healthy reads behind timeout waves.
+
+The interactive client's Ctrl+R searches these host-side prompt histories.
+Up/Ctrl+P instead recalls client-local submissions from `$AJ_HOME/history.jsonl`
+(`~/.aj/history.jsonl` by default), shared across projects and destinations.
+The file contains JSONL records with `session_id`, Unix-seconds `ts`, and
+`text`. Submission appends are best-effort, ordered per client, and locked
+across clients. Recall does not live-refresh other clients' appends. Only the
+most recent editor-sized tail is read at startup. The file is not trimmed.
+The loaded main-thread user messages from each newly attached model are merged
+into recent recall without fetching earlier pages or writing replayed text to
+the file. Replay adds only text not already in recall, leaving existing browse
+positions intact. Duplicate file seed text is shown once. Unsent drafts remain
+private to their editor and are not written. Recall stores text, not image attachments.
+None of this changes whether a host accepted a prompt.
+
 - `GET /v1/sessions/{id}/prompt-history/stream`: submitted prompts from the
   focused session's workspace on its owning host. A gateway forwards this read
   to that host, not to the client's workspace.

@@ -27,6 +27,10 @@ A new session or a new branch is a draft until the user acts on it: sends a
 prompt, sets a goal. That action creates it and is stored with it. A draft that
 is left leaves nothing behind.
 
+A client may keep a best-effort recall file of submitted text. This is an
+editing aid, not evidence that a host accepted a prompt. Replaying a session
+does not write to that file.
+
 When a case is not in the table, apply the test. When the test is unclear, ask.
 
 ## Rules

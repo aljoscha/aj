@@ -87,8 +87,15 @@ fn legacy_session(store: &ProjectSessions, text: &str) -> (String, std::path::Pa
 }
 
 fn prompts(store: &ProjectSessions) -> Vec<String> {
-    let history = aj_session::workspace_history(store, 10, &|| false);
-    history.into_iter().map(|entry| entry.text).collect()
+    let mut history = Vec::new();
+    aj_session::prompt_history::recent_history_streaming(store, false, 10, &|| false, &mut |p| {
+        history = p
+    })
+    .unwrap();
+    history
+        .into_iter()
+        .map(|prompt| prompt.entry.text)
+        .collect()
 }
 
 #[test]

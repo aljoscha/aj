@@ -1083,7 +1083,16 @@ mod tests {
         assert!(!listed[0].metadata.is_stored());
         assert_eq!(listed[0].tag, None, "the label sidecar is not read");
         assert!(listed[0].archived, "the marker is");
-        assert!(crate::workspace_history(&persistence, 10, &|| false).is_empty());
+        let mut history = Vec::new();
+        crate::prompt_history::recent_history_streaming(
+            &persistence,
+            false,
+            10,
+            &|| false,
+            &mut |p| history = p,
+        )
+        .unwrap();
+        assert!(history.is_empty());
         assert!(persistence.read_entries(&id).is_err());
 
         for refused in [
@@ -1122,10 +1131,15 @@ mod tests {
         assert!(listed[0].metadata.is_stored());
         assert_eq!(listed[0].tag.as_deref(), Some("fix-auth"));
         assert!(listed[0].archived);
-        assert_eq!(
-            crate::workspace_history(&persistence, 10, &|| false).len(),
-            1
-        );
+        crate::prompt_history::recent_history_streaming(
+            &persistence,
+            false,
+            10,
+            &|| false,
+            &mut |p| history = p,
+        )
+        .unwrap();
+        assert_eq!(history.len(), 1);
 
         // The database is the session now, and the marker kept beside the
         // file says nothing.

@@ -215,8 +215,7 @@ struct World {
     /// registry: the flow runs here, where the browser is, and the result is
     /// stored through Control. In connect mode the store itself is never read.
     auth: AuthStorage,
-    /// This process's project sessions store. The ring bootstrap reads it only
-    /// for local runs. Host-facing overlays read through Control.
+    #[cfg(test)]
     persistence: ProjectSessions,
     /// Environment armed for every create this invocation performs. It stays
     /// with the frontend rather than the host so unrelated remote creates on
@@ -377,6 +376,7 @@ async fn build_world(
         config_layers,
         catalog,
         auth: auth.clone(),
+        #[cfg(test)]
         persistence: persistence.clone(),
         launch_env,
     };
@@ -503,7 +503,7 @@ async fn build_connect_world(
     layers: ConfigLayers,
     diagnostics: &[ConfigDiagnostic],
     auth: &AuthStorage,
-    persistence: &ProjectSessions,
+    _persistence: &ProjectSessions,
 ) -> Result<World> {
     let config = layers.effective();
     let keybinding_problems = aj_app::actions::install_keybindings(config.keybindings.clone());
@@ -545,7 +545,8 @@ async fn build_connect_world(
         config_layers,
         catalog,
         auth: auth.clone(),
-        persistence: persistence.clone(),
+        #[cfg(test)]
+        persistence: _persistence.clone(),
         launch_env: args.launch_env().map_err(|err| anyhow!("--env: {err}"))?,
     };
     world.resume = Some(Resume::launched(&world));
@@ -3489,11 +3490,8 @@ async fn handle_steer(world: &mut World, shell: &Rc<RefCell<Shell>>) {
         } else {
             shell.borrow().view().editor.borrow_mut().clear();
             shell
-                .borrow()
-                .view()
-                .editor
                 .borrow_mut()
-                .add_to_history(&draft);
+                .remember_submission(world.session(), &draft);
             handle_editor_submit(world, shell, draft).await;
         }
         return;
@@ -3522,11 +3520,8 @@ async fn handle_steer(world: &mut World, shell: &Rc<RefCell<Shell>>) {
     match steered {
         Ok(_) if !text.is_empty() => {
             shell
-                .borrow()
-                .view()
-                .editor
                 .borrow_mut()
-                .add_to_history(&text);
+                .remember_submission(world.session(), &text);
             shell
                 .borrow()
                 .view()
@@ -5649,51 +5644,6 @@ fn spawn_session_export(control: &Control, session: &str, tx: &UnboundedSender<S
     });
 }
 
-/// Bootstrap the editor's prompt-history ring from the workspace's session
-/// logs on a blocking thread, delivering the entries (oldest-first) to the
-/// drive loop over the returned receiver.
-///
-/// `None` over a connection, where the ring holds this run's own submissions
-/// and nothing else. The scan reads this process's store, keyed on this
-/// machine's git root, while the session being driven lives on another
-/// machine: a seeded entry would be a prompt from unrelated work on this
-/// machine, loaded into the editor and one Enter away from being submitted
-/// into a session it was never typed for. Up serves what this run typed over
-/// a connection, and an empty ring is not an event.
-/// Those submissions stay because they were typed at this keyboard, whichever
-/// machine holds the session they went to, and up-to-repeat-what-I-just-typed
-/// is what the ring is for.
-///
-/// The scan reads the stored sessions (blocking IO), so it runs off the loop
-/// and never delays first paint. We reuse the shared
-/// [`aj_session::workspace_history`] scanner, capped at the editor's own
-/// [`TextArea::HISTORY_LIMIT`]
-/// since the ring keeps no more. The scanner returns entries newest-first;
-/// we reverse to oldest-first for [`TextArea::seed_history`], which splices
-/// them in beneath any prompts submitted this session so an Up press still
-/// reaches the most-recent live submission first.
-fn spawn_prompt_history_bootstrap(world: &World) -> Option<UnboundedReceiver<Vec<String>>> {
-    if world.control.is_remote() {
-        return None;
-    }
-    let persistence = world.persistence.clone();
-    let (tx, rx) = unbounded_channel();
-    tokio::task::spawn_blocking(move || {
-        // Stop the walk once the receiver is gone (the app is quitting before
-        // the ring was seeded): the scan runs on the blocking pool and would
-        // otherwise pin process shutdown.
-        let cancel = || tx.is_closed();
-        let mut entries: Vec<String> =
-            aj_session::workspace_history(&persistence, TextArea::HISTORY_LIMIT, &cancel)
-                .into_iter()
-                .map(|e| e.text)
-                .collect();
-        entries.reverse();
-        let _ = tx.send(entries);
-    });
-    Some(rx)
-}
-
 /// Receive from an optional channel. An absent receiver pends forever,
 /// disabling its `tokio::select!` arm.
 async fn recv_optional<T>(rx: Option<&mut UnboundedReceiver<T>>) -> Option<T> {
@@ -5942,6 +5892,7 @@ struct SessionView {
     submitted: Rc<RefCell<Option<String>>>,
     image_store: Rc<RefCell<ImageStore>>,
     image_generation: Cell<u64>,
+    recall_generation: Cell<Option<u64>>,
     autocomplete_rx: RefCell<UnboundedReceiver<AutocompleteDelivery>>,
 }
 
@@ -6041,6 +5992,7 @@ impl SessionView {
             submitted,
             image_store,
             image_generation,
+            recall_generation: Cell::new(None),
             autocomplete_rx: RefCell::new(autocomplete_rx),
         }
     }
@@ -6076,6 +6028,7 @@ struct Shell {
     attachments: RefCell<ImageAttachments>,
     views: Rc<RefCell<SessionViews>>,
     history: vaxis::vxfw::EditorHistory,
+    input_history: Option<crate::input_history::InputHistory>,
     /// The keymap controller wrapping the base layout. Drawn (and thereby
     /// placed on the focus path) by [`Shell::draw`], which also appends
     /// the overlay children to its surface so an open overlay is a
@@ -6563,6 +6516,7 @@ impl Shell {
             attachments: RefCell::new(ImageAttachments::default()),
             views,
             history: vaxis::vxfw::EditorHistory::default(),
+            input_history: None,
             keymap,
             keymap_ctx,
             sidebar,
@@ -6817,6 +6771,38 @@ impl Shell {
             .editor
             .borrow_mut()
             .insert_atomic_token(&marker);
+    }
+
+    fn remember_submission(&mut self, session: &str, text: &str) {
+        self.view().editor.borrow_mut().add_to_history(text);
+        if let Some(history) = &mut self.input_history {
+            history.record(session, text);
+        }
+    }
+
+    /// Use the already-loaded main-thread tail once per model incarnation.
+    /// Reconnects that keep the model and scrolling older pages do not reorder
+    /// recall. Replayed text is never written to the client's history file.
+    fn seed_session_recall(&self) {
+        let view = self.view();
+        let chat = view.chat.borrow();
+        if view.recall_generation.get() == Some(chat.generation()) {
+            return;
+        }
+        view.recall_generation.set(Some(chat.generation()));
+        let entries: Vec<String> = chat
+            .transcript(AgentId::Main)
+            .into_iter()
+            .flat_map(|transcript| transcript.entries())
+            .filter_map(|entry| match &entry.kind {
+                aj_app::chat::EntryKind::User(user) => Some(user.joined_text()),
+                _ => None,
+            })
+            .rev()
+            .take(TextArea::HISTORY_LIMIT)
+            .collect();
+        let entries: Vec<String> = entries.into_iter().rev().collect();
+        view.editor.borrow_mut().replay_history(&entries);
     }
 
     fn wire_view(&self, view: &SessionView) {
@@ -7450,14 +7436,14 @@ pub async fn run(args: Args) -> Result<()> {
     // source, so this is inert for `dark` / `light` with no override).
     let mut theme_watch = ThemeWatch::install(&theme_name);
 
-    // Bootstrap the editor's prompt-history ring from the workspace's session
-    // logs. The scan runs off the loop (blocking IO) and `drive`'s seed arm
-    // installs the result once it lands, so a large backlog never delays first
-    // paint. Every editor shares this workspace history, so the scan runs only
-    // once for the application. `drive` clears
-    // the receiver after the one delivery, making its arm a no-op thereafter,
-    // and pends forever on the `None` a connection answers with.
-    let mut prompt_history_rx = spawn_prompt_history_bootstrap(&world);
+    // Recall belongs to this keyboard even when the host is remote. The
+    // bounded file read runs off the input loop and seeds beneath live recall.
+    let mut prompt_history_rx = aj_conf::aj_home().map(|home| {
+        let history = crate::input_history::InputHistory::new(home.join("history.jsonl"));
+        let rx = history.load(TextArea::HISTORY_LIMIT);
+        shell.borrow_mut().input_history = Some(history);
+        rx
+    });
 
     // Outer session loop. Each iteration drives one focused session; a
     // new-session, resume or branch request exits `drive` with the matching
@@ -7498,6 +7484,10 @@ pub async fn run(args: Args) -> Result<()> {
             server.stop_accepting();
         }
         finish_presentation_saves(&shell).await;
+        let history = shell.borrow_mut().input_history.take();
+        if let Some(mut history) = history {
+            history.settle().await;
+        }
         let banner = ExitBanner::collect(&world).await;
         if let Some(server) = server {
             let host = world
@@ -8029,6 +8019,11 @@ async fn drive(
             });
             app.request_redraw();
         }
+        // Live also describes a client before its first State frame. Its
+        // initial attach must have landed before this generation is seeded.
+        if world.client().holds_attachment() && world.client().attach_phase() == Attach::Live {
+            shell.borrow().seed_session_recall();
+        }
         // Input predicates must describe the selected session even for a key
         // already buffered when this drive invocation starts.
         sync_keymap_ctx(world, shell);
@@ -8273,10 +8268,10 @@ async fn drive(
                             // duplicate entry. In-session submissions stay the
                             // most-recent entries an Up press reaches, with the
                             // disk seed spliced in beneath (see
-                            // `spawn_prompt_history_bootstrap`). Recording it
+                            // `InputHistory::load`). Recording it
                             // before the branch resolution below means the
                             // prompt survives a failed branch.
-                            shell.borrow().view().editor.borrow_mut().add_to_history(&text);
+                            shell.borrow_mut().remember_submission(world.session(), &text);
                             // With a branch anchor armed, submit resolves the
                             // branch instead of starting a turn: a refusal
                             // stays in the session, a resolution breaks out
@@ -32541,11 +32536,20 @@ mod tests {
             )
             .expect("the prompt");
         }
-        let scanned: Vec<String> =
-            aj_session::workspace_history(persistence, TextArea::HISTORY_LIMIT, &|| false)
-                .into_iter()
-                .map(|entry| entry.text)
-                .collect();
+        let mut scanned = Vec::new();
+        aj_session::prompt_history::recent_history_streaming(
+            persistence,
+            false,
+            TextArea::HISTORY_LIMIT,
+            &|| false,
+            &mut |entries| {
+                scanned = entries
+                    .into_iter()
+                    .map(|prompt| prompt.entry.text)
+                    .collect()
+            },
+        )
+        .expect("scan stored prompts");
         assert!(
             scanned.contains(&prompt.to_string()),
             "the store holds no prompt to leak, so the test that reads it \
@@ -32553,54 +32557,167 @@ mod tests {
         );
     }
 
-    /// Over a connection the ring is seeded from nothing. The scan reads this
-    /// client's store, keyed on this machine's git root, and the session being
-    /// driven is on another machine: a seeded entry is one Up press away from
-    /// being submitted into a session it was never typed for.
-    ///
-    /// The pair to the `Ctrl+R` refusal above, which answers about the same
-    /// store. This is the deterministic half of the fix: no receiver means no
-    /// delivery can race an Up press.
     #[tokio::test]
-    async fn a_connection_seeds_the_recall_ring_from_nothing() {
-        let dir = TempDir::new().expect("tempdir");
-        let remote = RemoteHost::start(&dir, "streaming-text").await;
-        let world = connect_world(&dir, &remote, &["--new"]).await;
-        store_holding_a_prompt(&world.persistence, "prompt-typed-on-the-client");
-
-        assert!(
-            spawn_prompt_history_bootstrap(&world).is_none(),
-            "a connection asked this machine's store for the ring's contents",
-        );
-        remote.shutdown().await;
-    }
-
-    /// A local run is unchanged: the ring is seeded from the store the session
-    /// itself lives in, which is what makes Up reach a prompt from yesterday.
-    #[tokio::test]
-    async fn a_local_run_seeds_the_recall_ring_from_its_own_store() {
-        let dir = TempDir::new().expect("tempdir");
-        let world = scripted_world_with_layers(&dir, "streaming-text", default_layers()).await;
-        store_holding_a_prompt(&world.persistence, "prompt-from-an-earlier-session");
-
-        let mut rx = spawn_prompt_history_bootstrap(&world)
-            .expect("a local run seeds the ring from its own store");
-        let seeded = crate::remote::tests::bounded("the scan to deliver", rx.recv())
+    async fn local_and_remote_resume_seed_only_the_loaded_session_tail() {
+        let dir = TempDir::new().unwrap();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+        log.set_system_prompt("system".into()).unwrap();
+        for i in 0..450 {
+            log.append(
+                AgentId::Main,
+                aj_session::LogEntryKind::Message {
+                    message: aj_agent::message::AgentMessage::wire(
+                        aj_models::types::Message::User(aj_models::types::UserMessage::text(
+                            format!("session prompt {i}"),
+                        )),
+                    ),
+                },
+            )
+            .unwrap();
+        }
+        let session = log.session_id().to_string();
+        drop(log);
+        for remote_mode in [false, true] {
+            let remote = if remote_mode {
+                Some(RemoteHost::start(&dir, "streaming-text").await)
+            } else {
+                None
+            };
+            let auth = AuthStorage::for_test(dir.path().join("client-auth.json"));
+            let mut world = match &remote {
+                Some(remote) => {
+                    let url = remote.url();
+                    let args = Args::parse_from(["aj", "connect", &url, &session]);
+                    let connected = dial(remote, &client_config(), &nothing_stated(), &[&session])
+                        .await
+                        .unwrap();
+                    build_connect_world(
+                        &args,
+                        connected,
+                        default_layers(),
+                        &[],
+                        &auth,
+                        &persistence,
+                    )
+                    .await
+                    .unwrap()
+                }
+                None => {
+                    let args = Args::parse_from([
+                        "aj",
+                        "--scripted",
+                        "streaming-text",
+                        "continue",
+                        &session,
+                    ]);
+                    build_world(&args, default_layers(), &[], &auth, &persistence, None)
+                        .await
+                        .unwrap()
+                }
+            };
+            let shell = shell_for(&world);
+            // Before the first State frame, the client is Live but holds no
+            // attachment. Let the input loop run in that real startup state.
+            assert_eq!(world.client().attach_phase(), Attach::Live);
+            assert!(!world.client().holds_attachment());
+            let stream = world.stream.take();
+            let (mut app, writer, root) = app_over(&shell).await;
+            let (mut theme_watch, mut rx) = drive_parts();
+            drop(writer);
+            drive(
+                &mut app,
+                &root,
+                &shell,
+                &mut world,
+                &mut theme_watch,
+                &mut rx,
+            )
             .await
-            .expect("the scan delivers once");
-        assert!(
-            seeded.contains(&"prompt-from-an-earlier-session".to_string()),
-            "the scan found the store's own prompts: {seeded:?}",
-        );
-        shut_down(&world).await;
+            .unwrap();
+            assert_eq!(shell.borrow().view().recall_generation.get(), None);
+            world.stream = stream;
+            world = launched(world).await;
+            let loaded_prompts = world
+                .chat
+                .borrow()
+                .transcript(AgentId::Main)
+                .unwrap()
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::User(_)))
+                .count();
+            assert!(
+                loaded_prompts > 0 && loaded_prompts < 450,
+                "fixture must load a partial tail"
+            );
+            let path = dir.path().join("history.jsonl");
+            shell.borrow_mut().input_history =
+                Some(crate::input_history::InputHistory::new(path.clone()));
+            let (mut app, mut writer, root) = app_over(&shell).await;
+            let (mut theme_watch, mut rx) = drive_parts();
+            writer.write_all(b"\x1b[A").unwrap();
+            drop(writer);
+            drive(
+                &mut app,
+                &root,
+                &shell,
+                &mut world,
+                &mut theme_watch,
+                &mut rx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                shell.borrow().view().editor.borrow().text(),
+                "session prompt 449"
+            );
+            // No re-seed on re-entering the loop. Walk past the whole tail:
+            // unloaded prompts are unavailable, and no extra history was fetched.
+            let (mut app, mut writer, root) = app_over(&shell).await;
+            for _ in 0..loaded_prompts {
+                writer.write_all(b"\x1b[A").unwrap();
+            }
+            drop(writer);
+            drive(
+                &mut app,
+                &root,
+                &shell,
+                &mut world,
+                &mut theme_watch,
+                &mut rx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                shell.borrow().view().editor.borrow().text(),
+                format!(
+                    "session prompt {}",
+                    450 - loaded_prompts.min(TextArea::HISTORY_LIMIT)
+                )
+            );
+            assert_eq!(
+                world
+                    .chat
+                    .borrow()
+                    .transcript(AgentId::Main)
+                    .unwrap()
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, EntryKind::User(_)))
+                    .count(),
+                loaded_prompts
+            );
+            assert!(!path.exists(), "replay must not write client history");
+            if let Some(remote) = remote {
+                remote.shutdown().await;
+            } else {
+                shut_down(&world).await;
+            }
+        }
     }
 
-    /// A delivered seed reaches the editor's ring: the drive loop's seed arm
-    /// splices it in and an Up press produces it.
-    ///
-    /// The arm had no coverage at all, which is why the ring's mode-blindness
-    /// had nothing to fail. Delivered before the loop reads a byte, so the
-    /// scan's landing cannot race the keystroke.
+    /// The asynchronous file seed reaches recall through the real drive loop.
     #[tokio::test]
     async fn a_delivered_ring_seed_reaches_the_editor() {
         let dir = TempDir::new().expect("tempdir");
@@ -32639,19 +32756,8 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// Over a connection Up still reaches what this run submitted, and reaches
-    /// nothing else. The ring keeps the prompts typed at this keyboard, which
-    /// carry no confusion about which machine they came from.
-    ///
-    /// Every byte travels the real path with the ring wired the way `run`
-    /// wires it. Two Up presses, because the client store's prompts would sit
-    /// BENEATH the live submission ([`TextArea::seed_history`] splices them in
-    /// under it): one press reaches the submission whether or not the store
-    /// leaked, and the second is where a leak surfaces. The submission has to
-    /// have landed for either to mean anything, so the host is asked whether it
-    /// did.
     #[tokio::test]
-    async fn up_over_a_connection_recalls_this_runs_own_prompt() {
+    async fn remote_submissions_use_client_history_not_the_clients_session_store() {
         let dir = TempDir::new().expect("tempdir");
         let remote = RemoteHost::start(&dir, "streaming-text").await;
         let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
@@ -32659,7 +32765,15 @@ mod tests {
         let session = world.session().to_string();
         let before = durable_seq(&remote, &session).await;
         let (mut app, mut writer, root) = app_over(&shell).await;
-        let mut prompt_history_rx = spawn_prompt_history_bootstrap(&world);
+        let path = dir.path().join("history.jsonl");
+        let mut history = crate::input_history::InputHistory::new(path.clone());
+        history.record("another-host", "client file prompt");
+        history.settle().await;
+        let mut loaded = history.load(TextArea::HISTORY_LIMIT);
+        let (tx, rx) = unbounded_channel();
+        tx.send(loaded.recv().await.unwrap()).unwrap();
+        shell.borrow_mut().input_history = Some(history);
+        let mut prompt_history_rx = Some(rx);
         let (mut theme_watch, _) = drive_parts();
 
         // Typed, submitted, recalled twice, then EOF. All buffered before the
@@ -32692,9 +32806,16 @@ mod tests {
         );
         assert_eq!(
             shell.borrow().view().editor.borrow().text(),
-            "remote work",
-            "a second Up walked past this run's own prompts into the client's \
-             store",
+            "client file prompt",
+            "Up reaches the local file, not unrelated client session transcripts",
+        );
+        let mut history = shell.borrow_mut().input_history.take().unwrap();
+        history.settle().await;
+        let mut reopened =
+            crate::input_history::InputHistory::new(path).load(TextArea::HISTORY_LIMIT);
+        assert_eq!(
+            reopened.recv().await.unwrap(),
+            ["client file prompt", "remote work"]
         );
         remote.shutdown().await;
     }
