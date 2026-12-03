@@ -303,6 +303,8 @@ struct Fold {
     /// Agents with a message walked. A settings entry shows a notice only
     /// for these: the entries that seed a thread stay silent.
     seen_message: HashSet<AgentId>,
+    /// Last goal walked, including entries before the visible window.
+    goal_id: Option<String>,
     /// Responses before this position are not counted: the walk started
     /// with what they reported (see [`Self::starting`]).
     counted_from: u64,
@@ -581,11 +583,25 @@ impl Fold {
                 let text = format!("Environment set to [{keys}].");
                 self.state_notice(agent, entry, text, keep, out);
             }
-            // Model-facing or host state: a goal reaches a client in the
-            // host's `state`, and a run's spawn and end show as its box
-            // (see `bracket`).
+            LogEntryKind::GoalChange { goal } => {
+                let next_id = goal.as_ref().map(|goal| goal.id.clone());
+                if next_id != self.goal_id
+                    && let Some(goal) = goal
+                    && out.shows(keep, agent)
+                {
+                    record_notice(
+                        out.chat,
+                        agent,
+                        NoticeLevel::Info,
+                        format!("Goal:\n{}", goal.objective),
+                        Some(&entry.id),
+                    );
+                }
+                self.goal_id = next_id;
+            }
+            // Model-facing or host state. A run's spawn and end show as
+            // its box (see `bracket`).
             LogEntryKind::SystemPrompt { .. }
-            | LogEntryKind::GoalChange { .. }
             | LogEntryKind::CodeModeStore { .. }
             | LogEntryKind::Context { .. }
             | LogEntryKind::SubAgentSpawn { .. }

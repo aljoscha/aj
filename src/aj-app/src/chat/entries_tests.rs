@@ -4329,22 +4329,48 @@ fn a_view_lets_go_of_the_messages_it_has_shown() {
     assert_eq!(view.log.held(), states, "after a page");
 }
 
-/// A goal reaches a client in the host's state. Its entry shows nothing.
+/// New goals show their full objective, not repeated usage or status updates.
 #[test]
-fn a_goal_change_shows_nothing() {
+fn new_goals_show_their_objective() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
     let mut log = SessionLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("root");
-    let goal = aj_agent::goal::Goal {
+    let mut goal = aj_agent::goal::Goal {
         id: "goal-1".into(),
-        objective: "ship it".into(),
+        objective: "ship it\nwith tests".into(),
         status: aj_agent::goal::GoalStatus::Active,
         token_budget: None,
         tokens_used: 0,
         time_used_seconds: 0,
     };
-    log.append(AgentId::Main, LogEntryKind::GoalChange { goal: Some(goal) })
+    for (id, status, tokens) in [
+        ("goal-1", aj_agent::goal::GoalStatus::Active, 0),
+        ("goal-1", aj_agent::goal::GoalStatus::Active, 100),
+        ("goal-1", aj_agent::goal::GoalStatus::Complete, 100),
+        ("goal-2", aj_agent::goal::GoalStatus::Active, 0),
+    ] {
+        goal.id = id.into();
+        goal.status = status;
+        goal.tokens_used = tokens;
+        log.append(
+            AgentId::Main,
+            LogEntryKind::GoalChange {
+                goal: Some(goal.clone()),
+            },
+        )
         .expect("goal");
-    assert!(whole(&log.all()).lines(AgentId::Main).is_empty());
+    }
+    assert_eq!(
+        whole(&log.all()).lines(AgentId::Main),
+        vec![
+            "notice: Goal:\nship it\nwith tests",
+            "notice: Goal:\nship it\nwith tests",
+        ]
+    );
+    assert_eq!(
+        collect_suffix(&log, Some(2), &BTreeSet::new()).lines(AgentId::Main),
+        vec!["notice: Goal:\nship it\nwith tests"],
+        "opening history after creation must not repeat the old goal"
+    );
 }

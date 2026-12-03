@@ -1140,8 +1140,14 @@ async fn goal_idle_continuation_notice_is_visible_live_and_after_reopen() {
         let state = client.canonical();
         assert_eq!(
             all_notices(&state),
-            vec![(AgentId::Main, "Continuing goal.".into())],
-            "only idle pursuit is announced, not ordinary goal-state updates"
+            vec![
+                (
+                    AgentId::Main,
+                    "Goal:\nVerify the entire requested change".into()
+                ),
+                (AgentId::Main, "Continuing goal.".into()),
+            ],
+            "creation and idle pursuit are announced, not usage or status updates"
         );
         let rows = &state.agent(AgentId::Main).unwrap().entries;
         let position = |text: &str| {
