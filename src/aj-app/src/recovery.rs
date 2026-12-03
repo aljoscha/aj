@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use aj_agent::events::{AgentId, SubAgentConclusion};
 use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::AgentMessage;
-use aj_agent::queue::Waiting;
 use aj_models::types::{AssistantContent, Message, StopReason, ToolResultMessage, UserMessage};
 use aj_session::{
     LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
@@ -42,11 +41,6 @@ pub const TURN_INTERRUPTED_NOTICE: &str = "The last turn did not finish. Run \"c
 /// report, so it says who can continue the run.
 const INTERRUPTED_RUN: &str = "sub-agent interrupted: its run was cut short before it reported. \
      The user can continue it by sending it a message.";
-
-/// How the end record reports a background run that saved its completion
-/// notification and whose host ended before the record was appended.
-const FINISHED_RUN: &str = "sub-agent finished: the session ended before its end was recorded. \
-     Its report was delivered to its parent.";
 
 /// A settled session, as [`recover`] returns it.
 #[derive(Debug, Default)]
@@ -554,19 +548,7 @@ pub(crate) fn finish_restored_run(
         ),
     ));
     notice.set_id(format!("agent-{n}-run-end"));
-    let saved = log
-        .waiting(AgentId::Main)
-        .iter()
-        .find_map(|item| match item {
-            Waiting::TaskNotification(saved) if saved.id() == notice.id() => Some(saved.clone()),
-            _ => None,
-        });
-    log.append_subagent_end(
-        n,
-        conclusion,
-        &report,
-        Some(saved.as_ref().unwrap_or(&notice)),
-    )?;
+    log.append_subagent_end(n, conclusion, &report, Some(&notice))?;
     Ok(true)
 }
 
@@ -583,21 +565,6 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
     let pending = pending_run(&run);
     let mut turn = log.pick_up_turn(n)?;
     if let Some(pending) = pending {
-        // Older writers could commit the report before the end record.
-        // The saved terminal notice is authoritative, not unfinished work.
-        let notice_id = format!("agent-{n}-run-end");
-        let saved = log
-            .waiting(AgentId::Main)
-            .iter()
-            .find_map(|item| match item {
-                Waiting::TaskNotification(saved) if saved.id() == notice_id => Some(saved.clone()),
-                _ => None,
-            });
-        if let Some(saved) = saved {
-            settle_interrupted_calls(log, AgentId::Sub(n))?;
-            log.append_subagent_end(n, SubAgentConclusion::Failed, FINISHED_RUN, Some(&saved))?;
-            return Ok(TurnState::Stopped);
-        }
         let messages = run.agent_messages();
         let completed = completed_run_message(&run).is_some();
         if pending.background && turn == TurnState::Stopped {
@@ -701,31 +668,14 @@ pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<Turn
             }
         )
     });
-    let mut report = INTERRUPTED_RUN;
-    let notification = if background {
-        // Compatibility with writers that saved the notification first.
-        // Reuse it, including its id, so a report is never overwritten.
-        let announced = aj_agent::interrupted_run_notice(n);
-        let waiting = log.waiting(AgentId::Main);
-        let saved = waiting.iter().find_map(|item| match item {
-            Waiting::TaskNotification(notice) if notice.id() == announced.id() => {
-                Some(notice.clone())
-            }
-            _ => None,
-        });
-        let stored = |notice: &AgentMessage| serde_json::to_value(notice).ok();
-        if saved
-            .as_ref()
-            .is_some_and(|saved| stored(saved) != stored(&announced))
-        {
-            report = FINISHED_RUN;
-        }
-        Some(saved.unwrap_or(announced))
-    } else {
-        None
-    };
+    let notification = background.then(|| aj_agent::interrupted_run_notice(n));
     settle_interrupted_calls(log, AgentId::Sub(n))?;
-    log.append_subagent_end(n, SubAgentConclusion::Failed, report, notification.as_ref())?;
+    log.append_subagent_end(
+        n,
+        SubAgentConclusion::Failed,
+        INTERRUPTED_RUN,
+        notification.as_ref(),
+    )?;
 
     Ok(TurnState::Stopped)
 }

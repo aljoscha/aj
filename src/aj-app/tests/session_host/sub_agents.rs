@@ -732,43 +732,6 @@ async fn a_background_run_that_ended_as_its_host_died_tells_its_parent_once() {
     third.host.shutdown().await;
 }
 
-/// An older host could save a run's notification without its end record.
-/// It left the report, not the announcement. The next open
-/// closes the run without a second notice and keeps the report.
-#[tokio::test]
-async fn a_run_whose_completion_was_saved_without_its_end_keeps_the_report() {
-    let (harness, session, _running) = background_run().await;
-    let (revived, _requests, _store) = crashed(harness, &session).await;
-    {
-        // The intermediate state an older writer could leave.
-        let log = aj_session::SessionLog::resume(&revived.persistence, &session).unwrap();
-        let mut report = aj_agent::message::AgentMessage::task_notification(
-            aj_agent::message::TaskNotification::new(
-                "agent 1".into(),
-                aj_agent::message::TaskNotificationKind::Agent,
-                aj_agent::message::TaskOutcome::Succeeded,
-                "Background task #1 finished: agent 1 — the report".into(),
-            ),
-        );
-        report.set_id(aj_agent::interrupted_run_notice(1).id().to_owned());
-        let saved = log.save_task_notification(AgentId::Main, &report);
-        saved.expect("save the completion");
-    }
-
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    let (_, report) = concluded(&revived, &session, 1).await;
-    assert!(report.contains("sub-agent finished"), "{report}");
-    let rows = revived.persistence.stored_rows(&session);
-    let queued: Vec<_> = rows
-        .iter()
-        .filter(|row| row.starts_with("pending"))
-        .collect();
-    assert_eq!(queued.len(), 1, "{rows:?}");
-    assert!(queued[0].contains("the report"), "{rows:?}");
-    revived.host.shutdown().await;
-}
-
 /// A lost direct call gets a non-error placeholder, not a report. Continue
 /// runs the child first and the parent's provider sees its durable report once.
 #[tokio::test]
