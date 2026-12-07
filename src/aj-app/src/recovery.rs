@@ -602,15 +602,6 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
                 },
             )?;
         }
-        if !pending.background {
-            let mut hint = AgentMessage::internal_context(format!(
-                "Sub-agent {n}'s assignment remains outstanding on its originating branch. \
-             Session Continue there resumes it and receives its final report as a notification. \
-             A fork inherits neither the work nor its report. Do not delegate it again on its owning branch."
-            ));
-            hint.set_id(format!("agent-{n}-pending-run"));
-            log.save_task_notification(AgentId::Main, &hint)?;
-        }
     }
     // A user-stopped turn was settled by cancellation already. Do not write
     // recovery input that would turn its durable stopped mark into working.

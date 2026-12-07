@@ -818,6 +818,12 @@ async fn a_foreground_assignment_survives_restart_and_reports_before_parent_infe
         );
         child.answer(finalized_text_message("found the evidence"));
         let parent = next(&mut requests).await;
+        assert!(
+            !said(&parent)
+                .iter()
+                .any(|text| text.contains("assignment remains outstanding")),
+            "the completed child must not leave a stale recovery notification"
+        );
         assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
         assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
         assert_eq!(

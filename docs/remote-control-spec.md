@@ -1616,9 +1616,10 @@ as unknown. A host that opens a session uses it to answer a spawning call
 the last host left without a result: with the sub-agent's report when its
 run ended, and otherwise with a non-error placeholder saying the assignment
 is outstanding, must not be delegated again, and will report by task
-notification. Restart sends no premature terminal parent notice. If a child
-saved its completed response but not its end record, recovery finalizes the
-run and queues its report atomically without rerunning it. Repeated recovery
+notification. Restart queues no separate outstanding-assignment reminder and
+sends no premature terminal parent notice. If a child saved its completed
+response but not its end record, recovery finalizes the run and queues its
+report atomically without rerunning it. Repeated recovery
 does not duplicate results, end records or notifications.
 A call whose spawn entry names no `call_id` gets the generic interrupted
 result.
