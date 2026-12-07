@@ -39,7 +39,7 @@
     const msg = document.getElementById('messages');
     if (msg) {
       msg.innerHTML = '<div class="error-text">This session export could not be loaded. ' +
-        'It needs a browser with gzip DecompressionStream support (2023 or newer).</div>';
+        'Open it in a browser released in 2023 or later.</div>';
     }
   }
 
@@ -148,7 +148,7 @@
     const m = entry.message.message;
     if (!m) return '';
     let html = '<div id="entry-' + escapeHtml(entry.id) + '">';
-    html += '<div class="summary">Tool activity: ' + escapeHtml(entry.message.cell_id) + '</div>';
+    html += '<div class="summary">Tool activity</div>';
     if (m.role === 'assistant') {
       for (const call of m.content || []) {
         if (call.type === 'tool_call') {
@@ -209,6 +209,12 @@
     if (count < 10000) return (count / 1000).toFixed(1) + 'k';
     if (count < 1000000) return Math.round(count / 1000) + 'k';
     return (count / 1000000).toFixed(1) + 'M';
+  }
+
+  // Two decimals, except that a spend too small to show is not printed
+  // as free.
+  function formatCost(cost) {
+    return cost > 0 && cost < 0.005 ? '< $0.01' : '$' + cost.toFixed(2);
   }
 
   function formatDate(ts) {
@@ -541,7 +547,7 @@
 
   function renderSubAgent(spawn) {
     let html = '<details class="subagent" id="subagent-' + escapeHtml(String(spawn.agent_id)) + '"' + (toolsExpanded ? ' open' : '') + '><summary>' +
-      '<span class="sub-head">sub-agent #' + escapeHtml(String(spawn.agent_id)) + '</span> ' +
+      '<span class="sub-head">Sub-agent #' + escapeHtml(String(spawn.agent_id)) + '</span> ' +
       '<span class="sub-task">' + escapeHtml(normalize(spawn.task || '')) + '</span></summary>';
     html += renderTranscript(subThread.get(spawn.agent_id) || []);
     return html + '</details>';
@@ -560,19 +566,23 @@
     return html + '</div>';
   }
 
-  function renderTaskNotification(entry) {
-    const m = entry.message;
+  // One line naming a background task and how it ended, shared by the
+  // transcript and the sidebar. Plain text: callers escape it.
+  function taskNotificationLine(m) {
     const outcome = m.outcome || {};
     const status = outcome.status || 'succeeded';
-    const succeeded = status === 'succeeded';
+    let verb = status === 'succeeded' ? 'succeeded' : (status === 'killed' ? 'was killed' : 'failed');
+    if (status === 'failed' && outcome.code != null) verb += ' (exit ' + outcome.code + ')';
+    return 'task ' + normalize(String(m.label || '')) + ' ' + verb;
+  }
+
+  function renderTaskNotification(entry) {
+    const m = entry.message;
+    const succeeded = ((m.outcome || {}).status || 'succeeded') === 'succeeded';
     const cls = succeeded ? 'task-notification' : 'task-notification err';
-    let verb = succeeded ? 'succeeded' : (status === 'killed' ? 'was killed' : 'failed');
-    if (status === 'failed' && outcome.code != null) {
-      verb += ' (exit ' + escapeHtml(String(outcome.code)) + ')';
-    }
     let html = '<div class="' + cls + '" id="entry-' + escapeHtml(entry.id) + '">' +
       copyLinkButton(entry.id) +
-      '<div class="task-notification-head">task ' + escapeHtml(normalize(m.label || '')) + ' ' + verb + '</div>';
+      '<div class="task-notification-head">' + escapeHtml(taskNotificationLine(m)) + '</div>';
     if (m.body && m.body.trim()) {
       html += '<pre class="task-notification-body">' + escapeHtml(m.body) + '</pre>';
     }
@@ -625,7 +635,7 @@
       return '';
     }
     if (entry.type === 'compaction') {
-      return '<div class="compaction" id="entry-' + escapeHtml(entry.id) + '"><div class="compaction-head">context compacted</div>' +
+      return '<div class="compaction" id="entry-' + escapeHtml(entry.id) + '"><div class="compaction-head">Context compacted</div>' +
         md(entry.summary || '') + '</div>';
     }
     if (entry.type === 'model_change') {
@@ -645,7 +655,7 @@
       return '<div class="notice" id="entry-' + escapeHtml(entry.id) + '">' + escapeHtml(formatAccountChange(entry)) + '</div>';
     }
     if (entry.type === 'env_change') {
-      return '<div class="notice" id="entry-' + escapeHtml(entry.id) + '">session environment keys: ' +
+      return '<div class="notice" id="entry-' + escapeHtml(entry.id) + '">environment set: ' +
         escapeHtml(formatEnvKeys(entry)) + '</div>';
     }
     return '';
@@ -679,7 +689,7 @@
 
   function computeStats() {
     const s = {
-      user: 0, assistant: 0, toolResults: 0, toolCalls: 0, compactions: 0,
+      user: 0, assistant: 0, toolCalls: 0, compactions: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0,
       models: new Set(),
     };
@@ -694,10 +704,8 @@
       // naturally excluded from the user counter and every other stat.
       if (m.role === 'tool_activity') {
         const inner = m.message || {};
-        if (inner.role === 'tool_result') s.toolResults++;
         if (inner.role === 'assistant') s.toolCalls += (inner.content || []).filter((c) => c.type === 'tool_call').length;
       } else if (m.role === 'user') s.user++;
-      else if (m.role === 'tool_result') s.toolResults++;
       else if (m.role === 'assistant') {
         s.assistant++;
         if (m.model) s.models.add(m.provider ? m.provider + '/' + m.model : m.model);
@@ -710,34 +718,39 @@
 
   function renderHeader() {
     const s = computeStats();
-    const tokenParts = [];
-    if (s.tokens.input) tokenParts.push('\u2191' + formatTokens(s.tokens.input));
-    if (s.tokens.output) tokenParts.push('\u2193' + formatTokens(s.tokens.output));
-    if (s.tokens.cacheRead) tokenParts.push('R' + formatTokens(s.tokens.cacheRead));
-    if (s.tokens.cacheWrite) tokenParts.push('W' + formatTokens(s.tokens.cacheWrite));
+    const flow = [];
+    if (s.tokens.input) flow.push('\u2191' + formatTokens(s.tokens.input));
+    if (s.tokens.output) flow.push('\u2193' + formatTokens(s.tokens.output));
+    const tokenParts = flow.length ? [flow.join(' ')] : [];
+    if (s.tokens.cacheRead) tokenParts.push('cache read ' + formatTokens(s.tokens.cacheRead));
+    if (s.tokens.cacheWrite) tokenParts.push('cache write ' + formatTokens(s.tokens.cacheWrite));
 
     const msgParts = [];
     if (s.user) msgParts.push(s.user + ' user');
     if (s.assistant) msgParts.push(s.assistant + ' assistant');
-    if (s.toolResults) msgParts.push(s.toolResults + ' tool results');
     if (s.compactions) msgParts.push(s.compactions + ' compactions');
 
     const firstTs = entries.length ? entries[0].timestamp : null;
-    let html = '<div class="header"><h1>Session: ' + escapeHtml(data.session_id || 'unknown') + '</h1>' +
-      '<div class="help-bar"><span class="help-hint">T toggle thinking \u00b7 Alt+O toggle tools</span>' +
+    // The exporter derives the page title from the first prompt, so the
+    // heading names the session the way the reader knows it.
+    let html = '<div class="header"><h1>' + escapeHtml(document.title || 'aj session') + '</h1>' +
       '<div class="help-actions">' +
-      '<button type="button" class="header-toggle-btn" data-action="toggle-focus" aria-pressed="' + focused + '">Focus</button>' +
-      '<button type="button" class="header-toggle-btn" data-action="toggle-thinking">Toggle thinking</button>' +
-      '<button type="button" class="header-toggle-btn" data-action="toggle-tools">Toggle tools</button>' +
+      '<button type="button" class="header-toggle-btn" data-action="toggle-focus" aria-pressed="' + focused +
+      '" title="Fold tool activity between messages">Focus</button>' +
+      '<button type="button" class="header-toggle-btn" data-action="toggle-thinking" aria-pressed="' + thinkingExpanded +
+      '" title="Show thinking">Thinking (T)</button>' +
+      '<button type="button" class="header-toggle-btn" data-action="toggle-tools" aria-pressed="' + toolsExpanded +
+      '" title="Expand tool activity and output">Tools (Alt+O)</button>' +
       '<button type="button" class="download-json-btn" data-action="download-json" title="Download session as JSONL">\u2193 JSONL</button>' +
-      '</div></div>' +
+      '</div>' +
       '<div class="header-info">' +
+      infoItem('Session', data.session_id || 'unknown') +
       infoItem('Date', formatDate(firstTs)) +
       infoItem('Models', Array.from(s.models).join(', ') || 'unknown') +
       infoItem('Messages', msgParts.join(', ') || '0') +
       infoItem('Tool calls', String(s.toolCalls)) +
-      infoItem('Tokens', tokenParts.join(' ') || '0') +
-      infoItem('Cost', '$' + s.cost.toFixed(4)) +
+      infoItem('Tokens', tokenParts.join(', ') || '0') +
+      infoItem('Cost', formatCost(s.cost)) +
       '</div></div>';
 
     const sysEntry = entries.find((e) => e.type === 'system_prompt');
@@ -1164,7 +1177,7 @@
           const found = inner.role === 'tool_result' ? activityCalls.get(activityKey(entry, inner.tool_call_id)) : null;
           const call = found ? found.call : (inner.content || []).find((b) => b.type === 'tool_call');
           const label = call ? formatToolCall(call.name, call.arguments) : '[' + (inner.tool_name || 'tool') + ']';
-          return '<span class="tree-role-tool">' + escapeHtml('activity ' + m.cell_id + ': ' + label) + '</span>';
+          return '<span class="tree-role-tool">' + escapeHtml('activity: ' + label) + '</span>';
         }
         if (m.role === 'user') {
           return role('tree-role-user', 'user:') + ' ' + escapeHtml(truncate(normalize(textOf(m.content))));
@@ -1180,6 +1193,9 @@
           const call = m.tool_call_id ? toolCallById.get(m.tool_call_id) : null;
           const label = call ? formatToolCall(call.name, call.arguments) : '[' + (m.tool_name || 'tool') + ']';
           return '<span class="tree-role-tool">' + escapeHtml(label) + '</span>';
+        }
+        if (m.role === 'task_notification') {
+          return '<span class="tree-role-tool">' + escapeHtml(truncate(taskNotificationLine(m))) + '</span>';
         }
         return treeMuted('[' + escapeHtml(m.role) + ']');
       }
@@ -1430,8 +1446,14 @@
   let thinkingExpanded = true;
   let toolsExpanded = false;
 
+  // The header is rebuilt on every navigation, so these are the current
+  // buttons, set by attachHeaderHandlers.
+  let thinkingButton = null;
+  let toolsButton = null;
+
   function toggleThinking() {
     thinkingExpanded = !thinkingExpanded;
+    if (thinkingButton) thinkingButton.setAttribute('aria-pressed', String(thinkingExpanded));
     applyDisplayState();
   }
 
@@ -1443,6 +1465,7 @@
 
   function toggleTools() {
     toolsExpanded = !toolsExpanded;
+    if (toolsButton) toolsButton.setAttribute('aria-pressed', String(toolsExpanded));
     document.querySelectorAll('.activity-group, .subagent').forEach((el) => { el.open = toolsExpanded; });
     applyDisplayState();
   }
@@ -1457,11 +1480,11 @@
       focused = !focused;
       navigateTo(currentLeafId, 'none', currentTargetId);
     });
-    const t = document.querySelector('[data-action="toggle-thinking"]');
-    const o = document.querySelector('[data-action="toggle-tools"]');
+    thinkingButton = document.querySelector('[data-action="toggle-thinking"]');
+    toolsButton = document.querySelector('[data-action="toggle-tools"]');
     const d = document.querySelector('[data-action="download-json"]');
-    if (t) t.addEventListener('click', toggleThinking);
-    if (o) o.addEventListener('click', toggleTools);
+    if (thinkingButton) thinkingButton.addEventListener('click', toggleThinking);
+    if (toolsButton) toolsButton.addEventListener('click', toggleTools);
     if (d) d.addEventListener('click', downloadSessionJson);
   }
 
@@ -1606,9 +1629,7 @@
   }
 
   function updateFilterButtons() {
-    const isDefault = filtersAreDefault();
-    defaultFilterButton.classList.toggle('active', isDefault);
-    defaultFilterButton.setAttribute('aria-pressed', String(isDefault));
+    defaultFilterButton.disabled = filtersAreDefault();
     for (const button of entryFilterButtons) {
       const active = entryFilters[button.dataset.entryFilter];
       button.classList.toggle('active', active);

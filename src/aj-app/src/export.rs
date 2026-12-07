@@ -286,7 +286,7 @@ fn embed_session(data: &ExportData) -> String {
 }
 
 /// The first user prompt's text on the selected branch, used for the page
-/// `<title>`.
+/// `<title>`, which the renderer also shows as the heading.
 fn derive_title(log: &LogSnapshot) -> Option<String> {
     log.shown(1, u64::MAX).find_map(|(_, entry)| {
         let LogEntryKind::Message { message } = &entry.entry else {
@@ -855,7 +855,14 @@ mod tests {
     fn renderer_smoke_test_passes() {
         use std::process::Command;
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/export/smoke_test.mjs");
-        match Command::new("node").arg(script).output() {
+        // `node` may be Bun's shim, which caches a transpiled script this
+        // large under HOME. A test owns what it writes, so turn that off.
+        // Node itself ignores the variable.
+        match Command::new("node")
+            .arg(script)
+            .env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "0")
+            .output()
+        {
             Ok(out) => assert!(
                 out.status.success(),
                 "renderer smoke test failed:\n{}\n{}",

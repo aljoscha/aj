@@ -73,7 +73,14 @@ a { color: var(--link); }
   color: var(--muted); border: 1px solid var(--border); border-radius: 4px; cursor: pointer;
 }
 .filter-btn:hover { color: var(--fg); border-color: var(--fg); }
-.filter-btn.active { background: var(--link); color: var(--bg); border-color: var(--link); }
+.filter-btn.active { border-color: var(--link); color: var(--link); }
+/* Reset is an action, not a state: it never reads as pressed, and it is
+ * unavailable while the filters already match the default. */
+.filter-reset {
+  padding: 3px 4px; font-size: 10px; font-family: inherit; background: none; border: none;
+  color: var(--link); cursor: pointer; text-decoration: underline;
+}
+.filter-reset:disabled { color: var(--muted); cursor: default; text-decoration: none; opacity: .6; }
 .sidebar-close {
   display: none; padding: 3px 8px; font-size: 12px; font-family: inherit; background: transparent;
   color: var(--muted); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; margin-left: auto;
@@ -123,6 +130,9 @@ a { color: var(--link); }
   #sidebar-resizer { display: none; }
   #sidebar-overlay.open { display: block; }
   #hamburger { display: block; }
+  /* Clear the fixed hamburger and theme buttons above the heading. */
+  #content { padding-top: 52px; }
+  .header h1 { padding-right: 0; }
   .sidebar-close { display: block; }
 }
 @media print {
@@ -152,14 +162,15 @@ pre code { background: none; padding: 0; }
 
 /* Header / stats */
 .header { border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 24px; }
-.header h1 { font-size: 20px; margin: 0 0 8px; word-break: break-word; }
-.help-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-.help-hint { color: var(--muted); font-size: 12px; }
-.help-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+/* The right padding keeps a long title out from under the fixed theme
+ * button, which sits over this corner when the pane is narrow. */
+.header h1 { font-size: 20px; margin: 0 0 8px; padding-right: 40px; word-break: break-word; }
+.help-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .header-toggle-btn {
   cursor: pointer; border: 1px solid var(--border); background: var(--panel);
   color: var(--fg); border-radius: 6px; padding: 3px 9px; font-size: 12px;
 }
+.header-toggle-btn[aria-pressed="true"] { border-color: var(--link); color: var(--link); }
 .download-json-btn {
   cursor: pointer; border: 1px solid var(--border); background: var(--panel);
   color: var(--fg); border-radius: 6px; padding: 3px 9px; font-size: 12px;
@@ -168,30 +179,25 @@ pre code { background: none; padding: 0; }
 .info-label { color: var(--muted); }
 .info-value { word-break: break-word; }
 
-.system-prompt {
-  margin-top: 14px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--panel); padding: 10px 14px; font-size: 13px;
-}
-.system-prompt-header {
-  text-transform: uppercase; font-size: 11px; letter-spacing: .05em;
-  color: var(--muted); margin-bottom: 6px; cursor: pointer;
-}
-.system-prompt > summary::marker { color: var(--muted); }
-.system-prompt pre { margin: 0; }
+.system-prompt { margin-top: 14px; font-size: 13px; }
+.system-prompt-header { font-weight: 600; color: var(--muted); cursor: pointer; }
+.system-prompt pre { margin: 8px 0 0; }
 
 /* Messages */
-.msg {
-  margin: 18px 0; padding: 12px 16px; border-radius: 8px;
-  background: var(--panel); border: 1px solid var(--border); position: relative;
-}
-.role { font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+/* A turn is unboxed: its coloured role label and the margin above it
+ * separate it from the previous one. */
+.msg { margin: 24px 0; position: relative; }
+/* A prompt opens a new exchange, so it gets more room above it. */
+.msg.user { margin-top: 40px; }
+#messages > .msg.user:first-child { margin-top: 24px; }
+.role { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .msg.user .role { color: var(--user); }
 .msg.assistant .role { color: var(--assistant); }
 .entry-anchor { display: block; }
-.role .model { font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--muted); }
-.msg.highlight { outline: 2px solid var(--link); outline-offset: 2px; }
+.role .model { font-weight: 400; color: var(--muted); }
+.msg.highlight { outline: 2px solid var(--link); outline-offset: 6px; border-radius: 2px; }
 .copy-link-btn {
-  position: absolute; top: 8px; right: 8px; opacity: 0; cursor: pointer; padding: 2px 5px;
+  position: absolute; top: 0; right: 0; opacity: 0; cursor: pointer; padding: 2px 5px;
   background: var(--panel2); color: var(--muted); border: 1px solid var(--border); border-radius: 5px;
   line-height: 0; transition: opacity .15s;
 }
@@ -210,8 +216,12 @@ pre code { background: none; padding: 0; }
 .markdown-content th, .markdown-content td { border: 1px solid var(--border); padding: 4px 8px; }
 .markdown-content img { max-width: 100%; }
 
-/* Tool calls and results */
+/* Tool calls and results. The stripe and tint are the only frame: output
+ * and diffs inside sit directly on the tint. */
 .tool-name { font-weight: 600; }
+.tool-execution pre, .task-notification pre {
+  background: none; border: none; border-radius: 0; padding: 0;
+}
 .tool-execution {
   margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--tool);
   background: var(--panel2); border-radius: 0 6px 6px 0;
@@ -248,7 +258,7 @@ pre code { background: none; padding: 0; }
 
 /* Diffs */
 .tool-diff { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px;
-  background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; overflow-x: auto; }
+  overflow-x: auto; }
 .diff-added { color: var(--add); white-space: pre-wrap; }
 .diff-removed { color: var(--del); white-space: pre-wrap; }
 .diff-context { color: var(--muted); white-space: pre-wrap; }
@@ -267,7 +277,7 @@ pre code { background: none; padding: 0; }
 .model-name { color: var(--fg); }
 .compaction { margin: 18px 0; padding: 10px 14px; border: 1px dashed var(--border); border-radius: 8px;
   color: var(--muted); font-size: 13px; }
-.compaction-head { text-transform: uppercase; font-size: 11px; letter-spacing: .05em; margin-bottom: 6px; }
+.compaction-head { font-weight: 600; margin-bottom: 6px; }
 .error-text { color: var(--err); font-size: 13px; margin-top: 8px; }
 .message-image, .tool-image { max-width: 100%; border-radius: 6px; margin: 8px 0; cursor: zoom-in; }
 
@@ -278,13 +288,11 @@ pre code { background: none; padding: 0; }
 #modal-image { max-width: 100%; max-height: 100%; border-radius: 6px; }
 
 /* Sub-agent runs render inline as a collapsible nested transcript. */
-.subagent {
-  margin: 14px 0; padding: 10px 14px; border: 1px solid var(--border);
-  border-left: 3px solid var(--user); border-radius: 0 8px 8px 0; background: var(--sub-bg);
-}
-.subagent > summary { cursor: pointer; font-weight: 600; font-size: 12px; }
+.subagent { margin: 14px 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--user); }
+.subagent > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
 .subagent[open] > summary { margin-bottom: 10px; }
-.sub-head { color: var(--user); text-transform: uppercase; letter-spacing: .05em; }
+.subagent > .msg:last-child { margin-bottom: 4px; }
+.sub-head { color: var(--user); }
 .sub-task { color: var(--muted); font-weight: 400; font-size: 13px; }
 
 /* Focused activity uses native details for mouse and keyboard expansion. */
@@ -293,4 +301,3 @@ pre code { background: none; padding: 0; }
 .activity-group.err > summary { color: var(--err); }
 .activity-group > summary:focus-visible { outline: 2px solid var(--link); outline-offset: 4px; }
 .activity-group[open] { border-left: 1px solid var(--border); padding-left: 12px; }
-.header-toggle-btn[aria-pressed="true"] { border-color: var(--link); color: var(--link); }

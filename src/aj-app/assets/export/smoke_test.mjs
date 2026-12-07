@@ -190,8 +190,9 @@ async function renderData(data) {
   elements['session-data'].textContent = zlib.gzipSync(JSON.stringify(data)).toString('base64');
 
   // Category toggles are queried by data attribute exactly as the page wires
-  // them. User and Assistant start active, matching template.html.
-  elements['filter-default'].classList.add('active');
+  // them. User and Assistant start active and Reset starts disabled, matching
+  // template.html.
+  elements['filter-default'].disabled = true;
   const entryFilterButtons = ['user', 'assistant', 'tools', 'subagents', 'state'].map((category) => {
     const btn = makeEl('button');
     btn.dataset.entryFilter = category;
@@ -206,6 +207,8 @@ async function renderData(data) {
   const headerButtons = Object.fromEntries(['toggle-focus', 'toggle-tools', 'toggle-thinking']
     .map((action) => [action, makeEl('button')]));
   const documentShim = {
+    // The exporter fills <title> from the first prompt.
+    title: 'Fix the <bug>',
     getElementById: (id) => {
       if (elements[id]) return elements[id];
       const renderedMarkup = elements['header-container'].innerHTML + elements['messages'].innerHTML;
@@ -319,11 +322,30 @@ function divRegion(html, marker) {
 }
 
 console.log('header / stats');
-has('session id', 'smoke-session');
+has('heading is the escaped session title', '<h1>Fix the &lt;bug&gt;</h1>');
+has('session id in the info grid', 'Session:</span><span class="info-value">smoke-session</span>');
 // 101 from the assistant messages plus the compaction's 400: an export
-// that folds message usage alone stops at 101 here and at $0.0100 below.
+// that folds message usage alone stops at 101 here and at $0.01 below.
 has('token totals', '\u2191501');
-has('cost', '$0.2600');
+has('cost', 'Cost:</span><span class="info-value">$0.26</span>');
+has('toggle buttons name their shortcuts and state',
+  'aria-pressed="true" title="Show thinking">Thinking (T)</button>');
+has('tools toggle starts unpressed', 'aria-pressed="false" title="Expand tool activity and output">Tools (Alt+O)</button>');
+hasnt('no hint repeating the buttons', 'toggle thinking');
+{
+  const usage = (cost) => ({ input: 10, output: 5, cache_read: 1500, cache_write: 2500, cost: { total: cost } });
+  const session = (cost) => ({ session_id: 'stats', leaf_id: 'a', entries: [
+    { id: 'u', thread: 'user', type: 'message', message: { role: 'user', content: 'hi' } },
+    { id: 'a', parent_id: 'u', thread: 'user', type: 'message',
+      message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'hello' }], usage: usage(cost) } },
+  ] });
+  const header = async (cost) => (await renderData(session(cost))).elements['header-container'].innerHTML;
+  const tiny = await header(0.0004);
+  check('cache tokens are spelled out',
+    tiny.includes('Tokens:</span><span class="info-value">\u219110 \u21935, cache read 1.5k, cache write 2.5k</span>'));
+  check('a tiny cost is not printed as free', tiny.includes('Cost:</span><span class="info-value">&lt; $0.01</span>'));
+  check('a zero cost prints as zero', (await header(0)).includes('Cost:</span><span class="info-value">$0.00</span>'));
+}
 has('compactions counted', '2 compactions');
 has('system prompt', 'You are aj.');
 has('download JSONL button', 'download-json-btn');
@@ -373,7 +395,7 @@ check('assistant bubble present for a turn with text', a1box.includes('Reading t
 check('tool execution is a sibling, not nested in the assistant bubble', !!a1box && !a1box.includes('tool-execution'));
 
 console.log('sub-agent');has('sub-agent box', 'class="subagent"');
-has('sub-agent id and task', 'sub-agent #1');
+has('sub-agent id and task', 'Sub-agent #1');
 has('sub-agent task text', 'investigate the bug');
 has('sub-agent nested message', 'sub-agent finding');
 check('agent report not duplicated', rendered.split('sub-agent finding').length - 1 === 1);
@@ -512,7 +534,9 @@ console.log('filters');
   const status = () => elements['tree-status'].textContent.match(/(\d+) \/ (\d+)/);
   const initialStatus = status();
 
-  check('default preset is active', elements['filter-default'].classList.contains('active'));
+  const reset = elements['filter-default'];
+  const resetNeverPressed = () => !reset.classList.contains('active') && reset.getAttribute('aria-pressed') === undefined;
+  check('Reset is unavailable at the default', reset.disabled === true && resetNeverPressed());
   check('user and assistant toggles start active',
     byCategory('user').classList.contains('active') && byCategory('assistant').classList.contains('active'));
   check('tools, sub-agent, and state toggles start inactive',
@@ -523,12 +547,13 @@ console.log('filters');
   toggle('user');
   check('user toggle hides user messages', !currentTree().includes('user:'));
   check('assistant toggle remains independent', currentTree().includes('assistant:'));
-  check('changing a toggle deactivates Default', !elements['filter-default'].classList.contains('active'));
+  check('changing a toggle makes Reset available', reset.disabled === false && resetNeverPressed());
   toggle('assistant');
   check('assistant toggle hides assistant messages', !currentTree().includes('assistant:'));
   toggle('tools');
   check('tools toggle shows tool results', currentTree().includes('[read:') || currentTree().includes('[bash:'));
-  check('tools toggle shows task notices', currentTree().includes('[task_notification]'));
+  check('tools toggle shows task notices by label and outcome',
+    currentTree().includes('task cargo build succeeded') && !currentTree().includes('task_notification'));
   check('tools include agent results when sub-agents are hidden', currentTree().includes('[agent:'));
   toggle('subagents');
   check('sub-agent toggle shows complete runs',
@@ -563,11 +588,11 @@ console.log('filters');
   }
 
   fire(elements['filter-default'], 'click');
-  check('Default restores user and assistant', currentTree().includes('user:') && currentTree().includes('assistant:'));
-  check('Default hides tools, sub-agents, and state',
+  check('Reset restores user and assistant', currentTree().includes('user:') && currentTree().includes('assistant:'));
+  check('Reset hides tools, sub-agents, and state',
     !currentTree().includes('[read:') && !currentTree().includes('sub-agent #') && !currentTree().includes('[environment:'));
-  check('Default restores toggle and accessibility states',
-    elements['filter-default'].classList.contains('active') &&
+  check('Reset restores toggle and accessibility states',
+    reset.disabled === true && resetNeverPressed() &&
       byCategory('user').getAttribute('aria-pressed') === 'true' &&
       byCategory('assistant').getAttribute('aria-pressed') === 'true' &&
       byCategory('tools').getAttribute('aria-pressed') === 'false' &&
@@ -668,20 +693,21 @@ console.log('tool activity');
     html.includes('tool-execution pending" id="tool-call-activity-pending-same'));
   check('nested output rendered once and safely escaped',
     html.split('&lt;script&gt;nested output&lt;/script&gt;').length === 2 && !html.includes('<script>'));
-  check('cell label safely escaped', html.includes('Tool activity: &lt;cell-one&gt;'));
+  check('activity is labelled without its cell id', html.includes('>Tool activity</div>') && !html.includes('cell-one'));
   check('plain and orphan results remain visible', html.includes('plain output') && html.includes('orphan output'));
   check('paired output belongs to its call',
     html.slice(html.indexOf('id="entry-c1"'), html.indexOf('id="entry-c2"')).includes('nested output') &&
     !html.slice(html.indexOf('id="entry-c1"'), html.indexOf('id="entry-c2"')).includes('second output'));
   const header = view.elements['header-container'].innerHTML;
   check('audit calls are tools, not inference or user input',
-    header.includes('1 user, 1 assistant, 4 tool results') &&
+    header.includes('Messages:</span><span class="info-value">1 user, 1 assistant</span>') &&
     header.includes('plain-model') && !header.includes('audit-only-model') &&
     header.includes('Tool calls:</span><span class="info-value">4</span>') &&
     header.includes('Tokens:</span><span class="info-value">↑999</span>'));
   fire(view.entryFilterButtons.find((b) => b.dataset.entryFilter === 'tools'), 'click');
   const row = view.elements['tree-container'].children.find((n) => n.dataset.id === 'r1');
-  check('activity is a tools sidebar row with escaped label', !!row && nodeText(row).includes('&lt;cell-one&gt;'));
+  check('activity is a tools sidebar row with escaped label and no cell id',
+    !!row && nodeText(row).includes('activity: [read: &lt;nested&gt;]') && !nodeText(row).includes('cell-one'));
   if (row) fire(row, 'click');
   check('activity result navigation reaches its call', view.scrolledTargets.includes('entry-c1'));
 }
@@ -721,7 +747,8 @@ for (const name of ['agent', 'oracle']) {
     html.slice(html.indexOf('id="entry-call"'), html.indexOf('id="entry-sibling"')).includes('id="subagent-1"'));
   const header = view.elements['header-container'].innerHTML;
   check(name + ' audit delegation is not model inference',
-    header.includes('1 user, 2 assistant, 2 tool results') &&
+    header.includes('Messages:</span><span class="info-value">1 user, 2 assistant</span>') &&
+    header.includes('Tool calls:</span><span class="info-value">2</span>') &&
     !header.includes('audit-only-model') && !header.includes('999'));
 }
 
@@ -729,7 +756,7 @@ console.log('focused transcript');
 {
   const view = await renderData(sessionData);
   const html = view.elements.messages.innerHTML;
-  check('focus is the default transcript mode', view.elements['header-container'].innerHTML.includes('aria-pressed="true">Focus'));
+  check('focus is the default transcript mode', /data-action="toggle-focus" aria-pressed="true"[^>]*>Focus</.test(view.elements['header-container'].innerHTML));
   check('thinking forms a group before prose', /<summary>thinking ×1<\/summary>[\s\S]*Let me look around.[\s\S]*<\/details>[\s\S]*Reading the file/.test(html));
   check('activity counts calls once and preserves failures and task results',
     html.includes('read_file ×2 · bash ×1 · edit ×1 · edit_file ×3 · agent ×1 · task results ×1 · 1 failed'));
@@ -742,8 +769,11 @@ console.log('focused transcript');
   const view = await renderData(sessionData);
   fire(view.headerButtons['toggle-focus'], 'click');
   fire(view.headerButtons['toggle-tools'], 'click');
+  check('the tools button reports its state', view.headerButtons['toggle-tools'].getAttribute('aria-pressed') === 'true');
   fire(view.headerButtons['toggle-focus'], 'click');
   check('global expansion carries into focus mode', view.elements.messages.innerHTML.includes('class="activity-group" open'));
+  check('a rebuilt header keeps the tools state',
+    /data-action="toggle-tools" aria-pressed="true"/.test(view.elements['header-container'].innerHTML));
 }
 
 if (process.argv.includes('--browser')) {
@@ -770,6 +800,8 @@ if (process.argv.includes('--browser')) {
     await groups.first().locator(':scope > summary').click();
     check('browser: individual summary opens thinking', await page.getByText('Let me look around.', { exact: true }).isVisible());
     await page.keyboard.press('Alt+o');
+    check('browser: Alt+O marks the tools button pressed',
+      await page.locator('[data-action="toggle-tools"]').getAttribute('aria-pressed') === 'true');
     check('browser: Alt+O opens all activity and output',
       await page.locator('.activity-group[open]').count() === await groups.count() &&
       await page.locator('.tool-output.expandable:not(.expanded)').count() === 0 &&
@@ -797,7 +829,20 @@ if (process.argv.includes('--browser')) {
     check('browser: mode and expansion survive branch navigation',
       await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true' &&
       await page.locator('.activity-group[open]').count() > 0);
+    await page.keyboard.press('t');
+    check('browser: T hides thinking and unpresses its button',
+      await page.locator('[data-action="toggle-thinking"]').getAttribute('aria-pressed') === 'false' &&
+      await page.locator('.thinking-text:visible').count() === 0);
+    check('browser: Reset is enabled by a changed filter and restores the default',
+      await page.locator('#filter-default').isEnabled());
+    await page.locator('#filter-default').click();
+    check('browser: Reset returns to the default filters',
+      await page.locator('#filter-default').isDisabled() &&
+      await page.locator('[data-entry-filter="tools"]').getAttribute('aria-pressed') === 'false');
     await page.setViewportSize({ width: 390, height: 844 });
+    check('browser: the heading clears the sidebar button on a narrow screen', await page.evaluate(() =>
+      document.querySelector('.header h1').getBoundingClientRect().top + scrollY >=
+        document.getElementById('hamburger').getBoundingClientRect().bottom));
     check('browser: mobile transcript fits viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     check('browser: no renderer errors', errors.length === 0);
   } finally {
