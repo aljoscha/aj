@@ -32,30 +32,30 @@ pub enum LaunchEnvError {
 /// private root parser.
 #[derive(clap::Args, Debug)]
 pub struct Args {
-    /// New-session model API (e.g. `anthropic`, `openai`, `openai-codex`,
-    /// `openrouter`).
+    /// Model API for the new session (e.g. `anthropic`, `openai`,
+    /// `openai-codex`, `openrouter`).
     #[arg(long, env = "MODEL_API")]
     pub model_api: Option<String>,
 
-    /// Override the new session's model endpoint URL.
+    /// Model endpoint URL for the new session.
     #[arg(long, env = "MODEL_URL")]
     pub model_url: Option<String>,
 
-    /// New-session model name (provider-specific identifier).
+    /// Model name for the new session, as the provider spells it.
     #[arg(long, env = "MODEL_NAME")]
     pub model_name: Option<String>,
 
-    /// API key for a new local session, applied as a runtime
-    /// override for this run only. Takes precedence over env vars
-    /// and any credential stored in `~/.aj/auth.json`, and is never
-    /// written to disk. Intentionally has no `env =` binding so the
-    /// only way to supply it is the explicit flag (provider-specific
-    /// env vars like `ANTHROPIC_API_KEY` remain the env path).
+    /// API key for the model's provider, for this run only. Overrides
+    /// environment variables and stored credentials. Not saved.
+    //
+    // No `env =` binding on purpose: the explicit flag is the only way to
+    // supply this override. Provider-specific variables such as
+    // `ANTHROPIC_API_KEY` remain the environment path.
     #[arg(long, conflicts_with_all = ["account", "default_account"])]
     pub api_key: Option<String>,
 
-    /// Pin the new session's provider to this stored account.
-    /// An empty value selects the unnamed account.
+    /// Stored account the new session's provider uses. An empty value
+    /// selects the unnamed account.
     #[arg(long, value_name = "NAME", conflicts_with = "default_account")]
     pub account: Option<String>,
 
@@ -63,53 +63,53 @@ pub struct Args {
     #[arg(long, conflicts_with = "account")]
     pub default_account: bool,
 
-    /// New-session shared Main/Oracle inference speed: standard, fast, ultrafast, flex,
-    /// or a model-advertised mode. Unsupported models use standard speed.
+    /// Inference speed for the new session's main agent and Oracle:
+    /// `standard`, `fast`, `ultrafast`, `flex`, or another mode the model
+    /// offers. A model without the chosen mode runs at standard speed.
     #[arg(long, env = "AJ_SPEED")]
     pub speed: Option<String>,
 
-    /// New-session Main thinking effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-    /// or `max`.
+    /// Thinking effort for the new session's main agent: `off`, `minimal`,
+    /// `low`, `medium`, `high`, `xhigh`, or `max`.
     ///
-    /// Local and `connect --new` runs share one spelling and
-    /// the same CLI > env > config precedence. Explicit session-setting flags
-    /// require a new session. Remote creation requires `connect --new`.
+    /// Applies only to a new session. With `connect`, it requires `--new`.
+    //
+    // Local and `connect --new` runs share one spelling and the same
+    // CLI > env > config precedence.
     #[arg(long, env = "AJ_THINKING", value_name = "LEVEL")]
     pub thinking: Option<ConfigThinkingLevel>,
 
-    /// Free-form launch input. Each positional argument is either a
-    /// `@file` attachment (its contents are wrapped in a `<file>` block
-    /// and images are attached inline) or a message; the messages are
-    /// joined and combined with the file content into a single launch
-    /// turn, which is submitted at launch.
+    /// Message to send on start. `@path` arguments attach files or images.
+    //
+    // Every positional is either an `@file` attachment or message text. The
+    // messages are joined and combined with the file content into one launch
+    // turn. `file_args` describes how a file becomes prompt content.
     pub prompt: Vec<String>,
 
-    /// Replace the live model with a scripted fake that replays a canned
-    /// assistant-event sequence. Useful for eyeballing how the TUI
-    /// renders thinking blocks, tool calls, errors, and the like,
-    /// without spending a real API round-trip.
-    ///
-    /// The argument is the demo name. Pass `--scripted help` (or any
-    /// unknown name) to see the catalog. When set the binary skips
-    /// registry-driven provider construction entirely and registers a
-    /// scripted provider in its place; every other code path (TUI,
-    /// persistence, tools, commands) runs unchanged so the eyeball test
-    /// exercises the real surface.
+    /// Use a scripted fake model that replays a canned response, to see how
+    /// the UI renders it without calling a real model. The value is the
+    /// demo name. `--scripted help` lists the demos.
+    //
+    // When set, the binary skips registry-driven provider construction and
+    // registers a scripted provider in its place. Every other code path
+    // (TUI, persistence, tools, commands) runs unchanged, so a demo
+    // exercises the real surface.
     #[arg(long)]
     pub scripted: Option<String>,
 
-    /// Serve this working directory's sessions on a control port, and
-    /// accept clients on it. `--listen` alone binds the loopback default
-    /// (`127.0.0.1:6161`), which is the only address the `local` identity
-    /// mode will serve (see `--auth`).
+    /// Address to accept clients on. `--listen` alone binds
+    /// `127.0.0.1:6161`. Use `--listen=<addr>` for another address (the `=`
+    /// is required).
     ///
-    /// An explicit address needs the equals form, `--listen=<addr>`: the
-    /// value is optional, and a space-separated one would swallow the first
-    /// word of `aj --listen fix the parser`.
-    ///
-    /// Interactive runs embed the server alongside the TUI, so the local
-    /// shell and every remote client attach to one host as peers. `aj serve`
-    /// runs the same host headless.
+    /// Without this option, `serve` and `gateway` still listen on
+    /// `127.0.0.1:6161`. Other runs accept no clients.
+    //
+    // The equals form is required because the value is optional: a
+    // space-separated one would swallow the first word of
+    // `aj --listen fix the parser`.
+    //
+    // The text is shared by every command that takes the flag, so it must
+    // stay true for a gateway, which serves no sessions of its own.
     #[arg(
         long,
         env = "AJ_LISTEN",
@@ -137,21 +137,22 @@ pub struct Args {
     #[arg(long, env = "AJ_ALLOW", value_delimiter = ',')]
     pub allow: Vec<String>,
 
-    /// Name the session this run creates, shown in place of its id
-    /// wherever a session is listed.
+    /// Name the session this run creates. The name is shown in place of
+    /// the session id wherever sessions are listed.
     ///
-    /// Available locally and on `connect` for sessions created on the host. A run that
-    /// resumes an existing session creates nothing for the flag to name, and
-    /// says so rather than dropping it.
+    /// Ignored with a notice when the run opens an existing session.
     #[arg(long)]
     pub tag: Option<String>,
 
-    /// Add one initial environment entry to sessions this invocation creates.
+    /// Set an environment variable for the commands the agent runs, in
+    /// sessions this run creates. Repeatable.
     ///
-    /// Repeatable and create-only. The first `=` separates key from value, so
-    /// values may contain additional equals signs. Intentionally has no
-    /// environment-variable binding: session identity must be stated on the
-    /// create rather than inherited from the launching process.
+    /// The first `=` separates the key from the value, so a value may
+    /// contain `=`. A session that is continued or attached keeps its own
+    /// environment, and a notice says so.
+    //
+    // No environment-variable binding on purpose: session identity must be
+    // stated on the create, not inherited from the launching process.
     #[arg(
         long,
         value_name = "KEY=VALUE",
@@ -159,15 +160,14 @@ pub struct Args {
     )]
     pub env: Vec<String>,
 
-    /// Name the host this run serves, shown in place of its id wherever a
-    /// client lists hosts.
+    /// Name this host. Clients show the name in place of the host id.
     ///
-    /// Available for local interactive hosts and `aj serve`. A gateway
-    /// names the hosts behind it, not itself.
-    ///
-    /// Absent, the host names itself after its working directory, `~`-
-    /// abbreviated under home. That is a fallback: a fleet of clones is
-    /// easier to read with names its operator chose.
+    /// Defaults to the working directory, with the home directory written
+    /// as `~`.
+    //
+    // Not offered on `gateway`: a gateway names the hosts behind it, not
+    // itself. The default is a fallback, because a fleet of clones is
+    // easier to read with names its operator chose.
     #[arg(long, env = "AJ_NAME")]
     pub name: Option<String>,
 
@@ -625,148 +625,156 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:6161";
 pub enum Command {
     /// List existing sessions for this project.
     ListSessions,
-    /// Rewrite stored JSONL sessions into the smaller form this build
-    /// writes: tool output stored once, edits as diffs, and one goal record
-    /// where a goal's usage was recorded every second. Reports what it would
-    /// save unless `--write` is given. A session that is open is skipped.
-    /// Sessions already imported into SQLite are not touched, so run this
-    /// before `migrate-session`.
+    /// Shrink stored JSONL sessions (dry run unless `--write`).
+    ///
+    /// Rewrites JSONL session files in the smaller form current versions
+    /// write: tool output stored once, edits stored as diffs, and repeated
+    /// goal records dropped. Without `--write` it only reports what it would
+    /// save. A session that is open is skipped. Sessions already imported
+    /// into the session store are not touched, so run this before
+    /// `migrate-session`.
     CompactSessions {
         /// Rewrite the sessions instead of only reporting.
         #[arg(long)]
         write: bool,
-        /// The sessions root, or one project's directory inside it.
-        /// Defaults to `~/.aj/sessions`.
+        /// Directory to work on: the sessions directory, or one project's
+        /// directory inside it. Defaults to `~/.aj/sessions`.
         directory: Option<std::path::PathBuf>,
     },
-    /// Print the version: the cargo version and the git revision this
-    /// binary was built from. Same output as `--version`.
+    /// Print the version.
+    ///
+    /// Prints the version number and the git revision this binary was built
+    /// from. Same output as `--version`.
     Version,
-    /// Import JSONL sessions into the global SQLite store. The original
-    /// file is retained, and a successful import becomes authoritative.
+    /// Import older JSONL sessions into the session store.
+    ///
+    /// The JSONL files are kept. Once a session is imported, aj uses the
+    /// imported copy and no longer writes to the file.
     MigrateSession {
         /// Session ID from `aj list-sessions`. The session must not be open
-        /// in another host. Repeating a completed migration is safe.
+        /// in a running aj. Importing a session a second time is safe.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         session_id: Option<String>,
-        /// Import all projects under ~/.aj/sessions, reporting each result.
+        /// Import the sessions of every project under `~/.aj/sessions` and
+        /// report each result.
         #[arg(long)]
         all: bool,
-        /// Validate without importing or creating session lock files.
+        /// Check that the import would succeed without importing anything.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Write a session of this project as a JSONL file, with its label and
-    /// archive sidecars, into a directory. Existing files are not replaced.
+    /// Write a session to a directory as JSONL.
+    ///
+    /// Writes a session of this project as `ID.jsonl`, with its tag and
+    /// archived state under `meta/`. Fails if `ID.jsonl` already exists in
+    /// the directory.
     ExportSession {
         /// Session ID from `aj list-sessions`.
         session_id: String,
         /// Directory to write `ID.jsonl` and `meta/` into.
         directory: PathBuf,
     },
-    /// Import a JSONL session file into this project's SQLite store, keeping
-    /// the session ID in its file name. The file is left unchanged.
+    /// Import a JSONL session file into this project.
+    ///
+    /// The session keeps the ID in its file name. The file is left
+    /// unchanged. Fails if this project already has a session with that ID.
     ImportSession {
-        /// Path to an `ID.jsonl` file. Sidecars are read from `meta/` beside it.
+        /// Path to an `ID.jsonl` file. Its tag and archived state are read
+        /// from `meta/` beside it.
         file: PathBuf,
     },
-    /// Check the SQLite session store: schema version, SQLite integrity and
-    /// foreign keys. Then list the commands it records as running, in every
-    /// session, and whether each one's process is still alive. Read-only.
-    /// Nothing is repaired.
-    Doctor,
-    /// Continue a session (latest unarchived one if no id
-    /// given). Fails if there is no session to resume.
+    /// Check the session store and list commands still recorded as running.
     ///
-    /// Accepts optional positional launch input after the session id:
-    /// `aj continue ID <args...>` resumes the session and auto-submits
-    /// the args (messages and `@file` attachments) as the next turn.
-    /// With no session id, the latest session for the current project
-    /// that is not archived is resumed; supplying input without a session
-    /// id is ambiguous, so callers wanting "latest + prompt" should pass
-    /// the session id explicitly (e.g. via `aj list-sessions`).
+    /// Checks the store's schema version, integrity and foreign keys. Then
+    /// lists the background commands it records as running, in every
+    /// session, and whether each process is still alive. Exits with an error
+    /// when the store has a problem. Changes nothing and repairs nothing.
+    Doctor,
+    /// Continue a session, the latest unarchived one if no id is given.
+    ///
+    /// Fails if there is no session to continue. Arguments after the session
+    /// id are sent as the next message: `aj continue ID <args...>`. To send
+    /// a prompt, name the session id first. `aj list-sessions` shows the ids.
+    //
+    // A prompt without a session id is ambiguous with an id, because clap
+    // fills the id slot first.
     Continue {
-        /// Session ID to continue. If absent, the latest session for
-        /// this project that is not archived is resumed. Naming one works
-        /// whatever its archived bit says, and `aj list-sessions` shows
-        /// archived rows, so its first row can differ from the unnamed
-        /// pick.
+        /// Session ID to continue. Without one, the latest session of this
+        /// project that is not archived is continued. A named session is
+        /// continued archived or not. `aj list-sessions` also shows archived
+        /// sessions, so its first row can differ from the one picked here.
         session_id: Option<String>,
-        /// Launch input for the resumed run, interpreted exactly like the
-        /// top-level launch input: a mix of `@file` attachments and
-        /// messages, auto-submitted as the next turn.
+        /// Message to send on start. `@path` arguments attach files or
+        /// images.
         prompt: Vec<String>,
     },
     /// Refresh the user model catalog at `~/.aj/models.json` from
     /// `https://models.dev/api.json`.
     UpdateModels,
-    /// Serve this working directory's sessions headlessly on the control
-    /// port, with no terminal UI of its own.
+    /// Serve this working directory's sessions with no terminal UI.
     ///
-    /// The address comes from `--listen` / `AJ_LISTEN`, which may be given on either side of the subcommand. It defaults to the
-    /// loopback control port when neither is given, so a bare `aj serve` is
-    /// reachable by `aj connect` on the same machine.
+    /// The address comes from `--listen` or `AJ_LISTEN`. `--listen` may be
+    /// given before or after `serve`. Without either, it listens on
+    /// `127.0.0.1:6161`, so a plain `aj serve` is reachable by `aj connect`
+    /// on the same machine.
     Serve,
-    /// Attach the interactive TUI to a session on a remote aj host.
+    /// Open a session on a remote aj host in the interactive UI.
     ///
-    /// With no session id the host's most recently modified unarchived session
-    /// is attached. Fails if none exists. Use `--new` to create a session.
+    /// With no session id, the host's most recently modified unarchived
+    /// session is attached. Fails if none exists. Use `--new` to create a
+    /// session.
     ///
-    /// Launch input follows the session id, exactly as for `continue`:
-    /// `aj connect URL ID <args...>` attaches and auto-submits the args as
-    /// the next turn. Without an id the first positional is read as one, so a
-    /// run that resumes has to name its session to carry input. `--new` names
-    /// no session, so under it every positional is launch input:
-    /// `aj connect URL --new <args...>`.
+    /// Arguments after the session id are sent as the next message:
+    /// `aj connect URL ID <args...>`. To send a prompt to an existing
+    /// session, name the session id first. With `--new`, every argument
+    /// after the URL is the prompt: `aj connect URL --new <args...>`.
     Connect {
         /// Base URL of the host's control port (e.g.
         /// `http://100.64.0.2:6161`).
         url: String,
-        /// Session to attach. Omit to take the host's latest session that is
-        /// not archived. Naming a listed one works whatever its archived bit
-        /// says.
+        /// Session to attach. Without one, the host's latest session that is
+        /// not archived is attached. A named session is attached archived or
+        /// not.
         ///
-        /// Under `--new` this is launch input rather than an id, because a run
-        /// that creates its session has none to name.
+        /// With `--new` this is the first word of the prompt, not an id.
+        //
+        // Clap fills this slot before the prompt slot, and a run that
+        // creates its session has no id to name.
         session_id: Option<String>,
-        /// Create a fresh session instead of attaching an existing one.
+        /// Create a new session instead of attaching an existing one.
         #[arg(long)]
         new: bool,
-        /// Which of the peer's hosts a created session is for, needed when a
-        /// gateway has more than one enrolled and there is no terminal to ask.
+        /// Host to create the session on. Needed with `--new` when a gateway
+        /// serves more than one host. Accepts a host id or a unique prefix.
         ///
-        /// Names a host by its id, or by any prefix of an id that only one
-        /// host answers to. A value that matches none of them, or several, is
-        /// refused with the candidates listed rather than resolved to a guess:
-        /// a create runs an agent in a working directory. Against a plain host
-        /// the only value it may name is that host's own id, which is what the
-        /// host itself accepts.
-        ///
-        /// A create is all it can point at, and it is resolved on every run
-        /// that carries it, so a stale or misspelled value is refused rather
-        /// than dropped. A run that ends up attaching an existing session
-        /// reports that the flag had nothing to point at, as `--tag` does.
+        /// Ignored with a notice when the run attaches an existing session.
+        //
+        // A value that matches no host, or several, is refused with the
+        // candidates listed, not resolved to a guess: a create runs an
+        // agent in a working directory. Against a plain host the only value
+        // it may name is that host's own id. The value is resolved on every
+        // run that carries it, so a stale or misspelled one is refused even
+        // when the run attaches.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
-        /// Launch input for the attached session, interpreted exactly like
-        /// the top-level launch input: a mix of `@file` attachments and
-        /// messages, auto-submitted as the next turn.
+        /// Message to send on start. `@path` arguments attach files or
+        /// images.
         prompt: Vec<String>,
     },
-    /// Aggregate many session hosts behind one address.
+    /// Serve many aj hosts behind one address.
     ///
-    /// A gateway serves the session-facing API of a host, forwarding every
-    /// request to the host that owns the session, and adds the host-management
-    /// endpoints. It holds no sessions of its own.
+    /// Clients connect to the gateway as if it were one host. It forwards
+    /// each request to the host that holds the session, and holds no
+    /// sessions of its own.
     ///
-    /// The address comes from `--listen` / `AJ_LISTEN`, which may be given on either side of the subcommand, and defaults to the
-    /// loopback control port.
+    /// The address comes from `--listen` or `AJ_LISTEN`. `--listen` may be
+    /// given before or after `gateway`. Without either, it listens on
+    /// `127.0.0.1:6161`.
     Gateway {
-        /// Read static host addresses from this file instead of
+        /// Read host addresses from this file instead of
         /// `~/.aj/gateway.toml`.
         ///
-        /// A file named here has to exist. The default one need not: a gateway
-        /// told about its hosts over the wire needs no configuration file.
+        /// A file named here must exist. The default file is optional.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
     },
