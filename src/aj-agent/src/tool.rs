@@ -947,14 +947,14 @@ pub struct StartedTask {
     pub driver: crate::TaskDriverRegistration,
 }
 
-/// Opening tag wrapping a harness-injected task-task notification when
+/// Opening tag wrapping a harness-injected task notification when
 /// it is projected onto the wire. [`AgentMessage::to_projected_wire`]
-/// frames the notification body between this tag and
+/// frames the notification presenter's text between this tag and
 /// [`TASK_NOTIFICATION_CLOSE_TAG`] as a user message, marking it to the
 /// model as harness-injected rather than a user reply. The framing is
 /// projection-only: locally a notification is a typed
-/// [`AgentMessageKind::TaskNotification`], so the format lives here as
-/// the single source of truth for what the model sees.
+/// [`AgentMessageKind::TaskNotification`]. The presenter owns its content,
+/// while these tags identify its source to the model.
 ///
 /// [`AgentMessage::to_projected_wire`]: crate::message::AgentMessage::to_projected_wire
 /// [`AgentMessageKind::TaskNotification`]: crate::message::AgentMessageKind::TaskNotification

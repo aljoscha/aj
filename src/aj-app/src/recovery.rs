@@ -490,9 +490,7 @@ fn last_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
         .iter()
         .rev()
         .find_map(|entry| match &entry.entry {
-            LogEntryKind::Message { message } if message.to_projected_wire().is_some() => {
-                Some(message)
-            }
+            LogEntryKind::Message { message } if message.is_model_input() => Some(message),
             _ => None,
         })
 }

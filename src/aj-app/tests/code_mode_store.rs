@@ -339,7 +339,7 @@ async fn code_mode_store_flushes_without_messages_and_replays_without_chat_or_us
         .all()
         .linearize(resumed.head().unwrap(), AgentId::Main);
     assert!(branch.agent_messages().is_empty());
-    assert!(branch.messages().is_empty());
+    assert!(branch.messages(aj_tools::present_notification).is_empty());
     assert_eq!(
         branch.code_mode_store(),
         writes(json!({"secret": {"nested": [1, null, true]}}))

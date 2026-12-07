@@ -1261,6 +1261,47 @@ enum End {
     Lost,
 }
 
+// These header pieces are a stored-format contract, shared by emission and
+// model presentation. Unrecognised older/custom text stays verbatim.
+const NOTICE_PREFIX: &str = "Background task #";
+const FINISHED: &str = " finished: ";
+const LOST: &str = " lost: ";
+const COMMAND_END: &str = " — ";
+
+pub(crate) fn present_notification(
+    notice: &aj_agent::message::TaskNotification,
+) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = notice.body.strip_prefix(NOTICE_PREFIX) else {
+        return notice.as_stored();
+    };
+    let Some((id, _)) = rest.split_once(' ') else {
+        return notice.as_stored();
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return notice.as_stored();
+    }
+    let after_id = &rest[id.len()..];
+    let Some(command_and_tail) = after_id
+        .strip_prefix(FINISHED)
+        .or_else(|| after_id.strip_prefix(LOST))
+    else {
+        return notice.as_stored();
+    };
+    let Some(tail) = command_and_tail
+        .strip_prefix(&notice.label)
+        .filter(|tail| tail.starts_with(COMMAND_END))
+    else {
+        return notice.as_stored();
+    };
+    let first = notice.label.lines().next().unwrap_or_default();
+    let preview = &first[..first.floor_char_boundary(200)];
+    if preview == notice.label {
+        return notice.as_stored();
+    }
+    let header = &notice.body[..notice.body.len() - command_and_tail.len()];
+    std::borrow::Cow::Owned(format!("{header}{preview} …{tail}"))
+}
+
 impl End {
     /// The terminal status and the task notification, from the output as
     /// `tail` has read it.
@@ -1281,11 +1322,11 @@ impl End {
         let status = background_terminal_status(status, tail.error.is_some());
         let mut body = match self {
             Self::Lost => format!(
-                "Background task #{task_id} lost: {command} — status unknown. Its process \
+                "{NOTICE_PREFIX}{task_id}{LOST}{command}{COMMAND_END}status unknown. Its process \
                  is gone and left no exit status: it was killed, or the machine restarted."
             ),
             _ => format!(
-                "Background task #{task_id} finished: {command} — {}",
+                "{NOTICE_PREFIX}{task_id}{FINISHED}{command}{COMMAND_END}{}",
                 task_status_text(status)
             ),
         };
@@ -1410,6 +1451,101 @@ mod tests {
     use crate::testing::{DummyToolContext, Reaper};
     use crate::tools::bash::BashInput;
     use aj_agent::tool::ToolDefinition;
+
+    #[test]
+    fn notification_presentation_leaves_other_formats_and_kinds_unchanged() {
+        use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
+        for (kind, body) in [
+            (
+                TaskNotificationKind::Bash,
+                "Output:\nBackground task #1 finished: echo a\necho b — exit code 0",
+            ),
+            (
+                TaskNotificationKind::Bash,
+                "Background task #invalid finished: echo a\necho b — exit code 0",
+            ),
+            (
+                TaskNotificationKind::Bash,
+                "Background task #1 finished: different command — exit code 0",
+            ),
+            (
+                TaskNotificationKind::Agent,
+                "Background task #1 finished: echo a\necho b — exit code 0",
+            ),
+            (
+                TaskNotificationKind::CodeMode,
+                "Background task #1 finished: echo a\necho b — exit code 0",
+            ),
+        ] {
+            let notice = TaskNotification::new(
+                "echo a\necho b".into(),
+                kind,
+                TaskOutcome::Succeeded,
+                body.into(),
+            );
+            assert_eq!(crate::present_notification(&notice), body);
+        }
+    }
+
+    #[test]
+    fn completion_presentations_differ_only_in_the_command_preview() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("output.log");
+        for (command, preview) in [
+            ("cargo test".into(), "cargo test".into()),
+            ("x".repeat(200), "x".repeat(200)),
+            ("x".repeat(201), format!("{} …", "x".repeat(200))),
+            (
+                format!("{}🦀suffix", "é".repeat(99)),
+                format!("{} …", "é".repeat(99)),
+            ),
+            (
+                "python3 - <<'PY'\nprint('hello')\nPY".into(),
+                "python3 - <<'PY' …".into(),
+            ),
+            ("echo hello\r\necho world".into(), "echo hello …".into()),
+        ] {
+            // A command printed by the process remains output, not a header.
+            std::fs::write(&path, format!("{command}\n")).unwrap();
+            let tail = Tail::end_of(&path);
+            // Bash's output sanitizer drops carriage returns, unlike labels.
+            let output = command.replace('\r', "");
+            for (end, verb, status) in [
+                (End::Exited(0), "finished", "exit code 0"),
+                (End::Exited(7), "finished", "exit code 7"),
+                (End::Killed, "finished", "killed"),
+                (
+                    End::Lost,
+                    "lost",
+                    "status unknown. Its process is gone and left no exit status: it was killed, or the machine restarted.",
+                ),
+            ] {
+                let (_, notice) = end.notice(AgentId::Main, 42, &command, &tail);
+                let suffix = format!(" — {status}\n{output}\nFull output: {}", path.display());
+                assert_eq!(
+                    notice.body,
+                    format!("Background task #42 {verb}: {command}{suffix}")
+                );
+                let model = format!("Background task #42 {verb}: {preview}{suffix}");
+                let stored = serde_json::to_value(notice.to_message()).unwrap();
+                assert_eq!(stored["body"], notice.body);
+                assert_eq!(stored["label"], command);
+                let replayed: AgentMessage = serde_json::from_value(stored).unwrap();
+                let Some(aj_models::types::Message::User(user)) =
+                    replayed.to_projected_wire(crate::present_notification)
+                else {
+                    panic!("a completion projects to a user message");
+                };
+                let UserContent::Text(text) = &user.content[0] else {
+                    panic!("text notification")
+                };
+                assert_eq!(
+                    text.text,
+                    format!("<task-notification>\n{model}\n</task-notification>")
+                );
+            }
+        }
+    }
 
     /// A [`TaskStore`] that keeps what it is given and can refuse a record.
     #[derive(Default)]

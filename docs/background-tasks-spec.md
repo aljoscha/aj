@@ -145,6 +145,18 @@ Full output: <output path>
 </task-notification>
 ```
 
+The store and UI retain the full command. For model input, Bash recognises its
+own completion header and uses the command's first line, capped at 200 UTF-8
+bytes without splitting a code point, with ` …` when shortened. Status,
+captured output and output-file paths stay intact. Unrecognised formats are
+shown verbatim.
+
+Presentation runs when preparing model input, including compaction and replay,
+so changing the policy requires no rewrite of stored entries. The presenter is
+independent of the executable tool catalog: disabling Bash does not change how
+its stored notifications are presented. Spawned and resumed children inherit
+their host's presenter.
+
 Only the end of the output file is read, its last 100 KB, whatever the
 command wrote. Lines before that part are not counted, so the truncation
 marker of a longer output counts bytes:

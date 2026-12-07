@@ -42,7 +42,9 @@ use aj_models::types::{
 
 use crate::bus::{EventBus, EventSubscriptions, Listener, SubscriptionHandle};
 use crate::events::{AgentEvent, AgentId, AgentSettings, SubAgentConclusion};
-use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
+use crate::message::{
+    AgentMessage, NotificationPresenter, TaskNotification, TaskNotificationKind, TaskOutcome,
+};
 use crate::projection::transcript_to_messages;
 use crate::queue::{ContextHint, PendingKind, WaitingKind};
 use crate::store::SessionStore;
@@ -149,9 +151,6 @@ impl TaskNotice {
             self.label.clone(),
             kind,
             task_outcome(kind, self.status),
-            // Store the exact model-facing text: trimming the trailing
-            // whitespace here keeps the projected framing byte-identical
-            // to the pre-typed tagged string.
             self.body.trim_end().to_string(),
         ))
     }
@@ -243,6 +242,7 @@ pub fn delivered_report(conclusion: SubAgentConclusion, report: &str) -> String 
 }
 
 pub struct Agent {
+    notification_presenter: NotificationPresenter,
     /// The fully-assembled system prompt of this agent.
     /// Populated by [`Agent::seed_session`] (resume path or fresh
     /// assembly) before any turn runs. Inference reads it directly.
@@ -433,6 +433,7 @@ impl Agent {
         let concurrency = max_tool_concurrency();
 
         Self {
+            notification_presenter: TaskNotification::as_stored,
             assembled_system_prompt: String::new(),
             tool_definitions,
             tools: api_tools,
@@ -534,10 +535,22 @@ impl Agent {
         self.block_images = block;
     }
 
+    /// Select model presentation independently of the executable tool catalog.
+    /// New children inherit it. Stored messages and UI text are unchanged.
+    pub fn set_notification_presenter(&mut self, present: NotificationPresenter) {
+        self.notification_presenter = present;
+    }
+
+    /// The policy used for notifications in this agent's model context.
+    pub fn notification_presenter(&self) -> NotificationPresenter {
+        self.notification_presenter
+    }
+
     /// What this agent's sub-agents are built with (see
     /// [`SubAgentBuilder`]).
     pub fn sub_agent_builder(&self) -> SubAgentBuilder {
         SubAgentBuilder {
+            notification_presenter: self.notification_presenter,
             session_state: self.session_state.clone(),
             bus: self.bus.clone(),
             store: Arc::clone(&self.store),
@@ -1159,7 +1172,9 @@ impl Agent {
         // message but projects to a user message, so a notification-tailed
         // transcript is a valid provider request and must pass this guard.
         let last_is_user_or_tool_result = matches!(
-            self.transcript.last().and_then(|m| m.to_projected_wire()),
+            self.transcript
+                .last()
+                .and_then(|m| m.to_projected_wire(self.notification_presenter)),
             Some(Message::User(_)) | Some(Message::ToolResult(_))
         );
         if !last_is_user_or_tool_result {
@@ -2014,7 +2029,7 @@ impl Agent {
 
         let system_prompt = self.assembled_system_prompt.clone();
 
-        let messages = transcript_to_messages(&self.transcript);
+        let messages = transcript_to_messages(&self.transcript, self.notification_presenter);
         // Defense-in-depth `image_block` gate: scrub image bytes
         // from the wire-bound vector before they reach the
         // provider. Runs ahead of `transform_messages` (which the
@@ -2062,6 +2077,7 @@ impl Agent {
     /// Capture the runtime capabilities used by direct and composed calls.
     fn tool_runner(&self) -> execution::ToolRunner {
         let context = SessionContextWrapper {
+            notification_presenter: self.notification_presenter,
             code_mode_requested: self.code_mode_requested,
             session_state: self.session_state.clone(),
             assembled_system_prompt: self.assembled_system_prompt.clone(),
@@ -2162,8 +2178,8 @@ impl Agent {
 }
 
 /// What a session's sub-agents share with the agent that spawns them: its
-/// event bus, store, working directory and environment overlay and task
-/// registry. Clones share all of it.
+/// event bus, store, working directory, environment overlay, task registry
+/// and notification presenter. Clones share all of it.
 ///
 /// The `agent` and `oracle` tools build a sub-agent through this inside a
 /// tool call. A host takes one from its main agent
@@ -2171,6 +2187,7 @@ impl Agent {
 /// it picks a stored run up again.
 #[derive(Clone)]
 pub struct SubAgentBuilder {
+    notification_presenter: NotificationPresenter,
     /// The parent's. A sub-agent takes the working directory and shares the
     /// environment overlay, and keeps bookkeeping of its own.
     session_state: SessionState,
@@ -2251,6 +2268,7 @@ impl SubAgentBuilder {
             // observes, with notifications scoped to its own id.
             self.task_registry.clone(),
         );
+        agent.notification_presenter = self.notification_presenter;
         agent.allowed_tool_names = allowed_tool_names;
         agent.set_agent_id(AgentId::Sub(agent_id));
         agent.seed_session(AgentSeed {
@@ -3999,6 +4017,7 @@ mod task_registry_tests {
 /// session state and lifecycle registries without borrowing the agent loop.
 #[derive(Clone)]
 struct SessionContextWrapper {
+    notification_presenter: NotificationPresenter,
     code_mode_requested: bool,
     session_state: SessionState,
     /// The fully-assembled system prompt of the calling agent,
@@ -4077,6 +4096,7 @@ struct SessionContextWrapper {
 impl SessionContextWrapper {
     fn sub_agents(&self) -> SubAgentBuilder {
         SubAgentBuilder {
+            notification_presenter: self.notification_presenter,
             session_state: self.session_state.clone(),
             bus: self.parent_bus.clone(),
             store: Arc::clone(&self.store),
@@ -7747,7 +7767,7 @@ mod event_protocol_tests {
     /// letting these tests assert the byte-identical projected text
     /// alongside real user prompts.
     fn user_text(message: &AgentMessage) -> Option<String> {
-        match message.to_projected_wire() {
+        match message.to_projected_wire(TaskNotification::as_stored) {
             Some(Message::User(u)) => Some(
                 u.content
                     .iter()

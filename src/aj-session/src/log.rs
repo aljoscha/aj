@@ -87,7 +87,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use aj_agent::events::{AgentId, AgentSettings};
 use aj_agent::goal::Goal;
-use aj_agent::message::AgentMessage;
+use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -589,16 +589,16 @@ impl BranchView {
             .count()
     }
 
-    /// Borrow every wire-level message in this view, in chronological
+    /// Project every model-input message using `present`, in chronological
     /// order. Honors the latest compaction (see
     /// [`Self::projected_agent_messages`]): the summarized prefix is
     /// replaced by selected users and one synthetic summary message.
     /// Non-message entries (system prompt, settings) are skipped. The wire
     /// layer only cares about the messages.
-    pub fn messages(&self) -> Vec<Message> {
+    pub fn messages(&self, present: NotificationPresenter) -> Vec<Message> {
         self.projected_agent_messages()
             .iter()
-            .filter_map(|m| m.to_projected_wire())
+            .filter_map(|m| m.to_projected_wire(present))
             .collect()
     }
 
@@ -662,13 +662,14 @@ impl BranchView {
         summary: &str,
         first_kept: &EntryId,
         retained_users: &[EntryId],
+        present: NotificationPresenter,
     ) -> Option<Vec<Message>> {
         let k = self.entries.iter().position(|e| &e.id == first_kept)?;
         let messages = self.compacted(k, summary, retained_users);
         Some(
             messages
                 .iter()
-                .filter_map(|m| m.to_projected_wire())
+                .filter_map(|m| m.to_projected_wire(present))
                 .collect(),
         )
     }
@@ -4396,6 +4397,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use aj_agent::message::TaskNotification;
     use tempfile::TempDir;
 
     use super::*;
@@ -5388,7 +5390,7 @@ mod tests {
             LogEntryKind::Message { .. }
         ));
         assert_eq!(convo.message_count(), 1);
-        assert_eq!(convo.messages().len(), 1);
+        assert_eq!(convo.messages(TaskNotification::as_stored).len(), 1);
     }
 
     /// The store files every entry under its parent, so a JSONL file whose
@@ -5537,7 +5539,7 @@ mod tests {
         assert_eq!(projected_agent_details["body"], body);
         assert!(projected_agent_details.get("body_ref").is_none());
 
-        let messages = branch.messages();
+        let messages = branch.messages(TaskNotification::as_stored);
         let projected_wire = messages
             .iter()
             .find(|message| matches!(message, Message::ToolResult(_)))
@@ -5547,7 +5549,10 @@ mod tests {
         assert_eq!(projected_wire_details["body"], body);
         assert!(projected_wire_details.get("body_ref").is_none());
 
-        let last = branch.messages().pop().expect("last message");
+        let last = branch
+            .messages(TaskNotification::as_stored)
+            .pop()
+            .expect("last message");
         assert_eq!(wire_tool_result_details(&last)["body"], body);
     }
 
@@ -5585,7 +5590,7 @@ mod tests {
 
         // It still projects onto the wire as the framed user message the
         // model expects.
-        let messages = branch.messages();
+        let messages = branch.messages(TaskNotification::as_stored);
         match messages.last().expect("a wire message") {
             Message::User(u) => match &u.content[0] {
                 UserContent::Text(t) => assert_eq!(
@@ -5635,7 +5640,7 @@ mod tests {
 
         // Three wire messages: user, assistant, tool_result.
         assert_eq!(convo.message_count(), 3);
-        let messages = convo.messages();
+        let messages = convo.messages(TaskNotification::as_stored);
         assert_eq!(messages.len(), 3);
         match &messages[2] {
             Message::ToolResult(tr) => {
@@ -6453,7 +6458,7 @@ mod tests {
             )
             .expect("goal");
         let conv = log.all().linearize(&seed.id, AgentId::Main);
-        assert!(conv.messages().is_empty());
+        assert!(conv.messages(TaskNotification::as_stored).is_empty());
         assert!(conv.agent_messages().is_empty());
         say(&mut log, "summarized").expect("prefix");
         let tail = say(&mut log, "retained").expect("tail");
@@ -6472,7 +6477,7 @@ mod tests {
         let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
         let conv = resumed.all().linearize(&compacted.id, AgentId::Main);
         assert_eq!(
-            conv.messages().len(),
+            conv.messages(TaskNotification::as_stored).len(),
             2,
             "only summary and retained message"
         );
@@ -6822,7 +6827,7 @@ mod tests {
                 let branch = reader.all().linearize(head, AgentId::Main);
                 assert_eq!(&branch.settings().accounts, expected);
                 assert!(
-                    branch.messages().is_empty(),
+                    branch.messages(TaskNotification::as_stored).is_empty(),
                     "account state is not model input"
                 );
             }
@@ -6948,7 +6953,7 @@ mod tests {
             LogEntryKind::ModelChange { .. }
         ));
         assert_eq!(convo.message_count(), 1);
-        assert_eq!(convo.messages().len(), 1);
+        assert_eq!(convo.messages(TaskNotification::as_stored).len(), 1);
     }
 
     #[test]
@@ -7555,7 +7560,7 @@ mod tests {
 
         let head = log.latest_leaf(AgentId::Main).expect("head");
         let convo = log.all().linearize(&head, AgentId::Main);
-        let messages = convo.messages();
+        let messages = convo.messages(TaskNotification::as_stored);
 
         // Synthetic summary + the two retained messages.
         assert_eq!(messages.len(), 3, "got: {messages:#?}");
@@ -7657,7 +7662,7 @@ mod tests {
         assert_eq!(agent_details["body"], body);
         assert!(agent_details.get("body_ref").is_none());
 
-        let messages = branch.messages();
+        let messages = branch.messages(TaskNotification::as_stored);
         let projected_wire = messages
             .iter()
             .find(|message| matches!(message, Message::ToolResult(_)))

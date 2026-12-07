@@ -113,7 +113,7 @@ fn persisted_assistants(persistence: &ProjectSessions, session_id: &str) -> Vec<
         .expect("persisted main-thread head");
     log.all()
         .linearize(&head, aj_agent::events::AgentId::Main)
-        .messages()
+        .messages(aj_tools::present_notification)
         .into_iter()
         .filter_map(|message| match message {
             Message::Assistant(message) => Some(message),

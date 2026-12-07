@@ -63,6 +63,7 @@ use tokio::process::Command;
 use crate::truncate::{BASH_MAX_BYTES, BASH_MAX_LINES, TruncatedBy, format_size, truncate_tail};
 
 mod detached;
+pub(crate) use detached::present_notification;
 pub use detached::{
     DetachedProcess, SavedBashTask, ended_background_bash, still_running_outcome, sweep_task_files,
     watch_background_bash,

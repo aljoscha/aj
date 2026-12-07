@@ -222,11 +222,17 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
     let projected = branch.agent_messages();
     assert_eq!(projected_body(&projected, CANONICAL_ID), expected_body);
     assert_eq!(projected_body(&projected, HOOKED_ID), legacy_local_body);
-    let wire = branch.messages();
+    let wire = branch.messages(aj_tools::present_notification);
     assert_eq!(wire_body(&wire, CANONICAL_ID), expected_body);
     assert_eq!(wire_body(&wire, HOOKED_ID), legacy_local_body);
     assert_eq!(
-        wire_body(&[branch.messages().pop().expect("last message")], HOOKED_ID),
+        wire_body(
+            &[branch
+                .messages(aj_tools::present_notification)
+                .pop()
+                .expect("last message")],
+            HOOKED_ID
+        ),
         legacy_local_body,
     );
 

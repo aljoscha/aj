@@ -9,7 +9,8 @@
 //! terminal lives in the binary. A tool's result reaches it in the
 //! entry of the stored tool-result message, and its progress in
 //! [`AgentEvent::ToolExecutionUpdate`](aj_agent::events::AgentEvent::ToolExecutionUpdate).
-//! `aj-tools` renders nothing.
+//! Terminal rendering stays outside this crate. Model-facing notification
+//! presentation belongs to the originating tool.
 
 pub mod image;
 pub mod path;
@@ -38,6 +39,18 @@ pub use tools::read_file::ReadFileTool;
 pub use tools::task::TaskStopTool;
 pub use tools::wait::WaitTool;
 pub use tools::write_file::WriteFileTool;
+
+/// Present stored notifications for model input, independently of which tools
+/// the agent may execute. The stored body remains the display text.
+pub fn present_notification(
+    notice: &aj_agent::message::TaskNotification,
+) -> std::borrow::Cow<'_, str> {
+    match notice.kind {
+        aj_agent::message::TaskNotificationKind::Bash => tools::bash::present_notification(notice),
+        aj_agent::message::TaskNotificationKind::Agent
+        | aj_agent::message::TaskNotificationKind::CodeMode => notice.as_stored(),
+    }
+}
 
 /// Cross-cutting settings the binary feeds into builtin tool
 /// construction.

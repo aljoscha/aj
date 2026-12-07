@@ -232,3 +232,8 @@ A recorded task that is still running is watched again. When it ends, its
 task notification is saved. It wakes its agent only if that agent is idle. An
 agent whose turn was interrupted or that is stopped is not woken: the
 notification waits with it for the user ("Turn state").
+
+Task notifications store their full `body`, label and outcome. Model text is
+derived at presentation time, never saved as another copy. The UI displays the
+stored body. See [background tasks](background-tasks-spec.md), section 3, for
+model presentation.

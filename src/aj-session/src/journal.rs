@@ -648,6 +648,7 @@ impl SessionStore for Journal {
 
 #[cfg(test)]
 mod tests {
+    use aj_agent::message::TaskNotification;
     use std::sync::Arc;
 
     use aj_agent::bus::EventBus;
@@ -1096,7 +1097,10 @@ mod tests {
             .latest_leaf(AgentId::Main)
             .expect("main-thread head exists after emit");
         let convo = log_guard.all().linearize(&head, AgentId::Main);
-        let last = convo.messages().pop().expect("at least one message");
+        let last = convo
+            .messages(TaskNotification::as_stored)
+            .pop()
+            .expect("at least one message");
         assert!(matches!(last, Message::User(_)));
     }
 
@@ -1270,7 +1274,10 @@ mod tests {
             .latest_leaf(AgentId::Main)
             .expect("main-thread head exists");
         let convo = log_guard.all().linearize(&head, AgentId::Main);
-        let last = convo.messages().pop().expect("at least one message");
+        let last = convo
+            .messages(TaskNotification::as_stored)
+            .pop()
+            .expect("at least one message");
         assert!(matches!(last, Message::Assistant(_)));
     }
 
@@ -1303,7 +1310,8 @@ mod tests {
             .latest_leaf(AgentId::Main)
             .expect("main-thread head exists");
         let convo = log_guard.all().linearize(&head, AgentId::Main);
-        let Some(Message::Assistant(message)) = convo.messages().pop() else {
+        let Some(Message::Assistant(message)) = convo.messages(TaskNotification::as_stored).pop()
+        else {
             panic!("expected assistant message");
         };
         assert_eq!(message.account.as_deref(), Some("work"));
@@ -2111,10 +2119,14 @@ mod tests {
         let before = log_guard
             .all()
             .linearize(log_guard.head().unwrap(), AgentId::Main);
-        assert!(crate::compaction::prepare_compaction(&before, 1).is_none());
+        assert!(
+            crate::compaction::prepare_compaction(&before, 1, TaskNotification::as_stored)
+                .is_none()
+        );
         assert_eq!(log_guard.stats().unwrap().compactions, 1);
-        let messages = serde_json::to_value(before.messages()).unwrap();
-        let occupancy = crate::compaction::estimate_branch_context(&before).tokens;
+        let messages = serde_json::to_value(before.messages(TaskNotification::as_stored)).unwrap();
+        let occupancy =
+            crate::compaction::estimate_branch_context(&before, TaskNotification::as_stored).tokens;
         drop(log_guard);
 
         agent
@@ -2136,14 +2148,17 @@ mod tests {
         let after = resumed
             .all()
             .linearize(resumed.head().unwrap(), AgentId::Main);
-        assert_eq!(serde_json::to_value(after.messages()).unwrap(), messages);
         assert_eq!(
-            crate::compaction::estimate_branch_context(&after).tokens,
+            serde_json::to_value(after.messages(TaskNotification::as_stored)).unwrap(),
+            messages
+        );
+        assert_eq!(
+            crate::compaction::estimate_branch_context(&after, TaskNotification::as_stored).tokens,
             occupancy
         );
         assert_eq!(resumed.stats().unwrap().compactions, 1);
         assert!(
-            crate::compaction::prepare_compaction(&after, 1).is_none(),
+            crate::compaction::prepare_compaction(&after, 1, TaskNotification::as_stored).is_none(),
             "a transcript error must not make a checkpoint eligible for recompaction"
         );
     }
@@ -2177,7 +2192,9 @@ mod tests {
                 if agent_id == AgentId::Main { 2 } else { 1 }
             );
             let messages = serde_json::to_value(before.agent_messages()).unwrap();
-            let occupancy = crate::compaction::estimate_branch_context(&before).tokens;
+            let occupancy =
+                crate::compaction::estimate_branch_context(&before, TaskNotification::as_stored)
+                    .tokens;
             let stats = guard.stats().unwrap();
             let persistence = ProjectSessions::new(guard.path().parent().unwrap().to_path_buf());
             let session_id = guard.session_id().to_string();
@@ -2234,7 +2251,8 @@ mod tests {
                 messages
             );
             assert_eq!(
-                crate::compaction::estimate_branch_context(&after).tokens,
+                crate::compaction::estimate_branch_context(&after, TaskNotification::as_stored)
+                    .tokens,
                 occupancy
             );
             assert_eq!(

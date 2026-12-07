@@ -16,6 +16,8 @@
 //! the enum, so adding a variant forces each consumer to decide how to
 //! handle it.
 
+use std::borrow::Cow;
+
 use aj_models::types::{Message, UserMessage};
 use serde::{Deserialize, Serialize};
 
@@ -142,10 +144,9 @@ impl AgentMessage {
     /// The wire [`Message`] the provider receives for this entry.
     ///
     /// A stored wire message projects as itself. A task notification
-    /// synthesizes a user message with the task-notification framing,
-    /// which is the only text the model ever sees for a notice. Tool activity
+    /// frames the text supplied by `present` as a user message. Tool activity
     /// is audit-only and returns `None`, including when resumed from disk.
-    pub fn to_projected_wire(&self) -> Option<Message> {
+    pub fn to_projected_wire(&self, present: NotificationPresenter) -> Option<Message> {
         match &self.kind {
             AgentMessageKind::Wire(m) => Some(m.clone()),
             AgentMessageKind::ToolActivity(_) => None,
@@ -153,15 +154,22 @@ impl AgentMessage {
                 Some(Message::User(UserMessage::text(c.text.clone())))
             }
             AgentMessageKind::TaskNotification(n) => {
-                // Byte-identical to the pre-typed tagged string: the
-                // delimiters sit on their own lines so the body renders
-                // as regular markdown between them.
                 let text = format!(
                     "{TASK_NOTIFICATION_OPEN_TAG}\n{}\n{TASK_NOTIFICATION_CLOSE_TAG}",
-                    n.body,
+                    present(n),
                 );
                 Some(Message::User(UserMessage::text(text)))
             }
+        }
+    }
+
+    /// Whether this entry contributes model context, independent of presentation.
+    pub fn is_model_input(&self) -> bool {
+        match &self.kind {
+            AgentMessageKind::Wire(_)
+            | AgentMessageKind::TaskNotification(_)
+            | AgentMessageKind::InternalContext(_) => true,
+            AgentMessageKind::ToolActivity(_) => false,
         }
     }
 }
@@ -187,8 +195,8 @@ enum ToolActivityTag {
 /// A background task's task notification, stored as typed transcript
 /// data rather than a tagged user message.
 ///
-/// The structure is kept for rich local rendering. Only [`Self::body`]
-/// reaches the model, framed by [`AgentMessage::to_projected_wire`].
+/// The full body is stored and displayed. A runtime presenter supplies model
+/// text without changing this record.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskNotification {
     /// On-disk discriminator so untagged deserialization picks this
@@ -203,15 +211,22 @@ pub struct TaskNotification {
     /// Terminal outcome.
     pub outcome: TaskOutcome,
     /// Pre-rendered notice body: exit status + output tail (bash) or
-    /// the report (agent). This is the only text projected to the
-    /// model.
+    /// the report (agent). Stored and displayed verbatim.
     pub body: String,
 }
 
+/// Pure, late-bound model presentation. Installed independently of executable
+/// tools so stored notifications still present when their tool is disabled.
+pub type NotificationPresenter = for<'a> fn(&'a TaskNotification) -> Cow<'a, str>;
+
 impl TaskNotification {
-    /// Build a notification from its already-rendered parts. The body
-    /// is stored verbatim, so callers trim it to the exact model-facing
-    /// text before constructing.
+    /// Present the full stored body without transformation.
+    pub fn as_stored(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.body)
+    }
+
+    /// Build a notification from its already-rendered parts. The full body
+    /// is stored verbatim; model presentation never rewrites it.
     pub fn new(
         label: String,
         kind: TaskNotificationKind,
@@ -330,7 +345,7 @@ mod tests {
         ));
         assert!(restored.as_stored_wire().is_none());
         assert!(matches!(
-            restored.to_projected_wire(),
+            restored.to_projected_wire(TaskNotification::as_stored),
             Some(Message::User(_))
         ));
     }
@@ -348,7 +363,8 @@ mod tests {
             matches!(&restored.kind, AgentMessageKind::InternalContext(context)
             if context.notice.as_deref() == Some("Continuing goal"))
         );
-        let Some(Message::User(user)) = restored.to_projected_wire() else {
+        let Some(Message::User(user)) = restored.to_projected_wire(TaskNotification::as_stored)
+        else {
             panic!("context projects as user-role model input")
         };
         assert!(matches!(user.content.as_slice(), [UserContent::Text(text)]
@@ -512,6 +528,42 @@ mod tests {
     }
 
     #[test]
+    fn notification_presentation_is_selected_at_projection_time() {
+        fn brief(notice: &TaskNotification) -> Cow<'_, str> {
+            Cow::Borrowed(&notice.body[..4])
+        }
+        // Both the original row shape and a row carrying the retired cached
+        // presentation retain the full source for the current policy to read.
+        for obsolete in [false, true] {
+            let mut row = serde_json::json!({"role":"task_notification", "label":"job", "kind":"bash",
+                "outcome":{"status":"succeeded"}, "body":"full display text"});
+            if obsolete {
+                row["model_body"] = serde_json::json!("obsolete policy");
+            }
+            let message: AgentMessage = serde_json::from_value(row).unwrap();
+            let stored = serde_json::to_value(&message).unwrap();
+            assert!(stored.get("model_body").is_none());
+            let presentations: [(NotificationPresenter, &str); 2] = [
+                (brief, "full"),
+                (TaskNotification::as_stored, "full display text"),
+            ];
+            for (present, expected) in presentations {
+                let Some(Message::User(user)) = message.to_projected_wire(present) else {
+                    panic!("user projection")
+                };
+                let UserContent::Text(text) = &user.content[0] else {
+                    panic!("text projection")
+                };
+                assert_eq!(
+                    text.text,
+                    format!("<task-notification>\n{expected}\n</task-notification>")
+                );
+                assert_eq!(serde_json::to_value(&message).unwrap(), stored);
+            }
+        }
+    }
+
+    #[test]
     fn task_notification_projects_to_framed_user_message() {
         let msg = AgentMessage::task_notification(TaskNotification::new(
             "sleep 1".to_string(),
@@ -522,7 +574,7 @@ mod tests {
         // No stored wire message, but it projects onto a framed user
         // message.
         assert!(msg.as_stored_wire().is_none());
-        match msg.to_projected_wire() {
+        match msg.to_projected_wire(TaskNotification::as_stored) {
             Some(Message::User(u)) => {
                 let text = match &u.content[0] {
                     UserContent::Text(t) => &t.text,

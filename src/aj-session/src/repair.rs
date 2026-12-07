@@ -182,6 +182,7 @@ mod tests {
     use super::*;
     use crate::log::{AgentLog, SessionLog};
     use crate::persistence::ProjectSessions;
+    use aj_agent::message::TaskNotification;
     use aj_models::types::{
         AssistantContent, AssistantMessage, TextContent, ToolCall, UserMessage,
     };
@@ -268,7 +269,10 @@ mod tests {
             .latest_leaf(AgentId::Main)
             .expect("user head exists post-repair");
         let convo = log.all().linearize(&head, AgentId::Main);
-        let last = convo.messages().pop().expect("at least one message");
+        let last = convo
+            .messages(TaskNotification::as_stored)
+            .pop()
+            .expect("at least one message");
         match last {
             Message::ToolResult(tr) => {
                 assert_eq!(tr.tool_call_id, "tu-1");
@@ -343,7 +347,9 @@ mod tests {
                 assert_eq!(log.all().entries_in_order().len(), count_before + 2);
                 let head = log.latest_leaf(AgentId::Main).expect("head");
                 let convo = log.all().linearize(&head, AgentId::Main);
-                let Some(Message::ToolResult(result)) = convo.messages().pop() else {
+                let Some(Message::ToolResult(result)) =
+                    convo.messages(TaskNotification::as_stored).pop()
+                else {
                     panic!("expected interrupted execution result");
                 };
                 assert_eq!(result.tool_call_id, "interrupted");

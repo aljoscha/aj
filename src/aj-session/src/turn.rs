@@ -130,10 +130,7 @@ pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
             Some(Message::User(_) | Message::ToolResult(_)) => Some(TurnState::Working),
             // A task notification and host context reach the model as a
             // user message. Tool activity is an audit record and does not.
-            None => message
-                .to_projected_wire()
-                .is_some()
-                .then_some(TurnState::Working),
+            None => message.is_model_input().then_some(TurnState::Working),
         },
         _ => None,
     }

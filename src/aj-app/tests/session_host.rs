@@ -53,6 +53,8 @@ mod foreground;
 mod goals;
 #[path = "session_host/interruptions.rs"]
 mod interruptions;
+#[path = "session_host/notification_presentation.rs"]
+mod notification_presentation;
 #[path = "session_host/prompts.rs"]
 mod prompts;
 #[cfg(target_os = "linux")]
@@ -3635,7 +3637,7 @@ async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() 
         let messages = log
             .all()
             .linearize(log.head().unwrap(), AgentId::Main)
-            .messages();
+            .messages(aj_tools::present_notification);
         let result = messages
             .iter()
             .rev()
@@ -5284,18 +5286,20 @@ fn queued(client: &Client, agent: AgentId) -> (Vec<String>, Vec<String>) {
     let texts = |messages: &[aj_agent::message::AgentMessage]| {
         messages
             .iter()
-            .map(|message| match message.to_projected_wire() {
-                Some(aj_models::types::Message::User(user)) => user
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        UserContent::Text(text) => Some(text.text.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-                other => panic!("a queued message is a user message, got {other:?}"),
-            })
+            .map(
+                |message| match message.to_projected_wire(aj_tools::present_notification) {
+                    Some(aj_models::types::Message::User(user)) => user
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            UserContent::Text(text) => Some(text.text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    other => panic!("a queued message is a user message, got {other:?}"),
+                },
+            )
             .collect()
     };
     client

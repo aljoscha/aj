@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use aj_agent::message::{AgentMessage, AgentMessageKind};
+use aj_agent::message::{AgentMessage, AgentMessageKind, NotificationPresenter};
 use aj_models::types::{AssistantContent, Message, UserContent, UserMessage};
 
 pub use aj_session_format::CompactionDetails;
@@ -228,8 +228,11 @@ fn usage_anchor_is_stale(entries: &[LogEntry]) -> bool {
 /// Both compaction `tokens_before` / `tokens_after` and the resumed
 /// footer occupancy go through here, so the reported numbers match what
 /// the next request will actually send.
-pub fn estimate_branch_context(branch: &BranchView) -> ContextEstimate {
-    let messages = branch.messages();
+pub fn estimate_branch_context(
+    branch: &BranchView,
+    present: NotificationPresenter,
+) -> ContextEstimate {
+    let messages = branch.messages(present);
     if usage_anchor_is_stale(branch.entries()) {
         ContextEstimate {
             tokens: messages.iter().map(estimate_message_tokens).sum(),
@@ -251,9 +254,10 @@ pub fn estimate_compacted_context(
     branch: &BranchView,
     plan: &CompactionPlan,
     summary: &str,
+    present: NotificationPresenter,
 ) -> Option<u64> {
     let (first_kept, retained) = (&plan.first_kept_entry_id, &plan.retained_user_entry_ids);
-    let messages = branch.messages_after_compaction(summary, first_kept, retained)?;
+    let messages = branch.messages_after_compaction(summary, first_kept, retained, present)?;
     Some(messages.iter().map(estimate_message_tokens).sum())
 }
 
@@ -279,9 +283,9 @@ fn entry_wire(entry: &LogEntry) -> Option<&Message> {
 /// a `Message` entry. A task notification projects to its framed user
 /// message here, so it counts toward token budgets and feeds summaries;
 /// non-message entries yield `None`.
-fn entry_projected_wire(entry: &LogEntry) -> Option<Message> {
+fn entry_projected_wire(entry: &LogEntry, present: NotificationPresenter) -> Option<Message> {
     match &entry.entry {
-        LogEntryKind::Message { message } => message.to_projected_wire(),
+        LogEntryKind::Message { message } => message.to_projected_wire(present),
         _ => None,
     }
 }
@@ -343,12 +347,14 @@ pub fn find_cut_point(
     entries: &[LogEntry],
     boundary_start: usize,
     keep_recent_tokens: u64,
+    present: NotificationPresenter,
 ) -> Option<CutPoint> {
     find_tail_cut(
         entries,
         boundary_start,
         keep_recent_tokens,
         &BTreeSet::new(),
+        present,
     )
 }
 
@@ -357,6 +363,7 @@ fn find_tail_cut(
     boundary_start: usize,
     tail_tokens: u64,
     reserved_users: &BTreeSet<usize>,
+    present: NotificationPresenter,
 ) -> Option<CutPoint> {
     let valid: Vec<usize> = (boundary_start..entries.len())
         .filter(|&i| is_turn_start(&entries[i]) || is_assistant_message(&entries[i]))
@@ -372,7 +379,7 @@ fn find_tail_cut(
     let mut i = entries.len();
     while i > boundary_start {
         i -= 1;
-        if let Some(m) = entry_projected_wire(&entries[i]) {
+        if let Some(m) = entry_projected_wire(&entries[i], present) {
             let tokens = if reserved_users.contains(&i) {
                 0
             } else {
@@ -597,7 +604,11 @@ pub fn extract_file_ops(
 /// root. Up to half the retention budget selects original user messages
 /// across the full ancestry. The remaining budget keeps a tool-safe suffix,
 /// charging selected users only once. This does not call the model.
-pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Option<CompactionPlan> {
+pub fn prepare_compaction(
+    branch: &BranchView,
+    keep_recent_tokens: u64,
+    present: NotificationPresenter,
+) -> Option<CompactionPlan> {
     let entries = branch.entries();
     if entries.is_empty() {
         return None;
@@ -647,7 +658,7 @@ pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Optio
     };
 
     // `tokens_before` is the current (compaction-aware) occupancy.
-    let tokens_before = estimate_branch_context(branch).tokens;
+    let tokens_before = estimate_branch_context(branch, present).tokens;
 
     let (reserved_users, user_tokens) = reserve_user_messages(entries, keep_recent_tokens / 2);
     let cut = find_tail_cut(
@@ -655,6 +666,7 @@ pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Optio
         boundary_start,
         keep_recent_tokens - user_tokens,
         &reserved_users,
+        present,
     )?;
     let retained_user_entry_ids = reserved_users
         .range(..cut.first_kept_index)
@@ -666,7 +678,7 @@ pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Optio
         .iter()
         .filter_map(|e| match &e.entry {
             LogEntryKind::Message { message } => {
-                expand_message(message.clone()).to_projected_wire()
+                expand_message(message.clone()).to_projected_wire(present)
             }
             _ => None,
         })
@@ -677,7 +689,7 @@ pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Optio
             .iter()
             .filter_map(|e| match &e.entry {
                 LogEntryKind::Message { message } => {
-                    expand_message(message.clone()).to_projected_wire()
+                    expand_message(message.clone()).to_projected_wire(present)
                 }
                 _ => None,
             })
@@ -714,6 +726,7 @@ pub fn prepare_compaction(branch: &BranchView, keep_recent_tokens: u64) -> Optio
 mod tests {
     use super::*;
     use crate::log::{LogEntry, LogEntryKind, ThreadKind};
+    use aj_agent::message::TaskNotification;
     use aj_models::types::{
         AssistantContent, AssistantMessage, TextContent, ToolCall, ToolResultMessage, Usage,
         UserContent, UserMessage,
@@ -872,7 +885,7 @@ mod tests {
             compaction_entry("4", "2", "SUMMARY"),
         ];
         let conv = BranchView::from_entries("t".to_string(), entries);
-        let est = estimate_branch_context(&conv);
+        let est = estimate_branch_context(&conv, TaskNotification::as_stored);
         assert_eq!(est.last_usage_index, None);
         assert!(
             est.tokens < 1_000,
@@ -893,7 +906,7 @@ mod tests {
             msg_entry("4", assistant_with_usage("new reply", 5_000)),
         ];
         let conv = BranchView::from_entries("t".to_string(), entries);
-        let est = estimate_branch_context(&conv);
+        let est = estimate_branch_context(&conv, TaskNotification::as_stored);
         assert!(est.last_usage_index.is_some());
         assert!(
             (5_000..6_000).contains(&est.tokens),
@@ -917,7 +930,7 @@ mod tests {
         // Small budget: the backward walk reaches the budget at the
         // tool_result (index 4), which snaps forward to the assistant
         // at index 5.
-        let cut = find_cut_point(&entries, 0, 2).expect("cut point");
+        let cut = find_cut_point(&entries, 0, 2, TaskNotification::as_stored).expect("cut point");
         assert_eq!(cut.first_kept_index, 5);
         assert_eq!(cut.first_kept_entry_id, "5");
         // The chosen index is never a tool_result.
@@ -935,7 +948,7 @@ mod tests {
         let entries = sample_entries();
         // Budget reaches the user at index 2 exactly; a user message is
         // itself a turn start, so the cut does not split a turn.
-        let cut = find_cut_point(&entries, 0, 10).expect("cut point");
+        let cut = find_cut_point(&entries, 0, 10, TaskNotification::as_stored).expect("cut point");
         assert_eq!(cut.first_kept_index, 2);
         assert_eq!(cut.turn_start_index, None);
     }
@@ -952,7 +965,7 @@ mod tests {
             msg_entry("3", assistant_text("wake")),           // ~1 token
         ];
         // The notice and wake fit together, but the older reply does not.
-        let cut = find_cut_point(&entries, 0, 150).expect("cut point");
+        let cut = find_cut_point(&entries, 0, 150, TaskNotification::as_stored).expect("cut point");
         assert_eq!(cut.first_kept_index, 2, "cut lands on the notice");
         assert_eq!(cut.first_kept_entry_id, "2");
         assert_eq!(
@@ -974,7 +987,7 @@ mod tests {
             msg_entry("4", assistant_text(&"s".repeat(400))), // 100 tokens
         ];
         let conv = BranchView::from_entries("t".to_string(), entries);
-        let plan = prepare_compaction(&conv, 10).expect("plan");
+        let plan = prepare_compaction(&conv, 10, TaskNotification::as_stored).expect("plan");
         let joined = serialize_messages(&plan.messages_to_summarize);
         assert!(
             joined.contains("<task-notification>") && joined.contains("TASK_MARKER"),
@@ -994,8 +1007,8 @@ mod tests {
             msg_entry("6", assistant_text("recent work")),
         ];
         let conv = BranchView::from_entries("t".to_string(), entries);
-        let plan =
-            prepare_compaction(&conv, 100).expect("the active turn has a summarizable prefix");
+        let plan = prepare_compaction(&conv, 100, TaskNotification::as_stored)
+            .expect("the active turn has a summarizable prefix");
         assert_eq!(plan.previous_summary.as_deref(), Some("prior checkpoint"));
         let input = serialize_messages(&plan.messages_to_summarize);
         assert!(input.contains("active request") && input.contains("[tool call: read_file"));
@@ -1021,7 +1034,7 @@ mod tests {
             msg_entry("7", assistant_text("tail")),
         ];
         let branch = BranchView::from_entries("t".into(), entries);
-        let plan = prepare_compaction(&branch, 100).unwrap();
+        let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored).unwrap();
         assert_eq!(plan.retained_user_entry_ids, ["2", "5"]);
         assert_eq!(plan.first_kept_entry_id, "7");
     }
@@ -1038,7 +1051,7 @@ mod tests {
                 msg_entry("5", assistant_text("done")),
             ];
             let branch = BranchView::from_entries("t".into(), entries);
-            let plan = prepare_compaction(&branch, 100).unwrap();
+            let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored).unwrap();
             assert_eq!(
                 plan.first_kept_entry_id, "2",
                 "the recent tool exchange fits"
@@ -1052,7 +1065,7 @@ mod tests {
                 .entries()
                 .iter()
                 .filter(|entry| entry.id == "0" || entry.id.as_str() >= "2")
-                .filter_map(entry_projected_wire)
+                .filter_map(|entry| entry_projected_wire(entry, TaskNotification::as_stored))
                 .map(|m| estimate_message_tokens(&m))
                 .sum();
             assert!(kept <= 100, "shared budget was exceeded: {kept}");
@@ -1074,7 +1087,7 @@ mod tests {
         ];
         let branch = BranchView::from_entries("t".into(), entries);
         for (budget, expected) in [(2400, vec![]), (2500, vec!["0"])] {
-            let plan = prepare_compaction(&branch, budget).unwrap();
+            let plan = prepare_compaction(&branch, budget, TaskNotification::as_stored).unwrap();
             assert_eq!(plan.retained_user_entry_ids, expected);
             assert_eq!(plan.first_kept_entry_id, "3");
             let prefix = serialize_messages(&plan.turn_prefix_messages);
@@ -1110,14 +1123,16 @@ mod tests {
                 .map(|(i, message)| msg_entry(&format!("tail-{i}"), message.clone())),
         );
         let branch = BranchView::from_entries("t".into(), entries.clone());
-        let plan = prepare_compaction(&branch, 100).expect("the request can be summarized");
+        let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored)
+            .expect("the request can be summarized");
         assert_eq!(plan.first_kept_entry_id, "tail-0");
         entries.push(compaction_entry(
             "checkpoint",
             &plan.first_kept_entry_id,
             "summary",
         ));
-        let projected = BranchView::from_entries("t".into(), entries).messages();
+        let projected =
+            BranchView::from_entries("t".into(), entries).messages(TaskNotification::as_stored);
         assert_eq!(
             serde_json::to_value(&projected[projected.len() - tail.len()..]).unwrap(),
             serde_json::to_value(tail).unwrap()
@@ -1137,9 +1152,70 @@ mod tests {
         );
         let without = BranchView::from_entries("t".to_string(), vec![msg_entry("0", user("hi"))]);
         assert!(
-            estimate_branch_context(&with_notice).tokens > estimate_branch_context(&without).tokens,
+            estimate_branch_context(&with_notice, TaskNotification::as_stored).tokens
+                > estimate_branch_context(&without, TaskNotification::as_stored).tokens,
             "the notice must contribute to occupancy"
         );
+    }
+
+    #[test]
+    fn notification_policy_controls_projection_planning_and_estimates() {
+        use std::borrow::Cow;
+
+        fn short(_: &TaskNotification) -> Cow<'_, str> {
+            Cow::Borrowed("presented notice")
+        }
+
+        let branch = BranchView::from_entries(
+            "t".into(),
+            vec![
+                msg_entry("0", user("request")),
+                notification_entry("1", &"stored notice ".repeat(1000)),
+                msg_entry("2", assistant_text("done")),
+                notification_entry("3", &"stored notice ".repeat(1000)),
+                msg_entry("4", assistant_text("done")),
+            ],
+        );
+        let stored = serde_json::to_value(branch.entries()).unwrap();
+        let projected = serialize_messages(&branch.messages(short));
+        assert!(projected.contains("presented notice"));
+        assert!(!projected.contains("stored notice"));
+        assert!(
+            estimate_branch_context(&branch, short).tokens
+                < estimate_branch_context(&branch, TaskNotification::as_stored).tokens
+        );
+        assert_ne!(
+            find_cut_point(branch.entries(), 0, 100, short)
+                .unwrap()
+                .first_kept_index,
+            find_cut_point(branch.entries(), 0, 100, TaskNotification::as_stored)
+                .unwrap()
+                .first_kept_index
+        );
+
+        let plan = prepare_compaction(&branch, 1, short).unwrap();
+        let summary_input = serialize_messages(&plan.messages_to_summarize);
+        assert!(summary_input.contains("presented notice"));
+        assert!(!summary_input.contains("stored notice"));
+        assert_eq!(
+            plan.tokens_before,
+            estimate_branch_context(&branch, short).tokens
+        );
+
+        // A separate cut leaves a notification in the retained tail.
+        let mut retained_notice_plan = plan;
+        retained_notice_plan.first_kept_entry_id = "3".into();
+        assert!(
+            estimate_compacted_context(&branch, &retained_notice_plan, "summary", short).unwrap()
+                < estimate_compacted_context(
+                    &branch,
+                    &retained_notice_plan,
+                    "summary",
+                    TaskNotification::as_stored,
+                )
+                .unwrap()
+        );
+        assert_eq!(serde_json::to_value(branch.entries()).unwrap(), stored);
     }
 
     #[test]

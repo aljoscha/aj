@@ -115,17 +115,23 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
     let branch = resumed.all().linearize(&head, AgentId::Main);
     assert_eq!(branch.agent_messages().len(), 4);
-    assert_eq!(branch.messages().len(), 1);
-    assert!(matches!(&branch.messages()[0], Message::User(_)));
-    let model_messages = aj_agent::projection::transcript_to_messages(&branch.agent_messages());
+    assert_eq!(branch.messages(aj_tools::present_notification).len(), 1);
+    assert!(matches!(
+        &branch.messages(aj_tools::present_notification)[0],
+        Message::User(_)
+    ));
+    let model_messages = aj_agent::projection::transcript_to_messages(
+        &branch.agent_messages(),
+        aj_tools::present_notification,
+    );
     assert_eq!(
         serde_json::to_value(model_messages).unwrap(),
-        serde_json::to_value(branch.messages()).unwrap(),
+        serde_json::to_value(branch.messages(aj_tools::present_notification)).unwrap(),
         "the agent's inference projection of the resume seed excludes audit data"
     );
     for audit in branch.agent_messages().iter().skip(1) {
         assert!(audit.as_stored_wire().is_none());
-        assert!(audit.to_projected_wire().is_none());
+        assert!(!audit.is_model_input());
     }
 
     let mut replayed = ChatState::new(settings);
@@ -159,7 +165,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
             audit_count += 1;
             assert_eq!(activity.cell_id, "cell");
             assert_eq!(message.id(), placed.entry.id);
-            assert!(message.to_projected_wire().is_none());
+            assert!(!message.is_model_input());
         }
     }
     let mut view = ClientView::new("session".into(), start);
@@ -210,7 +216,10 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let resumed = SessionLog::resume(&persistence, resumed.session_id()).unwrap();
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
     let branch = resumed.all().linearize(&head, AgentId::Main);
-    let messages = aj_agent::projection::transcript_to_messages(&branch.agent_messages());
+    let messages = aj_agent::projection::transcript_to_messages(
+        &branch.agent_messages(),
+        aj_tools::present_notification,
+    );
     assert_eq!(
         messages.len(),
         1,

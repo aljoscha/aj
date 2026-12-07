@@ -109,6 +109,7 @@ pub async fn run_compaction(
     // branch's, so the read is of the model context and of those. It is
     // planned under the log lock and run off it: the agent is idle, so
     // nothing is appended to its thread meanwhile.
+    let present = agent.notification_presenter();
     let read = {
         let log = journal.lock().await;
         let read = log.branch_read(AgentId::Main).with_user_messages();
@@ -117,7 +118,7 @@ pub async fn run_compaction(
     let plan = match read {
         Some(read) => match tokio::task::spawn_blocking(move || read.read()).await {
             Ok(Ok(read)) => Ok(read.agent_branch(AgentId::Main).and_then(|branch| {
-                let plan = planning::prepare_compaction(&branch, keep_recent_tokens)?;
+                let plan = planning::prepare_compaction(&branch, keep_recent_tokens, present)?;
                 Some((plan, branch))
             })),
             Ok(Err(error)) => Err(error.to_string()),
@@ -245,7 +246,7 @@ pub async fn run_compaction(
     // What the next request sends: the tail's last response reported the
     // context before the summary, so the estimate is of the projection.
     // It is stored with the checkpoint, where every client reads it.
-    let tokens_after = planning::estimate_compacted_context(&branch, &plan, &summary);
+    let tokens_after = planning::estimate_compacted_context(&branch, &plan, &summary, present);
     drop(branch);
     let committed = journal
         .record(|log| {
@@ -568,7 +569,8 @@ mod tests {
             };
             // The checkpoint stores what the context holds after it, as
             // an estimate over the whole stored branch gives it.
-            let left = planning::estimate_branch_context(&branch).tokens;
+            let left =
+                planning::estimate_branch_context(&branch, agent.notification_presenter()).tokens;
             assert!(left > 0);
             assert_eq!(*tokens_after, Some(left));
             assert!(

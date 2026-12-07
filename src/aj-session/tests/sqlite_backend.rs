@@ -9,7 +9,7 @@ use sessions::{
 };
 
 use aj_agent::events::AgentId;
-use aj_agent::message::AgentMessage;
+use aj_agent::message::{AgentMessage, TaskNotification};
 use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolResultMessage, UserContent, UserMessage,
 };
@@ -55,7 +55,9 @@ fn context(log: &SessionLog, head: &String) -> Vec<String> {
     };
     let read = branch_at(log, head);
     let messages = read.linearize(head, AgentId::Main).agent_messages();
-    let wire = messages.iter().filter_map(AgentMessage::to_projected_wire);
+    let wire = messages
+        .iter()
+        .filter_map(|m| m.to_projected_wire(TaskNotification::as_stored));
     wire.map(|message| match message {
         Message::User(user) => match text(&user.content) {
             text if text.contains("SUMMARY") => "summary".into(),
@@ -1403,7 +1405,9 @@ fn a_partly_held_session_reads_like_the_whole_one() {
             let branch = log.agent_branch(agent).expect("the agent has a thread");
             // A synthesized message has a fresh id on every read.
             let messages = branch.agent_messages();
-            let wire = messages.iter().map(AgentMessage::to_projected_wire);
+            let wire = messages
+                .iter()
+                .map(|m| m.to_projected_wire(TaskNotification::as_stored));
             let store = format!("{:?}", branch.code_mode_store());
             let wire = wire.map(|message| format!("{message:?}"));
             wire.chain([store]).collect::<Vec<_>>()
@@ -1470,7 +1474,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
         let head = whole.head().unwrap();
         let plan = |log: &LogSnapshot| {
             let branch = log.linearize(head, AgentId::Main);
-            let plan = aj_session::prepare_compaction(&branch, 300);
+            let plan = aj_session::prepare_compaction(&branch, 300, TaskNotification::as_stored);
             plan.map(|plan| {
                 let summarized = format!("{:?}", plan.messages_to_summarize);
                 (

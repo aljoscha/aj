@@ -748,6 +748,7 @@ pub fn build_agent(
         store,
         task_registry,
     );
+    agent.set_notification_presenter(aj_tools::present_notification);
     agent.set_block_images(config.image_block);
     agent.set_default_thinking(run.main.thinking.clone());
     agent.set_speed(run.main.speed.clone());

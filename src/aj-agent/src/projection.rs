@@ -13,7 +13,7 @@
 
 use aj_models::types::Message;
 
-use crate::message::AgentMessage;
+use crate::message::{AgentMessage, NotificationPresenter};
 
 /// Project the agent's in-memory transcript onto the unified
 /// [`Message`] sequence the [`aj_models::provider::Provider`] trait
@@ -22,10 +22,13 @@ use crate::message::AgentMessage;
 /// Each entry projects through [`AgentMessage::to_projected_wire`], so
 /// a task notification reaches the provider as its framed user message
 /// and any future never-projecting kind drops out here.
-pub fn transcript_to_messages(transcript: &[AgentMessage]) -> Vec<Message> {
+pub fn transcript_to_messages(
+    transcript: &[AgentMessage],
+    present: NotificationPresenter,
+) -> Vec<Message> {
     transcript
         .iter()
-        .filter_map(|m| m.to_projected_wire())
+        .filter_map(|m| m.to_projected_wire(present))
         .collect()
 }
 
@@ -59,7 +62,7 @@ mod tests {
             })),
         ];
 
-        let messages = transcript_to_messages(&transcript);
+        let messages = transcript_to_messages(&transcript, TaskNotification::as_stored);
         assert_eq!(messages.len(), 2);
         match &messages[0] {
             Message::User(u) => match &u.content[0] {
@@ -86,7 +89,7 @@ mod tests {
             TaskOutcome::Succeeded,
             "exit code 0".into(),
         ))];
-        let messages = transcript_to_messages(&transcript);
+        let messages = transcript_to_messages(&transcript, TaskNotification::as_stored);
         assert_eq!(messages.len(), 1);
         match &messages[0] {
             Message::User(u) => match &u.content[0] {
