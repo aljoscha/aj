@@ -1204,12 +1204,11 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   (section 5.3), which say which agent has a turn in flight, this is one
   bit of session-wide activity. It does not mean user input is required
   when false.
-- `last_activity`: host-clock timestamp on every row. For a live row it
-  is the last commit the host observed, and a release hands that
-  stamp to the cold row. Where the host has no answer, the time the
-  session's stored row was last updated stands in, or the file's
-  modification time for a JSONL session not yet imported. A restarted
-  host can therefore disagree with its predecessor.
+- `last_activity`: the session's stored update timestamp, identical for live
+  and cold rows. Commits that append entries update it. Opening, releasing,
+  or switching the viewed branch without a commit does not. A draft uses
+  its creation time until its first commit. A JSONL session not yet imported
+  uses its file's modification time.
 - `last_seq`: only on live rows. A cold row never carries one. A
   list-observed position is never a cursor (section 5.5).
 - `tag`: optional user-set label, display metadata, never an id.

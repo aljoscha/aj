@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 
-use aj_session::{ProjectSessions, SessionError, SessionListing, SessionMetadata};
+use aj_session::{ProjectSessions, SessionError, SessionListing};
 
 use crate::host::live::ReleasedRow;
 use chrono::{DateTime, Utc};
@@ -65,26 +65,8 @@ pub(crate) struct ColdSessions {
     membership_lookups: AtomicU64,
 }
 
-/// A stored session's identity for caching: one whose modification time and
-/// last position (see [`SessionMetadata::last_seq`]) have not moved has had
-/// no entry appended. A session file that was never imported has no
-/// position, and gets one when it is opened.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Fingerprint {
-    modified: DateTime<Utc>,
-    last_seq: Option<u64>,
-}
-
 /// What the host holds of one cold session.
 struct Row {
-    /// The stored state `last_activity` describes.
-    ///
-    /// A release records what its driver last saw the session do, which is
-    /// not when its last commit landed (see [`ReleasedRow`]). An enumeration
-    /// that finds the session where the release left it keeps that stamp.
-    /// Once the session moved under a writer this host is not, the store's
-    /// time is all there is.
-    at: Fingerprint,
     last_activity: DateTime<Utc>,
     tag: Option<String>,
     archived: bool,
@@ -143,13 +125,6 @@ impl ColdSessions {
                 archived: row.archived,
             })
             .collect()
-    }
-
-    /// The activity stamp this host holds for `id`, if it holds a row for it.
-    ///
-    /// Touches no filesystem.
-    pub(crate) fn stamp(&self, id: &str) -> Option<DateTime<Utc>> {
-        self.cache().rows.get(id).map(|row| row.last_activity)
     }
 
     /// The label this host holds for `id`, if it holds one.
@@ -213,15 +188,11 @@ impl ColdSessions {
                 tag,
                 archived,
             } = session;
-            let at = fingerprint(&metadata);
             let row = match held.remove(&metadata.session_id) {
                 Some(row) if row.released > listed.releases || live(&metadata.session_id) => row,
                 None if live(&metadata.session_id) => continue,
-                row => Row {
-                    last_activity: row
-                        .filter(|row| row.at == at)
-                        .map_or(metadata.modified_at, |row| row.last_activity),
-                    at,
+                _ => Row {
+                    last_activity: metadata.modified_at,
                     tag,
                     archived,
                     released: 0,
@@ -284,22 +255,18 @@ impl ColdSessions {
     /// Record what the host knows about a session it just released, so a
     /// refresh serves it without an enumeration.
     ///
-    /// Touches no filesystem. The row carries its own consistency (see
-    /// [`ReleasedRow`]): the fingerprint is the stored state the release left
-    /// behind. It is also the state the next enumeration finds, unless a rival
-    /// writer took the freed lock and appended in between.
+    /// Touches no filesystem. The row describes the committed state the
+    /// release left behind (see [`ReleasedRow`]).
     pub(crate) fn note_released(&self, released: &ReleasedRow) {
         let ReleasedRow {
             file,
-            last_activity,
             tag,
             archived,
         } = released;
         let mut cache = self.cache();
         cache.releases += 1;
         let row = Row {
-            at: fingerprint(file),
-            last_activity: *last_activity,
+            last_activity: file.modified_at,
             tag: tag.clone(),
             archived: *archived,
             released: cache.releases,
@@ -309,13 +276,6 @@ impl ColdSessions {
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().expect("cold session cache poisoned")
-    }
-}
-
-fn fingerprint(metadata: &SessionMetadata) -> Fingerprint {
-    Fingerprint {
-        modified: metadata.modified_at,
-        last_seq: metadata.last_seq,
     }
 }
 
@@ -359,13 +319,12 @@ mod tests {
 
     /// What a driver hands over when it releases `id`, read from the store
     /// as a release reads it.
-    fn released(store: &ProjectSessions, id: &str, last_activity: DateTime<Utc>) -> ReleasedRow {
+    fn released(store: &ProjectSessions, id: &str) -> ReleasedRow {
         ReleasedRow {
             file: store
                 .session_metadata(id)
                 .expect("read the session's row")
                 .expect("the session is stored"),
-            last_activity,
             tag: store.read_tag(id).expect("tag"),
             archived: store.read_archived(id).expect("archived"),
         }
@@ -399,7 +358,6 @@ mod tests {
         let listed = row(&cold, &second).expect("the new session's row");
         assert_eq!(listed.last_activity, modified(&store, &second));
         assert_eq!((listed.tag, listed.archived), (None, false));
-        assert_eq!(cold.stamp(&second), Some(modified(&store, &second)));
     }
 
     /// A row follows the stored label and archived bit, set and cleared.
@@ -469,30 +427,34 @@ mod tests {
         assert_eq!(cold.listings(), 2, "membership lists nothing");
     }
 
-    /// A release is served from what its driver handed over, without a read
-    /// of the store. The next enumeration finds the session where the
-    /// release left it and keeps the driver's stamp, which is not the time
-    /// of the last commit. Once another writer moved the session, the
-    /// store's time is the answer.
+    /// A release supplies the stored timestamp and annotations without an
+    /// enumeration. A later enumeration reflects another writer's commits.
     #[test]
     fn a_released_session_is_served_from_its_release() {
         let (_dir, store, cold) = fixture();
         let id = stored(&store);
         store.write_tag(&id, Some("fix-auth")).expect("label");
-        let seen = modified(&store, &id) - chrono::Duration::seconds(90);
+        let seen = modified(&store, &id);
 
-        cold.note_released(&released(&store, &id, seen));
+        cold.note_released(&released(&store, &id));
         let listed = row(&cold, &id).expect("the released session's row");
         assert_eq!(listed.last_activity, seen);
         assert_eq!(listed.tag.as_deref(), Some("fix-auth"));
         assert_eq!(cold.listings(), 0, "a release reads nothing");
 
         cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(cold.stamp(&id), Some(seen), "the session has not moved");
+        assert_eq!(
+            row(&cold, &id).map(|row| row.last_activity),
+            Some(seen),
+            "the session has not moved"
+        );
 
         append(&mut SessionLog::resume(&store, &id).expect("another writer opens it"));
         cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(cold.stamp(&id), Some(modified(&store, &id)));
+        assert_eq!(
+            row(&cold, &id).map(|row| row.last_activity),
+            Some(modified(&store, &id))
+        );
     }
 
     /// A release that lands between an enumeration's read and its
@@ -513,9 +475,8 @@ mod tests {
         store.write_tag(&changed, Some("fix-auth")).expect("label");
         store.write_archived(&reverted, false).expect("unarchive");
         let created = stored(&store);
-        let seen = Utc::now() + chrono::Duration::seconds(90);
         for id in [&changed, &reverted, &created] {
-            cold.note_released(&released(&store, id, seen));
+            cold.note_released(&released(&store, id));
         }
         // A rival then archives one again, so the stale read and the store
         // agree and only the release says otherwise.
@@ -528,17 +489,27 @@ mod tests {
             let row = row(&cold, id).expect("a row");
             (row.last_activity, row.tag, row.archived)
         };
-        assert_eq!(shown(&changed), (seen, Some("fix-auth".into()), false));
-        assert_eq!(shown(&reverted), (seen, None, false));
+        assert_eq!(
+            shown(&changed),
+            (modified(&store, &changed), Some("fix-auth".into()), false)
+        );
+        assert_eq!(shown(&reverted), (modified(&store, &reverted), None, false));
         assert_eq!(
             shown(&created),
-            (seen, None, false),
+            (modified(&store, &created), None, false),
             "not dropped as unlisted"
         );
 
         cold.enumerate(|_| false).expect("enumerate");
-        assert_eq!(shown(&changed), (seen, Some("fix-auth".into()), false));
-        assert_eq!(shown(&reverted), (seen, None, true), "the rival's write");
+        assert_eq!(
+            shown(&changed),
+            (modified(&store, &changed), Some("fix-auth".into()), false)
+        );
+        assert_eq!(
+            shown(&reverted),
+            (modified(&store, &reverted), None, true),
+            "the rival's write"
+        );
     }
 
     /// Nothing is derived from the store for a live session: one without a
@@ -548,8 +519,8 @@ mod tests {
         let (_dir, store, cold) = fixture();
         let rowed = stored(&store);
         let fresh = stored(&store);
-        let seen = modified(&store, &rowed) - chrono::Duration::seconds(90);
-        cold.note_released(&released(&store, &rowed, seen));
+        let seen = modified(&store, &rowed);
+        cold.note_released(&released(&store, &rowed));
         store.write_tag(&rowed, Some("fix-auth")).expect("label");
 
         cold.enumerate(|_| true).expect("enumerate");

@@ -883,7 +883,7 @@ mod tests {
                 // failure, once, and no announcement beside it.
                 let items: Vec<_> = std::iter::from_fn(|| stream.try_recv().ok()).collect();
                 let failures = items.iter().filter(|item| match item {
-                    aj_session::Committed::Entries(entries) => {
+                    aj_session::Committed::Entries(entries, _) => {
                         entries.entries.iter().any(|placed| {
                             matches!(
                                 placed.entry.entry,
@@ -1071,7 +1071,7 @@ mod tests {
         let mut positions = Vec::new();
         let mut compaction_end = None;
         while let Ok(item) = rx.try_recv() {
-            let Committed::Entries(entries) = item else {
+            let Committed::Entries(entries, _) = item else {
                 continue;
             };
             for placed in entries.entries {
@@ -1296,7 +1296,7 @@ mod tests {
         let mut published = Vec::new();
         while let Ok(item) = rx.try_recv() {
             match item {
-                Committed::Entries(entries) => {
+                Committed::Entries(entries, _) => {
                     let entries = entries.entries.iter();
                     published.extend(
                         entries

@@ -234,7 +234,7 @@ async fn completed_uncollected_cell_flushes_its_store_before_session_shutdown() 
     let committed = async {
         loop {
             let item = stream.recv().await.expect("the journal streams");
-            let aj_session::Committed::Entries(entries) = item else {
+            let aj_session::Committed::Entries(entries, _) = item else {
                 continue;
             };
             let mut entries = entries.entries.iter();
@@ -321,7 +321,7 @@ async fn code_mode_store_flushes_without_messages_and_replays_without_chat_or_us
     while let Ok(item) = rx.try_recv() {
         published.push(item);
     }
-    let Some(aj_session::Committed::Entries(entries)) = published.last() else {
+    let Some(aj_session::Committed::Entries(entries, _)) = published.last() else {
         panic!("the store write is published as entries");
     };
     let forwarded = entries.entries.last().expect("the write's entry");

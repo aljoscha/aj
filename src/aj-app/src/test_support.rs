@@ -360,7 +360,7 @@ pub fn state_frame(
 /// The frame a host publishes for one item of its journal's stream.
 pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Frame {
     match item {
-        Committed::Entries(entries) => aj_wire::Frame::Entries {
+        Committed::Entries(entries, _) => aj_wire::Frame::Entries {
             session: session.to_string(),
             epoch: epoch.to_string(),
             start: None,

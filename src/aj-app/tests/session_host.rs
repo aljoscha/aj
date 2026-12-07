@@ -4161,66 +4161,14 @@ async fn a_lossy_event_does_not_move_a_sessions_stamp() {
     harness.host.shutdown().await;
 }
 
-/// Materializing a session is not activity. A resume reports the stamp its
-/// log bears, so a session the user merely opens does not claim it just did
-/// something, and the row survives a round trip through liveness unchanged.
+/// Live, released, reopened and restarted sessions report the stored commit
+/// timestamp. Only another commit changes it.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 200ms idle-retention windows"
 )]
-async fn a_resumed_session_reports_its_logs_stamp_in_both_directions() {
-    let harness =
-        Harness::with_idle_grace(vec![finalized_text_message("on the record")], IDLE_GRACE);
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "hi").await;
-    client.pump_until_idle().await;
-    drop(client);
-    harness.host.shutdown().await;
-
-    let modified = harness
-        .persistence
-        .session_metadata(&session)
-        .expect("read the store")
-        .expect("the stored session")
-        .modified_at;
-
-    let revived = harness.revive_with_idle_grace(Vec::new(), Some(IDLE_GRACE));
-    let client = Client::attach(&revived.host, &session).await;
-    let live = summary(&revived.host, &session).await.expect("listed");
-    assert!(live.live);
-    // Exact, not a bound: a fresh host holds no row for the session, so the
-    // store is the only answer there is. It stays exact through the release
-    // below because a clean resume and a release write nothing, so the
-    // stored stamp does not move.
-    assert_eq!(
-        live.last_activity, modified,
-        "a resume reports what the log says, not the moment it was opened",
-    );
-
-    drop(client);
-    let released = until_released(&revived.host, &session).await;
-    assert_eq!(
-        released.last_activity, modified,
-        "and going cold again leaves it exactly where it was",
-    );
-    revived.host.shutdown().await;
-}
-
-/// A session's activity stamp never walks backwards, in either direction over
-/// the liveness flip. The two sides read different clocks that
-/// straddle the write: a live row reports when the driver saw the append, a
-/// cold one what the file says, and the driver's is the later of the two by
-/// however long the event took to reach it. A client stores the stamp it saw
-/// at view time, so a row that goes back in time is a glyph that will not
-/// fire for output the user has not seen.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: 200ms idle-retention windows"
-)]
-async fn a_sessions_stamp_survives_a_round_trip_through_liveness() {
+async fn a_sessions_activity_is_its_stored_commit_timestamp() {
     let harness = Harness::with_idle_grace(
         vec![
             finalized_text_message("on the record"),
@@ -4236,17 +4184,24 @@ async fn a_sessions_stamp_survives_a_round_trip_through_liveness() {
         .await
         .expect("listed")
         .last_activity;
+    let stored = || {
+        harness
+            .persistence
+            .session_metadata(&session)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        live,
+        stored().modified_at,
+        "live activity is the committed timestamp"
+    );
     drop(client);
 
     let released = until_released(&harness.host, &session).await;
-    assert!(
-        released.last_activity >= live,
-        "going cold walked the row back: {} < {live}",
-        released.last_activity,
-    );
+    assert_eq!(released.last_activity, live, "release changes no activity");
 
-    // And back again, in the same host, so the row the release recorded is
-    // still in the cold cache for the materialization to start from.
+    // Reopen in the same host before checking a fresh host below.
     let mut client = Client::attach(&harness.host, &session).await;
     let relived = summary(&harness.host, &session).await.expect("listed");
     assert!(relived.live);
@@ -4254,27 +4209,73 @@ async fn a_sessions_stamp_survives_a_round_trip_through_liveness() {
         relived.last_seq.is_some_and(|seq| seq > 0),
         "and going live hands the row a position again: {relived:?}",
     );
-    assert!(
-        relived.last_activity >= released.last_activity,
-        "coming back live walked the row back: {} < {}",
-        relived.last_activity,
-        released.last_activity,
-    );
+    assert_eq!(relived.last_activity, live, "reopening changes no activity");
 
-    // A second turn moves it forward, from the stamp it kept rather than from
-    // whatever the file happened to say.
+    let first_head = {
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        handles.log.lock().await.head().cloned().unwrap()
+    };
     harness.prompt(&session, "more").await;
     client.pump_until_idle().await;
-    assert!(
+    let after = summary(&harness.host, &session)
+        .await
+        .expect("listed")
+        .last_activity;
+    assert!(after > live, "another commit moves activity");
+    assert_eq!(after, stored().modified_at);
+    let before_switch = stored();
+    harness
+        .host
+        .command(
+            &session,
+            Command::Head {
+                target: HeadTarget::Entry(first_head),
+                changes: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored().modified_at,
+        after,
+        "viewing another branch writes no activity"
+    );
+    assert_eq!(
+        stored().last_seq,
+        before_switch.last_seq,
+        "the switch appended nothing"
+    );
+    assert_eq!(
         summary(&harness.host, &session)
             .await
-            .expect("listed")
-            .last_activity
-            > relived.last_activity,
-        "and durable work still moves it",
+            .unwrap()
+            .last_activity,
+        after
     );
     drop(client);
     harness.host.shutdown().await;
+    let revived = harness.revive_with_idle_grace(Vec::new(), Some(IDLE_GRACE));
+    assert_eq!(
+        summary(&revived.host, &session)
+            .await
+            .unwrap()
+            .last_activity,
+        after
+    );
+    let client = Client::attach(&revived.host, &session).await;
+    assert_eq!(
+        summary(&revived.host, &session)
+            .await
+            .unwrap()
+            .last_activity,
+        after
+    );
+    drop(client);
+    assert_eq!(
+        until_released(&revived.host, &session).await.last_activity,
+        after
+    );
+    revived.host.shutdown().await;
 }
 
 /// A client that stays attached keeps its session live: attachment is the
@@ -4557,51 +4558,6 @@ async fn an_undelivered_task_notice_holds_a_session_live() {
     // A turn drains the notice into the model, and the session can go.
     harness.prompt(&session, "anything for me?").await;
     until_released(&harness.host, &session).await;
-    harness.host.shutdown().await;
-}
-
-/// A released session's activity stamp never goes backwards. The stamp is
-/// what a client derives unseen output from, so a release
-/// publishing a row that predates the session's own work would silently erase
-/// it.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: 200ms idle-retention windows"
-)]
-async fn a_release_never_lowers_the_stamp_it_publishes() {
-    let harness = Harness::with_idle_grace(
-        vec![
-            finalized_text_message("first"),
-            finalized_text_message("second"),
-        ],
-        IDLE_GRACE,
-    );
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "punctuate").await;
-    client.pump_until_idle().await;
-    // Where the row stood before the work below.
-    let before = summary(&harness.host, &session)
-        .await
-        .expect("listed")
-        .last_activity;
-    harness.prompt(&session, "more").await;
-    client.pump_until_idle().await;
-    let live = summary(&harness.host, &session)
-        .await
-        .expect("listed")
-        .last_activity;
-    assert!(live > before, "the second turn moved the session's stamp");
-    drop(client);
-
-    let released = until_released(&harness.host, &session).await;
-    assert!(
-        released.last_activity >= live,
-        "the release published the stamp the session actually reached, \
-         {} is older than {live}",
-        released.last_activity,
-    );
     harness.host.shutdown().await;
 }
 

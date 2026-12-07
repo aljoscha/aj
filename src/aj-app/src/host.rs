@@ -1318,27 +1318,6 @@ impl SessionHost {
         self.inner.cold.membership_lookups()
     }
 
-    /// The activity stamp a session starts its materialization from.
-    ///
-    /// Materializing is not activity. A session resumed from a log written
-    /// last week keeps reporting last week, or every session the user merely
-    /// opens would claim it just did something and the unseen-output glyph
-    /// would read off it.
-    ///
-    /// A row this host already holds wins outright, because it says when
-    /// this host last saw the session do something, and the time the store
-    /// was last written says when a commit landed (see `ReleasedRow`). The
-    /// store's time stands in when the host has no row, which is every
-    /// session on a host that just started. A created session has neither,
-    /// and being created is the activity.
-    fn opening_stamp(&self, log: &SessionLog, session_id: &str) -> DateTime<Utc> {
-        self.inner
-            .cold
-            .stamp(session_id)
-            .or_else(|| log_modified_at(log))
-            .unwrap_or_else(Utc::now)
-    }
-
     /// Re-read the store into the cold cache. The enumeration point.
     async fn enumerate(&self) -> Result<(), HostError> {
         // The live set keeps the read from replacing a live session's row,
@@ -2217,6 +2196,17 @@ impl SessionHost {
                 self.inner.cold.archived(&session_id)
             }
         };
+        let last_activity = {
+            let log = core.log.lock().await;
+            match log
+                .storage_metadata()
+                .map_err(|error| HostError::Internal(Box::new(error)))?
+            {
+                Some(metadata) => metadata.modified_at,
+                None if !log.is_durable() => Utc::now(),
+                None => return Err(HostError::Internal("stored session has no metadata".into())),
+            }
+        };
         // The map remains locked through insertion. If shutdown starts after
         // this check, its drain still includes this owner.
         self.alive()?;
@@ -2244,7 +2234,7 @@ impl SessionHost {
             settings,
             oracle_settings,
             goal,
-            last_activity: self.opening_stamp(&log, &session_id),
+            last_activity,
             tag,
             archived,
             last_work: Instant::now(),
@@ -2883,12 +2873,6 @@ fn validate_model_selection(selection: &ModelSelection) -> Result<(), HostError>
             .map_err(|error| HostError::Invalid(error.to_string()))?;
     }
     Ok(())
-}
-
-/// When the stored session was last written, or `None` for a log the store
-/// does not hold yet (a created session is stored with its first input).
-fn log_modified_at(log: &SessionLog) -> Option<DateTime<Utc>> {
-    Some(log.storage_metadata().ok()??.modified_at)
 }
 
 /// Project one live session onto its directory entry.

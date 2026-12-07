@@ -89,7 +89,7 @@ use aj_agent::events::{AgentId, AgentSettings};
 use aj_agent::goal::Goal;
 use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1910,6 +1910,8 @@ pub struct SessionLog {
     /// What was committed and not taken yet (see
     /// [`Self::take_committed`]): position, thread and entry.
     committed: Vec<(u64, usize, Arc<LogEntry>)>,
+    /// The stored session update timestamp after the last unpublished write.
+    committed_at: Option<DateTime<Utc>>,
 }
 
 /// What the log keeps of a session's first entry, which starts its first
@@ -2575,6 +2577,7 @@ impl SessionLog {
             sqlite_commit_fault: false,
             busy_wait: crate::sqlite::BUSY_TIMEOUT,
             committed: Vec::new(),
+            committed_at: None,
         }
     }
 
@@ -3155,7 +3158,7 @@ impl SessionLog {
             let thread = write.save_pending((AgentId::Main, thread), &row)?;
             saved = thread.map(|thread| (thread, item));
         }
-        write.commit()?;
+        self.committed_at = Some(write.commit()?.updated_at);
 
         // The write is committed. Memory follows the store's answer.
         // What the host holds changes in one step, before the store is
@@ -3535,10 +3538,16 @@ impl SessionLog {
 
     /// Take what this log committed since the last call: every entry
     /// with its position and thread, in commit order. The journal
-    /// publishes it.
-    pub(crate) fn take_committed(&mut self) -> Entries {
+    /// publishes it with the stored timestamp of the last commit.
+    pub(crate) fn take_committed(&mut self) -> Option<(Entries, DateTime<Utc>)> {
         let committed = std::mem::take(&mut self.committed);
-        entries_of(&self.threads, committed)
+        let at = self.committed_at.take();
+        (!committed.is_empty()).then(|| {
+            (
+                entries_of(&self.threads, committed),
+                at.expect("entries have a commit timestamp"),
+            )
+        })
     }
 
     /// Look up any entry of the session by id: a draft's from the draft,

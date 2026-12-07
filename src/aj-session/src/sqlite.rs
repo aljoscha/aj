@@ -2216,7 +2216,8 @@ impl Write<'_> {
     /// stored now.
     pub(crate) fn commit(mut self) -> Result<SessionMetadata, SqliteError> {
         if self.appended {
-            self.metadata.updated_at = self.updated_at;
+            // Match the microsecond precision stored by `timestamp`.
+            self.metadata.updated_at = chrono::SubsecRound::trunc_subsecs(self.updated_at, 6);
             touch_session(&self.tx, self.session, &self.metadata)?;
         }
         self.tx.commit()?;
@@ -2667,7 +2668,9 @@ mod tests {
             let mut store = open(dir.path(), "p");
             let thread = create(&mut store, &plain("a", None));
             let (b, c) = (plain("b", Some("a")), plain("c", Some("b")));
-            let mut write = store.begin("s", time()).unwrap();
+            let mut write = store
+                .begin("s", time() + chrono::Duration::nanoseconds(123_456_789))
+                .unwrap();
             write.append(thread, &[&b, &c]).unwrap();
             write.commit().unwrap()
         };

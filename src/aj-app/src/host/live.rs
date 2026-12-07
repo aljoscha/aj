@@ -82,15 +82,6 @@ pub(crate) struct ReleasedRow {
     /// when it was last written. The directory serves the session's cold
     /// row from it.
     pub(crate) file: SessionMetadata,
-    /// The activity stamp the session's cold row carries: when this
-    /// driver last saw the session do something.
-    ///
-    /// Not the time [`Self::file`] says the store was last written, which
-    /// answers a different question, when a commit landed. A commit lands
-    /// a moment before the driver observes it, and a write that is not
-    /// activity moves it too. The host's own answer is the one about the
-    /// session.
-    pub(crate) last_activity: DateTime<Utc>,
     /// The session's label as the driver held it, so the cold row keeps it
     /// without waiting for an enumeration. A tag set while the session was
     /// live is newer than anything the directory cache read.
@@ -159,30 +150,11 @@ pub(crate) struct SessionStatus {
     /// no lifecycle meaning: nothing in this module consults it, and no turn,
     /// release or head switch changes it.
     pub(crate) archived: bool,
-    /// The same instant on the monotonic clock, for the host's own release
-    /// timer.
-    ///
-    /// Two clocks because they answer different questions. `last_activity` is
-    /// what a client renders, so it has to be wall-clock. The release timer
-    /// measures a duration this process cares about, and a wall-clock step
-    /// backwards would hold every idle session, and its lock, for the length of
-    /// the step.
+    /// Last work observed on the monotonic clock, for idle release only.
     pub(crate) last_work: Instant,
 }
 
 impl SessionStatus {
-    /// Record that the session just did something durable.
-    ///
-    /// The stamp only ever moves forward. A wall clock can step backwards, and
-    /// this one is published: a stamp older than one a client was already
-    /// served reads as "nothing new here" for the length of the step, which
-    /// for the unseen-output glyph means real output goes unannounced (spec
-    /// 6.8).
-    pub(crate) fn note_activity(&mut self) {
-        self.last_activity = Utc::now().max(self.last_activity);
-        self.last_work = Instant::now();
-    }
-
     /// The `state` frame this status describes.
     fn frame(&self, session: &str) -> Frame {
         Frame::State {

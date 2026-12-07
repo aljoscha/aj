@@ -509,7 +509,7 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
         match given {
             Given::Commit | Given::CommitPagedBack => {
                 let rest = log.client_read().block(Some(position)).unwrap();
-                late.stream(Committed::Entries(rest.entries));
+                late.stream(Committed::Entries(rest.entries, chrono::Utc::now()));
             }
             Given::Block => late.attach(&log.client_read(), FIXTURE_EPOCH, &host),
         }
@@ -553,7 +553,7 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
                 threads: rest.entries.threads.clone(),
                 entries: vec![placed],
             };
-            late.stream(Committed::Entries(commit));
+            late.stream(Committed::Entries(commit, chrono::Utc::now()));
             assert!(!late.client.needs_reattach(), "{given:?}: placed");
         }
         let running = BTreeSet::from([2]);

@@ -305,7 +305,7 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
         // The checkpoint is stored before the steering message is.
         let stored: Vec<aj_session::LogEntryKind> = std::iter::from_fn(|| stream.try_recv().ok())
             .filter_map(|item| match item {
-                aj_session::Committed::Entries(entries) => Some(entries.entries),
+                aj_session::Committed::Entries(entries, _) => Some(entries.entries),
                 aj_session::Committed::Event { .. } => None,
             })
             .flatten()

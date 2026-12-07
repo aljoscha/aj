@@ -309,19 +309,19 @@ impl Driver {
     /// driver learns that the log grew.
     fn on_committed(&mut self, committed: Committed) {
         match committed {
-            Committed::Entries(entries) => self.on_entries(entries),
+            Committed::Entries(entries, at) => self.on_entries(entries, at),
             Committed::Event { event } => self.on_event(event),
         }
     }
 
     /// Fold what one write committed: account it, move the published
     /// position, and give the entries to the clients.
-    fn on_entries(&mut self, entries: aj_session::Entries) {
+    fn on_entries(&mut self, entries: aj_session::Entries, at: chrono::DateTime<chrono::Utc>) {
         for placed in &entries.entries {
             self.observe_goal_entry(&placed.entry);
         }
         if let Some(seq) = entries.last_seq() {
-            self.advance(seq);
+            self.advance(seq, at);
         }
         // A commit stores the session, so it is no draft from here on and
         // its `Context` entry shows what the `state` said of it.
@@ -743,12 +743,13 @@ impl Driver {
     ///
     /// The stream is in commit order and is the only source of positions,
     /// so `seq` is above every position published before it.
-    fn advance(&self, seq: u64) {
+    fn advance(&self, seq: u64, at: chrono::DateTime<chrono::Utc>) {
         let last_seq = {
             let mut status = self.session.status();
             let last_seq = status.last_seq;
             status.last_seq = seq;
-            status.note_activity();
+            status.last_activity = at;
+            status.last_work = std::time::Instant::now();
             last_seq
         };
         // Checked outside the guard: a failing assert inside it would
@@ -1977,7 +1978,7 @@ impl Driver {
             // The turn state is the new branch's thread's.
             status.turn_interrupted =
                 self.session.core.journal.turn(AgentId::Main) == TurnState::Interrupted;
-            status.note_activity();
+            status.last_work = std::time::Instant::now();
         }
         drop(log);
         let restored_notices = match self.restore_branch_runs().await {
@@ -2153,20 +2154,15 @@ impl Driver {
             return None;
         }
         let file = log.storage_metadata().ok()??;
-        // The stamp is what this driver saw, not when the store was last
-        // written: a row stamped with its own teardown reads to a client as
-        // output it has not seen.
-        //
         // The status lock nests under the log lock here. That is the order the
         // driver always takes them in, and nothing takes the log lock while
         // holding the status.
-        let (last_activity, tag, archived) = {
+        let (tag, archived) = {
             let status = self.session.status();
-            (status.last_activity, status.tag.clone(), status.archived)
+            (status.tag.clone(), status.archived)
         };
         Some(ReleasedRow {
             file,
-            last_activity,
             tag,
             archived,
         })

@@ -149,8 +149,9 @@ fn retry_busy_blocking<T>(
 #[derive(Debug, Clone)]
 pub enum Committed {
     /// What one write committed: every entry with its position and
-    /// thread, in commit order. They are stored.
-    Entries(Entries),
+    /// thread, in commit order, and the session update timestamp stored by
+    /// the last commit in this batch.
+    Entries(Entries, chrono::DateTime<chrono::Utc>),
     /// Something announced and not stored. It names no entry: what an
     /// entry shows, a client shows from the entry.
     Event { event: AgentEvent },
@@ -421,9 +422,8 @@ impl Journal {
 
     /// Publish what `log` committed since it was last published.
     fn publish(&self, log: &mut SessionLog) {
-        let committed = log.take_committed();
-        if !committed.entries.is_empty() {
-            self.send(Committed::Entries(committed));
+        if let Some((committed, at)) = log.take_committed() {
+            self.send(Committed::Entries(committed, at));
         }
     }
 
@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(guard.last_seq(), 3);
         assert!(matches!(
             events.try_recv(),
-            Ok(Committed::Entries(entries)) if entries.last_seq() == Some(3)
+            Ok(Committed::Entries(entries, _)) if entries.last_seq() == Some(3)
         ));
         assert!(events.try_recv().is_err());
         drop(guard);
@@ -1716,7 +1716,7 @@ mod tests {
         let mut out = Vec::new();
         while let Ok(item) = rx.try_recv() {
             match item {
-                Committed::Entries(entries) => {
+                Committed::Entries(entries, _) => {
                     let entries = entries.entries.into_iter();
                     out.extend(entries.map(|placed| Sent::Entry(placed.seq, placed.entry)));
                 }
@@ -1752,7 +1752,7 @@ mod tests {
         let mut out = Vec::new();
         while let Ok(item) = rx.try_recv() {
             out.push(match item {
-                Committed::Entries(entries) => {
+                Committed::Entries(entries, _) => {
                     let ids = entries.entries.iter().map(|e| e.entry.id.clone());
                     let ids = ids.collect();
                     (entries.entries.iter().map(|e| e.seq).collect(), ids)
@@ -2314,7 +2314,7 @@ mod tests {
         let mut seen = Vec::new();
         while let Ok(item) = rx.try_recv() {
             seen.push(match item {
-                Committed::Entries(entries) => {
+                Committed::Entries(entries, _) => {
                     ("entries", entries.entries.iter().map(|e| e.seq).collect())
                 }
                 Committed::Event { .. } => ("event", Vec::new()),
@@ -2355,6 +2355,57 @@ mod tests {
         assert_eq!(journal.turn(AgentId::Main), crate::TurnState::Working);
         assert!(journal.allocate_task().is_err(), "a task id was stored");
         assert_eq!(log.lock().await.last_task_id().expect("read"), 0);
+    }
+
+    /// A batch announces the last successful commit's stored timestamp, even
+    /// when a later write fails. Empty publications carry nothing forward.
+    #[tokio::test]
+    async fn publication_carries_the_last_successful_commit_timestamp() {
+        for fail in [false, true] {
+            let (_dir, log) = fresh_log();
+            let journal = Journal::new(Arc::clone(&log));
+            let mut stream = journal.stream();
+            let result = journal
+                .record(|log| {
+                    for text in ["first", "second"] {
+                        log.append(
+                            AgentId::Main,
+                            LogEntryKind::Message {
+                                message: user_msg(text),
+                            },
+                        )?;
+                    }
+                    if fail {
+                        crate::log::test_support::fail_sqlite_commits(log);
+                        log.append(
+                            AgentId::Main,
+                            LogEntryKind::Message {
+                                message: user_msg("refused"),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_err(), fail);
+            let Committed::Entries(entries, at) = stream.try_recv().expect("committed batch")
+            else {
+                panic!("expected entries");
+            };
+            assert_eq!(entries.last_seq(), Some(3));
+            assert_eq!(
+                at,
+                log.lock()
+                    .await
+                    .storage_metadata()
+                    .unwrap()
+                    .unwrap()
+                    .modified_at
+            );
+            let empty = journal.record(|_| Ok(())).await;
+            assert_eq!(empty.is_err(), fail, "a failed commit ends the writer");
+            assert!(stream.try_recv().is_err(), "nothing else was committed");
+        }
     }
 
     /// A tool batch commits one entry per result, and each is published
@@ -2526,7 +2577,7 @@ mod tests {
                 continue;
             };
             assert_eq!(persistence.committed_writes(), before + 1);
-            let Some(Committed::Entries(published)) = stream.try_recv().ok() else {
+            let Some(Committed::Entries(published, _)) = stream.try_recv().ok() else {
                 panic!("a take publishes the message it stored");
             };
             let entry = &published.entries.last().expect("its entry").entry;
