@@ -9,11 +9,11 @@ async fn thinking_shortcut_persists_and_settings_reads_the_saved_default() {
     let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
     let user_file = home.join(".aj/config.toml");
     let display = Rc::clone(&shell.borrow().display);
-    assert!(!display.borrow().show_thinking_block);
+    assert!(display.borrow().show_thinking_block);
     assert!(!user_file.exists());
     let observed = Rc::clone(&shell);
     let (exit, ()) = drive_until(&mut world, &shell, move |mut writer| async move {
-        for value in [true, false] {
+        for value in [false, true] {
             writer.write_all(b"\x1bt").unwrap();
             assert!(
                 poll_for(|| {
@@ -78,7 +78,7 @@ async fn rapid_thinking_shortcuts_keep_input_live_and_finish_saving_on_quit() {
     let writes = Arc::clone(&world.config_layers.lock().unwrap().writes);
     let display = Rc::clone(&shell.borrow().display);
     let observed = Rc::clone(&shell);
-    assert!(!display.borrow().show_thinking_block);
+    assert!(display.borrow().show_thinking_block);
 
     let (exit, (release_tx, holder)) =
         drive_until(&mut world, &shell, move |mut writer| async move {
@@ -90,7 +90,7 @@ async fn rapid_thinking_shortcuts_keep_input_live_and_finish_saving_on_quit() {
                 release_rx.recv_timeout(SETTLE_DEADLINE).is_ok()
             });
             ready_rx.recv_timeout(SETTLE_DEADLINE).unwrap();
-            for value in [true, false] {
+            for value in [false, true] {
                 writer.write_all(b"\x1bt").unwrap();
                 assert!(
                     poll_for(|| (display.borrow().show_thinking_block == value).then_some(()))
@@ -124,7 +124,7 @@ async fn rapid_thinking_shortcuts_keep_input_live_and_finish_saving_on_quit() {
         .expect("presentation writes finish during shutdown");
     let (saved, diagnostics) = Config::load();
     assert!(user_file.exists() && diagnostics.is_empty());
-    assert!(!saved.show_thinking_block, "the last keypress must win");
+    assert!(saved.show_thinking_block, "the last keypress must win");
     world.host().shutdown().await;
 }
 

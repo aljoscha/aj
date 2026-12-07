@@ -8985,7 +8985,7 @@ mod tests {
         let display = Rc::clone(&shell.borrow().display);
         assert_eq!(
             display.borrow().transcript_mode,
-            aj_conf::TranscriptMode::Full
+            aj_conf::TranscriptMode::Focused
         );
         let observed = Rc::clone(&shell);
         let (exit, ()) = drive_until(&mut world, &shell, move |mut writer| async move {
@@ -8997,15 +8997,15 @@ mod tests {
                     .borrow()
                     .as_ref()
                     .and_then(|ui| ui.value_of("transcript_mode"))
-                    .filter(|value| value == "full"))
+                    .filter(|value| value == "focused"))
                 .await
                 .is_some()
             );
             writer.write_all(b"transcript_mode").unwrap();
             for mode in [
+                aj_conf::TranscriptMode::Full,
                 aj_conf::TranscriptMode::Compact,
                 aj_conf::TranscriptMode::Focused,
-                aj_conf::TranscriptMode::Full,
             ] {
                 writer.write_all(b"\r").unwrap();
                 assert!(
@@ -9025,12 +9025,12 @@ mod tests {
         .await;
         exit.unwrap();
         let config = Config {
-            transcript_mode: aj_conf::TranscriptMode::Focused,
+            transcript_mode: aj_conf::TranscriptMode::Compact,
             ..Config::default()
         };
         assert_eq!(
             TranscriptDisplay::from_config(&config).transcript_mode,
-            aj_conf::TranscriptMode::Focused
+            aj_conf::TranscriptMode::Compact
         );
         world.host().shutdown().await;
     }
@@ -9581,6 +9581,8 @@ mod tests {
         };
         host.delegate(&mut chat.borrow_mut(), AgentId::Sub(7), start);
         let shell = test_shell_with_chat(chat);
+        // Full mode draws the sub-agent box that the click lands on.
+        shell.borrow().display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let surface = shell
             .borrow()
             .view()
@@ -18488,6 +18490,8 @@ mod tests {
         let mut world = scripted_world(&dir, "streaming-text").await;
         let entry_id = seed_image_entry(&mut world).await;
         let (mut app, _writer, shell, root) = graphics_shell_app(Rc::clone(&world.chat)).await;
+        // Full mode draws the tool cell that carries the image.
+        shell.borrow().display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
 
         // The frame records the visible image as pending; the drain transmits.
         app.request_redraw();
@@ -18541,6 +18545,8 @@ mod tests {
         let corrupt = base64::engine::general_purpose::STANDARD.encode(b"not a real image");
         let entry_id = seed_image_entry_with(&mut world, &corrupt).await;
         let (mut app, _writer, shell, root) = graphics_shell_app(Rc::clone(&world.chat)).await;
+        // Full mode draws the tool cell that carries the image.
+        shell.borrow().display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
 
         app.request_redraw();
         app.render(&root).expect("render");
@@ -18615,6 +18621,8 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut app, mut writer, mut world, shell, root) =
             graphics_world_shell_app(&dir, "streaming-text", Box::new(TestTty::new())).await;
+        // Full mode draws the tool cell that carries the image.
+        shell.borrow().display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let entry_id = seed_image_entry(&mut world).await;
 
         let mut theme_watch = inert_theme_watch();
@@ -18876,6 +18884,8 @@ mod tests {
             )
             .await;
             drop(writer);
+            // Full mode draws the tool cell that carries the image.
+            shell.borrow().display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
             let store = Rc::clone(&shell.borrow().view().image_store);
             let mut original_entry = None;
             let mut original_image = None;
@@ -25953,6 +25963,8 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
+        // Start with the usage rows shown, so the toggle below hides them.
+        shell.borrow().display.borrow_mut().show_token_usage = true;
         let usage_rows = |shell: &Rc<RefCell<Shell>>| {
             shell.borrow().toasts.borrow_mut().clear();
             painted_rows(shell, 100, 30)

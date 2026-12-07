@@ -956,7 +956,11 @@ mod tests {
         finish_with_report(&mut chat, &mut host, &report);
         let chat = Rc::new(RefCell::new(chat));
         let theme = Theme::bundled_dark_with_mode(ColorMode::Truecolor);
-        let display = Rc::new(RefCell::new(TranscriptDisplay::default()));
+        // Full mode draws the box. Focused folds it into a work summary.
+        let display = Rc::new(RefCell::new(TranscriptDisplay {
+            transcript_mode: aj_conf::TranscriptMode::Full,
+            ..TranscriptDisplay::default()
+        }));
         let mut view = TranscriptView::new(
             Rc::clone(&chat),
             &theme,
@@ -1092,7 +1096,7 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        use crate::transcript::TranscriptView;
+        use crate::transcript::{TranscriptDisplay, TranscriptView};
 
         let mut chat = chat();
         let mut host = Watcher::default();
@@ -1109,7 +1113,11 @@ mod tests {
             std::rc::Rc::new(std::cell::RefCell::new(
                 crate::image_store::ImageStore::default(),
             )),
-            Rc::default(),
+            // Full mode draws the box. Focused folds it into a work summary.
+            Rc::new(RefCell::new(TranscriptDisplay {
+                transcript_mode: aj_conf::TranscriptMode::Full,
+                ..TranscriptDisplay::default()
+            })),
         );
         let ctx = DrawContext {
             max: MaxSize {

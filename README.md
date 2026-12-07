@@ -147,8 +147,8 @@ the failure. Queued messages and task notifications wait until you explicitly
 start work again. The failure remains in the transcript after reconnecting or
 reopening the session, without becoming model input.
 
-`transcript_mode = "full"` selects transcript detail. The settings window cycles
-through `full` (the default), `compact`, and `focused`, applying changes immediately.
+`transcript_mode = "focused"` selects transcript detail. The settings window cycles
+through `full`, `compact`, and `focused` (the default), applying changes immediately.
 This controls display, not context-window compaction. The legacy
 `compact_transcript` boolean is accepted when `transcript_mode` is absent in the
 same file, mapping `true` to `compact` and `false` to `full`. Project config still

@@ -1343,7 +1343,7 @@ mod tests {
         ));
         assert!(super::is_presentation(opt.name));
         let mut config = Config::default();
-        assert_eq!(super::schema_values(&config)[opt.name], "full");
+        assert_eq!(super::schema_values(&config)[opt.name], "focused");
         for value in ["full", "compact", "focused"] {
             opt.apply_str(value, &mut config).unwrap();
             assert_eq!(super::schema_values(&config)[opt.name], value);

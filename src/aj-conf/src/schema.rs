@@ -18,9 +18,9 @@ use crate::paths::display_path;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TranscriptMode {
-    #[default]
     Full,
     Compact,
+    #[default]
     Focused,
 }
 
@@ -595,7 +595,7 @@ pub const MAX_SIDEBAR_COLS: u16 = 200;
 /// theme = "dark"
 /// disabled_tools = ["get_goal", "update_goal"]
 /// disabled_skills = ["example-skill"]
-/// show_thinking_block = false
+/// show_thinking_block = true
 /// ```
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -648,17 +648,17 @@ pub struct Config {
     /// listing in the system prompt.
     pub disabled_skills: Vec<String>,
     /// Show expanded assistant thinking blocks in the interactive
-    /// TUI. Defaults to `false`, which collapses each block to a
+    /// TUI. Defaults to `true`. `false` collapses each block to a
     /// single italic "Thinking…" placeholder line. Toggled at
     /// runtime with the thinking-toggle chord.
     pub show_thinking_block: bool,
     /// Show the inline per-response "Token Usage - ..." rows in the
-    /// interactive TUI. Defaults to `true`. Usage is always
+    /// interactive TUI. Defaults to `false`. Usage is always
     /// recorded, this toggles only its visibility, so it takes
     /// effect at runtime.
     pub show_token_usage: bool,
     /// Transcript detail in the interactive UI, applied immediately from settings.
-    /// Defaults to Full. This does not affect context-window compaction.
+    /// Defaults to Focused. This does not affect context-window compaction.
     pub transcript_mode: TranscriptMode,
     /// Show a frame-statistics debug overlay in the corner of the
     /// interactive TUI. Off by default.
@@ -758,9 +758,9 @@ impl Default for Config {
             theme: None,
             disabled_tools: Vec::new(),
             disabled_skills: Vec::new(),
-            show_thinking_block: false,
-            show_token_usage: true,
-            transcript_mode: TranscriptMode::Full,
+            show_thinking_block: true,
+            show_token_usage: false,
+            transcript_mode: TranscriptMode::Focused,
             show_frame_stats: false,
             sidebar_cols: DEFAULT_SIDEBAR_COLS,
             // Image features: resize and inline-render by default;
@@ -1065,7 +1065,7 @@ impl Config {
                 Ok(())
             },
             display_fn: |c| c.show_thinking_block.to_string(),
-            to_toml_fn: |c| bool_item(c.show_thinking_block, false),
+            to_toml_fn: |c| bool_item(c.show_thinking_block, true),
         },
         ConfigOption {
             name: "show_token_usage",
@@ -1076,7 +1076,7 @@ impl Config {
                 Ok(())
             },
             display_fn: |c| c.show_token_usage.to_string(),
-            to_toml_fn: |c| bool_item(c.show_token_usage, true),
+            to_toml_fn: |c| bool_item(c.show_token_usage, false),
         },
         ConfigOption {
             name: "transcript_mode",
@@ -1088,7 +1088,7 @@ impl Config {
             },
             display_fn: |c| c.transcript_mode.to_string(),
             to_toml_fn: |c| {
-                (c.transcript_mode != TranscriptMode::Full)
+                (c.transcript_mode != TranscriptMode::default())
                     .then(|| toml_edit::value(c.transcript_mode.to_string()))
             },
         },
@@ -1897,8 +1897,9 @@ mod tests {
             config.thinking_display,
             Some(ConfigThinkingDisplay::Summarized)
         );
-        assert!(!config.show_thinking_block);
-        assert!(config.show_token_usage);
+        assert!(config.show_thinking_block);
+        assert!(!config.show_token_usage);
+        assert_eq!(config.transcript_mode, TranscriptMode::Focused);
     }
 
     #[test]
@@ -2233,8 +2234,8 @@ oracle_verbosity = "high"
 theme = "dark"
 disabled_tools = ["bash"]
 disabled_skills = ["scratch"]
-show_thinking_block = true
-show_token_usage = false
+show_thinking_block = false
+show_token_usage = true
 show_frame_stats = true
 sidebar_cols = 40
 bash_rtk = true
@@ -2264,8 +2265,8 @@ bash_rtk = true
         assert_eq!(config.theme.as_deref(), Some("dark"));
         assert_eq!(config.disabled_tools, vec!["bash".to_string()]);
         assert_eq!(config.disabled_skills, vec!["scratch".to_string()]);
-        assert!(config.show_thinking_block);
-        assert!(!config.show_token_usage);
+        assert!(!config.show_thinking_block);
+        assert!(config.show_token_usage);
         assert!(config.show_frame_stats);
         assert_eq!(config.sidebar_cols, 40);
         assert!(config.bash_rtk);
@@ -2693,10 +2694,10 @@ image_block = true
     #[test]
     fn test_config_option_display_bool() {
         let config = Config::default();
-        // Defaults exercise both literals: `show_token_usage` is
+        // Defaults exercise both literals: `show_thinking_block` is
         // on, `image_block` is off.
-        let usage = Config::option("show_token_usage").unwrap();
-        assert_eq!(usage.display(&config), "true");
+        let thinking = Config::option("show_thinking_block").unwrap();
+        assert_eq!(thinking.display(&config), "true");
         let block = Config::option("image_block").unwrap();
         assert_eq!(block.display(&config), "false");
     }
@@ -2863,8 +2864,8 @@ image_block = true
         config.speed = Some(ConfigSpeed::Fast);
         config.theme = Some("light".to_string());
         config.disabled_tools = vec!["bash".to_string(), "get_goal".to_string()];
-        config.show_thinking_block = true;
-        config.show_token_usage = false;
+        config.show_thinking_block = false;
+        config.show_token_usage = true;
         config.image_auto_resize = false;
         config.show_image_in_terminal = false;
         config.image_block = true;
@@ -2886,8 +2887,8 @@ image_block = true
         assert_eq!(parsed.speed, Some(ConfigSpeed::Fast));
         assert_eq!(parsed.theme.as_deref(), Some("light"));
         assert_eq!(parsed.disabled_tools, vec!["bash", "get_goal"]);
-        assert!(parsed.show_thinking_block);
-        assert!(!parsed.show_token_usage);
+        assert!(!parsed.show_thinking_block);
+        assert!(parsed.show_token_usage);
         assert!(!parsed.image_auto_resize);
         assert!(!parsed.show_image_in_terminal);
         assert!(parsed.image_block);

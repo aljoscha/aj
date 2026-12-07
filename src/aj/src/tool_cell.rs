@@ -2104,7 +2104,11 @@ mod tests {
             std::rc::Rc::new(std::cell::RefCell::new(
                 crate::image_store::ImageStore::default(),
             )),
-            std::rc::Rc::default(),
+            // Full mode draws the cell. Focused folds it into a work summary.
+            Rc::new(RefCell::new(crate::transcript::TranscriptDisplay {
+                transcript_mode: aj_conf::TranscriptMode::Full,
+                ..crate::transcript::TranscriptDisplay::default()
+            })),
         );
         let ctx = DrawContext {
             min: Size {

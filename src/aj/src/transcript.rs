@@ -6214,6 +6214,8 @@ mod tests {
         let chat = chat_with_user_messages(8);
         let ctx = draw_ctx(40, 10);
         let view = Rc::new(RefCell::new(transcript_view(&chat)));
+        // The context asserted below is the previous response's usage row.
+        view.borrow().display.borrow_mut().show_token_usage = true;
         view.borrow_mut().set_widget_ref(Rc::downgrade(&view));
         let _ = view.borrow_mut().draw(&ctx);
         view.borrow_mut()
@@ -6889,6 +6891,8 @@ mod tests {
         // Start with the config off so the first frame caches the text
         // fallback under this entry's key.
         view.display.borrow_mut().show_image_in_terminal = false;
+        // Full mode draws the tool cell that carries the image.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         // Caps on, so only the config gate decides.
         view.set_styles(Rc::new(TranscriptStyles::from_theme(
             &theme,
@@ -7938,6 +7942,8 @@ mod tests {
             content: Vec::new().into(),
         };
         let mut view = transcript_view(&chat);
+        // Full mode draws the tool cell and its diff. Focused folds it away.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let ctx = draw_ctx(80, 24);
         let first_diff = ("old\n", "new\n");
         let second_diff = ("bad\n", "yay\n");
@@ -8456,7 +8462,9 @@ mod tests {
             },
         );
         let mut view = transcript_view(&chat);
-        // Start shown (the config default hides it) so the toggle hides it.
+        // Full mode draws the thinking block in place, shown to start with
+        // so the toggle hides it.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         view.display.borrow_mut().show_thinking_block = true;
         let ctx = draw_ctx(60, 24);
         let _ = view.draw(&ctx);
@@ -8488,13 +8496,14 @@ mod tests {
         answer.usage.output = 50;
         apply(&chat, &mut host, assistant_message_end(answer));
         let mut view = transcript_view(&chat);
+        view.display.borrow_mut().show_token_usage = true;
         let ctx = draw_ctx(60, 24);
-        // Default on: the usage row renders.
+        // On: the usage row renders.
         assert!(
             crate::test_support::rows(&view.draw(&ctx))
                 .join("\n")
                 .contains("Token Usage"),
-            "usage row shown by default",
+            "usage row shown while the setting is on",
         );
         let _ = view.draw(&ctx);
         let misses_before = view.cache.borrow().misses;
@@ -8717,6 +8726,8 @@ mod tests {
             ),
         );
         let mut view = transcript_view(&chat);
+        // Full mode draws the tool cell with its output.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let ctx = draw_ctx(60, 24);
         let main = crate::test_support::rows(&view.draw(&ctx)).join("\n");
         assert!(main.contains("main-marker"), "{main}");
@@ -9498,6 +9509,8 @@ mod tests {
         let mut host = Watcher::default();
         spawn_sub(&chat, &mut host);
         let mut view = transcript_view(&chat);
+        // Full mode draws the sub-agent box that the clicks land on.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
         view.set_on_observe_agent(Box::new(move |id| observed_c.set(Some(id))));
@@ -9567,6 +9580,8 @@ mod tests {
         spawn_sub_id(&chat, &mut host, 0);
         spawn_sub_id(&chat, &mut host, 1);
         let mut view = transcript_view(&chat);
+        // Full mode draws the sub-agent boxes that the clicks land on.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
         view.set_on_observe_agent(Box::new(move |id| observed_c.set(Some(id))));
@@ -9630,6 +9645,8 @@ mod tests {
         let mut host = Watcher::default();
         spawn_sub(&chat, &mut host);
         let mut view = transcript_view(&chat);
+        // Full mode draws the sub-agent box that the clicks land on.
+        view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
         let observed = Rc::new(std::cell::Cell::new(None));
         let observed_c = Rc::clone(&observed);
         view.set_on_observe_agent(Box::new(move |id| observed_c.set(Some(id))));
@@ -10174,6 +10191,8 @@ mod tests {
         fn text(&self) -> String {
             let mut view = transcript_view(&self.chat);
             view.display.borrow_mut().show_token_usage = false;
+            // Full mode draws each tool cell, which is what a seat compares.
+            view.display.borrow_mut().transcript_mode = aj_conf::TranscriptMode::Full;
             let text = transcript_text(&mut view, 44);
             let rows = text.lines().map(str::trim_end);
             rows.filter(|row| !row.is_empty())
