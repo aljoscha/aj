@@ -1123,6 +1123,82 @@ impl SqliteStore {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Read prompt text at one snapshot, in project/name order and newest
+    /// entry first within each session. Unreadable sessions are skipped and
+    /// cancellation discards the current session, including its attachments.
+    pub(crate) fn scan_prompt_sessions(
+        &self,
+        all: bool,
+        cancel: &dyn Fn() -> bool,
+        mut visit: impl FnMut(&str, Vec<crate::prompt_history::RecordedPrompt>),
+    ) -> Result<(), SqliteError> {
+        // LEFT JOIN keeps sessions outermost and supplies a boundary even for
+        // sessions with no prompts. The identity and sequence indexes supply
+        // the order without sorting the whole store before the first result.
+        let scope = if all { "" } else { "WHERE s.project = ?1" };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT s.project, s.name, s.updated_at, e.entry
+             FROM sessions s LEFT JOIN entries e ON e.session = s.id
+               AND e.type = 'user' AND EXISTS (
+                 SELECT 1 FROM threads t WHERE t.id = e.thread AND t.kind = 'main')
+             {scope} ORDER BY s.project, s.name, e.seq DESC",
+        ))?;
+        let mut rows = statement
+            .query_map(
+                rusqlite::params_from_iter((!all).then_some(&self.project_id)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        time_column(row, 2),
+                        row.get::<_, Option<String>>(3),
+                    ))
+                },
+            )?
+            .peekable();
+        while let Some(row) = rows.next() {
+            let (project, session, updated_at, mut text) = row?;
+            let mut prompts = updated_at.map_err(SqliteError::from).map(|at| {
+                (
+                    crate::persistence::parse_session_id_created_at(&session).unwrap_or(at),
+                    Vec::new(),
+                )
+            });
+            loop {
+                if cancel() {
+                    return Ok(());
+                }
+                if let Ok((fallback, batch)) = &mut prompts {
+                    let entry = text
+                        .map_err(SqliteError::from)
+                        .and_then(|text| text.map(|text| parse_entry(&text)).transpose());
+                    match entry {
+                        Ok(Some(entry)) => {
+                            batch.extend(crate::prompt_history::recorded_prompt(&entry, *fallback))
+                        }
+                        Ok(None) => {}
+                        Err(error) => prompts = Err(error),
+                    }
+                }
+                if !rows.peek().is_some_and(|next| {
+                    next.as_ref()
+                        .is_ok_and(|next| next.0 == project && next.1 == session)
+                }) {
+                    break;
+                }
+                text = rows.next().expect("peeked row")?.3;
+            }
+            if cancel() {
+                return Ok(());
+            }
+            match prompts {
+                Ok((_, prompts)) => visit(&project, prompts),
+                Err(error) => tracing::debug!("skipping unreadable session {session}: {error}"),
+            }
+        }
+        Ok(())
+    }
+
     /// The session's pending rows, each with its thread, in the order
     /// they were saved.
     pub(crate) fn pending(

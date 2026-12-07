@@ -2,9 +2,9 @@
 //!
 //! A session's entries are the authoritative account of every prompt a
 //! user submitted in a project, so prompt-history search reads them and
-//! keeps no history of its own. A stored session's prompts are one query
-//! over its user messages, read at one snapshot. A session file that was
-//! never imported yields no prompts until it is opened. A session that
+//! keeps no history of its own. One SQLite query reads main-thread user
+//! messages across the requested projects at one snapshot. A session file
+//! that was never imported yields no prompts until it is opened. A session that
 //! cannot be read yields no prompts and does not end the scan.
 //!
 //! [`recent_history_streaming`] ranks prompts by their recorded timestamps for
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use aj_agent::message::{AgentMessage, AgentMessageKind};
 use aj_models::types::{Message, UserContent};
 
-use crate::log::{LogEntry, LogEntryKind, SessionError, ThreadKind};
+use crate::log::{LogEntry, LogEntryKind, ThreadKind};
 use crate::persistence::ProjectSessions;
 
 /// One recallable prompt plus the project it came from.
@@ -56,13 +56,13 @@ pub fn retain_recent(prompts: &mut Vec<RecordedPrompt>, max: usize) {
 /// How often [`recent_history_streaming`] emits a provisional snapshot.
 ///
 /// Each one is the whole history so far, up to `max` prompts, and a store
-/// holds thousands of small logs, so one per file would cost the consumer far
+/// holds thousands of sessions, so one per session would cost the consumer far
 /// more than its readers can see. Readers already paint at about this rate.
 const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Scan every session, emitting provisional newest-first snapshots capped at `max`.
 /// A session's identity or traversal position cannot exclude a newer prompt in another
-/// session. Cancellation is cooperative, including within large logs.
+/// session. Cancellation is cooperative, including within large sessions.
 ///
 /// The first session's snapshot is emitted at once and later ones at most every
 /// [`EMIT_INTERVAL`]. A scan that is not cancelled ends on the snapshot of
@@ -84,7 +84,28 @@ pub fn recent_history_streaming(
         last: None,
         pending: false,
     };
-    let scanned = scan_recent(persistence, all, max, cancel, &mut recent, &mut paced);
+    let Some(store) = persistence.sqlite_reader().map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    let scanned = store
+        .scan_prompt_sessions(all, cancel, |project, mut prompts| {
+            let label = if project == persistence.project_id() {
+                persistence
+                    .sessions_dir()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            } else {
+                project.into()
+            };
+            for prompt in &mut prompts {
+                prompt.entry.project = all.then(|| label.to_string());
+            }
+            recent.extend(prompts);
+            retain_recent(&mut recent, max);
+            paced.offer(&recent);
+        })
+        .map_err(std::io::Error::other);
     if !cancel() {
         paced.flush(&recent);
     }
@@ -120,94 +141,6 @@ impl Paced<'_> {
         self.last = Some(Instant::now());
         (self.emit)(recent.to_vec());
     }
-}
-
-fn scan_recent(
-    persistence: &ProjectSessions,
-    all: bool,
-    max: usize,
-    cancel: &dyn Fn() -> bool,
-    recent: &mut Vec<RecordedPrompt>,
-    paced: &mut Paced<'_>,
-) -> std::io::Result<()> {
-    let mut projects = if all {
-        persistence.projects().map_err(std::io::Error::other)?
-    } else {
-        vec![persistence.clone()]
-    };
-    projects.sort_by(|a, b| a.sessions_dir().cmp(b.sessions_dir()));
-    for persistence in projects {
-        if cancel() {
-            return Ok(());
-        }
-        let project = all.then(|| {
-            persistence
-                .sessions_dir()
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-        let mut sessions = persistence.list_sessions().map_err(std::io::Error::other)?;
-        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        for session in sessions {
-            if cancel() {
-                return Ok(());
-            }
-            let mut prompts = scan_session_prompts(&persistence, &session.session_id, cancel);
-            if cancel() {
-                return Ok(());
-            }
-            for prompt in &mut prompts {
-                prompt.entry.project = project.clone();
-            }
-            recent.extend(prompts.into_iter().rev());
-            retain_recent(recent, max);
-            paced.offer(recent);
-        }
-    }
-    Ok(())
-}
-
-fn scan_session_prompts(
-    persistence: &ProjectSessions,
-    session_id: &str,
-    cancel: &dyn Fn() -> bool,
-) -> Vec<RecordedPrompt> {
-    match read_session_prompts(persistence, session_id, cancel) {
-        Ok(prompts) => prompts,
-        Err(error) => {
-            // A failed authoritative read must never resurrect the JSONL source.
-            tracing::debug!("skipping unreadable session {session_id}: {error}");
-            Vec::new()
-        }
-    }
-}
-
-fn read_session_prompts(
-    persistence: &ProjectSessions,
-    session_id: &str,
-    cancel: &dyn Fn() -> bool,
-) -> Result<Vec<RecordedPrompt>, SessionError> {
-    if let Some(store) = persistence.sqlite_reader()?
-        && let Some(metadata) = store.session_metadata(session_id)?
-    {
-        let fallback = crate::persistence::parse_session_id_created_at(session_id)
-            .unwrap_or(metadata.updated_at);
-        let mut prompts = Vec::new();
-        // One statement reads one snapshot, so concurrent appends cannot
-        // keep the scan alive.
-        store.scan(session_id, "user", true, |stored| {
-            if let Some(prompt) = recorded_prompt(&stored, fallback) {
-                prompts.push(prompt);
-            }
-            !cancel()
-        })?;
-        return Ok(prompts);
-    }
-    // A session file that was never imported contributes nothing until it
-    // is opened.
-    Ok(Vec::new())
 }
 
 pub(crate) fn recorded_prompt(
@@ -384,6 +317,40 @@ mod tests {
         assert_eq!(persistence.list_sessions().unwrap().len(), 3);
         assert!(persistence.in_database(newer).unwrap());
         assert!(project.join(format!("{newer}.jsonl")).exists());
+
+        // A bad entry discards its session, not healthy sessions elsewhere.
+        for (session, damage) in [
+            ("2024-03-01-00-00-00-000", "'invalid JSON'"),
+            ("2024-04-01-00-00-00-000", "CAST(x'ff' AS TEXT)"),
+        ] {
+            write_sqlite_to(
+                &persistence,
+                session,
+                &[
+                    user_line("before damaged entry", "1"),
+                    user_line("damaged entry", "2"),
+                    user_line("after damaged entry", "3"),
+                ],
+            );
+            let database = rusqlite::Connection::open(persistence.sqlite_path()).unwrap();
+            database
+                .execute(
+                    &format!(
+                        "UPDATE entries SET entry = {damage} WHERE entry_id = '2' AND session =
+                 (SELECT id FROM sessions WHERE project = 'project' AND name = ?1)"
+                    ),
+                    [session],
+                )
+                .unwrap();
+        }
+
+        // Unrelated legacy directories cannot hide SQLite prompts.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::fs::create_dir(root.path().join(std::ffi::OsString::from_vec(vec![0xff])))
+                .unwrap();
+        }
 
         let mut recent = Vec::new();
         recent_history_streaming(&persistence, true, 10, &|| false, &mut |p| recent = p).unwrap();
@@ -562,22 +529,5 @@ mod tests {
             Some(FILES),
             "the final snapshot holds every file's prompt",
         );
-    }
-
-    #[test]
-    fn task_notifications_are_excluded() {
-        let dir = scratch_dir("notices");
-        write_sqlite(
-            dir.path(),
-            "2024-01-01-00-00-00",
-            &[
-                user_line("real prompt", "1"),
-                notification_line("background task done", "2"),
-            ],
-        );
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let entries = read_session_prompts(&persistence, "2024-01-01-00-00-00", &|| false).unwrap();
-        let texts: Vec<&str> = entries.iter().map(|e| e.entry.text.as_str()).collect();
-        assert_eq!(texts, vec!["real prompt"], "harness notice excluded");
     }
 }

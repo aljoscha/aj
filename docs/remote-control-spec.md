@@ -1152,7 +1152,8 @@ None of this changes whether a host accepted a prompt.
   Only top-level main-thread messages contribute, across all branches and
   archived sessions. Assistant, tool-result, sub-agent, and task-notification
   content is excluded. A session that cannot be read is skipped. A JSONL
-  session not yet imported contributes nothing.
+  session not yet imported contributes nothing. History reads the requested
+  projects from one SQLite snapshot, without enumerating legacy directories.
   `project` is the sessions-store workspace directory label in All scope and
   null in Workspace scope. `timestamp` is the entry's UTC timestamp,
   falling back to the user message's own timestamp, then to the creation
