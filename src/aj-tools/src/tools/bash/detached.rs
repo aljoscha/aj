@@ -2313,8 +2313,26 @@ mod tests {
         };
         assert!(process(start_time).alive());
         assert!(!process(start_time + 1).alive());
-        // One that leads no group is no wrapper.
-        assert_eq!(process_start_time(std::process::id()), None);
+        // The test runner may itself be a group leader (as under nextest).
+        // Join the owned group so this fixture is explicitly not its leader.
+        let group = i32::try_from(pid).expect("pid fits pid_t");
+        let mut member = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(group)
+            .spawn()
+            .expect("spawn group member");
+        assert_eq!(
+            nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
+                i32::try_from(member.id()).expect("pid fits pid_t"),
+            )))
+            .expect("group member is running")
+            .as_raw(),
+            group
+        );
+        assert_ne!(member.id(), pid);
+        assert_eq!(process_start_time(member.id()), None);
+        member.kill().expect("kill group member");
+        member.wait().expect("reap group member");
         child.kill().expect("kill");
         // Exited and not reaped is not running.
         let exited = std::time::Instant::now();

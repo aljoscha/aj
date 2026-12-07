@@ -32676,7 +32676,9 @@ mod tests {
             // unloaded prompts are unavailable, and no extra history was fetched.
             let (mut app, mut writer, root) = app_over(&shell).await;
             for _ in 0..loaded_prompts {
-                writer.write_all(b"\x1b[A").unwrap();
+                // Ctrl+P uses the same recall handler as Up without depending
+                // on escape sequences staying together across pipe reads.
+                writer.write_all(b"\x10").unwrap();
             }
             drop(writer);
             drive(
