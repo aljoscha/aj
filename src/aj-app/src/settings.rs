@@ -139,7 +139,7 @@ pub fn setting_axis(
             .ok_or_else(|| format!("Unknown model {value}.")),
         "thinking" => aj_models::thinking_config_from_name(value)
             .map(SettingsAxis::Thinking)
-            .ok_or_else(|| format!("Unknown thinking level {value:?}.")),
+            .ok_or_else(|| format!("Unknown thinking effort {value:?}.")),
         "speed" => aj_models::speed_from_name(value)
             .map(SettingsAxis::Speed)
             .ok_or_else(|| format!("Unknown speed {value:?}.")),
@@ -780,7 +780,7 @@ pub async fn confirm_thinking_for_sub(
         return ConfirmOutcome {
             notices: Vec::new(),
             applied: false,
-            notice: format!("Can't set thinking level {name:?} for agent {n}: {msg}"),
+            notice: format!("Can't set thinking effort {name:?} for agent {n}: {msg}"),
             notes: Vec::new(),
             entry: None,
         };

@@ -160,8 +160,8 @@ fn subtitle(scope: HistoryScope) -> String {
     let toggle = action_shortcut(ACTION_HISTORY_TOGGLE_SCOPE)
         .expect("aj.history.toggle_scope has a default chord");
     let scope_target = match scope {
-        HistoryScope::All => "this workspace",
-        HistoryScope::Workspace => "all workspaces",
+        HistoryScope::All => "this project",
+        HistoryScope::Workspace => "all projects",
     };
     let confirm = confirm_key_label();
     let close = close_key_label();
@@ -269,8 +269,8 @@ mod tests {
         let toggle = action_shortcut(ACTION_HISTORY_TOGGLE_SCOPE).unwrap();
         let ws = subtitle(HistoryScope::Workspace);
         assert!(ws.contains(&toggle), "toggle hint resolved from data: {ws}");
-        assert!(ws.contains("all workspaces"), "{ws}");
-        assert!(subtitle(HistoryScope::All).contains("this workspace"));
+        assert!(ws.contains("all projects"), "{ws}");
+        assert!(subtitle(HistoryScope::All).contains("this project"));
         // The confirm/close labels track the keybinding data, not a literal.
         assert!(ws.contains(&confirm_key_label()), "{ws}");
         assert!(ws.contains(&close_key_label()), "{ws}");

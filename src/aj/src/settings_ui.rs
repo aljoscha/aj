@@ -587,7 +587,7 @@ const MIN_LIST_ROWS: u16 = 2;
 /// as the bottommost body row in project mode only. Global windows have no
 /// override concept, so they never show it.
 const SETTINGS_OVERRIDE_LEGEND: &str =
-    "Dim rows use the global default. Regular rows are overridden for this project.";
+    "Dim rows use your user settings. Regular rows are overridden for this project.";
 
 /// Wrapped height of `text` soft-wrapped to `width`, capped at `cap`. Used to
 /// size the description panel. Style does not affect wrapping, so this measures

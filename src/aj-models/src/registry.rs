@@ -627,7 +627,7 @@ pub fn validate_thinking_level(model: &ModelInfo, level: &ThinkingLevel) -> Resu
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "model '{}' does not support thinking level '{}'; supported: {offered}",
+        "model '{}' does not support thinking effort '{}'; supported: {offered}",
         model.id,
         level.as_str(),
     ))

@@ -2003,7 +2003,7 @@ async fn an_unstated_axis_defaults_against_the_model_the_session_runs() {
         .await
         .expect_err("a stated level the model cannot serve is refused");
     assert!(
-        format!("{refused}").contains("does not support thinking level"),
+        format!("{refused}").contains("does not support thinking effort"),
         "the refusal names what went wrong: {refused}",
     );
     harness.host.shutdown().await;

@@ -303,7 +303,7 @@ pub enum AuthError {
     UnknownProvider(String),
     /// An account operation named a label the provider's entry does not
     /// hold.
-    #[error("provider {provider:?} has no selected account with that exact label")]
+    #[error("provider {provider:?} has no selected account with that exact name")]
     UnknownAccount { provider: String, label: String },
     /// Removing the default account of a set that still has others. The
     /// caller picks a new default first: silently re-pointing the
@@ -312,16 +312,16 @@ pub enum AuthError {
     RemovingDefault { provider: String, label: String },
     /// A label the account rule refuses: control characters, over-long,
     /// whitespace-only, or padded input reaching the store without a trim.
-    #[error("invalid account label: {0}")]
+    #[error("invalid account name: {0}")]
     InvalidLabel(String),
     /// Insert-only account creation named an exact key already occupied in
     /// the provider's prospective account namespace.
-    #[error("provider {provider:?} already has an account with that exact label")]
+    #[error("provider {provider:?} already has an account with that exact name")]
     DuplicateAccount { provider: String, label: String },
     /// A first-login write raced with another process that configured the
     /// provider while OAuth was in flight.
     #[error(
-        "provider {provider:?} gained a credential while login was running. Start again to choose an account label"
+        "provider {provider:?} gained a credential while login was running. Start again to choose an account name"
     )]
     ProviderAlreadyConfigured { provider: String },
     /// An explicit replacement no longer names a stored account. The caller

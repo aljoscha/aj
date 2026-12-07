@@ -615,7 +615,7 @@ pub(crate) fn restore_model_settings(
         let current = thinking_config_name(cfg.thinking.as_ref());
         match thinking_config_from_name(level_str) {
             None => notices.push(format!(
-                "Session recorded unknown thinking level {level_str:?}; keeping {current}."
+                "Session recorded unknown thinking effort {level_str:?}; keeping {current}."
             )),
             Some(level) => cfg.thinking = level,
         }

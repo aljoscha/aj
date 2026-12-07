@@ -334,7 +334,7 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
     (
         ACTION_HISTORY_TOGGLE_SCOPE,
         "ctrl+t",
-        "Switch prompt history between this workspace and all",
+        "Switch prompt history between this project and all",
     ),
     (ACTION_HISTORY_OPEN, "ctrl+r", "Open prompt-history search"),
     (ACTION_AGENT_PICKER, "alt+a", "Open agent picker"),

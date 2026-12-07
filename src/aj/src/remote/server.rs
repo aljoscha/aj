@@ -1040,7 +1040,7 @@ fn settings_change(
         axes.push(SettingsAxis::Thinking(
             thinking_config_from_name(&name).ok_or_else(|| {
                 ApiError::invalid(format!(
-                    "unknown thinking level {name:?}. Expected off, minimal, low, medium, high, xhigh, or max"
+                    "unknown thinking effort {name:?}. Expected off, minimal, low, medium, high, xhigh, or max"
                 ))
             })?,
         ));

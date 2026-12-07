@@ -651,7 +651,7 @@ impl Widget for LoginDialog {
                 {
                     let value = self.input_value.borrow();
                     if let Err(err) = normalize_account_label(&value) {
-                        self.refuse_account_input(&format!("Account label rejected: {err}"));
+                        self.refuse_account_input(&format!("Account name rejected: {err}"));
                         ctx.consume_and_redraw();
                         return;
                     }

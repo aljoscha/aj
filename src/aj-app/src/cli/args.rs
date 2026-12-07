@@ -1429,7 +1429,7 @@ mod tests {
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(
                 error.to_string().contains(
-                    "invalid thinking level 'ludicrous': expected off, minimal, low, medium, high, xhigh, or max"
+                    "invalid thinking effort 'ludicrous': expected off, minimal, low, medium, high, xhigh, or max"
                 ),
                 "{argv:?}: {error}"
             );

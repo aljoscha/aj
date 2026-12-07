@@ -2833,7 +2833,7 @@ fn apply_model_settings(
     if let Some(name) = settings.thinking.as_deref() {
         run.thinking = thinking_config_from_name(name).ok_or_else(|| {
                 HostError::Invalid(format!(
-                    "unknown thinking level {name:?}. Expected off, minimal, low, medium, high, xhigh, or max"
+                    "unknown thinking effort {name:?}. Expected off, minimal, low, medium, high, xhigh, or max"
                 ))
             })?;
         let level = run

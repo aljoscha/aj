@@ -45,7 +45,7 @@ aj "explain this codebase"  # submit a first message on launch
 ## Using AJ
 
 Most actions live in the **command palette**, opened with
-`Ctrl+O`. From there you can switch model, set the reasoning effort, start or
+`Ctrl+O`. From there you can switch model, set the thinking effort, start or
 resume a session, log in or out, check usage across providers, toggle skills,
 set or manage a **Goal**, open settings, and more.
 

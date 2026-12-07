@@ -33063,7 +33063,7 @@ mod tests {
         };
         let reported = format!("{err:#}");
         assert!(
-            reported.contains("does not support thinking level"),
+            reported.contains("does not support thinking effort"),
             "the host's reason reaches the CLI: {reported}"
         );
 
@@ -33105,7 +33105,7 @@ mod tests {
         };
         let reported = format!("{error:#}");
         assert!(
-            reported.contains("does not support thinking level"),
+            reported.contains("does not support thinking effort"),
             "the host's reason reaches the CLI: {reported}"
         );
         assert_eq!(

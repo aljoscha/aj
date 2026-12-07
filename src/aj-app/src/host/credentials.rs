@@ -116,7 +116,7 @@ fn outcome(result: Result<(), AuthError>) -> CredentialOutcome {
             let (code, message) = match &err {
                 AuthError::UnknownProvider(_) => ("unknown_provider", err.to_string()),
                 AuthError::UnknownAccount { .. } => ("unknown_account", err.to_string()),
-                AuthError::InvalidLabel(_) => ("invalid_label", "Invalid account label".into()),
+                AuthError::InvalidLabel(_) => ("invalid_label", "Invalid account name".into()),
                 AuthError::DuplicateAccount { .. } => ("duplicate_account", err.to_string()),
                 AuthError::ProviderAlreadyConfigured { .. } => {
                     ("provider_configured", err.to_string())

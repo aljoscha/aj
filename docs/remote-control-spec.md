@@ -1514,7 +1514,7 @@ relevant subcommand.
 ## 7. Session settings follow the creator
 
 The host supplies the environment (workspace, skills, keys, catalog,
-tool availability), but the model, thinking level, thinking display,
+tool availability), but the model, thinking effort, thinking display,
 speed, and verbosity of a session belong to whoever creates it, per
 axis, where the creator stated a value through a CLI flag, an
 environment variable, or an entry written in the client's config file. A

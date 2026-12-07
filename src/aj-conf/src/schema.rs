@@ -91,7 +91,7 @@ impl FromStr for ConfigThinkingLevel {
             "xhigh" => Ok(ConfigThinkingLevel::XHigh),
             "max" => Ok(ConfigThinkingLevel::Max),
             _ => Err(format!(
-                "invalid thinking level '{s}': expected off, minimal, low, medium, high, xhigh, or max"
+                "invalid thinking effort '{s}': expected off, minimal, low, medium, high, xhigh, or max"
             )),
         }
     }
@@ -926,7 +926,7 @@ impl Config {
         },
         ConfigOption {
             name: "thinking",
-            description: "Default thinking level.",
+            description: "Default thinking effort.",
             kind: ValueKind::Enum(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
             apply_toml_fn: |v, c| {
                 c.thinking = v.try_into()?;
@@ -1003,7 +1003,7 @@ impl Config {
         },
         ConfigOption {
             name: "oracle_thinking",
-            description: "Oracle thinking level override.",
+            description: "Oracle thinking effort override.",
             kind: ValueKind::Enum(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
             apply_toml_fn: |v, c| {
                 c.oracle_thinking = v.try_into()?;
