@@ -69,30 +69,14 @@ you run `aj` in:
 
 ```bash
 aj list-sessions       # list this project's sessions
-aj version             # print the cargo version and git revision of this build
 aj continue            # resume the most recent session that is not archived
 aj continue <id>       # resume a specific session, archived or not
-aj migrate-session <id> # explicitly import a closed JSONL session into SQLite
-aj migrate-session --all --dry-run # check imports across every project
-aj migrate-session --all # import all legacy JSONL sessions, retaining sources
-aj export-session <id> <dir> # write a session as JSONL for interchange
-aj import-session <file.jsonl> # import a JSONL session into SQLite
-aj doctor # check the SQLite session store's integrity
 ```
 
-You can also resume a session or start a fresh one from the command palette.
+You can also resume a session or start a new one from the command palette.
 
-Sessions share a global SQLite store with project-scoped access. An existing
-JSONL session is imported when it is resumed or explicitly migrated. The import
-preserves its identities and leaves the original files
-untouched. See [session storage](docs/session-storage.md) for guarantees and limits.
-
-The resume picker and prompt-history search (`Ctrl+R`) match case-insensitive
-literal terms. `editor footer` requires both substrings, in any order, and
-`"editor footer"` requires a contiguous phrase. Contiguous matches rank before
-scattered terms. Resume searches the full opening prompt, tag, session ID, and
-host label. Prompt history searches the full prompt, even beyond its preview.
-Other pickers, including the command palette, use fuzzy matching.
+The resume picker and prompt-history search (`Ctrl+R`) match every term you
+type, in any order and ignoring case. Quote a phrase to match it exactly.
 
 Press `Tab` to focus the transcript and move through earlier user messages.
 Press `b` on a focused message to edit it and continue from that point,
@@ -100,7 +84,11 @@ creating a new branch while preserving the existing branch. Open
 **session tree** from the command palette to view the branches in the current
 session and switch between them.
 
-## Feature highlights
+The transcript folds activity between messages into a summary such as
+`thinking ×2 · read_file ×3 · bash ×2`. Click a summary to expand it, or focus
+the transcript with `Tab`, select a group with `[` / `]`, and press `Enter`.
+
+## Features
 
 - **Minimal system prompt.** AJ keeps its built-in prompt deliberately small.
   Replace it with `~/.agents/SYSTEM_PROMPT.md` or
@@ -116,14 +104,10 @@ session and switch between them.
   in the background. Open the agent view (`Alt+A`) to switch between them and
   follow or stop background work.
 - **Images.** Paste an image with `Ctrl+V` or drop image files into the
-  terminal. Each becomes a removable `[Image #ID]` attachment, sent with the
-  prompt even when connected to a remote host. Quoted and escaped dropped
-  paths are supported. Image preparation errors keep your draft intact.
-  Images cannot be queued or steered while the agent is busy.
+  terminal. Each becomes a removable `[Image #ID]` attachment sent with the
+  prompt.
 - **Large text pastes.** Large pastes start collapsed. Move Left/Right into
-  a paste marker to expand it into editable text. Undo restores the marker.
-  Word movement skips collapsed pastes, and Backspace/Delete removes them
-  as a unit. Image attachments remain collapsed.
+  a paste marker to expand it into editable text.
 
 ## Configuration
 
@@ -133,39 +117,10 @@ instead of `~/.aj`. The settings window (open it from
 the command palette) covers every option and writes your changes there. You can
 also edit the file by hand.
 
-Set `auto_compact_during_turn = true` to let the main agent compact context
-within a running turn. It defaults to `false`
-and requires `auto_compact = true` (the default). After each full tool batch,
-before the next inference, AJ checks provider-reported input occupancy against
-`compact_threshold` (default `0.85` of the context window). It never interrupts
-a streaming response. Changes made in settings take effect at the next
-compaction check, even during a running turn. A compaction already underway
-keeps its settings. Compaction uses the usual compaction flow and the same
-run stays active. If compaction fails, the original history is preserved and
-continuation stops, including overflow recovery, with no automatic retry after
-the failure. Queued messages and task notifications wait until you explicitly
-start work again. The failure remains in the transcript after reconnecting or
-reopening the session, without becoming model input.
-
-`transcript_mode = "focused"` selects transcript detail. The settings window cycles
-through `full`, `compact`, and `focused` (the default), applying changes immediately.
-This controls display, not context-window compaction. The legacy
-`compact_transcript` boolean is accepted when `transcript_mode` is absent in the
-same file, mapping `true` to `compact` and `false` to `full`. Project config still
-overrides user config, regardless of which spelling each file uses.
-
-Full shows individual activity entries with their usual previews. Compact keeps
-tool headers and bash commands. Focused folds activity between messages into
-muted summaries such as `thinking ×2 · read_file ×3 · bash ×2`, with running work
-and failures called out. Background task notifications join these groups as
-`task results ×N`, with failed and stopped outcomes visible in the summary.
-Assistant text and ordinary notices remain visible outside the groups.
-
-Click an activity summary to expand or fold that group. Text inside an expanded
-group remains selectable. For keyboard access, focus the transcript with `Tab`,
-use `[` / `]` to select the previous / next activity group, and press `Enter` to
-toggle it. The tools-expand action also expands all activity groups. Individual
-fold choices last for the current view session and do not change the saved log.
+AJ compacts context between turns when it passes `compact_threshold` (default
+`0.85` of the context window). Set `auto_compact_during_turn = true` to also
+compact within a running turn, between tool calls. It defaults to `false`. If
+a compaction fails, the run stops with the history intact.
 
 ### Keybindings
 
@@ -176,13 +131,7 @@ Override an action's shortcut in the `[keybindings]` table:
 "aj.palette.open" = "ctrl+shift+p"
 ```
 
-Overrides accept the full chord grammar, including `ctrl+shift+p`, `shift+enter`,
-and function keys through `f35`. Some chords require the Kitty keyboard protocol
-and may not work, or may arrive as a different key, on other terminals. Built-in
-action shortcuts remain portable to terminals using legacy input encodings.
-Invalid syntax, unknown actions, reserved keys, and conflicting assignments are
-rejected with a startup warning. Actions can trade shortcuts when the final
-assignments are conflict-free.
+An invalid or conflicting override is rejected with a startup warning.
 
 ## Contributing
 
