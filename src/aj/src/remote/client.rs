@@ -82,9 +82,9 @@ pub(crate) enum RemoteError {
     Decode(#[source] serde_json::Error),
     #[error("could not encode the request: {0}")]
     Encode(#[source] serde_json::Error),
-    #[error("the event stream failed: {0}")]
+    #[error("the connection failed: {0}")]
     Stream(String),
-    #[error("the event stream was silent for {0:?}")]
+    #[error("the host sent nothing for {0:?}")]
     Silent(Duration),
     #[error(
         "the host speaks protocol {found}, this build speaks {expected}: upgrade the older side"

@@ -33,8 +33,7 @@ use anyhow::Result;
 
 /// What a user is told about an interrupted turn that waits for them.
 pub const TURN_INTERRUPTED_NOTICE: &str = "The last turn did not finish. Run \"continue\" \
-     from the command palette to resume it. A tool call that was cut off is not run again: \
-     the model is told it was interrupted.";
+     from the command palette to resume it.";
 
 /// How the end record of a run that was cut short reports it. A user reads
 /// it on the sub-agent's box, and a parent may be handed it as the run's
@@ -460,10 +459,7 @@ fn sub_agent_end(log: &SessionLog, n: usize) -> Option<(SubAgentConclusion, Stri
 }
 
 pub(crate) fn skipped_notice(n: usize) -> String {
-    format!(
-        "Sub-agent {n} could not be restored on this branch, so its interrupted or pending \
-             work was not picked up. The rest of the session is unaffected."
-    )
+    format!("Sub-agent {n} could not be restored. Its unfinished work was not resumed.")
 }
 
 /// Decide what an error while settling sub-agent `n` means. A session is

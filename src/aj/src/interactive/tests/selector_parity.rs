@@ -314,7 +314,10 @@ async fn selector_parity_unsupported_and_disconnected_have_no_fallback() {
     let (mut world, shell) = connect_world_and_shell(&client_dir, &remote, &["--new"]).await;
     let (mut app, mut writer, root) = app_over(&shell).await;
     for (url, expected) in [
-        (format!("{}/unsupported", remote.url()), "does not serve"),
+        (
+            format!("{}/unsupported", remote.url()),
+            "too old for model options",
+        ),
         (dead_url().await, "Could not use the host"),
     ] {
         world.control = Control::remote(crate::remote::RemoteClient::new(&url).unwrap());

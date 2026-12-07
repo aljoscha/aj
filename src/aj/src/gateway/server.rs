@@ -250,7 +250,7 @@ async fn session_previews(
                         group.attach.iter().map(|r| r.session.clone()).collect();
                     client.session_previews(&sessions).await.map_err(|e| {
                         if e.code() == Some("unknown_endpoint") {
-                            "host does not support session previews (upgrade the host)".to_string()
+                            "This host is too old for session previews. Update it.".to_string()
                         } else {
                             e.to_string()
                         }
@@ -346,7 +346,7 @@ async fn read_prompt_history(
                         .await
                         .map_err(|e| {
                             if e.code() == Some("unknown_endpoint") {
-                                "prompt history is not supported by this host".to_string()
+                                "This host is too old for prompt history. Update it.".to_string()
                             } else {
                                 e.to_string()
                             }

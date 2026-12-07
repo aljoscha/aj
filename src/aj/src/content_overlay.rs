@@ -397,10 +397,10 @@ fn scroll_nav_lines() -> Vec<HelpLine> {
         }
     }
     // The wheel is implicit pointer input, not a keybinding, so it carries
-    // a plain label and its description says so, rather than a resolved chord.
+    // a plain label rather than a resolved chord.
     lines.push(HelpLine::Entry {
         key: "Mouse wheel".to_string(),
-        desc: "Scroll the transcript (mouse input)".to_string(),
+        desc: "Scroll the transcript".to_string(),
     });
     lines
 }
@@ -409,7 +409,7 @@ fn scroll_nav_lines() -> Vec<HelpLine> {
 /// bound shortcut resolved from each command's `action_id` and appended to
 /// the description (matching the palette's shortcut resolution).
 fn command_lines() -> Vec<HelpLine> {
-    let mut lines = vec![HelpLine::Heading("Command palette commands")];
+    let mut lines = vec![HelpLine::Heading("Commands")];
     // COMMANDS is authored in category order, so consecutive-run grouping
     // yields one labeled block per category.
     let mut current: Option<&str> = None;
@@ -490,8 +490,7 @@ pub(crate) fn help_rows(styles: &ContentStyles) -> Vec<Row> {
 
 const AUTH_ROW_CELL_LIMIT: u16 = u16::MAX;
 const AUTH_ROW_CLIPPED_PREFIX_CELLS: usize = 96;
-const AUTH_ROW_CLIPPED_NOTICE: &str =
-    "[clipped; complete auth row exceeds 65,535-cell terminal limit] ";
+const AUTH_ROW_CLIPPED_NOTICE: &str = "[clipped] ";
 
 /// Measure terminal cells without accumulating the complete string in `u16`.
 /// Account representations above the vaxis extent are graphic ASCII, so the
@@ -969,11 +968,7 @@ mod tests {
     fn help_rows_has_three_colored_section_headings() {
         let styles = test_styles();
         let rows = help_rows(&styles);
-        for heading in [
-            "Editor shortcuts",
-            "Scrolling & navigation",
-            "Command palette commands",
-        ] {
+        for heading in ["Editor shortcuts", "Scrolling & navigation", "Commands"] {
             let row = rows
                 .iter()
                 .find(|r| row_text(r) == heading)
@@ -1310,10 +1305,7 @@ mod tests {
             &test_styles(),
             Method::Unicode,
         ));
-        assert!(
-            rows.contains("[clipped; complete auth row exceeds 65,535-cell terminal limit]"),
-            "{rows}"
-        );
+        assert!(rows.contains("[clipped]"), "{rows}");
         assert!(
             !rows.contains('\u{1000}'),
             "the final tail entered vaxis: {rows}"
@@ -1351,10 +1343,7 @@ mod tests {
             Method::Unicode,
         );
         let text = rows_text(&rows);
-        assert!(
-            text.contains("[clipped; complete auth row exceeds 65,535-cell terminal limit]"),
-            "{text}"
-        );
+        assert!(text.contains("[clipped]"), "{text}");
         assert!(
             !text.contains('\u{0100}'),
             "the over-budget tail entered RichText: {text}"

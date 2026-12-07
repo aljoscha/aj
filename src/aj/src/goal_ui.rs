@@ -45,7 +45,7 @@ pub(crate) fn open_goal(
                 Ok(CommandOutcome::Goal(_)) => Ok(()),
                 Ok(_) => Err("Unexpected response while saving the goal.".into()),
                 Err(error) if error.unknown_endpoint() => {
-                    Err("Goals are not supported by this version of AJ.".into())
+                    Err("This host is too old for goals. Update it.".into())
                 }
                 Err(error) => Err(error.to_string()),
             };
@@ -145,7 +145,7 @@ impl GoalUi {
         if self.pending {
             return;
         }
-        self.notice = Some("Saving… You can close this window.".into());
+        self.notice = Some("Saving…".into());
         self.pending = self.requests.send(request).is_ok();
     }
 
@@ -406,7 +406,7 @@ impl GoalUi {
                 "draft",
                 "Unsent objective",
                 &one_line(text),
-                "The target goal changed. Open to copy your retained draft.",
+                "The goal changed before this was saved. Open to copy your text.",
                 true,
             ));
         }
@@ -418,7 +418,7 @@ impl GoalUi {
                 "budget_draft",
                 "Unsent budget",
                 text,
-                "The target goal changed. Open to copy your retained draft.",
+                "The goal changed before this was saved. Open to copy your text.",
                 true,
             ));
         }
@@ -463,19 +463,13 @@ impl GoalUi {
                 "Objective",
                 &one_line(&goal.objective),
                 if self.edit_draft_for(goal).is_some() {
-                    "Edit draft retained. Enter to review and retry."
+                    "Unsaved edit. Enter to review and retry."
                 } else {
                     "Edit the objective, including during an active turn."
                 },
                 true,
             ));
-            rows.push(row(
-                "status",
-                "Status",
-                goal.status.label(),
-                "Current goal status.",
-                false,
-            ));
+            rows.push(row("status", "Status", goal.status.label(), "", false));
             rows.push(row(
                 "tokens",
                 "Tokens used",
@@ -487,7 +481,7 @@ impl GoalUi {
                 "time",
                 "Time used",
                 &format_goal_runtime(goal.time_used_seconds),
-                "Time spent on this goal.",
+                "",
                 false,
             ));
             rows.push(row(
@@ -506,13 +500,7 @@ impl GoalUi {
                     true,
                 ));
             } else if can_resume(goal) {
-                rows.push(row(
-                    "resume",
-                    "Resume",
-                    "",
-                    "Continue working toward this goal.",
-                    true,
-                ));
+                rows.push(row("resume", "Resume", "", "", true));
             }
             rows.push(row(
                 "new",
@@ -555,17 +543,11 @@ impl GoalUi {
                     "Start goal"
                 },
                 "",
-                "Create this goal and start pursuit.",
+                "",
                 true,
             ));
             if self.replacement.is_some() {
-                rows.push(row(
-                    "back",
-                    "Back to current goal",
-                    "",
-                    "Return without replacing the goal.",
-                    true,
-                ));
+                rows.push(row("back", "Back to current goal", "", "", true));
             }
         }
         rows
@@ -644,7 +626,7 @@ fn open_replace_confirmation(ui: &Rc<RefCell<GoalUi>>, ctx: &mut EventContext) {
                 "replace",
                 "Replace unfinished goal",
                 "",
-                "Start the replacement with zero usage. The current goal stays in branch history.",
+                "Start the replacement with zero usage.",
                 true,
             ),
         ],

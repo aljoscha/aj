@@ -264,9 +264,8 @@ impl TaskOutputView {
             }
             Err(err) => {
                 if err.unknown_endpoint() {
-                    self.notice = Some(
-                        "Host does not support full task output (upgrade the host).".to_string(),
-                    );
+                    self.notice =
+                        Some("This host is too old for full task output. Update it.".to_string());
                 } else {
                     self.notice = Some(format!("Output unavailable: {err}"));
                     reader.request(self.id, self.offset(), reader.retry_delay);
@@ -480,9 +479,9 @@ fn status_word(status: TaskStatus) -> String {
     match status {
         TaskStatus::Running => "running".to_string(),
         TaskStatus::Exited(Some(code)) => format!("exited {code}"),
-        TaskStatus::Exited(None) => "lost".to_string(),
-        TaskStatus::CaptureFailed(Some(code)) => format!("capture failed, exited {code}"),
-        TaskStatus::CaptureFailed(None) => "capture failed, signalled".to_string(),
+        TaskStatus::Exited(None) => "exit status unknown".to_string(),
+        TaskStatus::CaptureFailed(Some(code)) => format!("output incomplete, exited {code}"),
+        TaskStatus::CaptureFailed(None) => "output incomplete, exit status unknown".to_string(),
         TaskStatus::Killed => "killed".to_string(),
     }
 }

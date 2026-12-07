@@ -800,7 +800,7 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
     )
     .await
     .unwrap();
-    assert!(notice.contains("on this client"), "{notice}");
+    assert!(notice.contains("on this machine"), "{notice}");
     apply_owned_setting_change(
         &world,
         &shell,
@@ -886,7 +886,7 @@ async fn settings_parity_unsupported_host_never_falls_back_to_client_disk() {
         assert!(
             top_overlay_rows(&shell)
                 .join("\n")
-                .contains("does not serve the settings editor")
+                .contains("This host is too old for settings.")
         );
         let rows = top_overlay_rows(&shell).join("\n");
         assert!(
@@ -904,7 +904,7 @@ async fn settings_parity_unsupported_host_never_falls_back_to_client_disk() {
     assert!(
         top_overlay_rows(&shell)
             .join("\n")
-            .contains("does not serve the skills editor")
+            .contains("This host is too old for skills.")
     );
     let notice = apply_owned_setting_change(
         &world,
@@ -917,11 +917,11 @@ async fn settings_parity_unsupported_host_never_falls_back_to_client_disk() {
     )
     .await
     .unwrap();
-    assert!(notice.contains("does not serve"));
+    assert!(notice.contains("too old for settings"));
     assert!(
         apply_skill_toggle(&owner, "some-skill", true)
             .await
-            .contains("does not serve")
+            .contains("too old for skills")
     );
     assert_eq!(std::fs::read(home.join(".aj/config.toml")).unwrap(), before);
     assert_eq!(
@@ -1148,7 +1148,7 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
             assert!(
                 top_overlay_rows(&shell)
                     .join("\n")
-                    .contains("Reopen this window")
+                    .contains("Reopen settings to check")
             );
             let after = world.control.config(world.session()).await.unwrap();
             assert_eq!(after.user, before.user);
@@ -1202,7 +1202,7 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
             assert!(
                 top_overlay_rows(&shell)
                     .join("\n")
-                    .contains("Reopen this window"),
+                    .contains("Reopen settings to check"),
                 "a session-applied change must not confirm a failed default save"
             );
             assert_eq!(
@@ -1610,7 +1610,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
                 };
                 assert_eq!(staged.as_deref(), Some(choice));
                 let page = top_overlay_rows(&shell).join("\n");
-                assert!(!page.contains("Reopen this window"), "{page}");
+                assert!(!page.contains("Reopen settings to check"), "{page}");
                 let run = live.run_config.lock().unwrap();
                 assert_eq!(run.main.settings(), main_before);
                 assert_eq!(run.oracle.settings(), oracle_before);
@@ -1708,10 +1708,7 @@ async fn settings_parity_client_edits_do_not_wait_for_host_rows() {
             "host fill lost the filter: {page}"
         );
         assert!(!page.contains("show_token_usage *"), "{page}");
-        assert!(
-            page.contains("* Host-side settings on settings-host"),
-            "{page}"
-        );
+        assert!(page.contains("* applies on settings-host"), "{page}");
         assert_eq!(
             observed
                 .borrow()
@@ -1826,7 +1823,7 @@ async fn settings_parity_rejected_values_can_be_corrected_without_reopening() {
             );
             let page = top_overlay_rows(&observed).join("\n");
             assert!(
-                !page.contains("Reopen this window"),
+                !page.contains("Reopen settings to check"),
                 "a refused value must remain editable: {page}"
             );
             writer.write_all(b"\r").unwrap();

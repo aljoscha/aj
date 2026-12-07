@@ -804,14 +804,11 @@ pub struct PreparedLog {
 /// recovery design words it for the reopen flow.
 fn recovery_notice_text(repair: &TailRepair) -> String {
     match repair {
-        TailRepair::RemovedIncompleteEntry { .. } => "Recovered this session after an \
-             interrupted write. AJ removed an incomplete final entry. Check the last visible \
-             action and retry it if needed."
-            .to_string(),
-        TailRepair::CompletedFraming => "Recovered this session after an interrupted write. AJ \
-             completed the final entry's framing. Check the last visible action and retry it \
-             if needed."
-            .to_string(),
+        TailRepair::RemovedIncompleteEntry { .. } | TailRepair::CompletedFraming => {
+            "This session was interrupted while saving. Check the last action and retry it if \
+             needed."
+                .to_string()
+        }
     }
 }
 

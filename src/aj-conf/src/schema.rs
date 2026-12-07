@@ -893,7 +893,7 @@ impl Config {
     pub const OPTIONS: &'static [ConfigOption] = &[
         ConfigOption {
             name: "model_api",
-            description: "Model API backend (e.g. \"anthropic\", \"openai\").",
+            description: "Model provider (e.g. \"anthropic\", \"openai\").",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.model_api = v.try_into()?;
@@ -915,7 +915,7 @@ impl Config {
         },
         ConfigOption {
             name: "model_name",
-            description: "Model name override.",
+            description: "Model name.",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.model_name = v.try_into()?;
@@ -937,7 +937,7 @@ impl Config {
         },
         ConfigOption {
             name: "thinking_display",
-            description: "How much of the assistant's reasoning channel to surface to the user.",
+            description: "How much of the model's thinking to show.",
             kind: ValueKind::Enum(&["summarized", "detailed", "omitted"]),
             apply_toml_fn: |v, c| {
                 c.thinking_display = v.try_into()?;
@@ -970,7 +970,7 @@ impl Config {
         },
         ConfigOption {
             name: "oracle_model_api",
-            description: "Oracle model API backend (e.g. \"anthropic\", \"openai\").",
+            description: "Oracle model provider (e.g. \"anthropic\", \"openai\").",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.oracle_model_api = v.try_into()?;
@@ -992,7 +992,7 @@ impl Config {
         },
         ConfigOption {
             name: "oracle_model_name",
-            description: "Oracle model name override.",
+            description: "Oracle model name.",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.oracle_model_name = v.try_into()?;
@@ -1025,7 +1025,7 @@ impl Config {
         },
         ConfigOption {
             name: "theme",
-            description: "Interactive TUI theme name (built-ins: dark, light).",
+            description: "Color theme (built-in: dark, light).",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.theme = v.try_into()?;
@@ -1058,7 +1058,7 @@ impl Config {
         },
         ConfigOption {
             name: "show_thinking_block",
-            description: "Show expanded thinking blocks in the TUI (off collapses them to a placeholder).",
+            description: "Show expanded thinking blocks (off collapses them to a placeholder).",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.show_thinking_block = v.try_into()?;
@@ -1069,7 +1069,7 @@ impl Config {
         },
         ConfigOption {
             name: "show_token_usage",
-            description: "Show the inline per-response token-usage rows in the TUI.",
+            description: "Show the inline per-response token-usage rows.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.show_token_usage = v.try_into()?;
@@ -1094,7 +1094,7 @@ impl Config {
         },
         ConfigOption {
             name: "show_frame_stats",
-            description: "Show a frame-statistics debug overlay in the corner of the TUI.",
+            description: "Show a frame-statistics debug overlay in the corner.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.show_frame_stats = v.try_into()?;
@@ -1149,7 +1149,7 @@ impl Config {
         },
         ConfigOption {
             name: "show_image_in_terminal",
-            description: "Render tool-result images inline in the TUI when the terminal supports it.",
+            description: "Render tool-result images inline when the terminal supports it.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.show_image_in_terminal = v.try_into()?;
@@ -1160,7 +1160,7 @@ impl Config {
         },
         ConfigOption {
             name: "image_block",
-            description: "Strip image attachments from outgoing wire messages (defense-in-depth).",
+            description: "Never send images to the model.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.image_block = v.try_into()?;
@@ -1193,7 +1193,7 @@ impl Config {
         },
         ConfigOption {
             name: "spill_dir",
-            description: "Directory for bash spill files (full output of background and truncated runs).",
+            description: "Where full output of background and truncated commands is saved.",
             kind: ValueKind::String,
             apply_toml_fn: |v, c| {
                 c.spill_dir = v.try_into()?;
@@ -1204,7 +1204,7 @@ impl Config {
         },
         ConfigOption {
             name: "syntax_highlighting",
-            description: "Syntax-highlight fenced code blocks in rendered markdown (interactive TUI).",
+            description: "Syntax-highlight fenced code blocks in rendered markdown.",
             kind: ValueKind::Bool,
             apply_toml_fn: |v, c| {
                 c.syntax_highlighting = v.try_into()?;
@@ -1266,7 +1266,7 @@ impl Config {
         },
         ConfigOption {
             name: "compact_keep_recent",
-            description: "Verbatim context budget after compaction, prioritizing recent user messages.",
+            description: "Tokens of recent context kept after compaction.",
             kind: ValueKind::Number,
             apply_toml_fn: |v, c| {
                 // Accept a TOML integer or float (so `20000` and

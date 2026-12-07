@@ -372,7 +372,7 @@ impl UsageOverlay {
                     UsageResetFailure::Error(message) => UsageError::Fetch(message),
                 }),
                 Err(err) => Err(UsageError::Fetch(if err.unknown_endpoint() {
-                    "This host does not support provider usage resets.".into()
+                    "This host is too old for usage resets. Update it.".into()
                 } else {
                     err.to_string()
                 })),
@@ -397,7 +397,7 @@ impl UsageOverlay {
         self.runtime.spawn(async move {
             let statuses = control.provider_usage(&session).await.map_err(|err| {
                 if err.unknown_endpoint() {
-                    "This host does not serve provider usage.".into()
+                    "This host is too old for usage. Update it.".into()
                 } else {
                     format!("Usage fetch failed: {err}")
                 }

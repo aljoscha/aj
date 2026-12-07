@@ -115,9 +115,8 @@ pub const PERSISTENCE_FAILED_CODE: &str = "persistence_failed";
 /// that would have created the session fails its action and ends nothing.
 pub(crate) fn persistence_failure_message(failure: &PersistenceFailure) -> String {
     format!(
-        "Saving this session failed: {failure}. To protect its history, AJ stopped the \
-         session and will not save more work to it. Fix the storage problem, then reopen the \
-         session. The interrupted action may need to be retried."
+        "Could not save this session: {failure}. The session is stopped. Fix the problem, reopen \
+         it, and retry the last action."
     )
 }
 

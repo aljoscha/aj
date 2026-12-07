@@ -562,9 +562,7 @@ impl Widget for LoginDialog {
                 if self.input_kind() == Some(LoginInputKind::AccountLabel)
                     && !self.account_insertion_is_safe(text)
                 {
-                    self.refuse_account_input(
-                        "Account label paste rejected: a label is one line within 256 bytes.",
-                    );
+                    self.refuse_account_input("Account names are one line, up to 256 bytes.");
                 } else {
                     self.clear_input_error();
                     self.field.handle_event(ctx, event);
@@ -661,9 +659,7 @@ impl Widget for LoginDialog {
                     && let Some(text) = &key.text
                     && !self.account_insertion_is_safe(text)
                 {
-                    self.refuse_account_input(
-                        "Account label character rejected: a label is one line within 256 bytes.",
-                    );
+                    self.refuse_account_input("Account names are one line, up to 256 bytes.");
                     ctx.consume_and_redraw();
                     return;
                 }
@@ -737,9 +733,6 @@ impl DialogCallbacks {
             let mut st = self.state.lock().expect("login dialog state poisoned");
             if kind == LoginInputKind::AccountLabel {
                 st.lines.push(LoginLine::Info(
-                    "Enter an account name below, then press Enter to continue.".to_string(),
-                ));
-                st.lines.push(LoginLine::Info(
                     "Use a local nickname, such as work or personal.".to_string(),
                 ));
             }
@@ -778,11 +771,11 @@ impl DialogCallbacks {
         let prompt = match (labels.is_empty(), omitted) {
             (true, 0) => "Account name:".to_string(),
             (true, omitted) => {
-                format!("Account name ({omitted} existing omitted; inspect auth status):")
+                format!("Account name ({omitted} existing not shown, see auth status):")
             }
             (false, 0) => format!("Account name (existing: {labels}):"),
             (false, omitted) => format!(
-                "Account name ({omitted} omitted; inspect auth status; existing: {labels}):"
+                "Account name (existing: {labels}, {omitted} more not shown, see auth status):"
             ),
         };
         self.await_input(&prompt, LoginInputKind::AccountLabel)
@@ -1365,7 +1358,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let prompt = state.lock().unwrap().input_prompt.clone().unwrap();
-        assert!(prompt.contains("1 existing omitted"), "{prompt}");
+        assert!(prompt.contains("1 existing not shown"), "{prompt}");
         assert!(
             prompt.len() < 4_500,
             "prompt exceeded its bounded representation budget"
@@ -1373,7 +1366,7 @@ mod tests {
         let surface = dialog.draw(&crate::test_support::draw_ctx(40, Some(14)));
         let rows = crate::test_support::rows(&surface).join("\n");
         assert!(
-            rows.contains("omitted"),
+            rows.contains("not shown"),
             "width-safe guidance is visible: {rows}"
         );
 
@@ -1437,7 +1430,7 @@ mod tests {
         let surface = dialog.draw(&crate::test_support::draw_ctx(80, Some(16)));
         let rows = crate::test_support::rows(&surface);
         let field = rows.iter().position(|row| row == "work").unwrap();
-        assert!(rows[field + 1].starts_with("Account label paste rejected:"));
+        assert!(rows[field + 1].starts_with("Account names are one line"));
         dialog.handle_event(&mut ctx, &key_event(Key::ENTER, Modifiers::empty(), None));
         assert_eq!(task.await.unwrap().unwrap(), "work");
     }

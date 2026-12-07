@@ -186,7 +186,7 @@ pub(crate) fn open_host_picker(handles: &OverlayHandles, hosts: &[DirectoryHost]
     push_window(
         &handles.stack,
         &handles.chrome,
-        "New session",
+        "New session on…",
         subtitle_confirm_close(),
         to_widget_ref(Rc::clone(&select)),
         focus,
@@ -210,8 +210,7 @@ pub(crate) fn open_host_picker(handles: &OverlayHandles, hosts: &[DirectoryHost]
 fn rows(hosts: &[DirectoryHost]) -> (Vec<SelectItem>, HashMap<String, String>) {
     // The sentinel's filter key is empty, which is both what keeps it out of the
     // map and what makes any query at all drop it from the list.
-    let mut items =
-        vec![SelectItem::new("no host chosen", "").with_description("move to one, then confirm")];
+    let mut items = vec![SelectItem::new("no host chosen", "")];
     let mut ids = HashMap::new();
     let mut ordered: Vec<&DirectoryHost> = hosts.iter().collect();
     ordered.sort_by(|left, right| {
@@ -244,7 +243,7 @@ fn rows(hosts: &[DirectoryHost]) -> (Vec<SelectItem>, HashMap<String, String>) {
             None => items.push(
                 SelectItem::new(&label, &label)
                     .with_label_overflow(overflow)
-                    .with_description("never reached, nothing to create on yet"),
+                    .with_description("not connected yet"),
             ),
         }
     }
@@ -347,7 +346,7 @@ mod tests {
             .collect();
         assert_eq!(
             descriptions[1],
-            Some("never reached, nothing to create on yet"),
+            Some("not connected yet"),
             "the row says why it cannot be picked: {descriptions:?}",
         );
         assert_eq!(descriptions[3], Some("unreachable"));

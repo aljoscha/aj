@@ -334,7 +334,7 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
     (
         ACTION_HISTORY_TOGGLE_SCOPE,
         "ctrl+t",
-        "Toggle prompt-history scope (workspace / all)",
+        "Switch prompt history between this workspace and all",
     ),
     (ACTION_HISTORY_OPEN, "ctrl+r", "Open prompt-history search"),
     (ACTION_AGENT_PICKER, "alt+a", "Open agent picker"),
@@ -369,12 +369,12 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
     (
         ACTION_SESSION_TOGGLE_ARCHIVED,
         "ctrl+t",
-        "Show or hide archived sessions (session selector)",
+        "Show or hide archived sessions in the session list",
     ),
     (
         ACTION_AGENT_TOGGLE_SCOPE,
         "ctrl+t",
-        "Toggle agent-picker scope (running / all)",
+        "Switch the agent list between running and all",
     ),
     (
         ACTION_TASK_KILL,
@@ -430,7 +430,7 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
     (
         ACTION_USAGE_RESET,
         "r",
-        "Spend a rate-limit reset credit (usage overlay)",
+        "Spend a rate-limit reset credit in usage",
     ),
 ];
 

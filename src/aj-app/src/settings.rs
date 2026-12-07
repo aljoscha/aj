@@ -1249,12 +1249,10 @@ pub async fn confirm_speed_for_sub(
 /// overlay) is appended by that frontend, not here.
 pub fn option_description(option: &aj_conf::ConfigOption) -> String {
     match option.name {
-        // The model row folds `model_api` + `model_name`, so its text names
-        // both keys rather than describing `model_api` alone.
-        "oracle_model_api" => "Model Oracle uses, applied from the next turn. Persisted as oracle_model_api + oracle_model_name.".to_string(),
-        "model_api" => "Model the main agent uses, applied from the next turn. \
-             Persisted as model_api + model_name."
-            .to_string(),
+        // The model row folds `model_api` + `model_name`, so its text
+        // describes the model rather than `model_api` alone.
+        "oracle_model_api" => "Model Oracle uses, applied from the next turn.".to_string(),
+        "model_api" => "Model the main agent uses, applied from the next turn.".to_string(),
         "model_url" | "oracle_model_url" => describe(
             option,
             "Takes effect on restart. Submit an empty value to unset.",
@@ -1266,7 +1264,7 @@ pub fn option_description(option: &aj_conf::ConfigOption) -> String {
         "speed" | "oracle_thinking" => describe(option, "Takes effect next turn."),
         "verbosity" | "oracle_verbosity" => describe(
             option,
-            "\"default\" uses the model catalog default, then the server default. Takes effect next turn.",
+            "\"default\" uses the model's default. Takes effect next turn.",
         ),
         // The tool catalog is rebuilt at the start of every turn from the
         // effective config, so everything feeding it lands next turn.
@@ -1274,14 +1272,16 @@ pub fn option_description(option: &aj_conf::ConfigOption) -> String {
             option,
             "Toggles apply when the picker closes. Takes effect next turn.",
         ),
-        "image_auto_resize" | "bash_rtk" | "code_mode" => describe(option, "Takes effect next turn."),
+        "image_auto_resize" | "bash_rtk" | "code_mode" => {
+            describe(option, "Takes effect next turn.")
+        }
         "disabled_skills" => describe(
             option,
             "Toggles apply when the picker closes. Takes effect for new sessions.",
         ),
         "image_block" => describe(option, "Takes effect for new sessions."),
         "compact_threshold" => describe(option, "A fraction between 0.0 and 1.0."),
-        "compact_keep_recent" => describe(option, "A positive number of tokens."),
+        "compact_keep_recent" => describe(option, "A positive number."),
         // Plain schema string: thinking, theme, show_thinking_block,
         // show_token_usage, show_image_in_terminal, transcript_mode,
         // auto_compact, syntax_highlighting, show_frame_stats, and
@@ -1312,8 +1312,7 @@ mod tests {
     fn model_api_uses_the_custom_folded_text() {
         assert_eq!(
             option_description(option("model_api")),
-            "Model the main agent uses, applied from the next turn. \
-             Persisted as model_api + model_name."
+            "Model the main agent uses, applied from the next turn."
         );
     }
 
@@ -1376,7 +1375,7 @@ mod tests {
             ("speed", "Takes effect next turn."),
             (
                 "verbosity",
-                "\"default\" uses the model catalog default, then the server default. Takes effect next turn.",
+                "\"default\" uses the model's default. Takes effect next turn.",
             ),
             (
                 "disabled_tools",
@@ -1390,7 +1389,7 @@ mod tests {
             ("bash_rtk", "Takes effect next turn."),
             ("image_block", "Takes effect for new sessions."),
             ("compact_threshold", "A fraction between 0.0 and 1.0."),
-            ("compact_keep_recent", "A positive number of tokens."),
+            ("compact_keep_recent", "A positive number."),
         ];
         for (name, note) in noted {
             let opt = option(name);

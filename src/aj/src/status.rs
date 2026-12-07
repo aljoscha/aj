@@ -169,14 +169,14 @@ impl StatusLine {
         let status = self.status.borrow();
         match status.connection {
             Connection::Reconnecting => return "Connecting…".to_string(),
-            Connection::CatchingUp => return "Catching up…".to_string(),
+            Connection::CatchingUp => return "Loading session…".to_string(),
             Connection::Refused => {
-                return "Attach refused. Select this session again to retry.".to_string();
+                return "Couldn't open this session. Select it again to retry.".to_string();
             }
             Connection::Unreachable => {
                 return "Host unreachable. This session resumes when it returns.".to_string();
             }
-            Connection::Stalled => return "The selected session's attach stalled.".to_string(),
+            Connection::Stalled => return "Couldn't load this session. Retrying…".to_string(),
             Connection::Connected => {}
         }
         if status.compacting {
@@ -442,10 +442,10 @@ mod tests {
     fn connection_state_labels_the_loader() {
         for (connection, label) in [
             (Connection::Reconnecting, " ⠋ Connecting…"),
-            (Connection::CatchingUp, " ⠋ Catching up…"),
+            (Connection::CatchingUp, " ⠋ Loading session…"),
             (
                 Connection::Refused,
-                " × Attach refused. Select this session again to retry.",
+                " × Couldn't open this session. Select it again to retry.",
             ),
             (
                 Connection::Unreachable,
@@ -453,7 +453,7 @@ mod tests {
             ),
             (
                 Connection::Stalled,
-                " × The selected session's attach stalled.",
+                " × Couldn't load this session. Retrying…",
             ),
         ] {
             let (line, _) = loader(StatusState {

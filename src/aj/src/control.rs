@@ -573,8 +573,7 @@ impl Control {
                     // A refusal applies to the remaining batches too. Dropping
                     // the stream cancels every in-flight request future.
                     let message = if err.unknown_endpoint() {
-                        "previews: host does not support session previews (upgrade the host)"
-                            .to_string()
+                        "This host is too old for session previews. Update it.".to_string()
                     } else {
                         format!("previews: {err}")
                     };
@@ -840,7 +839,7 @@ impl Stream {
                     // re-attach, so it is reported as a loss rather than as a
                     // shutdown.
                     None => ControlFrame::Lost(
-                        RemoteError::Stream("the host closed the event stream".to_string()).into(),
+                        RemoteError::Stream("the host closed it".to_string()).into(),
                     ),
                 }
             }
@@ -870,9 +869,7 @@ impl Stream {
                         None
                     }
                     Some(None) => {
-                        *lost = Some(RemoteError::Stream(
-                            "the host closed the event stream".to_string(),
-                        ));
+                        *lost = Some(RemoteError::Stream("the host closed it".to_string()));
                         None
                     }
                     None => None,
@@ -1240,7 +1237,7 @@ mod preview_tests {
                         .collect();
                     Json(serde_json::json!({
                         "previews": previews,
-                        "incomplete": [{"host": "old", "message": "host does not support session previews (upgrade the host)"}],
+                        "incomplete": [{"host": "old", "message": "This host is too old for session previews. Update it."}],
                     }))
                     .into_response()
                 }),
@@ -1270,7 +1267,10 @@ mod preview_tests {
             1,
             "two batches, one host named once: {errors:?}"
         );
-        assert!(errors[0].contains("old") && errors[0].contains("upgrade"));
+        assert!(
+            errors[0].contains("previews from old")
+                && errors[0].contains("too old for session previews")
+        );
 
         // A peer without the endpoint at all is one refusal, not one per batch.
         let control =

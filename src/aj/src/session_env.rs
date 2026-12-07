@@ -21,8 +21,7 @@ use crate::toasts::show_toast;
 
 // NUL cannot occur in an environment key.
 const ADD_ROW: &str = "\0add";
-const FIELD_HINT: &str =
-    r#"Enter to set  •  Esc to cancel  •  escapes: \n \t \\ \" (no outer quotes)"#;
+const FIELD_HINT: &str = r#"Enter to set  •  Esc to cancel  •  \n \t \\ \" for special characters"#;
 
 #[derive(Clone)]
 struct EnvUi {
@@ -184,7 +183,7 @@ impl EnvUi {
                 Ok(value) => confirm(ctx, value),
                 Err(_) => ui.error(
                     ctx,
-                    "Invalid escape. Use JSON string escapes without outer quotes.",
+                    r#"Could not read the value. Use \n, \t, \\ and \" for special characters."#,
                 ),
             }));
         let cancel = self.clone();
@@ -221,9 +220,13 @@ fn rows(values: &BTreeMap<String, String>) -> Vec<SettingRow> {
         clear_to: String::new(),
     }];
     rows.extend(values.iter().map(|(key, value)| SettingRow {
-        id: key.clone(), label: field_text(key), value: format!("\"{}\"", field_text(value)),
-        description: "Enter edits this branch's value. An empty value is kept; remove exposes the host's inherited value.".to_string(),
-        kind: RowKind::Submenu, inherited: false, clear_to: String::new(),
+        id: key.clone(),
+        label: field_text(key),
+        value: format!("\"{}\"", field_text(value)),
+        description: "An empty value stays set. Removing it restores the host's value.".to_string(),
+        kind: RowKind::Submenu,
+        inherited: false,
+        clear_to: String::new(),
     }));
     rows
 }

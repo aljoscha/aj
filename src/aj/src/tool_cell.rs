@@ -186,12 +186,12 @@ fn task_badge(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<S
     Some(match tasks.get(&id).map(|info| info.status) {
         None | Some(TaskStatus::Running) => format!("[task #{id}]"),
         Some(TaskStatus::Exited(Some(code))) => format!("[task #{id} · exited {code}]"),
-        Some(TaskStatus::Exited(None)) => format!("[task #{id} · lost]"),
+        Some(TaskStatus::Exited(None)) => format!("[task #{id} · exit status unknown]"),
         Some(TaskStatus::CaptureFailed(Some(code))) => {
-            format!("[task #{id} · capture failed, exited {code}]")
+            format!("[task #{id} · output incomplete, exited {code}]")
         }
         Some(TaskStatus::CaptureFailed(None)) => {
-            format!("[task #{id} · capture failed, signalled]")
+            format!("[task #{id} · output incomplete, exit status unknown]")
         }
         Some(TaskStatus::Killed) => format!("[task #{id} · killed]"),
     })
@@ -2024,13 +2024,13 @@ mod tests {
             ),
             (
                 TaskStatus::CaptureFailed(Some(2)),
-                "[task #4 · capture failed, exited 2]",
+                "[task #4 · output incomplete, exited 2]",
                 s.tool_error_bg,
                 " ✗",
             ),
             (
                 TaskStatus::Exited(None),
-                "[task #4 · lost]",
+                "[task #4 · exit status unknown]",
                 s.tool_error_bg,
                 " ✗",
             ),

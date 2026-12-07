@@ -55,12 +55,11 @@ use crate::host::AttachRequest;
 /// a condition rather than a reassurance, because a session that never leaves
 /// the list never returns to it, and a user watching for that is watching for
 /// the right thing.
-pub const WITHHELD_NOTICE: &str = "Nothing is following this session now. It re-attaches by itself \
-                                   if the session returns to the peer's list.";
+pub const WITHHELD_NOTICE: &str = "This session is not updating. It resumes if the host lists it \
+                                   again.";
 
 /// Guidance for a session that stays selected but is not being followed.
-pub const WITHHELD_LOCKED_NOTICE: &str = "In use by another process. Nothing is following this \
-    session now. Select it again to retry.";
+pub const WITHHELD_LOCKED_NOTICE: &str = "In use by another process. Select it again to retry.";
 
 /// What a session whose host a gateway cannot reach is waiting for. The
 /// gateway announces the host's return, and the session picks up from where

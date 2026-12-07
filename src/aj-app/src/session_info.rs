@@ -102,7 +102,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
         kv("id", &stats.session_id),
         kv("tag", tag.unwrap_or("(none)")),
         kv("project", project_name(stats)),
-        kv("database", &stats.path.display().to_string()),
+        kv("file", &stats.path.display().to_string()),
         InfoRow::Blank,
         InfoRow::Header("Settings".to_string()),
         kv("model", &model_label(stats)),
@@ -111,7 +111,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
             stats.settings.thinking.as_deref().unwrap_or("(default)"),
         ),
         kv(
-            "requested speed",
+            "speed",
             stats.settings.speed.as_deref().unwrap_or("(default)"),
         ),
         kv(
@@ -127,7 +127,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
                 .oracle_model
                 .as_ref()
                 .map(|model| format!("{} / {}", model.api, model.name))
-                .unwrap_or_else(|| "(not recorded)".to_string()),
+                .unwrap_or_else(|| "(default)".to_string()),
         ),
         kv(
             "thinking",
@@ -135,7 +135,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
                 .settings
                 .oracle_thinking
                 .as_deref()
-                .unwrap_or("(not recorded)"),
+                .unwrap_or("(default)"),
         ),
         kv(
             "verbosity",
@@ -143,7 +143,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
                 .settings
                 .oracle_verbosity
                 .as_deref()
-                .unwrap_or("(not recorded)"),
+                .unwrap_or("(default)"),
         ),
     ];
 
@@ -172,7 +172,6 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
         kv("tool results", &stats.tool_results.to_string()),
         kv("sub-agents", &stats.subagents.to_string()),
         kv("compactions", &stats.compactions.to_string()),
-        kv("log entries", &stats.total_entries.to_string()),
         InfoRow::Blank,
         InfoRow::Header("Usage".to_string()),
         kv("input", &stats.usage.input.to_string()),
@@ -216,7 +215,7 @@ fn project_name(stats: &SessionInfo) -> &str {
 fn model_label(stats: &SessionInfo) -> String {
     match &stats.settings.model {
         Some(model) => format!("{} / {}", model.api, model.name),
-        None => "(unset)".to_string(),
+        None => "(default)".to_string(),
     }
 }
 
@@ -229,7 +228,7 @@ fn timestamp(value: Option<DateTime<Utc>>, fallback: &str) -> String {
 
 fn size_label(bytes: Option<u64>) -> String {
     match bytes {
-        None => "(not written yet)".to_string(),
+        None => "(not saved yet)".to_string(),
         Some(b) if b < 1024 => format!("{b} B"),
         Some(b) if b < 1024 * 1024 => format!("{} KB", b / 1024),
         Some(b) => format!("{} MB", b / (1024 * 1024)),
@@ -445,7 +444,7 @@ mod tests {
             RowView::Kv("tag".to_string(), "fix-auth".to_string()),
             RowView::Kv("project".to_string(), "home-u-proj".to_string()),
             RowView::Kv(
-                "database".to_string(),
+                "file".to_string(),
                 "/home/u/.aj/sessions.sqlite3".to_string(),
             ),
             RowView::Blank,
@@ -455,13 +454,13 @@ mod tests {
                 "anthropic / claude-sonnet-4-5".to_string(),
             ),
             RowView::Kv("thinking".to_string(), "medium".to_string()),
-            RowView::Kv("requested speed".to_string(), "(default)".to_string()),
+            RowView::Kv("speed".to_string(), "(default)".to_string()),
             RowView::Kv("verbosity".to_string(), "(default)".to_string()),
             RowView::Blank,
             RowView::Header("Oracle settings".to_string()),
-            RowView::Kv("model".to_string(), "(not recorded)".to_string()),
-            RowView::Kv("thinking".to_string(), "(not recorded)".to_string()),
-            RowView::Kv("verbosity".to_string(), "(not recorded)".to_string()),
+            RowView::Kv("model".to_string(), "(default)".to_string()),
+            RowView::Kv("thinking".to_string(), "(default)".to_string()),
+            RowView::Kv("verbosity".to_string(), "(default)".to_string()),
             RowView::Blank,
             RowView::Header("Activity".to_string()),
             RowView::Kv("created".to_string(), "(unknown)".to_string()),
@@ -475,7 +474,6 @@ mod tests {
             RowView::Kv("tool results".to_string(), "30".to_string()),
             RowView::Kv("sub-agents".to_string(), "2".to_string()),
             RowView::Kv("compactions".to_string(), "1".to_string()),
-            RowView::Kv("log entries".to_string(), "127".to_string()),
             RowView::Blank,
             RowView::Header("Usage".to_string()),
             RowView::Kv("input".to_string(), "1000".to_string()),
@@ -531,7 +529,7 @@ mod tests {
             Some("custom\n\u{7}tier\r")
         );
         let rows = digest(&wire, None);
-        assert_eq!(value_of(&rows, "requested speed"), "fast");
+        assert_eq!(value_of(&rows, "speed"), "fast");
         let actual: Vec<_> = rows
             .iter()
             .filter_map(|row| match row {

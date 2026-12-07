@@ -286,7 +286,7 @@ impl SessionClient {
                         // An entry this build cannot read. Showing the
                         // rest would show a session with a hole.
                         tracing::warn!(%session, "an entry could not be read: {error}");
-                        return self.give_up(chat, "this version of aj cannot read an entry of it");
+                        return self.give_up(chat, "it was written by a newer aj. Update aj");
                     }
                 };
                 if self.attach == Attach::Applying {
@@ -303,7 +303,7 @@ impl SessionClient {
                     }
                     return match self.hold(entries) {
                         Ok(()) => Redraw(false),
-                        Err(why) => self.give_up(chat, why),
+                        Err(why) => self.give_up_unexpected(chat, why),
                     };
                 }
                 // A commit. Its entries show at once.
@@ -438,7 +438,7 @@ impl SessionClient {
                     // The block neither started afresh nor continued
                     // something this client holds, so it says nothing of
                     // where its entries belong. Its position is not taken.
-                    return self.give_up(chat, NO_START);
+                    return self.give_up_unexpected(chat, NO_START);
                 }
                 let _ = self.show_block(chat);
                 if self.view.is_none() {
@@ -575,6 +575,13 @@ impl SessionClient {
     /// entries, so asking again by itself would never end. What asks again
     /// is what asks after any refusal that names no edge of its own
     /// ([`Refusal::Other`]).
+    /// [`Self::give_up`] over a block that breaks the protocol. The user can
+    /// do nothing with which rule it broke, so `cause` goes to the log.
+    fn give_up_unexpected(&mut self, chat: &mut ChatState, cause: &str) -> Redraw {
+        tracing::warn!(session = %self.session, "a block could not be used: {cause}");
+        self.give_up(chat, "the host sent data this client did not expect")
+    }
+
     fn give_up(&mut self, chat: &mut ChatState, why: &str) -> Redraw {
         let message = format!("This session cannot be shown: {why}.");
         self.attach = Attach::Live;
@@ -1549,7 +1556,7 @@ mod tests {
             refusal(
                 SESSION,
                 PERSISTENCE_FAILED_CODE,
-                "Saving this session failed: no space left on device.",
+                "Could not save this session: no space left on device.",
             )
         };
 
@@ -1560,7 +1567,7 @@ mod tests {
         assert!(
             errors(&chat)
                 .iter()
-                .any(|text| text.starts_with("Saving this session failed:")),
+                .any(|text| text.starts_with("Could not save this session:")),
             "the message reaches the transcript: {:?}",
             errors(&chat)
         );
@@ -1914,14 +1921,18 @@ mod tests {
             (
                 "an entry this build cannot read",
                 vec![fresh(EPOCH), unreadable(nine())],
-                "cannot read",
+                "newer aj",
             ),
             (
                 "an entry of a thread never announced",
                 vec![fresh(EPOCH), of_an_unknown_thread(nine())],
-                "thread",
+                "did not expect",
             ),
-            ("no start for a client that holds nothing", vec![], "start"),
+            (
+                "no start for a client that holds nothing",
+                vec![],
+                "did not expect",
+            ),
         ];
         for (what, block, reason) in cases {
             let mut client = SessionClient::new(SESSION.into());
@@ -1965,10 +1976,7 @@ mod tests {
         assert!(!client.holds_attachment());
         assert!(!client.needs_reattach(), "nothing asks again");
         let said = errors(&chat);
-        assert!(
-            said.len() == 1 && said[0].contains("cannot read"),
-            "{said:?}"
-        );
+        assert!(said.len() == 1 && said[0].contains("newer aj"), "{said:?}");
     }
 
     /// A commit that names a thread the client was never told of is

@@ -4170,7 +4170,7 @@ async fn a_silent_stream_is_reported_dead_to_a_polling_client() {
         panic!("a stream silent for {silence:?} is still reported live");
     };
     assert!(
-        err.to_string().contains("silent"),
+        err.to_string().contains("sent nothing for"),
         "the loss names the silence: {err}",
     );
     assert!(

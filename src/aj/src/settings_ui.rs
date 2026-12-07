@@ -228,7 +228,12 @@ fn thinking_items(current_name: &str, levels: &[&ThinkingOption]) -> Vec<SelectI
             } else {
                 level.name.to_string()
             };
-            SelectItem::new(label, level.name).with_description(level.description)
+            let item = SelectItem::new(label, level.name);
+            if level.description.is_empty() {
+                item
+            } else {
+                item.with_description(level.description)
+            }
         })
         .collect()
 }
@@ -269,8 +274,11 @@ pub(crate) fn speed_items(current: &str, model: Option<&ModelInfo>) -> Vec<Selec
     }
     if !current.is_empty() && !items.iter().any(|item| item.filter_key == current) {
         items.push(
-            SelectItem::new(format!("{current} (current, not advertised)"), current)
-                .with_description("Stored preference is not advertised by this model. The host resolves its runtime effect."),
+            SelectItem::new(
+                format!("{current} (current, not offered by this model)"),
+                current,
+            )
+            .with_description("This model may ignore it."),
         );
     }
     items
@@ -926,7 +934,7 @@ impl SettingList {
         if notice.is_some() {
             return false;
         }
-        *notice = Some("Saving… You can close this window.".into());
+        *notice = Some("Saving…".into());
         true
     }
 
@@ -935,7 +943,7 @@ impl SettingList {
             self.edit_before.borrow_mut().take();
         }
         *self.edit_notice.borrow_mut() = (!confirmed)
-            .then(|| "Could not confirm the change. Reopen this window to refresh.".into());
+            .then(|| "The change may not have been saved. Reopen settings to check.".into());
     }
 
     /// A refusal before mutation leaves the previous value known and editable.
@@ -3077,7 +3085,7 @@ mod tests {
             select
                 .borrow()
                 .visible_labels()
-                .contains(&"priority-2 (current, not advertised)".to_string())
+                .contains(&"priority-2 (current, not offered by this model)".to_string())
         );
         select
             .borrow_mut()

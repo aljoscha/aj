@@ -379,8 +379,7 @@ async fn finish_nothing(
 ) -> CompactionOutcome {
     if matches!(reason, CompactionReason::Manual) {
         let text = format!(
-            "Nothing to compact: the branch already fits within the \
-             recent-context budget (~{keep_recent_tokens} tokens)."
+            "Nothing to compact: there are under ~{keep_recent_tokens} tokens of new context."
         );
         agent
             .emit_event(AgentEvent::Notice {

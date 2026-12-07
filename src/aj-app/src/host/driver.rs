@@ -2229,8 +2229,8 @@ fn confirmed(entry: &aj_session::EntryRef, confirmation: String) -> CommandOutco
 /// What clients are told when the end of a turn could not be stored.
 fn turn_end_unsaved_message(error: &anyhow::Error) -> String {
     format!(
-        "Saving this session failed: the end of a turn could not be stored ({error}). AJ stopped \
-         the session and opens it again from what is stored."
+        "Could not save this session: the end of a turn was not saved ({error}). The session \
+         reopens from what was saved."
     )
 }
 

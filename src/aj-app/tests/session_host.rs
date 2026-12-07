@@ -3896,7 +3896,7 @@ async fn a_refused_materialization_leaves_the_log_untouched() {
     match &notice {
         Frame::Event { event, .. } => match event.known() {
             Some(AgentEvent::Notice { text, .. }) => assert!(
-                text.starts_with("Recovered this session after an interrupted write."),
+                text.starts_with("This session was interrupted while saving."),
                 "the recovery notice: {text}"
             ),
             other => panic!("expected the recovery notice, got {other:?}"),
@@ -8031,8 +8031,8 @@ async fn a_persistence_failure_ends_the_materialization_and_a_reopen_rebuilds_it
         Some(Frame::Error { code, message, .. }) => {
             assert_eq!(code, "persistence_failed");
             assert!(
-                message.starts_with("Saving this session failed:")
-                    && message.contains("reopen the session"),
+                message.starts_with("Could not save this session:")
+                    && message.contains("reopen it"),
                 "actionable storage error: {message}"
             );
         }
@@ -8156,7 +8156,7 @@ async fn a_detached_writers_persistence_failure_ends_only_its_session() {
         Some(Frame::Error { code, message, .. }) => {
             assert_eq!(code, "persistence_failed");
             assert!(
-                message.starts_with("Saving this session failed:"),
+                message.starts_with("Could not save this session:"),
                 "actionable storage error: {message}"
             );
         }

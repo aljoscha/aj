@@ -494,9 +494,9 @@ fn startup_diagnostic_events(
 /// The handshake and the session selection already happened (see
 /// [`crate::connect`]), so what is left is the client half: attach, fold the
 /// block, then the startup notices. The
-/// restored-settings summary is rendered here from the first attach's own
-/// `state` frame rather than published by the host, which is what keeps it
-/// from repeating on every reconnect.
+/// opened-session notice is rendered here on the first attach's own `state`
+/// frame rather than published by the host, which is what keeps it from
+/// repeating on every reconnect.
 async fn build_connect_world(
     args: &Args,
     connected: Connected,
@@ -793,17 +793,10 @@ enum AttachStall {
 impl AttachStall {
     fn reason(&self) -> String {
         match self {
-            Self::Reset => {
-                "the selected session reset before its attach block caught up".to_string()
-            }
-            Self::StreamClosed => {
-                "the selected session's event stream closed before its attach block caught up"
-                    .to_string()
-            }
-            Self::StreamLost(reason) => format!(
-                "the selected session's event stream failed before its attach block caught up: \
-                 {reason}"
-            ),
+            Self::Reset => "the session changed on the host".to_string(),
+            Self::StreamClosed => "the connection closed".to_string(),
+            // The transport's own words already say what failed.
+            Self::StreamLost(reason) => reason.clone(),
         }
     }
 }
@@ -1016,11 +1009,11 @@ fn created_session_failure(session: &str, partial: Option<&str>, reason: &str) -
     match partial {
         Some(partial) => format!(
             "Session {session} was created with a warning: {partial} It remains selected, but \
-             this client could not follow it: {reason}."
+             could not be opened: {reason}."
         ),
         None => format!(
-            "Session {session} was created and remains selected, but this client could not \
-             follow it: {reason}."
+            "Session {session} was created and remains selected, but could not be opened: \
+             {reason}."
         ),
     }
 }
@@ -1035,7 +1028,7 @@ fn selected_session_failure(
     reconnect_url: Option<&str>,
 ) -> String {
     let mut message = format!(
-        "Can't follow {}: {reason}. It remains selected.",
+        "Couldn't open {}: {reason}. It remains selected.",
         session_subject(session, tag)
     );
     if let Some(url) = reconnect_url {
@@ -1077,12 +1070,11 @@ struct PendingStartup {
 
 /// The rows every launch reports once: config diagnostics, launch flags that
 /// had no effect in this mode, the line saying what was dialed. A connect
-/// launch also summarizes the session's settings off its first `state` frame,
-/// which is only known once the block has opened.
+/// launch also says which session it opened, once its first block has opened.
 struct Launch {
     rows: Vec<AgentEvent>,
     /// `Some(created)` for a connect launch: whether the session was minted by
-    /// this launch or attached, which the summary says.
+    /// this launch or attached, which the notice says.
     connect_summary: Option<bool>,
 }
 
@@ -1403,22 +1395,12 @@ fn fold_selected_startup(world: &mut World, startup: PendingStartup) {
             fold_event(world, event);
         }
         if let Some(created) = launch.connect_summary
-            && let Some(settings) = world.client_mut().take_first_attach_settings()
+            && world.client_mut().take_first_attach_settings().is_some()
         {
-            let summary = format!(
-                "Session settings: model {}/{}, thinking {}, thinking display {}, speed {}, \
-                 verbosity {}.",
-                settings.provider,
-                settings.model_id,
-                settings.thinking,
-                settings.thinking_display,
-                settings.speed,
-                settings.verbosity,
-            );
             let notice = if created {
-                format!("Created session {}. {summary}", world.session())
+                format!("Created session {}.", world.session())
             } else {
-                format!("Attached session {}. {summary}", world.session())
+                format!("Opened session {}.", world.session())
             };
             fold_notice(world, &notice);
         }
@@ -1576,7 +1558,7 @@ fn fail_pending_transition(
             if !failure.refused() {
                 fold_warning(
                     world,
-                    &format!("This client could not follow the created session: {reason}"),
+                    &format!("Could not open the created session: {reason}"),
                 );
             }
             shell.borrow().show_toast(created_session_failure(
@@ -1589,7 +1571,7 @@ fn fail_pending_transition(
             if !failure.refused() {
                 fold_warning(
                     world,
-                    &format!("This client could not follow the selected session: {reason}"),
+                    &format!("Could not open the selected session: {reason}"),
                 );
             }
             shell.borrow().show_toast(selected_session_failure(
@@ -1609,7 +1591,7 @@ fn fail_pending_transition(
             } else {
                 "The selected branch changed"
             };
-            let mut toast = format!("{action}, but this client could not follow it: {reason}.");
+            let mut toast = format!("{action}, but it could not be loaded: {reason}.");
             if restored_prompt {
                 toast.push_str(" Your message is back in the editor.");
             }
@@ -1618,9 +1600,7 @@ fn fail_pending_transition(
             if !failure.refused() {
                 fold_warning(
                     world,
-                    &format!(
-                        "The branch changed, but this client did not catch up to it: {reason}"
-                    ),
+                    &format!("The branch changed, but it could not be loaded: {reason}"),
                 );
             }
             shell.borrow().show_toast(toast);
@@ -2019,9 +1999,9 @@ fn refuse_while_attaching(world: &World, shell: &Rc<RefCell<Shell>>, action: &st
     if world.connection == Connection::Connected {
         return false;
     }
-    shell.borrow().show_toast(format!(
-        "Can't {action} until the selected session finishes attaching."
-    ));
+    shell
+        .borrow()
+        .show_toast(format!("Can't {action} while the session is loading."));
     true
 }
 
@@ -2099,10 +2079,10 @@ fn credential_error(err: &ControlError, write: bool) -> String {
         _ => peer_refusal(err),
     };
     if err.unknown_endpoint() {
-        "This host does not support credential management.".to_string()
+        "This host is too old for credential management. Update it.".to_string()
     } else if write {
         format!(
-            "Could not confirm the change. Reopen auth status before retrying. {}",
+            "The change may not have been saved. Reopen auth status to check. {}",
             reason
         )
     } else {
@@ -2673,7 +2653,7 @@ fn finish_credential_change(
             );
             return;
         }
-        Err(_) => "Could not confirm the change. Reopen auth status before retrying.".into(),
+        Err(_) => "The change may not have been saved. Reopen auth status to check.".into(),
     };
     fold_notice(world, &format!("{}: {notice}", change.host));
     app.request_redraw();
@@ -2701,7 +2681,7 @@ async fn start_auth_request(
                     fold_notice(
                         world,
                         &format!(
-                            "{host}: --api-key overrides stored account choices for {provider}. Remove the runtime override before selecting an account."
+                            "{host}: --api-key overrides stored account choices for {provider}. Restart without --api-key to choose an account."
                         ),
                     );
                     app.request_redraw();
@@ -2724,7 +2704,7 @@ async fn start_auth_request(
                 }
                 shell
                     .borrow()
-                    .show_toast("Account applies when you submit the branch.".to_string());
+                    .show_toast("Account applies when you send the branch message.".to_string());
                 app.request_redraw();
                 return;
             }
@@ -2736,7 +2716,7 @@ async fn start_auth_request(
                 Ok(outcome) => fold_confirmation(world, AgentId::Main, outcome),
                 Err(err) => {
                     let message = if err.unknown_endpoint() {
-                        "This host does not support session account selection.".to_string()
+                        "This host is too old for session account selection. Update it.".to_string()
                     } else {
                         format!("Account not changed: {}", peer_refusal(&err))
                     };
@@ -3190,17 +3170,17 @@ async fn stage_branch_setting(
             }
             Err(err) => {
                 owner.fail_save(&err);
-                (false, Some(settings_read_notice("settings editor", &err)))
+                (false, Some(settings_read_notice("settings", &err)))
             }
         },
     };
     let notice = match (saved, staged) {
-        (true, true) => {
-            "Default saved, even if you cancel. Session change applies when you submit the branch."
+        (true, true) => "Default saved. This session changes when you send the branch message.",
+        (true, false) => {
+            "Default saved. The branch is no longer open, so this session is unchanged."
         }
-        (true, false) => "Default saved. The branch draft is no longer active.",
-        (false, true) => "Setting applies when you submit the branch.",
-        (false, false) => "The branch draft is no longer active.",
+        (false, true) => "Setting applies when you send the branch message.",
+        (false, false) => "The branch is no longer open, so this session is unchanged.",
     };
     join_notice(notice.to_string(), note)
 }
@@ -3800,18 +3780,21 @@ async fn apply_archive(world: &mut World, archived: bool) {
             world.directory.mark_archived(&session, archived);
             fold_notice(
                 world,
-                "Archived. It leaves the session lists once you move on.",
+                "Archived. Hidden from the session lists after you switch away.",
             );
         }
         Ok(_) => {
             world.directory.mark_archived(&session, archived);
-            fold_notice(world, "Unarchived. It is back in the session lists.");
+            fold_notice(world, "Unarchived.");
         }
         // A peer older than the endpoint refuses the request itself rather than
         // the session, and its own message quotes a path the user never typed.
         // Worded here so the refusal names the feature they asked for.
         Err(err) if err.unknown_endpoint() => {
-            fold_notice(world, "This host does not support archiving sessions.");
+            fold_notice(
+                world,
+                "This host is too old for archiving sessions. Update it.",
+            );
         }
         Err(err) => fold_notice(
             world,
@@ -3989,7 +3972,7 @@ async fn apply_command_action(
                 fill_client_settings(&handles, &world.config_layers, &list, owner.clone(), target);
             if world.control.is_remote() {
                 list.borrow().host_hint(format!(
-                    "* Host-side settings on {}. Unmarked settings belong to this client.",
+                    "* applies on {}. Others apply on this machine.",
                     credential_host(world)
                 ));
             }
@@ -4064,7 +4047,7 @@ async fn apply_command_action(
                 }
                 Err(err) => {
                     let message = if err.unknown_endpoint() {
-                        "This host does not serve the session environment editor.".to_string()
+                        "This host is too old for the session environment. Update it.".to_string()
                     } else {
                         format!(
                             "Could not read the session environment: {}",
@@ -4123,7 +4106,7 @@ async fn apply_command_action(
             {
                 shell
                     .borrow()
-                    .show_toast("This host does not provide recorded branch account choices.");
+                    .show_toast("This host is too old for account choices on a branch. Update it.");
                 return ActionEffect::Redraw;
             }
             open_credential_picker(world, shell, CommandAction::OpenAccountSelector);
@@ -4328,7 +4311,7 @@ async fn kill_task(world: &World, id: TaskId) -> String {
             }
         }
         Some(_) => format!("Background task #{id} already finished."),
-        None => format!("Background task #{id} is not in the registry (already gone?)."),
+        None => format!("Background task #{id} no longer exists."),
     }
 }
 
@@ -4743,7 +4726,7 @@ async fn confirm_setting(
 /// frozen, which the notice says.
 fn settings_read_notice(feature: &str, err: &ControlError) -> String {
     if err.unknown_endpoint() {
-        format!("This host does not serve the {feature}.")
+        format!("This host is too old for {feature}. Update it.")
     } else {
         format!("Could not use the host {feature}: {}", peer_refusal(err))
     }
@@ -4770,7 +4753,7 @@ async fn apply_skill_toggle(owner: &SettingsOwner, name: &str, disable: bool) ->
         }
         Err(err) => {
             owner.fail_save(&err);
-            settings_read_notice("skills editor", &err)
+            settings_read_notice("skills", &err)
         }
     }
 }
@@ -4849,7 +4832,7 @@ async fn apply_host_setting_change(
             }
             Err(err) => {
                 owner.fail_save(&err);
-                Some(settings_read_notice("settings editor", &err))
+                Some(settings_read_notice("settings", &err))
             }
         }
     } else {
@@ -4867,7 +4850,7 @@ async fn apply_host_setting_change(
             .map_or_else(
                 |err| {
                     owner.fail_save(&err);
-                    Some(settings_read_notice("settings editor", &err))
+                    Some(settings_read_notice("settings", &err))
                 },
                 |_| {
                     owner.finish_save(true);
@@ -4914,7 +4897,7 @@ fn presentation_save(
         .project_path
         .is_none()
     {
-        return Err("Presentation project settings need a git repository on this client.".into());
+        return Err("Project settings need a git repository on this machine.".into());
     }
     let on = value == "true";
     let notice = match id.as_str() {
@@ -4952,7 +4935,7 @@ fn presentation_save(
         }
         "show_image_in_terminal" => {
             shell.borrow().display.borrow_mut().show_image_in_terminal = on;
-            format!("show_image_in_terminal set to {on}.")
+            format!("Inline images {}.", if on { "shown" } else { "hidden" })
         }
         "show_frame_stats" => {
             shell.borrow().show_frame_stats.set(on);
@@ -4967,7 +4950,7 @@ fn presentation_save(
                 .sidebar_split
                 .borrow_mut()
                 .set_width(shell.sidebar_configured_cols.saturating_sub(1));
-            format!("sidebar_cols set to {value}.")
+            format!("Sidebar width set to {value}.")
         }
         _ => format!("{id} set to {value}."),
     };
@@ -4991,7 +4974,7 @@ fn presentation_save(
         .await;
         let error = match saved {
             Ok(note) => note,
-            Err(_) => Some("Could not confirm the save. Reopen settings to refresh.".into()),
+            Err(_) => Some("The change may not have been saved. Reopen settings to check.".into()),
         };
         owner.finish_save(error.is_none());
         Some(join_notice(notice, error))
@@ -5129,7 +5112,7 @@ fn spawn_overlay_fetch(
                     Ok(stats) => session_info_rows(&stats, tag.as_deref()),
                     Err(err) => {
                         let message = if err.unknown_endpoint() {
-                            "This host does not serve session info.".to_string()
+                            "This host is too old for session info. Update it.".to_string()
                         } else {
                             format!("Could not read session info: {}", peer_refusal(&err))
                         };
@@ -5183,7 +5166,7 @@ fn spawn_history_scan(world: &World, fetch: HistoryFetch) -> HistoryFill {
                             host: control.base_url().map(crate::remote::endpoint_label)
                                 .unwrap_or_else(|| "local host".to_string()),
                             message: if err.unknown_endpoint() {
-                                "prompt history is not supported by this host".to_string()
+                                "This host is too old for prompt history. Update it.".to_string()
                             } else { err.to_string() },
                         });
                         history
@@ -5350,7 +5333,7 @@ async fn fill_host_selector(fetch: SelectorFetch) {
     let models = match result {
         Ok(models) => models,
         Err(err) => {
-            let notice = settings_read_notice("model selectors", &err);
+            let notice = settings_read_notice("model options", &err);
             show_toast(&fetch.handles.toasts, notice.clone());
             select
                 .borrow()
@@ -5464,17 +5447,17 @@ async fn fill_host_settings(
         Ok(host) => host,
         Err(err) => {
             list.borrow()
-                .load_notice(Some(settings_read_notice("settings editor", &err)));
+                .load_notice(Some(settings_read_notice("settings", &err)));
             return;
         }
     };
     let project_notice = match (target, host.has_project, client_has_project) {
         (ConfigTarget::Project, false, false) => Some("Project settings need a git repository."),
         (ConfigTarget::Project, false, true) => {
-            Some("Host-side project settings need a git repository.")
+            Some("Settings marked * need a git repository on the host.")
         }
         (ConfigTarget::Project, true, false) => {
-            Some("Client-side project settings need a git repository.")
+            Some("Unmarked settings need a git repository on this machine.")
         }
         _ => None,
     };
@@ -5530,8 +5513,7 @@ async fn fill_host_skills(fetch: SkillsFetch) {
                 .list
                 .borrow()
                 .set_rows(vec![skills_placeholder_row(&settings_read_notice(
-                    "skills editor",
-                    &err,
+                    "skills", &err,
                 ))])
         }
     }
@@ -5609,7 +5591,7 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
                 .borrow_mut()
                 .pause_history();
             let notice = if err.unknown_endpoint() {
-                "This host cannot page earlier history. Update the host and try again.".to_string()
+                "This host is too old for loading earlier history. Update it.".to_string()
             } else {
                 format!("Could not load earlier history: {}", peer_refusal(&err))
             };
@@ -5636,7 +5618,7 @@ fn spawn_session_export(control: &Control, session: &str, tx: &UnboundedSender<S
                 Err(err) => format!("Export failed: {err}"),
             },
             Err(err) if err.unknown_endpoint() => {
-                "This host does not support HTML export. Update the host and try again.".to_string()
+                "This host is too old for HTML export. Update it.".to_string()
             }
             Err(err) => format!("Export failed: {}", peer_refusal(&err)),
         };
@@ -7873,7 +7855,7 @@ fn reattached_notice(control: &Control) -> &'static str {
     if control.is_remote() {
         "Reconnected to the host."
     } else {
-        "Re-attached to the session."
+        "Reconnected to the session."
     }
 }
 
@@ -8724,7 +8706,7 @@ async fn drive(
                         state.report(
                             world,
                             format!(
-                                "Lost the session's event stream: {reason}. Retrying (attempt {})…",
+                                "Lost the connection: {reason}. Retrying (attempt {})…",
                                 state.failures
                             ),
                         );
@@ -8772,7 +8754,7 @@ async fn drive(
                             state.report(
                                 world,
                                 format!(
-                                    "The re-attach did not land: {reason}. Retrying (attempt {})…",
+                                    "Couldn't load the session: {reason}. Retrying (attempt {})…",
                                     state.failures
                                 ),
                             );
@@ -9190,7 +9172,7 @@ mod tests {
         assert_eq!(subject, "fix-auth (gateway-host:remote-session)");
         assert_eq!(
             selected_session_failure(session, Some("fix-auth"), "the host is busy", None),
-            "Can't follow fix-auth (gateway-host:remote-session): the host is busy. It remains \
+            "Couldn't open fix-auth (gateway-host:remote-session): the host is busy. It remains \
              selected.",
             "local failures keep their local recovery wording",
         );
@@ -9201,7 +9183,7 @@ mod tests {
                 "the host is busy",
                 Some("http://gateway.example"),
             ),
-            "Can't follow fix-auth (gateway-host:remote-session): the host is busy. It remains \
+            "Couldn't open fix-auth (gateway-host:remote-session): the host is busy. It remains \
              selected. To return to it later, reconnect to http://gateway.example and select \
              session gateway-host:remote-session.",
         );
@@ -12994,7 +12976,7 @@ mod tests {
             .collect();
         assert_eq!(errors.len(), 1, "one error row: {errors:?}");
         assert!(
-            errors[0].starts_with("Saving this session failed:"),
+            errors[0].starts_with("Could not save this session:"),
             "the failed append surfaced as the actionable error row: {errors:?}",
         );
 
@@ -13195,7 +13177,7 @@ mod tests {
         assert!(
             main_notices(&world)
                 .iter()
-                .any(|text| text == "Re-attached to the session."),
+                .any(|text| text == "Reconnected to the session."),
             "the re-attach is surfaced: {:?}",
             main_notices(&world),
         );
@@ -13458,7 +13440,7 @@ mod tests {
             let reattached = poll_for(|| {
                 notices_of(&chat.borrow())
                     .iter()
-                    .any(|text| text == "Re-attached to the session.")
+                    .any(|text| text == "Reconnected to the session.")
                     .then_some(())
             })
             .await;
@@ -13964,7 +13946,8 @@ mod tests {
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|toast| toast.contains("Can't steer") && toast.contains("attaching")),
+                .any(|toast| toast.contains("Can't steer")
+                    && toast.contains("while the session is loading")),
             "the refused steer was not surfaced: {:?}",
             toast_lines(&shell),
         );
@@ -15160,7 +15143,7 @@ mod tests {
         app.render(&root).expect("render");
 
         let mut help = top_overlay_rows(&shell).join("\n");
-        while !help.contains("Main and Oracle") {
+        while !help.contains("Set response speed") {
             press(&mut app, &mut writer, b"\x1b[6~").await;
             app.render(&root).expect("render next help page");
             let next = top_overlay_rows(&shell).join("\n");
@@ -15168,7 +15151,7 @@ mod tests {
             help = next;
         }
         assert!(
-            help.contains("speed") && help.contains("Main and Oracle"),
+            help.contains("speed") && help.contains("Set response speed"),
             "{help}"
         );
 
@@ -15643,10 +15626,7 @@ mod tests {
         let narrow_ctx = crate::test_support::draw_ctx(6, Some(12));
         let surface = shell.borrow_mut().draw(&narrow_ctx);
         assert_eq!(surface.size.width, 6);
-        assert!(
-            fetched.contains("[clipped; complete auth row exceeds 65,535-cell terminal limit]"),
-            "{fetched}"
-        );
+        assert!(fetched.contains("[clipped]"), "{fetched}");
         assert!(
             !fetched.contains('\u{0100}'),
             "the exact legacy tail reached the row: {fetched}"
@@ -16163,7 +16143,7 @@ mod tests {
             run_fills(&shell).await;
             let page = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
             assert!(
-                page.contains("does not support credential management")
+                page.contains("too old for credential management")
                     && page.contains("credential-left"),
                 "{page}"
             );
@@ -16179,8 +16159,7 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect::<String>();
         assert!(
-            page.contains("does not support credential management")
-                && page.contains("credential-left"),
+            page.contains("too old for credential management") && page.contains("credential-left"),
             "{page}"
         );
         let (redraw, _) = unbounded_channel();
@@ -16198,7 +16177,7 @@ mod tests {
             main_notices(&world)
                 .last()
                 .unwrap()
-                .contains("credential-left: This host does not support")
+                .contains("credential-left: This host is too old for")
         );
         start_login(
             &world,
@@ -16217,7 +16196,7 @@ mod tests {
         let notice = main_notices(&world).last().unwrap().clone();
         assert!(
             notice.contains("on credential-left")
-                && notice.contains("does not support credential management"),
+                && notice.contains("too old for credential management"),
             "{notice}"
         );
         assert!(!notice.contains("uncertain"), "{notice}");
@@ -16291,7 +16270,8 @@ mod tests {
         finish_login(&mut world, &shell, &mut app, &mut login, result);
         let notice = main_notices(&world).last().unwrap().clone();
         assert!(
-            notice.contains("opening-host") && notice.contains("Could not confirm the change"),
+            notice.contains("opening-host")
+                && notice.contains("The change may not have been saved"),
             "{notice}"
         );
         assert!(
@@ -17237,15 +17217,11 @@ mod tests {
         assert!(prompt.contains("Account name"), "account prompt: {prompt}");
         let starting = prompt.find("Starting login").expect("login progress shown");
         let instruction = prompt
-            .find("Enter an account name below, then press Enter to continue.")
-            .expect("visible instruction to type and submit a name");
+            .find("Use a local nickname, such as work or personal.")
+            .expect("account-name meaning");
         assert!(
             instruction > starting,
             "instruction follows progress: {prompt}"
-        );
-        assert!(
-            prompt.contains("Use a local nickname, such as work or personal."),
-            "account-name meaning: {prompt}"
         );
         assert!(
             prompt.contains("Unnamed account"),
@@ -17887,8 +17863,7 @@ mod tests {
         apply_command_action(&mut world, &shell, CommandAction::ExportHtml, &tx, &redraw).await;
         let notice = rx.recv().await.unwrap();
         assert!(
-            notice.contains("This host does not support HTML export")
-                && notice.contains("Update the host"),
+            notice.contains("This host is too old for HTML export") && notice.contains("Update it"),
             "{notice}"
         );
         spawn_session_export(&supported, "missing", &tx);
@@ -21152,7 +21127,7 @@ mod tests {
             "{notices:?}"
         );
         assert!(
-            notices.iter().any(|n| n.contains("not in the registry")),
+            notices.iter().any(|n| n.contains("no longer exists")),
             "{notices:?}"
         );
     }
@@ -21359,7 +21334,11 @@ mod tests {
         .unwrap();
         assert_eq!(history.incomplete.len(), 1);
         assert_eq!(history.incomplete[0].host, url);
-        assert!(history.incomplete[0].message.contains("not supported"));
+        assert!(
+            history.incomplete[0]
+                .message
+                .contains("too old for prompt history")
+        );
         press(&mut app, &mut writer, b"\x14").await;
         let mut workspace =
             spawn_history_scan(&world, shell.borrow().take_history_fetch().unwrap());
@@ -24955,7 +24934,7 @@ mod tests {
         assert!(
             notices
                 .iter()
-                .any(|notice| notice == "This host does not support archiving sessions."),
+                .any(|notice| notice == "This host is too old for archiving sessions. Update it."),
             "the refusal does not name what the user asked for: {notices:?}",
         );
         remote.shutdown().await;
@@ -28529,7 +28508,7 @@ mod tests {
         let mut overlay = crate::content_overlay::ContentOverlay::new(rows);
         let page = flatten(&overlay.draw(&draw_ctx(120, 8))).join("\n");
         assert!(
-            page.contains("This host does not serve session info."),
+            page.contains("This host is too old for session info. Update it."),
             "{page}"
         );
         remote.shutdown().await;
@@ -30074,9 +30053,9 @@ mod tests {
             let steer_gated = settled(Duration::from_secs(3), || {
                 let kept =
                     observed_shell.borrow().view().editor.borrow().text() == "steer while catching";
-                let refused = toast_lines(&observed_shell)
-                    .iter()
-                    .any(|toast| toast.contains("Can't steer") && toast.contains("attaching"));
+                let refused = toast_lines(&observed_shell).iter().any(|toast| {
+                    toast.contains("Can't steer") && toast.contains("while the session is loading")
+                });
                 (kept && refused).then_some(())
             })
             .await;
@@ -30377,8 +30356,8 @@ mod tests {
             .expect("the launch's dialed row");
         let attached = kinds
             .iter()
-            .position(|kind| kind.starts_with("Attached session "))
-            .expect("the launch's settings summary");
+            .position(|kind| kind.starts_with("Opened session "))
+            .expect("the launch's opened-session notice");
         assert!(
             user < dialed && dialed < attached,
             "the launch rows did not land on top of the history, in order: {kinds:?}",
@@ -30473,7 +30452,7 @@ mod tests {
              {mid_block:?}",
         );
         assert!(
-            mid_block.iter().any(|row| row.contains("Catching up")),
+            mid_block.iter().any(|row| row.contains("Loading session")),
             "the loader did not name the wait while the block arrived: {mid_block:?}",
         );
         assert!(caught.is_some(), "the block never committed");
@@ -30584,7 +30563,7 @@ mod tests {
         )
         .await;
         let expected_toast = format!(
-            "Can't follow {target}: {reason}. It remains selected. To return to it later, \
+            "Couldn't open {target}: {reason}. It remains selected. To return to it later, \
              reconnect to {} and select session {target}.",
             peer.url,
         );
@@ -30858,7 +30837,7 @@ mod tests {
 
         let status = Rc::clone(&world.status);
         let observed_shell = Rc::clone(&shell);
-        let expected = "before its attach block caught up";
+        let expected = "the connection failed: the host closed it";
         let (exit, stalled) = drive_until(&mut world, &shell, move |writer| async move {
             let stalled = settled(Duration::from_secs(3), || {
                 let state = status.borrow().connection == Connection::Stalled;
@@ -31740,7 +31719,7 @@ mod tests {
             panic!("the block did not end as refused: {:?}", block.settled());
         };
         assert_eq!(refusal, Refusal::Other);
-        assert!(reason.contains("cannot read"), "{reason}");
+        assert!(reason.contains("newer aj"), "{reason}");
         assert!(
             main_notices(&world).contains(&reason),
             "the transcript does not say why: {:?}",
@@ -32438,7 +32417,7 @@ mod tests {
             apply_command(&mut world, &shell, CommandAction::OpenUsageStatus).await,
             ActionEffect::OpenedOverlay
         ));
-        usage_page_until(&shell, "This host does not serve provider usage.").await;
+        usage_page_until(&shell, "This host is too old for usage. Update it.").await;
         remote.shutdown().await;
     }
 
@@ -33883,7 +33862,7 @@ mod tests {
                     .unwrap();
                 if failure != "slow" {
                     let expected = if failure == "unsupported" {
-                        "does not support full task output"
+                        "too old for full task output"
                     } else {
                         "Output unavailable"
                     };

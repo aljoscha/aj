@@ -91,7 +91,7 @@ async fn credential_writes_and_logout_refresh_keep_the_drive_responsive() {
                                 notice.contains("Logged out")
                                     && notice.contains("Could not read credentials")
                             } else {
-                                notice.contains("Could not confirm the change")
+                                notice.contains("The change may not have been saved")
                                     && notice.contains("Reopen auth status")
                             }
                     })

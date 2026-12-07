@@ -365,7 +365,7 @@ async fn goal_palette_shows_unsupported_host_and_remains_cancellable() {
         writer.write_all(b"keep this draft\r").unwrap();
         depth(&observed, 2).await;
         choose(&mut writer, "start goal");
-        page(&observed, "Goals are not supported by this version of AJ.").await;
+        page(&observed, "This host is too old for goals. Update it.").await;
         choose(&mut writer, "objective");
         depth(&observed, 3).await;
         page(&observed, "keep this draft").await;

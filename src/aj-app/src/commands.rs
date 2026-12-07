@@ -57,7 +57,7 @@ pub const COMMANDS: &[Command] = &[
         name: "goal",
         title: "goal",
         category: "session",
-        description: "Manage this session's goal: objective, token budget, status, pause, resume, and clear.",
+        description: "Set, pause or clear this session's goal.",
         action_id: None,
         action: CommandAction::Goal,
     },
@@ -73,7 +73,7 @@ pub const COMMANDS: &[Command] = &[
         name: "speed",
         title: "speed",
         category: "agent",
-        description: "Set shared Main and Oracle speed for this session, or override the focused sub-thread.",
+        description: "Set response speed for this session.",
         action_id: None,
         action: CommandAction::OpenSpeedSelector,
     },
@@ -89,7 +89,7 @@ pub const COMMANDS: &[Command] = &[
         name: "oracle-model",
         title: "oracle model",
         category: "agent",
-        description: "Set this session's Oracle model, starting with the next Main turn.",
+        description: "Set this session's Oracle model, from the next turn.",
         action_id: None,
         action: CommandAction::OpenOracleModelSelector,
     },
@@ -97,7 +97,7 @@ pub const COMMANDS: &[Command] = &[
         name: "oracle-thinking",
         title: "oracle thinking effort",
         category: "agent",
-        description: "Set this session's Oracle reasoning effort, starting with the next Main turn.",
+        description: "Set this session's Oracle reasoning effort, from the next turn.",
         action_id: None,
         action: CommandAction::OpenOracleThinkingSelector,
     },
@@ -169,7 +169,7 @@ pub const COMMANDS: &[Command] = &[
         name: "new",
         title: "new",
         category: "session",
-        description: "Start a fresh session (kept on disk).",
+        description: "Start a new session.",
         action_id: Some(crate::keybindings::ACTION_SESSION_NEW),
         action: CommandAction::NewSession,
     },
@@ -185,7 +185,7 @@ pub const COMMANDS: &[Command] = &[
         name: "tag",
         title: "tag",
         category: "session",
-        description: "Name this session; the name shows in place of its id. Empty clears it.",
+        description: "Name this session.",
         action_id: Some(crate::keybindings::ACTION_SESSION_TAG),
         action: CommandAction::OpenSessionTag,
     },
@@ -201,7 +201,7 @@ pub const COMMANDS: &[Command] = &[
         name: "archive",
         title: "archive",
         category: "session",
-        description: "Put this session away, or bring it back. It keeps working either way.",
+        description: "Hide this session from the session lists, or show it again.",
         action_id: Some(crate::keybindings::ACTION_SESSION_ARCHIVE),
         action: CommandAction::ArchiveSession,
     },
@@ -249,7 +249,7 @@ pub const COMMANDS: &[Command] = &[
         name: "settings",
         title: "settings",
         category: "aj",
-        description: "Open the settings window.",
+        description: "Change your default settings.",
         action_id: None,
         action: CommandAction::OpenSettings,
     },
@@ -257,7 +257,7 @@ pub const COMMANDS: &[Command] = &[
         name: "project-settings",
         title: "project settings",
         category: "aj",
-        description: "Open the per-project settings window (layered over user settings).",
+        description: "Override settings for this project.",
         action_id: None,
         action: CommandAction::OpenProjectSettings,
     },
@@ -273,7 +273,7 @@ pub const COMMANDS: &[Command] = &[
         name: "help",
         title: "help",
         category: "aj",
-        description: "Show the command reference.",
+        description: "List commands and key bindings.",
         action_id: None,
         action: CommandAction::Help,
     },
@@ -281,7 +281,7 @@ pub const COMMANDS: &[Command] = &[
         name: "palette",
         title: "palette",
         category: "aj",
-        description: "Open the command palette.",
+        description: "Search and run commands.",
         action_id: Some(crate::keybindings::ACTION_PALETTE_OPEN),
         action: CommandAction::OpenCommandPalette,
     },
@@ -444,11 +444,11 @@ pub enum CommandAction {
 
 /// One row in the thinking-level catalog.
 ///
-/// Held as a static so the selector overlay and the status-notice
-/// formatter share the same human-readable descriptions without
-/// duplicating the table.
+/// Held as a static so the selector overlay and the settings window share
+/// one table.
 pub struct ThinkingOption {
     pub name: &'static str,
+    /// Shown beside the name. Empty where it would only restate the name.
     pub description: &'static str,
     pub config: Option<ThinkingConfig>,
 }
@@ -459,37 +459,37 @@ pub struct ThinkingOption {
 pub const THINKING_LEVELS: &[ThinkingOption] = &[
     ThinkingOption {
         name: "off",
-        description: "No extended reasoning",
+        description: "No thinking",
         config: None,
     },
     ThinkingOption {
         name: "minimal",
-        description: "Minimal thinking effort",
+        description: "",
         config: Some(ThinkingConfig::Minimal),
     },
     ThinkingOption {
         name: "low",
-        description: "Light thinking effort",
+        description: "",
         config: Some(ThinkingConfig::Low),
     },
     ThinkingOption {
         name: "medium",
-        description: "Moderate thinking effort",
+        description: "",
         config: Some(ThinkingConfig::Medium),
     },
     ThinkingOption {
         name: "high",
-        description: "Deep thinking effort",
+        description: "",
         config: Some(ThinkingConfig::High),
     },
     ThinkingOption {
         name: "xhigh",
-        description: "Extended-deep thinking effort",
+        description: "",
         config: Some(ThinkingConfig::XHigh),
     },
     ThinkingOption {
         name: "max",
-        description: "Maximum thinking effort",
+        description: "",
         config: Some(ThinkingConfig::Max),
     },
 ];
