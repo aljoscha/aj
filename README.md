@@ -84,10 +84,6 @@ creating a new branch while preserving the existing branch. Open
 **session tree** from the command palette to view the branches in the current
 session and switch between them.
 
-The transcript folds activity between messages into a summary such as
-`thinking ×2 · read_file ×3 · bash ×2`. Click a summary to expand it, or focus
-the transcript with `Tab`, select a group with `[` / `]`, and press `Enter`.
-
 ## Features
 
 - **Minimal system prompt.** AJ keeps its built-in prompt deliberately small.
