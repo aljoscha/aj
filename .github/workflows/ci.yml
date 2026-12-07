@@ -40,7 +40,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/bootstrap-codex-code-mode-v8.py
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
       - run: ./scripts/check-test-scratch.sh --workspace --features slow-tests
+      - run: ./scripts/check-test-scratch.sh --doc --workspace --features slow-tests
 
   build:
     name: Build (smoke test)
@@ -60,6 +64,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/bootstrap-codex-code-mode-v8.py
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
       - run: ./scripts/check-test-scratch.sh -p aj-agent --test code_mode
       - run: cargo build -p aj
 

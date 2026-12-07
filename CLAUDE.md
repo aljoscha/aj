@@ -95,7 +95,16 @@ override the effective config. Skills are discovered from user and project
 
 ## Verification
 
-Normally run only fast tests (`./scripts/check-test-scratch.sh`), reserving slow tests for relevant changes or CI.
+Use nextest through `./scripts/check-test-scratch.sh`, which isolates HOME and
+checks scratch cleanup. Install it with
+`cargo install cargo-nextest --locked --version 0.9.152` (the CI version).
+Normally run only fast tests, reserving slow tests for relevant changes or CI.
+The script accepts `cargo nextest run` arguments, including `-p`, test filters,
+and `--test-threads=1`. `.config/nextest.toml` terminates tests after two minutes
+instead of letting a stuck test hold the suite indefinitely.
+Nextest does not run doctests: use
+`./scripts/check-test-scratch.sh --doc` for those, with Cargo arguments after
+`--doc` (for example `--doc -p vaxis`).
 
 While iterating and before each commit, run the formatter, clippy, and the
 fast tests for the crates you touched (`./scripts/check-test-scratch.sh -p ...`).
@@ -107,6 +116,7 @@ not per commit:
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `./scripts/check-test-scratch.sh --workspace --features slow-tests` (fast and slow tests, excluding opt-in live-provider tests)
+- `./scripts/check-test-scratch.sh --doc --workspace --features slow-tests`
 - `cargo build --all-targets`
 - `./scripts/check-no-tui-dep.sh`
 - `./scripts/check-no-http-dep.sh`

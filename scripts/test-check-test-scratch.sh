@@ -51,52 +51,76 @@ exit 71
 EOF
 chmod +x "$fixture/cargo-bin/cargo" "$fixture/scan-failure-bin/find"
 
-for mode in workspace full gateway; do
+for mode in workspace full gateway docs docs-package integration; do
     args=()
     if [[ $mode == full ]]; then
         args=(--workspace --features slow-tests)
     elif [[ $mode == gateway ]]; then
-        args=(-p aj gateway::tests -- --test-threads=1)
+        args=(-p aj --test-threads=1 gateway::tests)
+    elif [[ $mode == docs ]]; then
+        args=(--doc)
+    elif [[ $mode == docs-package ]]; then
+        args=(--doc -p vaxis --features slow-tests)
+    elif [[ $mode == integration ]]; then
+        args=(-p aj-agent --test code_mode)
     fi
     SCRATCH_CARGO_LOG="$fixture/$mode-commands" PATH="$fixture/cargo-bin:$PATH" \
         "$repo/scripts/check-test-scratch.sh" "${args[@]}" >"$fixture/$mode-stdout"
 done
 cat >"$fixture/workspace-expected" <<'EOF'
-<test><--no-run><--quiet><--workspace>
-<test><--quiet><--workspace>
+<nextest><run><--no-run><--workspace>
+<nextest><run><--status-level><fail><--workspace>
 EOF
 cat >"$fixture/full-expected" <<'EOF'
-<test><--no-run><--quiet><--workspace><--features><slow-tests>
-<test><--quiet><--workspace><--features><slow-tests>
+<nextest><run><--no-run><--workspace><--features><slow-tests>
+<nextest><run><--status-level><fail><--workspace><--features><slow-tests>
 EOF
 cat >"$fixture/gateway-expected" <<'EOF'
-<test><--no-run><--quiet><-p><aj><gateway::tests><--><--test-threads=1>
-<test><--quiet><-p><aj><gateway::tests><--><--test-threads=1>
+<nextest><run><--no-run><-p><aj><--test-threads=1><gateway::tests>
+<nextest><run><--status-level><fail><-p><aj><--test-threads=1><gateway::tests>
 EOF
-for mode in workspace full gateway; do
+cat >"$fixture/docs-expected" <<'EOF'
+<test><--quiet><--no-run><--workspace>
+<test><--quiet><--doc><--workspace>
+EOF
+cat >"$fixture/docs-package-expected" <<'EOF'
+<test><--quiet><--no-run><-p><vaxis><--features><slow-tests>
+<test><--quiet><--doc><-p><vaxis><--features><slow-tests>
+EOF
+cat >"$fixture/integration-expected" <<'EOF'
+<nextest><run><--no-run><-p><aj-agent><--test><code_mode>
+<nextest><run><--status-level><fail><-p><aj-agent><--test><code_mode>
+EOF
+for mode in workspace full gateway docs docs-package integration; do
     if ! cmp -s "$fixture/$mode-expected" "$fixture/$mode-commands"; then
         echo "error: scratch guard did not build and run $mode exactly once" >&2
         exit 1
     fi
 done
 
-for phase in build test; do
-    status=0
-    SCRATCH_FIXTURE="$phase-failure" PATH="$fixture/cargo-bin:$PATH" \
-        "$repo/scripts/check-test-scratch.sh" >"$fixture/$phase-failure-stdout" \
-        2>"$fixture/$phase-failure-stderr" || status=$?
-    expected=72
-    if [[ $phase == test ]]; then
-        expected=73
-    fi
-    if [[ $status != "$expected" ]]; then
-        echo "error: scratch guard did not propagate the $phase failure" >&2
-        exit 1
-    fi
-    if grep -Fq "ok: the suite left no scratch residue" "$fixture/$phase-failure-stdout"; then
-        echo "error: scratch guard reported clean after a $phase failure" >&2
-        exit 1
-    fi
+for runner in nextest docs; do
+    for phase in build test; do
+        args=()
+        if [[ $runner == docs ]]; then
+            args=(--doc)
+        fi
+        status=0
+        SCRATCH_FIXTURE="$phase-failure" PATH="$fixture/cargo-bin:$PATH" \
+            "$repo/scripts/check-test-scratch.sh" "${args[@]}" >"$fixture/$phase-failure-stdout" \
+            2>"$fixture/$phase-failure-stderr" || status=$?
+        expected=72
+        if [[ $phase == test ]]; then
+            expected=73
+        fi
+        if [[ $status != "$expected" ]]; then
+            echo "error: scratch guard did not propagate the $phase failure" >&2
+            exit 1
+        fi
+        if grep -Fq "ok: the suite left no scratch residue" "$fixture/$phase-failure-stdout"; then
+            echo "error: scratch guard reported clean after a $phase failure" >&2
+            exit 1
+        fi
+    done
 done
 
 scan_stdout="$fixture/scan-stdout"

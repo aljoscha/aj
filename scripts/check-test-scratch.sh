@@ -12,10 +12,12 @@
 #
 # The suite is built first, under the ambient temp directory, so that rustc's
 # own scratch files are not mistaken for a test's.
-# Arguments select a cargo test target or scheduling mode. With no arguments,
-# the guard runs the fast workspace suite with ordinary test parallelism.
+# Arguments are passed to cargo nextest run. With no arguments, the guard runs
+# the fast workspace suite with nextest's default parallelism.
 # Pass --workspace --features slow-tests to include the slow tier, without
 # enabling opt-in tests that need live credentials or external infrastructure.
+# Pass --doc as the first argument to run doctests with cargo test instead,
+# since nextest does not run them. Remaining arguments then go to cargo test.
 set -euo pipefail
 
 # State that legitimately outlives a test lives under one named per-process
@@ -46,7 +48,7 @@ trap 'rm -rf "$scratch" "$scan"' EXIT
 # from `~/.aj`, such as the model catalog, custom models, and skills, and a
 # test that reaches it would otherwise pass or fail by what the developer
 # happens to keep there. A test must also write nothing there: under a plain
-# `cargo test` the home is the developer's own, with their sessions and the
+# test invocation the home is the developer's own, with their sessions and the
 # output of their background tasks. So the home must hold nothing afterwards
 # but an empty `~/.aj`, which resolving a config path creates. `AJ_HOME` is
 # emptied so that state stays under this home. The toolchain is
@@ -56,11 +58,21 @@ export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 home="$(mktemp -d)"
 trap 'rm -rf "$scratch" "$scan" "$home"' EXIT
 
+runner=(cargo nextest run)
+if [[ ${1:-} == --doc ]]; then
+    shift
+    runner=(cargo test --quiet)
+fi
 if (( $# == 0 )); then
     set -- --workspace
 fi
-cargo test --no-run --quiet "$@"
-HOME="$home" AJ_HOME= TMPDIR="$scratch" cargo test --quiet "$@"
+"${runner[@]}" --no-run "$@"
+if [[ ${runner[1]} == test ]]; then
+    runner+=(--doc)
+else
+    runner+=(--status-level fail)
+fi
+HOME="$home" AJ_HOME="" TMPDIR="$scratch" "${runner[@]}" "$@"
 
 # Bash does not propagate a process substitution's status through its reader,
 # so materialize the NUL stream before accepting an empty scan as clean.
