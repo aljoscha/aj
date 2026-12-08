@@ -47,14 +47,19 @@ waits for one terminal report from the child.
   result, so every client reads the same conclusion. The child's tools are
   stopped as the parent's are, so this takes no longer than the parent's
   own cancel.
-- The call owns the run until it has stored the run's end. A call inside a
+- A successful final response commits with the run's end and, when needed,
+  the parent notification. The caller consumes that committed outcome.
+  A kill or parent cancel after this commit cannot replace the child's success.
+  The parent itself can still be cancelled.
+- The call owns the unfinished foreground assignment. A call inside a
   Code Mode cell can outlive the turn that opened the cell, and the run goes
   on with it. Ending the cell cancels the call, which ends the child as a
   cancel of the parent's turn does.
 - A call that ends without storing the run's end, by a panic or with a turn
   that panicked for example, drops the child where it stands. The host
-  closes the run once the call is gone and builds the sub-agent from the
-  store when it is next used. It looks when it joins a turn and when a task
+  closes an unfinished run once the call is gone, regardless of whether its
+  turn is working, stopped, or idle. A run already completed by its child is
+  left unchanged. The sub-agent is built from the store when next used. It looks when it joins a turn and when a task
   ends. A run whose call lives is never closed by the host. This differs
   from host shutdown, which preserves unfinished runs (section 4).
 - A run has one end record. The store refuses a second.

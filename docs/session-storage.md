@@ -77,8 +77,13 @@ Each thread stores the state of its agent's turn. It is one of three:
 The state changes in the commit of the entry that changes it, where there is
 one: a prompt, the last message of a turn, the aborted message of a
 cancelled turn, the record of a failed compaction, the end of a sub-agent's
-run. A turn that ends without such an entry, one cancelled while a tool ran
-for example, has its end stored by its agent in a commit of its own.
+run. A successful sub-agent's final response, idle turn, run-end record, and
+parent notification (when used) commit together. Later turns on that child
+store their responses without ending or reporting the run again. A late kill
+cannot replace a committed successful outcome. Older sessions with a saved
+final response but no run end are still finalized by recovery. A turn that
+ends without such an entry, one cancelled while a tool ran for example,
+has its end stored by its agent in a commit of its own.
 
 A thread found working while no host runs its turn was cut short by a host
 that ended. An open reads it as interrupted and leaves it stored as working,
@@ -87,7 +92,7 @@ so every later open reads the same until a turn starts there.
 A cancelled turn that waits for a sub-agent cancels it first, so the
 sub-agent's thread is closed by its own cancelled turn. A turn of a living
 host that ends without cancelling it, by a panic for example, leaves the
-sub-agent's run working. The live host closes that abandoned call's run
+sub-agent's run unfinished. The live host closes that abandoned call's run
 once its caller is gone. Host shutdown instead preserves unfinished runs
 ([sub-agent steering](subagent-steering-spec.md), sections 2 and 4).
 

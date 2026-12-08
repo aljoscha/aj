@@ -2527,13 +2527,12 @@ fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
     assert_eq!(log.turn(AgentId::Main), Idle);
 }
 
-/// A sub-agent's thread stores its turn too: working from its spawn
-/// entry to the end record of its run. A later log that
-/// picks the run up reads a turn left working as it reads the main
-/// agent's. An imported session's runs are idle.
-#[test]
-fn a_sub_agents_turn_is_stored_on_its_own_thread() {
+/// A sub-agent's final response ends its turn in the response's commit,
+/// while its run still owes a report until its end record is stored.
+#[tokio::test]
+async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     use aj_agent::events::AgentId::Sub;
+    use aj_agent::store::{SessionStore, TurnEnd};
     use aj_session::TurnState::{Idle, Interrupted, Working};
 
     let root = tempfile::tempdir().unwrap();
@@ -2571,13 +2570,25 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
         (Working, vec![1, 2])
     );
     assert_eq!(stored_turns(&store, &id), ["working", "working", "working"]);
-    // The second run got as far as its task. The first answered its own,
-    // which leaves its run working: the run ends with its end record.
+    // The first child answers while the second is still in its turn.
     for agent in [1, 2] {
         log.append(AgentId::Sub(agent), message("task")).unwrap();
     }
+    let before = store.committed_writes();
     log.append(AgentId::Sub(1), answer()).unwrap();
-    assert_eq!(journal.working_subs(), [1, 2]);
+    assert_eq!(store.committed_writes(), before + 1);
+    assert_eq!(journal.working_subs(), [2]);
+    assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
+    store.refuse_sqlite_turn_end_writes(true);
+    // Installing and removing the fault trigger are writes of their own.
+    let before_end = store.committed_writes();
+    journal.turn_ended(Sub(1), TurnEnd::Finished).await.unwrap();
+    assert_eq!(
+        store.committed_writes(),
+        before_end,
+        "no separate turn-end commit"
+    );
+    store.refuse_sqlite_turn_end_writes(false);
     let completed = aj_agent::events::SubAgentConclusion::Completed;
     log.append_subagent_end(1, completed, "report", None)
         .unwrap();
@@ -2602,8 +2613,8 @@ fn a_sub_agents_turn_is_stored_on_its_own_thread() {
         (Interrupted, vec![])
     );
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
-    // A turn that gets its answer is stored idle by the log that finds
-    // it, as the main agent's is.
+    // A completed turn stays idle across reopen, but its missing run-end
+    // record still makes it a recovery candidate.
     log.append(AgentId::Sub(2), answer()).unwrap();
     drop(log);
     drop(journal);
@@ -2886,5 +2897,205 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
         log.set_head(fork_tip).unwrap();
         assert!(log.waiting(Main).is_empty());
         assert!(log.waiting(Sub(1)).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_sub_agent_response_commits_its_end_and_notice_together() {
+    use aj_agent::events::{
+        AgentId::{Main, Sub},
+        SubAgentConclusion,
+    };
+    use aj_agent::message::{TaskNotificationKind, TaskOutcome};
+    use aj_agent::store::{SessionStore, SubAgentStart};
+    use aj_session::{Committed, TurnState};
+
+    // Exercise every failing write, as well as a report arriving while the
+    // user views either a draft or a materialized fork of the parent.
+    for case in ["response", "end", "notice", "success", "draft", "fork"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = project(root.path(), "p");
+        let mut initial = SessionLog::create(&store).unwrap();
+        let fork_at = append(&mut initial, "delegate here");
+        let (journal, log) = journaled(initial);
+        let settings = aj_agent::events::AgentSettings {
+            context_window: 0,
+            provider: "p".into(),
+            model_id: "m".into(),
+            thinking: "off".into(),
+            thinking_display: String::new(),
+            speed: "default".into(),
+            verbosity: "default".into(),
+        };
+        journal
+            .sub_agent_start(&SubAgentStart {
+                child: 1,
+                task: "task".into(),
+                tool_name: "agent".into(),
+                call_id: None,
+                background: true,
+                settings,
+            })
+            .await
+            .unwrap();
+        let original_tip = journal
+            .record(|log| {
+                let tip = append(log, "original parent");
+                if matches!(case, "draft" | "fork") {
+                    log.set_head(fork_at.clone()).unwrap();
+                    if case == "fork" {
+                        append(log, "other branch");
+                    }
+                }
+                Ok(tip)
+            })
+            .await
+            .unwrap();
+        let mut response = AssistantMessage::empty();
+        response
+            .content
+            .push(AssistantContent::Text(aj_models::types::TextContent {
+                text: "done".into(),
+                text_signature: None,
+            }));
+        let response = AgentMessage::wire(Message::Assistant(response));
+        let outcome = aj_agent::SubAgentOutcome {
+            text: "done".into(),
+            conclusion: SubAgentConclusion::Completed,
+        };
+        let notice = AgentMessage::task_notification(TaskNotification::new(
+            "agent 1".into(),
+            TaskNotificationKind::Agent,
+            TaskOutcome::Succeeded,
+            "done".into(),
+        ));
+        let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
+        let refusal = match case {
+            "response" => Some(("entries", "NEW.type = 'assistant'")),
+            "end" => Some(("entries", "NEW.type = 'sub_agent_end'")),
+            "notice" => Some(("pending", "1")),
+            _ => None,
+        };
+        if let Some((table, condition)) = refusal {
+            raw.execute_batch(&format!(
+                "CREATE TRIGGER refuse_completion BEFORE INSERT ON {table} WHEN {condition}
+                 BEGIN SELECT RAISE(ABORT, 'completion refused'); END;"
+            ))
+            .unwrap();
+        }
+        let count = || {
+            raw.query_row("SELECT count(*) FROM entries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let pending = || {
+            raw.query_row("SELECT count(*) FROM pending", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let before_count = count();
+        let (id, before_tip, before_turn) = {
+            let log = log.lock().await;
+            (
+                log.session_id().to_owned(),
+                log.latest_leaf(Sub(1)),
+                log.turn(Sub(1)),
+            )
+        };
+        let before_writes = store.committed_writes();
+        let before_turns = stored_turns(&store, &id);
+        let mut stream = journal.stream();
+        let ended = journal
+            .sub_agent_response(1, &response, &outcome, Some(&notice))
+            .await;
+        if refusal.is_some() {
+            assert!(ended.is_err(), "{case}");
+            assert_eq!(store.committed_writes(), before_writes, "{case}");
+            assert_eq!(count(), before_count, "{case}");
+            assert_eq!(pending(), 0, "{case}");
+            assert_eq!(stored_turns(&store, &id), before_turns, "{case}");
+            let log = log.lock().await;
+            assert_eq!(log.latest_leaf(Sub(1)), before_tip, "{case}");
+            assert_eq!(log.turn(Sub(1)), before_turn, "{case}");
+            assert!(journal.waiting(Main).is_empty());
+            assert!(stream.try_recv().is_err(), "refused entries were published");
+            continue;
+        }
+        assert!(ended.unwrap());
+        assert_eq!(store.committed_writes(), before_writes + 1);
+        assert_eq!(count(), before_count + 2);
+        assert_eq!(pending(), 1);
+        let Committed::Entries(batch, _) = stream.try_recv().unwrap() else {
+            panic!("entries")
+        };
+        assert_eq!(batch.entries.len(), 2);
+        let response_entry = &batch.entries[0];
+        let end_entry = &batch.entries[1];
+        assert_eq!(response_entry.entry.id, response.id());
+        assert_eq!(end_entry.entry.parent_id.as_deref(), Some(response.id()));
+        assert_eq!(end_entry.seq, response_entry.seq + 1);
+        assert_eq!(end_entry.thread, response_entry.thread);
+        assert!(
+            matches!(&end_entry.entry.entry, LogEntryKind::SubAgentEnd { conclusion, report }
+            if *conclusion == outcome.conclusion && report == "done")
+        );
+        assert!(stream.try_recv().is_err());
+        {
+            let mut log = log.lock().await;
+            assert_eq!(log.is_draft(), case == "draft");
+            if matches!(case, "draft" | "fork") {
+                assert!(journal.waiting(Main).is_empty());
+                log.set_head(original_tip).unwrap();
+            }
+            assert_eq!(journal.turn(Sub(1)), TurnState::Idle);
+            assert_eq!(log.turn(Sub(1)), TurnState::Idle);
+            assert_eq!(journal.waiting(Main).notifications(), 1);
+            assert_eq!(
+                waiting(&log, Main),
+                [("notification", notice.id().to_owned())]
+            );
+        }
+        // A late kill cannot replace success. A later user-driven response
+        // still appends normally but does not complete or notify a second time.
+        assert!(
+            journal
+                .sub_agent_end(Main, 1, SubAgentConclusion::Failed, "killed", None)
+                .await
+                .is_err()
+        );
+        journal.turn_started(Sub(1)).await.unwrap();
+        let later = AgentMessage::wire(Message::Assistant(AssistantMessage::empty()));
+        let later_notice = AgentMessage::task_notification(TaskNotification::new(
+            "agent 1".into(),
+            TaskNotificationKind::Agent,
+            TaskOutcome::Succeeded,
+            "later".into(),
+        ));
+        let before = store.committed_writes();
+        assert!(
+            !journal
+                .sub_agent_response(1, &later, &outcome, Some(&later_notice))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.committed_writes(), before + 1);
+        assert_eq!(count(), before_count + 3);
+        assert_eq!(pending(), 1);
+        assert_eq!(journal.turn(Sub(1)), TurnState::Idle);
+        let Committed::Entries(batch, _) = stream.try_recv().unwrap() else {
+            panic!("entries")
+        };
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].entry.id, later.id());
+        assert!(
+            journal
+                .sub_agent_response(99, &later, &outcome, Some(&notice))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.committed_writes(), before + 1);
+        assert!(stream.try_recv().is_err());
     }
 }

@@ -610,6 +610,20 @@ impl SessionStore for Journal {
         })
     }
 
+    fn sub_agent_response<'a>(
+        &'a self,
+        child: usize,
+        message: &'a AgentMessage,
+        outcome: &'a aj_agent::SubAgentOutcome,
+        notification: Option<&'a AgentMessage>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self
+                .record(|log| log.append_subagent_response(child, message, outcome, notification))
+                .await?)
+        })
+    }
+
     fn sub_agent_end<'a>(
         &'a self,
         _parent: AgentId,

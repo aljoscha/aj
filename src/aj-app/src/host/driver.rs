@@ -423,8 +423,8 @@ impl Driver {
     /// on pending work, and surface the outcome.
     async fn on_join(&mut self, joined: Joined) {
         let Joined { agent, outcome } = joined;
-        // Commit a restored child's report before folding its AgentEnd: that
-        // event can wake queued input on the child and change its last message.
+        // Success already committed with the child's final response. A turn
+        // that failed without one still needs its run's failure recorded.
         if let AgentId::Sub(n) = agent
             && let Err(error) = self.finish_joined_run(n, &outcome).await
         {
@@ -510,8 +510,8 @@ impl Driver {
         self.shared.fanout.mark_list_dirty();
     }
 
-    /// A restored run has no tool future to deliver its report. The host
-    /// owns that delivery, but never takes it from a still-live caller/task.
+    /// Settle a restored run that failed without committing a final response.
+    /// Live calls and tasks still own their failure paths.
     async fn finish_joined_run(
         &mut self,
         n: usize,
@@ -519,7 +519,7 @@ impl Driver {
     ) -> anyhow::Result<()> {
         let registry = &self.session.core.registry;
         let restored = registry.restored_assignment(n);
-        if registry.has_caller(n) {
+        if registry.returns_to_call(n) {
             return Ok(());
         }
         if self
@@ -533,6 +533,11 @@ impl Driver {
         }
         let pending = self.pending_run(n).await?;
         let Some(pending) = pending else {
+            if self.session.waiting(AgentId::Main).notifications() > 0
+                && self.may_start_unasked(AgentId::Main)
+            {
+                self.wake(AgentId::Main);
+            }
             return Ok(());
         };
         let killed = restored.is_some_and(|assignment| assignment.is_cancelled());
@@ -543,7 +548,7 @@ impl Driver {
             Some("sub-agent assignment cancelled by user".to_owned())
         } else {
             match outcome {
-                Ok(Ok(())) => None,
+                Ok(Ok(())) => return Ok(()),
                 Ok(Err(error)) => Some(error.to_string()),
                 Err(error) => Some(format!("sub-agent task panicked: {error}")),
             }
@@ -646,67 +651,42 @@ impl Driver {
         self.refresh_state();
     }
 
-    /// End the turns that are stored as working and that nothing will end.
-    /// An agent stores its own turn's end (see
-    /// [`aj_agent::store::SessionStore::turn_ended`]), and the tool call
-    /// that runs a foreground sub-agent stores the end of its run, also
-    /// under a cancel, which reaches the sub-agent through the call. So
-    /// this is for a turn that never got there, and it is the one place
-    /// that ends a turn for its agent:
+    /// Settle dropped work after a turn joins or a task ends. A joined turn
+    /// left working becomes idle. An abandoned foreground call is checked
+    /// independently of turn state: a stopped child may still owe a report.
+    /// The store preserves a successful end already committed by the child.
     ///
-    /// - `joined`'s own, when its task panicked. It is stored as idle.
-    /// - A foreground sub-agent's run whose tool call is gone without
-    ///   having ended it (see
-    ///   [`aj_agent::SubAgentRegistry::caller_gone`]): the call panicked,
-    ///   it was dropped with a turn that did, or a failure of the store
-    ///   ended it. The run is closed (see
-    ///   [`crate::recovery::close_abandoned_run`]): it
-    ///   gets its end record, its open tool calls are answered, and it is
-    ///   stored as stopped.
-    ///
-    /// A run whose call lives is its call's to end, whatever the call
-    /// belongs to: a turn, or a Code Mode cell that outlives the turn that
-    /// opened it. A background run is its task's. A turn this task drives
-    /// ends at its own join. None of them is touched here.
-    ///
-    /// A call goes away with the turn or with the cell it ran in, so this
-    /// runs when a turn is joined, with `joined` as its agent, and after a
-    /// task ended, with none.
-    ///
-    /// A draining session is closed for writing (see [`Self::wind_down`]),
-    /// so nothing is stored for it. A turn the host stops stays marked
-    /// working, as after a host that died. The next open reads the main
-    /// agent's and unfinished sub-agent turns as interrupted.
-    ///
-    /// A write that finds the database busy is made again (see
-    /// [`aj_session::Journal::set_turn`] and
-    /// [`crate::recovery::close_working_run`]). One that fails ends the
-    /// session (see [`Self::stop_with`]): the stored state is what says
-    /// whether a sub-agent is busy, so a host that went on would hold an
-    /// agent busy that no turn will ever end. The next open settles the
-    /// turn as it settles one a dead host left.
+    /// A call in a Code Mode cell can outlive its parent's turn. Only its
+    /// abandonment guard permits cleanup here. Live calls, background tasks,
+    /// and host-driven turns retain ownership. Shutdown writes nothing.
+    /// A refused settling write ends the session rather than losing work.
     async fn end_unended_turns(&mut self, joined: Option<AgentId>) {
         let journal = self.session.core.journal.clone();
         let registry = &self.session.core.registry;
-        let dropped = journal.working_subs().into_iter();
-        let dropped = dropped.filter(|n| registry.caller_gone(*n));
-        let left: Vec<_> = joined
+        let mut left: Vec<_> = registry
+            .ids()
             .into_iter()
-            .chain(dropped.map(AgentId::Sub))
+            .filter(|n| registry.abandoned_call(*n))
+            .map(AgentId::Sub)
             .collect();
+        if let Some(joined) = joined
+            && !left.contains(&joined)
+        {
+            left.push(joined);
+        }
         for owner in left {
-            if self.session.is_draining()
-                || self.turns.is_driving(owner)
-                || journal.turn(owner) != TurnState::Working
-            {
+            if self.session.is_draining() || self.turns.is_driving(owner) {
                 continue;
             }
             let ended = match owner {
-                AgentId::Sub(n) if Some(owner) != joined => self.close_dropped_run(n).await,
-                _ => journal
+                AgentId::Sub(n) if self.session.core.registry.abandoned_call(n) => {
+                    self.close_dropped_run(n).await
+                }
+                _ if journal.turn(owner) == TurnState::Working => journal
                     .set_turn(owner, TurnState::Idle)
                     .await
                     .map_err(Into::into),
+                _ => continue,
             };
             if let Err(error) = ended {
                 tracing::warn!("could not record that {owner:?}'s turn ended: {error:#}");
@@ -715,10 +695,8 @@ impl Driver {
         }
     }
 
-    /// Close the run of sub-agent `n`, whose tool call is gone without
-    /// having ended it. The live sub-agent holds less than its thread now
-    /// does, so it is let go and built from the store when it is next
-    /// used.
+    /// Settle an abandoned call and release its retained agent. The next
+    /// user action builds the child from what the store holds.
     async fn close_dropped_run(&self, n: usize) -> anyhow::Result<()> {
         crate::recovery::close_working_run(&self.session.core.journal, n).await?;
         self.session.core.registry.remove(n);

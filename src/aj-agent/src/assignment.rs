@@ -16,7 +16,7 @@ type Report = Result<SubAgentOutcome, BoxError>;
 
 enum Delivery {
     Call(Mutex<Option<oneshot::Sender<Report>>>),
-    /// Cancelled only after the host commits the run's end and report.
+    /// Released only after the run's end and report are committed.
     Host(CancellationToken),
 }
 
@@ -26,8 +26,8 @@ pub struct ForegroundAssignment {
     lifetime: CancellationToken,
     initial_turn: CancellationToken,
     delivery: Delivery,
-    /// Set when the caller's tool call is gone (see [`AssignmentGuard`]).
-    caller_gone: AtomicBool,
+    /// Set when the caller dropped without settling its run (see [`AssignmentGuard`]).
+    abandoned_call: AtomicBool,
 }
 
 impl ForegroundAssignment {
@@ -40,7 +40,7 @@ impl ForegroundAssignment {
                 lifetime,
                 initial_turn,
                 delivery: Delivery::Call(Mutex::new(Some(tx))),
-                caller_gone: AtomicBool::new(false),
+                abandoned_call: AtomicBool::new(false),
             }),
             rx,
         )
@@ -52,7 +52,7 @@ impl ForegroundAssignment {
             initial_turn: lifetime.child_token(),
             lifetime,
             delivery: Delivery::Host(CancellationToken::new()),
-            caller_gone: AtomicBool::new(false),
+            abandoned_call: AtomicBool::new(false),
         })
     }
 
@@ -65,7 +65,7 @@ impl ForegroundAssignment {
             }
     }
 
-    /// A restored assignment whose report the host has not committed yet.
+    /// A restored assignment still awaiting its committed report.
     /// Unlike `is_pending`, cancellation does not erase the delivery obligation.
     pub fn needs_host_report(&self) -> bool {
         matches!(&self.delivery, Delivery::Host(committed) if !committed.is_cancelled())
@@ -86,22 +86,17 @@ impl ForegroundAssignment {
         }
     }
 
-    /// A live tool call still owns terminal delivery, including the interval
-    /// after taking its reply and before committing the run's end.
-    pub fn has_caller(&self) -> bool {
-        matches!(self.delivery, Delivery::Call(_)) && !self.caller_gone()
+    /// Whether this assignment returns to its original tool call rather
+    /// than notifying through a restored host. Retained agents keep this
+    /// delivery origin after the call ends.
+    pub fn returns_to_call(&self) -> bool {
+        matches!(self.delivery, Delivery::Call(_))
     }
 
-    /// Whether the tool call that owned the child is gone: it returned, or
-    /// it was dropped. The call stores the end of the child's run before
-    /// it returns, so a run without one whose caller is gone was dropped
-    /// and nothing of this assignment will end it.
-    ///
-    /// This is not the negation of [`Self::is_pending`]: a call that was
-    /// cancelled or that took its report is no longer pending, and still
-    /// has the run's end to store.
-    pub fn caller_gone(&self) -> bool {
-        self.caller_gone.load(Ordering::Acquire)
+    /// Whether the caller dropped without settling the run. The store may
+    /// already hold a successful end committed by the child.
+    pub fn abandoned_call(&self) -> bool {
+        self.abandoned_call.load(Ordering::Acquire)
     }
 
     /// Interrupt only the initial turn. Host-driven continuations have their
@@ -142,24 +137,44 @@ impl ForegroundAssignment {
 
     pub(crate) async fn wait(&self, reply: oneshot::Receiver<Report>) -> Report {
         tokio::select! {
-            // An explicit kill wins if the report and kill are both ready.
+            // A committed success is immutable, even if cancellation arrived
+            // before the caller was polled again. Uncommitted failures still
+            // yield to an explicit kill.
             biased;
+            report = reply => {
+                let report = report.map_err(|_| -> BoxError { "sub-agent assignment ended without a report".into() })?;
+                if report.is_err() && self.lifetime.is_cancelled() {
+                    Err("sub-agent assignment cancelled by user".into())
+                } else { report }
+            }
             _ = self.lifetime.cancelled() => Err("sub-agent assignment cancelled by user".into()),
-            report = reply => report.map_err(|_| -> BoxError { "sub-agent assignment ended without a report".into() })?,
         }
     }
 }
 
 /// The parent tool future owns this guard. Its drop also reaches a child
 /// continuation that the host is driving outside that future.
-pub(crate) struct AssignmentGuard(pub Arc<ForegroundAssignment>);
+pub(crate) struct AssignmentGuard(Option<Arc<ForegroundAssignment>>);
+
+impl AssignmentGuard {
+    pub(crate) fn new(assignment: Arc<ForegroundAssignment>) -> Self {
+        Self(Some(assignment))
+    }
+
+    pub(crate) fn settled(&mut self) {
+        if let Some(assignment) = self.0.take() {
+            assignment.take_reply();
+        }
+    }
+}
 
 impl Drop for AssignmentGuard {
     fn drop(&mut self) {
-        let assignment = &self.0;
-        assignment.cancel();
-        assignment.take_reply();
-        assignment.caller_gone.store(true, Ordering::Release);
+        if let Some(assignment) = &self.0 {
+            assignment.cancel();
+            assignment.take_reply();
+            assignment.abandoned_call.store(true, Ordering::Release);
+        }
     }
 }
 

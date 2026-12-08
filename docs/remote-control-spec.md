@@ -1782,9 +1782,9 @@ text. Recovery comparisons exclude those, but keep every row an entry backs.
   kept.
 - `list` frames are cumulative over the whole store (about 60 KB at 400
   sessions). Debouncing bounds the rate, not the size.
-- A sub-agent run without an end entry whose turn is not stored as running
-  is closed from its last message: the report is its last assistant text,
-  and the conclusion follows that message's stop reason. Such a run was
-  stored by an older host. A host stores the end of every run it ends,
-  also of one it drops with its parent's cancelled turn, which ends as
-  failed.
+- Older hosts may leave a successful sub-agent response without its run end.
+  Recovery finalizes that saved response without inference. Current hosts
+  commit the successful response, idle turn, run end, and any parent
+  notification together. A late cancellation does not rewrite that outcome.
+  The parent's outer tool result is separate, because a Code Mode script
+  can transform the child report before returning.

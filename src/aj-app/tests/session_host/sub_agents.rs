@@ -575,10 +575,10 @@ fn left(harness: &Harness, session: &str) -> Vec<aj_session::LeftSubAgent> {
 }
 
 /// Interrupted background assignments survive repeated opens and report only
-/// after Continue finishes the child. Recovery also finalizes a saved response
-/// whose atomic completion write failed, without asking the model again.
+/// after Continue finishes the child. A refused completion stores neither the
+/// final response nor its report, so only that uncommitted inference is retried.
 #[tokio::test]
-async fn a_background_run_resumes_or_delivers_its_saved_response_once() {
+async fn a_background_run_resumes_uncommitted_work_and_reports_once() {
     for completion_refused in [false, true] {
         let (harness, session, running) = background_run().await;
         let persistence = harness.persistence.clone();
@@ -591,7 +591,7 @@ async fn a_background_run_resumes_or_delivers_its_saved_response_once() {
             })
             .await;
             assert!(
-                harness
+                !harness
                     .stored(&session)
                     .to_string()
                     .contains("finished checklist")
@@ -601,23 +601,8 @@ async fn a_background_run_resumes_or_delivers_its_saved_response_once() {
             persistence.allow_sqlite_pending_writes();
         }
         let (revived, mut requests, _store) = crashed(harness, &session).await;
-        if completion_refused {
-            persistence.refuse_sqlite_entry_writes(true);
-            assert!(revived.host.local_handles(&session).await.is_err());
-            persistence.refuse_sqlite_entry_writes(false);
-            assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
-            assert!(
-                !persistence
-                    .stored_rows(&session)
-                    .iter()
-                    .any(|row| row.starts_with("pending"))
-            );
-        }
         let _client = Client::attach(&revived.host, &session).await;
-        assert_eq!(
-            stored_count(&revived, &session, "sub_agent_end"),
-            usize::from(completion_refused)
-        );
+        assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
         assert!(main_notices(&revived, &session).await.is_empty());
         assert!(requests.try_recv().is_err(), "reopen starts no inference");
         revived.host.shutdown().await;
@@ -629,7 +614,7 @@ async fn a_background_run_resumes_or_delivers_its_saved_response_once() {
             "repeat reopen starts no inference"
         );
         command(&again, &session, Command::Continue).await;
-        if !completion_refused {
+        {
             let child = next(&mut requests).await;
             assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
             assert!(said(&child).contains(&"look into it".to_owned()));
@@ -884,7 +869,7 @@ async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
     })
     .await;
     assert!(
-        revived
+        !revived
             .stored(&session)
             .to_string()
             .contains("durable direct evidence")
@@ -907,13 +892,18 @@ async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
 
     let (again, mut requests) = held_over(&revived);
     let mut client = Client::attach(&again.host, &session).await;
-    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 0);
+    assert!(requests.try_recv().is_err(), "opening starts no inference");
+    command(&again, &session, Command::Continue).await;
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
     assert!(
         requests.try_recv().is_err(),
-        "finalizing a saved response needs no inference"
+        "parent still waits for a committed report"
     );
-    command(&again, &session, Command::Continue).await;
+    child.answer(finalized_text_message("durable direct evidence"));
     let parent = next(&mut requests).await;
+    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
     assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
     assert_eq!(
         said(&parent)

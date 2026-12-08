@@ -883,6 +883,16 @@ where
         Box::pin(async { Ok(1) })
     }
 
+    fn sub_agent_response<'a>(
+        &'a self,
+        _: usize,
+        _: &'a AgentMessage,
+        _: &'a aj_agent::SubAgentOutcome,
+        _: Option<&'a AgentMessage>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn sub_agent_start<'a>(&'a self, _: &'a SubAgentStart) -> StoreFuture<'a, u64> {
         Box::pin(async { Ok(1) })
     }

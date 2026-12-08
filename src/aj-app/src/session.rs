@@ -701,6 +701,11 @@ impl SessionCore {
             code_mode_store: run.code_mode_store,
         });
         agent.seed_usage(usage);
+        if run.pending_run.is_some() {
+            agent.set_run_notification(move |outcome| {
+                crate::recovery::run_report_notification(n, outcome.conclusion, &outcome.text)
+            });
+        }
         let assignment = run
             .pending_run
             .as_ref()

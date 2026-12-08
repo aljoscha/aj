@@ -82,7 +82,7 @@ impl TurnState {
 /// Input the model has to answer leaves the turn working: a user message,
 /// a tool result, a task notification, host context, an assistant message
 /// that calls tools, and the record that spawns a sub-agent's run. An
-/// assistant message that completed and calls none ends the main agent's
+/// assistant message that completed and calls none ends its agent's
 /// turn. An aborted one is the last entry of a cancelled turn and leaves
 /// its agent stopped. One that failed decides nothing: the attempt may
 /// be retried or its context compacted, and a host that dies meanwhile
@@ -92,20 +92,15 @@ impl TurnState {
 /// and leaves it stopped: what waits for the agent would be taken into
 /// the context that could not be compacted.
 ///
-/// A sub-agent's run is working until its end record, whatever its last
-/// completed message says: the run still owes its report, and a reader
-/// that found the turn idle would take the run for finished. So a
-/// completed assistant message does not end a sub-agent's turn. The end
-/// record of its run does. A run that ended failed was cancelled, cut
-/// short or broke, and told its parent so once. It leaves its agent
-/// stopped.
+/// A sub-agent can be idle while its run still owes a report. Recovery
+/// finds that obligation by the missing run-end record, not by turn state.
+/// A run that ends failed leaves the agent stopped.
 ///
 /// A turn that ends any other way, a failure or a cancel while tools ran
 /// for example, has its end stored by its agent (see
 /// [`aj_agent::store::SessionStore::turn_ended`]).
 pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
     use aj_models::types::{AssistantContent, Message, StopReason};
-    let sub = entry.thread == crate::ThreadKind::Sub;
     match &entry.entry {
         crate::LogEntryKind::SubAgentSpawn { .. } => Some(TurnState::Working),
         crate::LogEntryKind::SubAgentEnd { conclusion, .. } => Some(match conclusion {
@@ -124,7 +119,7 @@ pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
                 } else if assistant.content.iter().any(calls) {
                     Some(TurnState::Working)
                 } else {
-                    (!sub).then_some(TurnState::Idle)
+                    Some(TurnState::Idle)
                 }
             }
             Some(Message::User(_) | Message::ToolResult(_)) => Some(TurnState::Working),

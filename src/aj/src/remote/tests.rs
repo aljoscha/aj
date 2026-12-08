@@ -5999,7 +5999,7 @@ async fn the_footer_counts_waiting_task_notifications_locally_and_remotely() {
 /// block, with the run's report.
 ///
 /// The parent stays blocked on a slow command while the sub finishes, so the
-/// end record is the only entry behind the cursor.
+/// final response and end record arrive together behind the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -6023,36 +6023,30 @@ async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
     let mut child = bounded("the child inference", received)
         .await
         .expect("the child requested its report");
-    while let Some(event) = bounded("the child's report", child.source.next()).await {
-        child.output.push(event);
-    }
-
-    // Up to the usage update trailing the sub-agent's assistant message, which
-    // is its last durable entry and the last event that entry projects. So the
-    // client has applied everything the log holds, and holds the entry back
-    // from its committed cursor only because a trailing event might follow it.
+    // Disconnect before releasing the held response. Its response and run
+    // end are one commit, so there is no split-completion cut point.
+    let (mut spawned, mut tool_started) = (false, false);
     let held = remote
-        .pump_until("the sub-agent's response", |frame| {
-            commits(frame, |entry| {
-                let response = matches!(
-                    &entry.entry,
-                    aj_session::LogEntryKind::Message { message }
-                        if matches!(message.as_stored_wire(), Some(Message::Assistant(_)))
-                );
-                response && entry.agent() == Some(AgentId::Sub(1))
-            })
+        .pump_until("the running child and parent tool", |frame| {
+            spawned |= commits(frame, |entry| {
+                matches!(entry.entry, aj_session::LogEntryKind::SubAgentSpawn { .. })
+            });
+            tool_started |= matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
+                Some(AgentEvent::ToolExecutionStart { call_id, .. }) if call_id == "call-slow"));
+            spawned && tool_started
         })
         .await;
     remote.cut();
-    // The host may already have said that the sub-agent no longer runs,
-    // so the box can read as its last response left it. What the client
-    // does not hold is the run's end.
+    // The disconnected client has seen the run start, not its completion.
     assert!(
         !held.iter().any(|frame| commits(frame, ends_a_run)),
         "the run has no end when the connection dies",
     );
 
     // The sub concludes while this client is away.
+    while let Some(event) = bounded("the child's report", child.source.next()).await {
+        child.output.push(event);
+    }
     oracle
         .pump_until("the sub-agent to conclude", |frame| {
             commits(frame, ends_a_run)

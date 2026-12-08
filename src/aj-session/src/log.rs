@@ -2805,6 +2805,18 @@ impl SessionLog {
         entry: LogEntryKind,
         notification: Option<&AgentMessage>,
     ) -> Result<EntryRef, SessionError> {
+        self.put_completion(agent, start_at, entry, notification, None)
+            .map(|(entry, _)| entry)
+    }
+
+    fn put_completion(
+        &mut self,
+        agent: Option<AgentId>,
+        start_at: Option<EntryId>,
+        entry: LogEntryKind,
+        notification: Option<&AgentMessage>,
+        outcome: Option<&aj_agent::SubAgentOutcome>,
+    ) -> Result<(EntryRef, bool), SessionError> {
         self.ensure_writable()?;
         let meta = agent.is_none();
         if matches!(entry, LogEntryKind::SystemPrompt { .. }) && !(meta && self.is_empty()) {
@@ -2936,15 +2948,29 @@ impl SessionLog {
             }
             let draft = self.draft.as_mut().expect("the main agent is on a draft");
             draft.entries.push(entry);
-            return Ok(EntryRef { seq: 0, id });
+            return Ok((EntryRef { seq: 0, id }, false));
         }
         // The write creates the draft when it is for it, and when the
         // draft holds entries (see [`Self::write`]).
-        match self.write(
+        let completion = outcome.map(|outcome| {
+            Arc::new(LogEntry {
+                id: self.mint_id(),
+                parent_id: Some(id.clone()),
+                timestamp: Some(Utc::now()),
+                thread,
+                agent_id,
+                entry: LogEntryKind::SubAgentEnd {
+                    conclusion: outcome.conclusion,
+                    report: outcome.text.clone(),
+                },
+            })
+        });
+        let ended = match self.write(
             Some((&entry, target)),
             notification.map(|notice| aj_agent::queue::Waiting::TaskNotification(notice.clone())),
+            completion.as_ref(),
         ) {
-            Ok(()) => {}
+            Ok(ended) => ended,
             Err(SessionError::Sqlite(SqliteError::EntryExists { .. })) => return Err(duplicate()),
             // Whoever asked ended a run that had ended. Nothing was
             // written, and the log is as good as before.
@@ -2952,11 +2978,14 @@ impl SessionLog {
                 return Err(SessionError::InvalidAppend(error.to_string()));
             }
             Err(error) => return Err(error),
-        }
-        Ok(EntryRef {
-            seq: self.count,
-            id,
-        })
+        };
+        Ok((
+            EntryRef {
+                seq: self.count - u64::from(ended),
+                id,
+            },
+            ended,
+        ))
     }
 
     /// The stored thread the main agent is at the end of, `None` on a
@@ -3052,7 +3081,8 @@ impl SessionLog {
         &mut self,
         entry: Option<(&Arc<LogEntry>, Target)>,
         input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<(), SessionError> {
+        completion: Option<&Arc<LogEntry>>,
+    ) -> Result<bool, SessionError> {
         let shared = Arc::clone(&self.store);
         let mut shared = shared.lock().expect("SQLite mutex poisoned");
         shared.ensure_writable()?;
@@ -3060,8 +3090,8 @@ impl SessionLog {
             matches!(entry, Some((_, Target::Draft))) || !draft.entries.is_empty()
         });
         let appending = entry.is_some();
-        match self.write_locked(&mut shared, entry, input) {
-            Ok(()) => Ok(()),
+        match self.write_locked(&mut shared, entry, input, completion) {
+            Ok(ended) => Ok(ended),
             Err(error @ (SqliteError::EntryExists { .. } | SqliteError::RunEnded { .. })) => {
                 Err(error.into())
             }
@@ -3076,8 +3106,9 @@ impl SessionLog {
         &mut self,
         shared: &mut StoreHandle,
         entry: Option<(&Arc<LogEntry>, Target)>,
-        input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<(), SqliteError> {
+        mut input: Option<aj_agent::queue::Waiting>,
+        mut completion: Option<&Arc<LogEntry>>,
+    ) -> Result<bool, SqliteError> {
         let for_draft = input
             .as_ref()
             .is_some_and(|item| matches!(item, aj_agent::queue::Waiting::Input(..)))
@@ -3126,10 +3157,26 @@ impl SessionLog {
                 if matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) {
                     write.expect_open_run(thread)?;
                 }
+                // Later user-driven turns still append their response, but
+                // only the transaction that first ends the run may notify.
+                if completion.is_some() {
+                    match write.expect_open_run(thread) {
+                        Ok(()) => {}
+                        Err(SqliteError::RunEnded { .. }) => {
+                            completion = None;
+                            input = None;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 let landed = write.append(thread, &[entry.as_ref()])?;
                 Some((thread, landed[0]))
             }
             None => None,
+        };
+        let completed = match (completion, &appended) {
+            (Some(end), Some((thread, _))) => Some(write.append(*thread, &[end.as_ref()])?[0]),
+            _ => None,
         };
         let mut saved = None;
         if let Some(item) = input {
@@ -3137,7 +3184,8 @@ impl SessionLog {
             // not whichever branch the user happens to be viewing now.
             let parent = match entry {
                 Some((entry, Target::Thread(run)))
-                    if matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) =>
+                    if completion.is_some()
+                        || matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) =>
                 {
                     let parent = self
                         .threads
@@ -3185,6 +3233,9 @@ impl SessionLog {
             if let (Some((entry, _)), Some((thread, landed))) = (&entry, &appended) {
                 let sub = entry.thread == ThreadKind::Sub;
                 note_turn(&mut held, *thread, sub, landed.turn);
+                if let Some(end) = completed {
+                    note_turn(&mut held, *thread, sub, end.turn);
+                }
             }
         }
         let mut main = None;
@@ -3217,13 +3268,17 @@ impl SessionLog {
             };
             self.land(index, entry, landed.seq);
             self.committed.push((landed.seq, index, Arc::clone(entry)));
+            if let (Some(end), Some(landed)) = (completion, completed) {
+                self.land(index, end, landed.seq);
+                self.committed.push((landed.seq, index, Arc::clone(end)));
+            }
         }
         if started {
             // A new branch shows the runs of its own path, and a run
             // that started is one of them.
             self.note_runs(shared);
         }
-        Ok(())
+        Ok(completed.is_some())
     }
 
     /// Note that the store committed `entry` at position `seq` of
@@ -3278,7 +3333,7 @@ impl SessionLog {
                     // action it was for and the log stays writable, as
                     // after a refused save of pending work or of a turn
                     // state.
-                    self.write(None, Some(item))?;
+                    self.write(None, Some(item), None)?;
                 } else {
                     self.writer().save_pending(agent, item)?;
                 }
@@ -4210,6 +4265,25 @@ impl SessionLog {
                 settings,
             },
         )
+    }
+
+    pub(crate) fn append_subagent_response(
+        &mut self,
+        child: usize,
+        message: &AgentMessage,
+        outcome: &aj_agent::SubAgentOutcome,
+        notification: Option<&AgentMessage>,
+    ) -> Result<bool, SessionError> {
+        self.put_completion(
+            Some(AgentId::Sub(child)),
+            None,
+            LogEntryKind::Message {
+                message: message.clone(),
+            },
+            notification,
+            Some(outcome),
+        )
+        .map(|(_, ended)| ended)
     }
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,

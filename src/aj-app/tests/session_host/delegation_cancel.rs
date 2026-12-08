@@ -15,6 +15,7 @@ use super::sub_agents::said;
 use super::tasks::{eventually, gated};
 use super::*;
 use aj_agent::events::SubAgentConclusion;
+use aj_agent::store::SessionStore;
 use aj_models::types::{AssistantContent, Message, StopReason, ToolCall};
 use aj_session::{LogEntry, LogEntryKind};
 use aj_tools::testing::Reaper;
@@ -330,65 +331,255 @@ async fn a_cancel_leaves_a_background_sub_agent_running() {
 /// the next open finds nothing of theirs to settle.
 #[tokio::test]
 async fn a_run_its_parents_turn_dropped_is_closed_when_the_turn_is_joined() {
-    let scratch = TempDir::new().unwrap();
-    let (harness, mut requests, panic_next) = held_with_panic();
+    for stop_first in [false, true] {
+        let scratch = TempDir::new().unwrap();
+        let (harness, mut requests, panic_next) = held_with_panic();
+        let session = harness.create().await;
+        let mut client = Client::attach(&harness.host, &session).await;
+        harness.prompt(&session, "delegate both").await;
+        let batch = delegating(&["call-one", "call-two"]);
+        next(&mut requests).await.answer(batch);
+        let (first, second) = (next(&mut requests).await, next(&mut requests).await);
+        let (run, pid_file) = endless(&scratch, "call-run");
+        let first_id = if first.cache_key == Some(format!("{session}:sub:1")) {
+            1
+        } else {
+            2
+        };
+        first.answer(run);
+        let (pid, _reaper) = running(&pid_file).await;
+        if stop_first {
+            command(
+                &harness,
+                &session,
+                Command::Cancel {
+                    agent: AgentId::Sub(first_id),
+                },
+            )
+            .await;
+            let handles = harness.host.local_handles(&session).await.unwrap();
+            eventually("the first child to stop while still assigned", || {
+                handles.journal.turn(AgentId::Sub(first_id)) == aj_session::TurnState::Stopped
+            })
+            .await;
+        }
+        // The second sub-agent's next inference panics inside the main
+        // agent's turn, which runs both. The first is in its command.
+        panic_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        let quick = serde_json::json!({"command": "true", "description": "quick"});
+        second.answer(calling("checking", "call-quick", "bash", quick));
+        let panicked = |frame: &Frame| {
+            matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
+            Some(AgentEvent::Error { text, .. }) if text.contains("agent task panicked")))
+        };
+        let frames = frames_until(&mut client.stream, "the turn's panic", panicked).await;
+        frames.into_iter().for_each(|frame| client.apply(frame));
+        eventually("the command to be gone", || !process_running(pid)).await;
+
+        let closed = |harness: &Harness| {
+            let stored = entries(harness, &session);
+            for child in [1, 2] {
+                assert_eq!(
+                    open_calls(&stored, AgentId::Sub(child)),
+                    Vec::<String>::new()
+                );
+                let (_, conclusion, report) = run_end(&stored, child);
+                assert_eq!(conclusion, SubAgentConclusion::Failed);
+                assert!(report.contains("sub-agent interrupted"), "{report}");
+            }
+            let (_, answer) = result_of(&stored, "call-run");
+            assert!(
+                answer.contains(if stop_first {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                }),
+                "{answer}"
+            );
+            let threads = threads(harness, &session);
+            assert_eq!(
+                threads[1..],
+                ["thread 2 sub 1 stopped", "thread 3 sub 2 stopped"]
+            );
+            let of_subs = |entry: &LogEntry| matches!(entry.agent(), Some(AgentId::Sub(_)));
+            stored.into_iter().filter(of_subs).collect::<Vec<_>>()
+        };
+        let before = serde_json::to_value(closed(&harness)).unwrap();
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        assert!(handles.registry.ids().is_empty(), "built again when used");
+        drop(handles);
+        drop(client);
+        harness.host.shutdown().await;
+
+        let revived = harness.revive(Vec::new());
+        let handles = revived.host.local_handles(&session).await.unwrap();
+        assert!(
+            handles.registry.ids().is_empty(),
+            "nothing of theirs is left"
+        );
+        drop(handles);
+        revived.host.shutdown().await;
+        assert_eq!(serde_json::to_value(closed(&revived)).unwrap(), before);
+    }
+}
+
+/// The child owns successful completion, not the caller that consumes it.
+#[tokio::test]
+async fn a_saved_final_survives_its_callers_panic() {
+    let (harness, mut requests) = held();
     let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let subscriptions = handles.agent.lock().await.event_subscriptions();
+    let _panic = subscriptions.subscribe(aj_agent::bus::listener_from_sync(|event| {
+        if matches!(
+            event,
+            AgentEvent::AgentEnd {
+                agent_id: AgentId::Sub(1),
+                ..
+            }
+        ) {
+            panic!("drop caller after committed child completion");
+        }
+    }));
     let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "delegate both").await;
-    let batch = delegating(&["call-one", "call-two"]);
-    next(&mut requests).await.answer(batch);
-    let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let (run, pid_file) = endless(&scratch, "call-run");
-    first.answer(run);
-    let (pid, _reaper) = running(&pid_file).await;
-    // The second sub-agent's next inference panics inside the main
-    // agent's turn, which runs both. The first is in its command.
-    panic_next.store(true, std::sync::atomic::Ordering::SeqCst);
-    let quick = serde_json::json!({"command": "true", "description": "quick"});
-    second.answer(calling("checking", "call-quick", "bash", quick));
-    let panicked = |frame: &Frame| {
+    harness.prompt(&session, "delegate").await;
+    next(&mut requests)
+        .await
+        .answer(delegating(&["call-child"]));
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("saved final evidence"));
+    frames_until(&mut client.stream, "parent panic joined", |frame| {
         matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
             Some(AgentEvent::Error { text, .. }) if text.contains("agent task panicked")))
+    })
+    .await;
+    let stored = entries(&harness, &session);
+    let (_, conclusion, report) = run_end(&stored, 1);
+    assert_eq!(conclusion, SubAgentConclusion::Completed);
+    assert_eq!(report, "saved final evidence");
+    assert!(
+        handles.registry.ids().is_empty(),
+        "abandoned caller is not retained"
+    );
+    let child_entries = |all: Vec<LogEntry>| {
+        all.into_iter()
+            .filter(|e| e.agent() == Some(AgentId::Sub(1)))
+            .collect::<Vec<_>>()
     };
-    let frames = frames_until(&mut client.stream, "the turn's panic", panicked).await;
-    frames.into_iter().for_each(|frame| client.apply(frame));
-    eventually("the command to be gone", || !process_running(pid)).await;
-
-    let closed = |harness: &Harness| {
-        let stored = entries(harness, &session);
-        for child in [1, 2] {
-            assert_eq!(
-                open_calls(&stored, AgentId::Sub(child)),
-                Vec::<String>::new()
-            );
-            let (_, conclusion, report) = run_end(&stored, child);
-            assert_eq!(conclusion, SubAgentConclusion::Failed);
-            assert!(report.contains("sub-agent interrupted"), "{report}");
-        }
-        let (_, answer) = result_of(&stored, "call-run");
-        assert!(answer.contains("interrupted"), "{answer}");
-        let threads = threads(harness, &session);
-        assert_eq!(
-            threads[1..],
-            ["thread 2 sub 1 stopped", "thread 3 sub 2 stopped"]
-        );
-        let of_subs = |entry: &LogEntry| matches!(entry.agent(), Some(AgentId::Sub(_)));
-        stored.into_iter().filter(of_subs).collect::<Vec<_>>()
-    };
-    let before = serde_json::to_value(closed(&harness)).unwrap();
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    assert!(handles.registry.ids().is_empty(), "built again when used");
+    let before = serde_json::to_value(child_entries(stored)).unwrap();
     drop(handles);
-    drop(client);
     harness.host.shutdown().await;
 
     let revived = harness.revive(Vec::new());
     let handles = revived.host.local_handles(&session).await.unwrap();
+    let after = entries(&revived, &session);
     assert!(
-        handles.registry.ids().is_empty(),
-        "nothing of theirs is left"
+        result_of(&after, "call-child")
+            .1
+            .contains("saved final evidence")
     );
-    drop(handles);
+    assert_eq!(serde_json::to_value(child_entries(after)).unwrap(), before);
+    assert_eq!(handles.journal.waiting(AgentId::Main).notifications(), 0);
     revived.host.shutdown().await;
-    assert_eq!(serde_json::to_value(closed(&revived)).unwrap(), before);
+}
+
+/// Cancellation can reach a waiting caller before its continuation finishes
+/// committing. The caller must observe that committed outcome after joining
+/// the child, not try to replace it with a failed end.
+#[tokio::test]
+async fn parent_cancel_racing_child_completion_keeps_the_committed_report() {
+    use tokio_util::sync::CancellationToken;
+    for continuation in [false, true] {
+        let (harness, mut requests) = held();
+        let session = harness.create().await;
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        let subscriptions = handles.agent.lock().await.event_subscriptions();
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        let (at_end, released) = (entered.clone(), release.clone());
+        let _pause = subscriptions.subscribe(Arc::new(move |event| {
+            let stop = if continuation {
+                matches!(
+                    event,
+                    AgentEvent::MessageUpdate {
+                        agent_id: AgentId::Sub(1),
+                        event: aj_models::streaming::AssistantMessageEvent::Done { .. },
+                        ..
+                    }
+                )
+            } else {
+                matches!(
+                    event,
+                    AgentEvent::AgentEnd {
+                        agent_id: AgentId::Sub(1),
+                        ..
+                    }
+                )
+            };
+            let (at_end, released) = (at_end.clone(), released.clone());
+            Box::pin(async move {
+                if stop {
+                    at_end.cancel();
+                    released.cancelled().await;
+                }
+            })
+        }));
+        let mut client = Client::attach(&harness.host, &session).await;
+        harness.prompt(&session, "delegate").await;
+        next(&mut requests)
+            .await
+            .answer(delegating(&["call-child"]));
+        let mut child = next(&mut requests).await;
+        if continuation {
+            command(
+                &harness,
+                &session,
+                Command::Cancel {
+                    agent: AgentId::Sub(1),
+                },
+            )
+            .await;
+            eventually("child parked with its caller still waiting", || {
+                handles.journal.turn(AgentId::Sub(1)) == aj_session::TurnState::Stopped
+            })
+            .await;
+            command(
+                &harness,
+                &session,
+                Command::Prompt {
+                    agent: AgentId::Sub(1),
+                    content: vec![UserContent::text("continue the child")],
+                },
+            )
+            .await;
+            child = next(&mut requests).await;
+        }
+        child.answer(finalized_text_message("already committed"));
+
+        entered.cancelled().await;
+        if !continuation {
+            assert_eq!(
+                run_end(&entries(&harness, &session), 1).1,
+                SubAgentConclusion::Completed
+            );
+        }
+        command(&harness, &session, MAIN_CANCEL).await;
+        // Let the waiting caller react to cancellation while the child is held.
+        tokio::task::yield_now().await;
+        release.cancel();
+        client.pump_until_idle().await;
+        assert!(
+            requests.try_recv().is_err(),
+            "cancelled parent cannot infer"
+        );
+        let (_, conclusion, report) = run_end(&entries(&harness, &session), 1);
+        assert_eq!(conclusion, SubAgentConclusion::Completed);
+        assert_eq!(report, "already committed");
+        assert_eq!(
+            handles.journal.turn(AgentId::Main),
+            aj_session::TurnState::Stopped
+        );
+        harness.host.shutdown().await;
+    }
 }
