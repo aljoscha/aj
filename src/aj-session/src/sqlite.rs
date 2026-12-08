@@ -133,7 +133,52 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "002-run-end-index",
         "CREATE INDEX entries_run_end ON entries(thread) WHERE type = 'sub_agent_end';",
     ),
+    ("003-entry-text", ENTRY_TEXT_003),
 ];
+
+/// A full-text index over what users and assistants said: the text blocks
+/// of each `user` and `assistant` entry, joined by a blank line, in one row
+/// keyed by the entry's `(session, seq)`. An entry without a text block has
+/// no row. Reasoning, tool calls and tool output are not indexed: they are
+/// most of a session's bytes and little of what is searched for.
+///
+/// The store never reads the index. Its readers are tools that open the
+/// database themselves and run `entry_text MATCH ...`, joining `entries` on
+/// `(session, seq)`. The table and its three columns are their contract.
+///
+/// Triggers maintain it, so no write path can leave it behind: an entry is
+/// indexed in the transaction that inserts it, and a session's rows go with
+/// the session. Entries are never updated or deleted on their own, and
+/// nothing maintains the index for such a write. The triggers read only
+/// blocks that are JSON objects, so no entry is refused over its content.
+const ENTRY_TEXT_003: &str = r#"
+CREATE VIRTUAL TABLE entry_text USING fts5(
+    text, session UNINDEXED, seq UNINDEXED, tokenize = 'porter unicode61'
+);
+INSERT INTO entry_text(text, session, seq)
+    SELECT group_concat(
+               CASE WHEN block.type = 'object' THEN json_extract(block.value, '$.text') END,
+               char(10) || char(10) ORDER BY block.id),
+           e.session, e.seq
+    FROM entries e, json_each(e.entry, '$.message.content') block
+    WHERE e.type IN ('user', 'assistant')
+      AND CASE WHEN block.type = 'object' THEN json_extract(block.value, '$.type') END = 'text'
+    GROUP BY e.session, e.seq;
+CREATE TRIGGER entry_text_insert AFTER INSERT ON entries
+WHEN new.type IN ('user', 'assistant') BEGIN
+    INSERT INTO entry_text(text, session, seq)
+    SELECT group_concat(
+               CASE WHEN block.type = 'object' THEN json_extract(block.value, '$.text') END,
+               char(10) || char(10) ORDER BY block.id),
+           new.session, new.seq
+    FROM json_each(new.entry, '$.message.content') block
+    WHERE CASE WHEN block.type = 'object' THEN json_extract(block.value, '$.type') END = 'text'
+    HAVING count(*) > 0;
+END;
+CREATE TRIGGER entry_text_delete BEFORE DELETE ON sessions BEGIN
+    DELETE FROM entry_text WHERE session = old.id;
+END;
+"#;
 
 /// `sessions.name` is the session id users see. `sessions.last_seq` is the
 /// position of the session's last entry. Which main thread a reopen lands
@@ -172,7 +217,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
 ///   else outside the entry. A build that reads other fields is answered
 ///   from the entries (see [`USAGE_SQL`]).
 ///
-/// Deleting a session row deletes everything filed under it.
+/// Deleting a session row deletes everything filed under it, the rows of
+/// the full-text index included (see [`ENTRY_TEXT_003`]).
 ///
 /// A pending row belongs to the thread of the agent it is for. Its key is
 /// the id of the entry it becomes, which like every entry id is unique
@@ -3443,6 +3489,131 @@ mod tests {
         }
     }
 
+    /// What the full-text index holds, as its readers query it: the
+    /// session and position of each entry matching `query`.
+    fn matches(store: &SqliteStore, query: &str) -> Vec<(String, i64)> {
+        let sql = "SELECT s.name, t.seq FROM entry_text t JOIN sessions s ON s.id = t.session
+                   WHERE entry_text MATCH ?1 ORDER BY s.name, t.seq";
+        let mut statement = store.connection.prepare(sql).unwrap();
+        let rows = statement.query_map([query], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// The prose of user and assistant messages is searchable from the
+    /// commit that stores it, whether appended or imported, and nothing
+    /// else is. A database that held entries before the index existed is
+    /// indexed the same by the migration.
+    #[test]
+    fn user_and_assistant_text_is_indexed_as_it_is_stored() {
+        use aj_models::types::{
+            AssistantContent, AssistantMessage, Message, ThinkingContent, ToolResultMessage,
+            UserContent, UserMessage,
+        };
+        use {ThreadKind::Main, ThreadKind::Sub};
+        let wire = |message| LogEntryKind::Message {
+            message: AgentMessage::wire(message),
+        };
+        let thinking = AssistantContent::Thinking(ThinkingContent {
+            thinking: "pondering walrus".into(),
+            thinking_signature: None,
+            redacted: false,
+        });
+        let answer = wire(Message::Assistant(AssistantMessage {
+            content: vec![
+                AssistantContent::text("the walrus migrates"),
+                thinking.clone(),
+                AssistantContent::text("in winter"),
+            ],
+            ..AssistantMessage::empty()
+        }));
+        let silent = wire(Message::Assistant(AssistantMessage {
+            content: vec![thinking],
+            ..AssistantMessage::empty()
+        }));
+        let picture = wire(Message::User(UserMessage::new(vec![
+            UserContent::image("walrus", "image/png"),
+            UserContent::text("what is this?"),
+        ])));
+        let result = wire(Message::ToolResult(ToolResultMessage::text(
+            "call", "bash", "walrus", false,
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let mut store = SqliteStore::open_project(&path, "p").unwrap();
+        let main = create(&mut store, &plain("root", None));
+        let entries = [
+            entry(
+                "u1",
+                Some("root"),
+                Main,
+                None,
+                asked("where does the walrus go"),
+            ),
+            entry("a1", Some("u1"), Main, None, answer),
+            entry("r1", Some("a1"), Main, None, result),
+            entry("a2", Some("r1"), Main, None, silent),
+            entry("u2", Some("a2"), Main, None, picture),
+        ];
+        let refs: Vec<&LogEntry> = entries.iter().collect();
+        append(&store, main, &refs).unwrap();
+        let child = [
+            plain("root", None),
+            entry("s1", Some("root"), Sub, Some(1), asked("count the walrus")),
+        ];
+        let refs: Vec<&LogEntry> = child.iter().collect();
+        let none = SessionAnnotations::default();
+        store.import_session("other", &refs, time(), &none).unwrap();
+
+        let s = |seq| ("s".to_owned(), seq);
+        // Not the thinking, the tool result or the image, and no row for
+        // the entry without text.
+        let walrus = vec![("other".to_owned(), 2), s(2), s(3)];
+        assert_eq!(matches(&store, "walrus"), walrus);
+        assert_eq!(matches(&store, "pondering"), []);
+        // An entry's text blocks are one row, in their order. Words are
+        // stemmed.
+        assert_eq!(matches(&store, "migrating"), [s(3)]);
+        assert_eq!(matches(&store, "\"migrates in winter\""), [s(3)]);
+        assert_eq!(matches(&store, "this"), [s(6)]);
+        let indexed = |store: &SqliteStore| -> i64 {
+            let sql = "SELECT COUNT(*) FROM entry_text";
+            store
+                .connection
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(indexed(&store), 4);
+
+        // The same database as a build without the index left it.
+        store
+            .connection
+            .execute_batch(
+                "DROP TRIGGER entry_text_insert; DROP TRIGGER entry_text_delete;
+                 DROP TABLE entry_text;",
+            )
+            .unwrap();
+        let before = &MIGRATIONS[..2];
+        assert_eq!(MIGRATIONS[2].0, "003-entry-text");
+        let connection = &store.connection;
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .pragma_update(None, "application_id", fingerprint(before))
+            .unwrap();
+        drop(store);
+        let store = SqliteStore::open_project(&path, "p").unwrap();
+        assert_eq!(matches(&store, "walrus"), walrus);
+        assert_eq!(matches(&store, "\"migrates in winter\""), [s(3)]);
+        assert_eq!(indexed(&store), 4);
+
+        store
+            .connection
+            .execute("DELETE FROM sessions WHERE name = 's'", [])
+            .unwrap();
+        assert_eq!(matches(&store, "walrus"), [("other".to_owned(), 2)]);
+        assert_eq!(indexed(&store), 1);
+    }
+
     /// The fingerprint a database carries after each released migration.
     /// A released migration that is edited, in a byte, fails here and not
     /// when a user opens a database. A new migration adds a line. No line
@@ -3452,6 +3623,7 @@ mod tests {
         const RELEASED: &[(&str, i64)] = &[
             ("001-initial", 300_317_207),
             ("002-run-end-index", 1983080975),
+            ("003-entry-text", 1061672697),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

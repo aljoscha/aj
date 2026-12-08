@@ -46,6 +46,26 @@ names the entry before it in its thread (`parent_id`). An export keeps the
 values of environment entries. It is history, not a backup: task output
 files are not copied.
 
+## Search
+
+The database holds a full-text index, the FTS5 table `entry_text`, over the
+text of user and assistant messages on every thread. Reasoning, tool calls and
+tool output are not in it. An entry is indexed in the commit that stores it.
+
+AJ itself does not read the index. It is there for tools and agents that open
+the database read-only and query it:
+
+```sql
+SELECT s.name, e.seq, snippet(entry_text, 0, '[', ']', '…', 32)
+FROM entry_text t
+JOIN entries e ON e.session = t.session AND e.seq = t.seq
+JOIN sessions s ON s.id = e.session
+WHERE entry_text MATCH 'atomic completion' ORDER BY t.rank LIMIT 20;
+```
+
+The index is not searched by the session picker or prompt history, and a
+JSONL session that is not imported yet is not in it.
+
 ## Schema changes
 
 The schema version is counted in `PRAGMA user_version`. The first process to
