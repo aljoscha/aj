@@ -2074,8 +2074,7 @@ impl Driver {
     ///    are fired first, for what runs outside a turn's task and only
     ///    watches the token, a provider request for example.
     /// 3. The task drivers are let go. A task record keeps running
-    ///    under its row. An agent run and a Code Mode cell end. The loss
-    ///    a cell announced when it started stays stored, and the next
+    ///    under its row. An agent run and a Code Mode cell end. The next
     ///    open preserves unfinished agent runs for Continue.
     ///
     /// Nothing is recorded about any of it: not that a turn ended, not a

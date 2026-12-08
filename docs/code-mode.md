@@ -67,13 +67,11 @@ Cells can survive an answer and be collected in a later turn. Each sub-agent
 has its own evaluator. Running cells are not restored after a restart, and
 a head switch shuts down the live evaluator.
 
-A cell that was running when its host ended is lost, and the agent that
-started it is told once. A cell still inside its `exec` call has that call
-answered as interrupted by the next open. A cell that had yielded gets a
-task notification at the next open that says it was lost and its state is
-gone. It is saved when the cell yields, and the cell's completion replaces it
-([background tasks](background-tasks-spec.md), section 7). If it cannot be
-saved, the cell is terminated and its `exec` call fails.
+A cell that was running when its host ended is lost. A cell still inside its
+`exec` call has that call answered as interrupted by the next open. Nothing
+is stored for a cell that had yielded: a `wait` for it in a later host fails
+and says the cell was lost
+([background tasks](background-tasks-spec.md), section 7).
 
 `store()` and `load()` keep JSON values on the agent's branch.
 Committed values survive a restart, a compaction, and disabling Code Mode.
@@ -114,7 +112,7 @@ configuration. Calls already admitted retain their execution context.
 Interrupting a turn cancels that agent's open cells. Disabling Code Mode or
 switching to an ineligible model cancels them before ordinary execution resumes.
 Session shutdown ends every cell and waits for its callbacks to settle. It
-writes nothing for them: the next open reports each open cell as lost.
+writes nothing for them: a later `wait` for an open cell says it was lost.
 
 A sub-agent that a nested `agent` or `oracle` call runs belongs to that call
 ([sub-agent steering](subagent-steering-spec.md), section 2). It goes on

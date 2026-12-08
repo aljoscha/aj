@@ -1736,8 +1736,7 @@ pub(crate) struct Held {
     /// session's pending rows, as an open read them and as this
     /// connection wrote them since (see [`crate::pending`]). Only
     /// [`Self::hold`] and [`Self::let_go`] change it, each after the
-    /// commit it reflects. A row saved for a later host alone is not in it
-    /// (see [`crate::Journal::announce_task_loss`]).
+    /// commit it reflects.
     waiting: HashMap<crate::sqlite::ThreadId, aj_agent::queue::WaitingList>,
 }
 
@@ -1786,12 +1785,6 @@ impl Held {
     /// Hold `item` as waiting on `thread`, where a commit saved its row.
     pub(crate) fn hold(&mut self, thread: crate::sqlite::ThreadId, item: aj_agent::queue::Waiting) {
         self.waiting.entry(thread).or_default().put(item);
-    }
-
-    /// Whether an item with this id is held as waiting.
-    pub(crate) fn holds(&self, id: &str) -> bool {
-        let mut held = self.waiting.values().flat_map(|list| list.iter());
-        held.any(|item| item.id() == id)
     }
 
     /// Stop holding the item with this id, whose row a commit removed.

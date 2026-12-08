@@ -111,28 +111,6 @@ impl crate::log::StoreHandle {
         Ok(())
     }
 
-    /// Save `lost` as the notification `owner` gets if this host ends
-    /// before one of its tasks does. It is for a later host, which reads
-    /// it when it opens the session. This host's agent is not shown it:
-    /// the task's end replaces it ([`Self::finish_task`] under the same
-    /// id), and that is what the agent is given.
-    pub(crate) fn announce_task_loss(
-        &self,
-        owner: AgentId,
-        lost: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        let item = aj_agent::queue::Waiting::TaskNotification(lost.clone());
-        let row = crate::pending::row(&item)?;
-        let (session, owner) = (&self.session_id, self.held().owner(owner)?);
-        let saved = self.writable()?.save_pending(session, owner, &row)?;
-        // An item an open read under this id stays what its row says.
-        let mut held = self.held();
-        if let Some(thread) = saved.filter(|_| held.holds(lost.id())) {
-            held.hold(thread, item);
-        }
-        Ok(())
-    }
-
     /// The running tasks recorded for `owner`, whose thread the store
     /// holds as `thread_id`, in id order.
     pub(crate) fn tasks_of(

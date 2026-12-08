@@ -345,15 +345,6 @@ impl TaskStore for SessionTaskStore {
         Ok(self.0.start_task(&record)?)
     }
 
-    fn announce_loss(
-        &self,
-        _: TaskId,
-        owner: AgentId,
-        lost: &AgentMessage,
-    ) -> Result<(), BoxError> {
-        Ok(self.0.announce_task_loss(owner, lost)?)
-    }
-
     fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError> {
         Ok(self.0.finish_task(id, owner, notice)?)
     }

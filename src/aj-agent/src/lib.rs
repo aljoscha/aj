@@ -2442,9 +2442,6 @@ struct TaskEntry {
     /// [`TaskRegistry::record`]). A recorded task belongs to its record,
     /// not to this registry.
     recorded: bool,
-    /// The id of the task's task notification, when it has a fixed one
-    /// (see [`TaskRegistry::announce_loss`]).
-    notice_id: Option<String>,
 }
 
 /// Display snapshot of one task, for the picker and the footer.
@@ -2503,20 +2500,9 @@ pub trait TaskStore: Send + Sync {
     /// nothing is recorded.
     fn record(&self, task: &RecordedTask) -> Result<(), BoxError>;
 
-    /// Save `lost` as the notification `owner` gets if this host ends
-    /// before task `id` does. It is for a later host: this one's agent is
-    /// not shown it. On an error nothing is saved.
-    fn announce_loss(
-        &self,
-        id: TaskId,
-        owner: AgentId,
-        lost: &AgentMessage,
-    ) -> Result<(), BoxError>;
-
     /// End task `id`: save `notice`, drop the task's record if it has one,
     /// and hold the notification as waiting for `owner`'s agent (see
-    /// [`store::SessionStore::take_waiting`]), as one step. It replaces an
-    /// announced loss saved under the same id. On an error nothing
+    /// [`store::SessionStore::take_waiting`]), as one step. On an error nothing
     /// happened.
     fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError>;
 }
@@ -2716,7 +2702,6 @@ impl TaskRegistry {
                 output,
                 kill_requested: false,
                 recorded: false,
-                notice_id: None,
             },
         );
         cancel
@@ -2784,7 +2769,6 @@ impl TaskRegistry {
                 output,
                 kill_requested: false,
                 recorded: true,
-                notice_id: None,
             },
         );
         inner.drivers.insert(
@@ -2976,37 +2960,10 @@ impl TaskRegistry {
         self.status_changed.notify_waiters();
     }
 
-    /// Save, before the work goes on, the notification task `id`'s owner gets if
-    /// this host ends before the task does. For a task that lives in the
-    /// host's memory and leaves no other stored trace, a Code Mode cell:
-    /// nothing else would tell a later host that it existed.
-    ///
-    /// `lost` is saved under its own id, and the task's task notification
-    /// takes that id (see [`Self::save_end`]). So the notification the owner
-    /// gets is the announcement while the task is unfinished and its
-    /// completion from the moment that is saved, and never both. A later
-    /// host finds whichever is stored among the owner's pending work.
-    ///
-    /// On an error nothing is saved, and the caller does not start or
-    /// keep the work.
-    pub fn announce_loss(&self, id: TaskId, lost: AgentMessage) -> Result<(), BoxError> {
-        let (store, owner) = {
-            let inner = self.inner.lock().expect("task registry mutex poisoned");
-            let entry = inner.entries.get(&id).ok_or("no such background task")?;
-            (Arc::clone(&inner.store), entry.owner)
-        };
-        store.announce_loss(id, owner, &lost)?;
-        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        if let Some(entry) = inner.entries.get_mut(&id) {
-            entry.notice_id = Some(lost.id().to_owned());
-        }
-        Ok(())
-    }
-
     /// Commit the end of task `id`: the session's store saves `notice` as
     /// the message it is delivered as and holds it as waiting for its
-    /// owner, in the step that removes the task's record or replaces its
-    /// announced loss ([`TaskStore::finish`]).
+    /// owner, in the step that removes the task's record
+    /// ([`TaskStore::finish`]).
     ///
     /// The caller then records the terminal status with
     /// [`Self::set_status`]. That order matters: the status flip is what
@@ -3020,15 +2977,11 @@ impl TaskRegistry {
     /// store and this registry can tell, so the caller tries again or
     /// leaves the task to a later host.
     pub fn save_end(&self, id: TaskId, notice: &TaskNotice) -> Result<(), BoxError> {
-        let mut message = notice.to_message();
         let store = {
             let inner = self.inner.lock().expect("task registry mutex poisoned");
-            if let Some(notice_id) = inner.entries.get(&id).and_then(|e| e.notice_id.clone()) {
-                message.set_id(notice_id);
-            }
             Arc::clone(&inner.store)
         };
-        store.finish(id, notice.owner, &message)?;
+        store.finish(id, notice.owner, &notice.to_message())?;
         Ok(())
     }
 
@@ -3488,7 +3441,7 @@ mod task_registry_tests {
         refuse: std::sync::atomic::AtomicBool,
         minted: std::sync::Mutex<Vec<TaskId>>,
         recorded: std::sync::Mutex<Vec<TaskId>>,
-        /// Every notification saved, an announced loss included.
+        /// Every notification saved.
         notices: std::sync::Mutex<Vec<(TaskId, AgentMessage)>>,
         /// What waits for each owner.
         waiting: crate::store::MemoryStore,
@@ -3520,17 +3473,6 @@ mod task_registry_tests {
         fn record(&self, task: &super::RecordedTask) -> Result<(), crate::BoxError> {
             self.refused()?;
             self.recorded.lock().unwrap().push(task.id);
-            Ok(())
-        }
-
-        fn announce_loss(
-            &self,
-            id: TaskId,
-            _: AgentId,
-            lost: &AgentMessage,
-        ) -> Result<(), crate::BoxError> {
-            self.refused()?;
-            self.notices.lock().unwrap().push((id, lost.clone()));
             Ok(())
         }
 
@@ -3660,52 +3602,6 @@ mod task_registry_tests {
         assert!(finished.is_err());
         assert_eq!(registry.status(id), Some(TaskStatus::Running));
         assert_eq!(store.waiting(AgentId::Main).len(), 0);
-    }
-
-    /// A task that lives in the host's memory announces its loss before it
-    /// goes on. Its completion is saved under the announcement's id, so the
-    /// store holds one notification for it at any time. A refused announcement
-    /// is an error, and a refused completion leaves the announcement.
-    #[test]
-    fn an_announced_loss_is_replaced_by_the_completion_under_one_id() {
-        let store = Arc::new(RecordingStore::default());
-        let registry = TaskRegistry::new(Arc::<RecordingStore>::clone(&store));
-        let (id, _) = register(&registry, AgentId::Main, "agent 1");
-        let refuse = |refuse| {
-            store
-                .refuse
-                .store(refuse, std::sync::atomic::Ordering::SeqCst)
-        };
-
-        refuse(true);
-        let lost = crate::interrupted_run_notice(1);
-        assert!(registry.announce_loss(id, lost.clone()).is_err());
-        assert!(store.notices.lock().unwrap().is_empty());
-        refuse(false);
-        registry.announce_loss(id, lost.clone()).expect("announce");
-        assert_eq!(
-            store.waiting(AgentId::Main).len(),
-            0,
-            "an announced loss is for a later host"
-        );
-
-        refuse(true);
-        let ended = TaskStatus::Exited(Some(0));
-        let refused = registry.finish(id, ended, notice(AgentId::Main, id, "report"));
-        assert!(refused.is_err());
-        assert_eq!(store.waiting(AgentId::Main).len(), 0);
-        refuse(false);
-        registry
-            .finish(id, ended, notice(AgentId::Main, id, "report"))
-            .expect("finish");
-
-        let saved = store.notices.lock().unwrap().clone();
-        let ids: Vec<_> = saved.iter().map(|(_, notice)| notice.id()).collect();
-        assert_eq!(ids, [lost.id(), lost.id()], "one id for both saves");
-        let waiting = store.waiting(AgentId::Main);
-        assert_eq!(waiting.len(), 1);
-        assert_eq!(waiting[0].id(), lost.id());
-        assert!(format!("{:?}", waiting[0]).contains("report"));
     }
 
     /// A shutdown ends a recorded task's driver without a kill and drops

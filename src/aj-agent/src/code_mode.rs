@@ -23,6 +23,12 @@ use crate::tool::{
 };
 use crate::{AgentEvent, BoxError, ErasedToolDefinition};
 
+/// What `wait` answers for a cell of an earlier host. Cells are not stored,
+/// so this is where their owner learns of the loss.
+const LOST_CELL: &str = "cell not found in this live agent session. A cell that was open when \
+     its session ended is lost: its state is gone, with any result that was not collected. \
+     Tool calls it had made may or may not have run.";
+
 pub(crate) fn eligible(model: &ModelInfo, provider: &dyn aj_models::provider::Provider) -> bool {
     static CATALOG: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../vendor/codex-code-mode/models.json"))
@@ -364,7 +370,7 @@ impl CodeMode {
             let cell_id = protocol::CellId::new(
                 args.cell_id
                     .strip_prefix(&self.shared.prefix)
-                    .ok_or("cell not found in this live agent session")?
+                    .ok_or(LOST_CELL)?
                     .to_owned(),
             );
             let response = if args.terminate {
@@ -396,9 +402,6 @@ impl CodeMode {
         if let Some(status) = status {
             self.shared.finish(&cell_id, status, &outcome);
         } else if let Err(error) = self.track_yielded(&cell_id, &outcome) {
-            // A cell that stays open is owed a notice if this host ends
-            // first, and that notice could not be saved. The cell is
-            // ended instead of left running unannounced.
             let response = self.runtime.terminate(cell_id.clone().into()).await?;
             let terminated = render(self.shared.public_response(response.into()));
             self.shared
@@ -411,10 +414,10 @@ impl CodeMode {
         Ok(outcome)
     }
 
-    /// Give a cell that yielded its background task, once. The task is
-    /// announced before anyone is told the cell is open (see
-    /// [`crate::TaskRegistry::announce_loss`]): a cell lives in this
-    /// host's memory, and its owner is told once if the host ends first.
+    /// Give a cell that yielded its background task, once. A cell lives in
+    /// this host's memory and nothing is stored for it while it is open: an
+    /// owner that asks a later host for it is told it was lost
+    /// ([`LOST_CELL`]).
     fn track_yielded(
         &self,
         cell_id: &protocol::CellId,
@@ -461,24 +464,6 @@ impl CodeMode {
             cell.call_id.clone(),
             label.clone(),
         );
-        let mut lost = TaskNotice {
-            owner: ctx.agent_id,
-            task_id: id,
-            kind: kind.clone(),
-            label: label.clone(),
-            status: TaskStatus::Exited(None),
-            body: format!(
-                "Code Mode cell {public_id} was lost: the session ended while it was open. \
-                 Its state is gone, with any result that was not collected. Tool calls it \
-                 had made may or may not have run."
-            ),
-        }
-        .to_message();
-        lost.set_id(format!("cell-{public_id}-end"));
-        if let Err(error) = ctx.task_registry.announce_loss(id, lost) {
-            registration.abandon();
-            return Err(error);
-        }
         let (done, mut completed) = watch::channel(None);
         cell.task = Some((id, done));
         let runtime = Arc::clone(&self.runtime);
@@ -511,8 +496,6 @@ impl CodeMode {
                 TaskStatus::Exited(_) | TaskStatus::CaptureFailed(_) => "failed",
                 TaskStatus::Running => "is still running",
             };
-            // An end that cannot be saved leaves the announced loss as
-            // the cell's account, which the next open delivers.
             events.finished(status, TaskNotice {
                 owner: events.owner(), task_id: id, kind, label,
                 status, body: format!("Code Mode cell {public_id} {description}."),

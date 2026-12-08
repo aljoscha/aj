@@ -300,13 +300,13 @@ the run and queues its report without rerunning the child. Repeated recovery
 does not duplicate either the end record or the notification
 ([sub-agent steering](subagent-steering-spec.md), section 4).
 
-A Code Mode cell that yielded and was open when the host ended is reported
-to its owner once:
+Nothing is stored for a Code Mode cell that yielded and was open when the
+host ended. A `wait` for it in a later host fails and says so:
 
 ```
-Code Mode cell <id> was lost: the session ended while it was open. Its
-state is gone, with any result that was not collected. Tool calls it had
-made may or may not have run.
+cell not found in this live agent session. A cell that was open when its
+session ended is lost: its state is gone, with any result that was not
+collected. Tool calls it had made may or may not have run.
 ```
 
 A cell that never yielded belongs to its `exec` call, which the open answers

@@ -1580,10 +1580,6 @@ mod tests {
             Ok(())
         }
 
-        fn announce_loss(&self, _: TaskId, _: AgentId, _: &AgentMessage) -> Result<(), BoxError> {
-            Ok(())
-        }
-
         fn finish(
             &self,
             id: TaskId,

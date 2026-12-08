@@ -353,19 +353,6 @@ impl Journal {
         retry_busy_blocking(|| self.writer().start_task(task))
     }
 
-    /// Save `lost` as the notification `owner` gets if this host ends
-    /// before one of its tasks does. It is for a later host, which reads
-    /// it when it opens the session. This host's agent is not shown it:
-    /// the task's end replaces it ([`Self::finish_task`] under the same
-    /// id), and that is what the agent is given.
-    pub fn announce_task_loss(
-        &self,
-        owner: AgentId,
-        lost: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        retry_busy_blocking(|| self.writer().announce_task_loss(owner, lost))
-    }
-
     /// End task `id` of `owner`: remove its record, if it has one, and
     /// save its notification in one transaction, then hold the
     /// notification as waiting for the owner's agent. On an error nothing

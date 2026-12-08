@@ -155,12 +155,11 @@ async fn a_second_recovery_equals_the_first() {
     revived.host.shutdown().await;
 }
 
-/// A Code Mode cell that was open when its host died is gone, and the agent
-/// that started it is told once. The cell announces its loss when it
-/// becomes a background task, so the next open finds the notice among the
-/// owner's pending work.
+/// A Code Mode cell that was open when its host died is gone. Nothing is
+/// stored for an open cell, so the next host restores no task and holds no
+/// notice, and the agent that started the cell is told when it asks for it.
 #[tokio::test]
-async fn an_open_cell_lost_with_its_host_is_reported_once() {
+async fn an_open_cell_lost_with_its_host_is_reported_to_a_wait() {
     let scratch = TempDir::new().unwrap();
     let never = scratch.path().join("never");
     let source = format!(
@@ -175,12 +174,15 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
         is_raw: true,
         arguments: serde_json::json!(source),
     })];
-    let script = vec![exec, finalized_text_message("the cell is open")];
-    let mut run = snapshot(scripted(script, 0, Duration::ZERO));
-    let model = Arc::make_mut(&mut run.main.model_info);
-    model.id = "gpt-6-astra".into();
-    model.api = "openai-responses".into();
-    run.main.model_key = (model.provider.clone(), model.id.clone());
+    let code_mode = |script| {
+        let mut run = snapshot(scripted(script, 0, Duration::ZERO));
+        let model = Arc::make_mut(&mut run.main.model_info);
+        model.id = "gpt-6-astra".into();
+        model.api = "openai-responses".into();
+        run.main.model_key = (model.provider.clone(), model.id.clone());
+        run
+    };
+    let run = code_mode(vec![exec, finalized_text_message("the cell is open")]);
     let harness = Harness::with_run_config(run, vec![], None, None);
     harness.config.lock().unwrap().code_mode = true;
     let session = harness.create().await;
@@ -191,19 +193,29 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
     let handles = harness.host.local_handles(&session).await.unwrap();
     let tasks = handles.task_registry.snapshot();
     assert_eq!(tasks.len(), 1, "{tasks:?}");
-    assert!(matches!(tasks[0].kind, TaskKind::CodeMode { .. }));
+    let TaskKind::CodeMode { cell_id: cell } = tasks[0].kind.clone() else {
+        panic!("a Code Mode task: {tasks:?}");
+    };
     assert_eq!(tasks[0].status, TaskStatus::Running);
     assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
     let rows = harness.persistence.stored_rows(&session);
-    let queued: Vec<_> = rows
-        .iter()
-        .filter(|row| row.starts_with("pending"))
-        .collect();
-    assert_eq!(queued.len(), 1, "the cell announced its loss: {rows:?}");
-    assert!(queued[0].contains("was lost"), "{rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.starts_with("pending")),
+        "an open cell stores nothing: {rows:?}"
+    );
     drop((handles, client));
 
-    let revived = harness.revive(vec![finalized_text_message("noted")]);
+    let mut wait = finalized_text_message("");
+    wait.stop_reason = StopReason::ToolUse;
+    wait.content = vec![AssistantContent::ToolCall(ToolCall {
+        id: "call-wait".into(),
+        name: "wait".into(),
+        is_raw: false,
+        arguments: serde_json::json!({"cell_id": cell}),
+    })];
+    let run = code_mode(vec![wait, finalized_text_message("noted")]);
+    let revived = harness.revive_with_run_config(run, None, LIST_WINDOW);
+    revived.config.lock().unwrap().code_mode = true;
     let Harness { host, .. } = harness;
     drop(host);
     let handles = bounded("the next host to open the session", async {
@@ -217,24 +229,20 @@ async fn an_open_cell_lost_with_its_host_is_reported_once() {
     .await;
     let tasks = &handles.task_registry;
     assert!(tasks.snapshot().is_empty(), "the cell is not restored");
-    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 1);
+    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
+    drop(handles);
     let mut client = Client::attach(&revived.host, &session).await;
-    command(&revived, &session, Command::Continue).await;
+    revived.prompt(&session, "collect the cell").await;
     client.pump_until_idle().await;
-    let notices = delivered(&revived, &session).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(
-        notices[0].contains("was lost") && notices[0].contains("Its state is gone"),
-        "{notices:?}"
+    let stored = revived.stored(&session).to_string();
+    assert_eq!(
+        stored
+            .matches("A cell that was open when its session ended is lost")
+            .count(),
+        1,
+        "the wait is told the cell was lost"
     );
     revived.host.shutdown().await;
-
-    let third = revived.revive(Vec::new());
-    let handles = third.host.local_handles(&session).await.unwrap();
-    assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
-    assert_eq!(delivered(&third, &session).await.len(), 1, "told once");
-    drop(handles);
-    third.host.shutdown().await;
 }
 
 /// Quit is a crash: a host that shuts down in the middle of a turn leaves

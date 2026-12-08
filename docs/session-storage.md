@@ -161,9 +161,9 @@ The end of a task is tried four times over seven seconds. A task whose end is
 still not saved is left to the next open.
 
 Between tries nothing is held: not the session's connection and, where the
-caller can wait without one, not a thread. A task's record, its ID and the
-announced loss of a Code Mode cell are written where the host cannot wait
-that way, so those hold their thread for up to the five seconds.
+caller can wait without one, not a thread. A task's record and its ID are
+written where the host cannot wait that way, so those hold their thread for up
+to the five seconds.
 
 An import and what an open settles wait up to five seconds in place and then
 fail with nothing changed.

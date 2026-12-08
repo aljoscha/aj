@@ -1053,9 +1053,8 @@ impl TaskEventSink {
     /// again for as long as [`crate::TASK_END_SAVE_RETRIES`] says. From
     /// `true` on the notification waits for the owner in the session's
     /// store. `false` means the end is not saved and the driver lets go
-    /// of the task: its owner is told nothing by this host, and what the
-    /// store holds, the task's record or its announced loss, is the
-    /// account a later host settles. A session that ends meanwhile is not
+    /// of the task: its owner is told nothing by this host, and the task's
+    /// record, if it has one, is the account a later host settles. A session that ends meanwhile is not
     /// waited out.
     pub async fn save_end(&self, notice: &TaskNotice) -> bool {
         let mut retries = crate::TASK_END_SAVE_RETRIES.iter();
