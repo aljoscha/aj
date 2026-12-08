@@ -20,7 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::BoxError;
-use crate::events::{AgentId, AgentSettings, SubAgentConclusion};
+use crate::events::{AgentId, AgentSettings};
 use crate::message::AgentMessage;
 use crate::queue::{WaitingKind, WaitingList};
 
@@ -43,6 +43,18 @@ pub struct SubAgentStart {
     pub call_id: Option<String>,
     pub background: bool,
     pub settings: AgentSettings,
+}
+
+/// How a sub-agent's run ended, as it is stored.
+#[derive(Debug, Clone, Copy)]
+pub enum RunEnd<'a> {
+    /// With the child's final response, which must end its turn. The
+    /// response is stored on the child's thread ahead of the end record,
+    /// whose report and conclusion the store reads from it (see
+    /// [`crate::sub_agent_outcome`]).
+    Reported(&'a AgentMessage),
+    /// Without a report. The text says why.
+    Failed(&'a str),
 }
 
 /// How a turn ended, as its agent tells the store.
@@ -76,30 +88,16 @@ pub trait SessionStore: Send + Sync {
     /// Store the start of a sub-agent run, which starts the run's thread.
     fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, u64>;
 
-    /// Store the response and, if its run is open, its end and parent notice
-    /// atomically. The caller supplies a successful terminal response without
-    /// tool calls and the outcome extracted from that response. Returns whether
-    /// this commit ended the run. A missing run is an error. Later responses
-    /// append only their message.
-    fn sub_agent_response<'a>(
-        &'a self,
-        child: usize,
-        message: &'a AgentMessage,
-        outcome: &'a crate::SubAgentOutcome,
-        notification: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, bool>;
-
-    /// Store how sub-agent `child`'s run ended and what `parent` was
-    /// handed. Commit a background run’s `notification` to its parent in the
-    /// same transaction. `None` when the run has no thread to end.
+    /// Store that sub-agent `child`'s run ended, and how, with
+    /// `notification` waiting for the agent that spawned it, in one commit.
+    /// A run ends once: an error for a run that ended already, and for a
+    /// child that has no run.
     fn sub_agent_end<'a>(
         &'a self,
-        parent: AgentId,
         child: usize,
-        conclusion: SubAgentConclusion,
-        report: &'a str,
+        end: RunEnd<'a>,
         notification: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, Option<u64>>;
+    ) -> StoreFuture<'a, ()>;
 
     /// Store the writes of one Code Mode execution on `agent`'s thread.
     fn code_mode_store<'a>(
@@ -133,7 +131,7 @@ mod memory {
 
     use aj_models::types::{Message, ToolResultMessage, UserContent};
 
-    use super::{SessionStore, StoreFuture, SubAgentStart, TurnEnd};
+    use super::{RunEnd, SessionStore, StoreFuture, SubAgentStart, TurnEnd};
     use crate::error::BoxError;
     use crate::events::{AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, AgentMessageKind, TaskNotification};
@@ -150,7 +148,6 @@ mod memory {
         },
         SubAgentStart(SubAgentStart),
         SubAgentEnd {
-            parent: AgentId,
             child: usize,
             conclusion: SubAgentConclusion,
             report: String,
@@ -322,66 +319,46 @@ mod memory {
             Box::pin(async move { Ok(self.store(Stored::SubAgentStart(start.clone()))) })
         }
 
-        fn sub_agent_response<'a>(
+        fn sub_agent_end<'a>(
             &'a self,
             child: usize,
-            message: &'a AgentMessage,
-            outcome: &'a crate::SubAgentOutcome,
+            end: RunEnd<'a>,
             notification: Option<&'a AgentMessage>,
-        ) -> StoreFuture<'a, bool> {
+        ) -> StoreFuture<'a, ()> {
             Box::pin(async move {
                 let stored = self.stored();
-                if !stored.iter().any(
-                    |entry| matches!(entry, Stored::SubAgentStart(start) if start.child == child),
+                let has = |wanted: &dyn Fn(&Stored) -> bool| stored.iter().any(wanted);
+                if !has(
+                    &|entry| matches!(entry, Stored::SubAgentStart(start) if start.child == child),
                 ) {
                     return Err("sub-agent has no run".into());
                 }
-                let ended = stored.iter().any(
-                    |entry| matches!(entry, Stored::SubAgentEnd { child: n, .. } if *n == child),
-                );
-                self.store(Stored::Message {
-                    agent: AgentId::Sub(child),
-                    message: message.clone(),
-                });
-                if !ended {
-                    self.store(Stored::SubAgentEnd {
-                        parent: AgentId::Main,
-                        child,
-                        conclusion: outcome.conclusion,
-                        report: outcome.text.clone(),
-                    });
-                    if let Some(notification) = notification {
-                        self.notify(AgentId::Main, notification.clone());
-                    }
-                }
-                Ok(!ended)
-            })
-        }
-
-        fn sub_agent_end<'a>(
-            &'a self,
-            parent: AgentId,
-            child: usize,
-            conclusion: SubAgentConclusion,
-            report: &'a str,
-            notification: Option<&'a AgentMessage>,
-        ) -> StoreFuture<'a, Option<u64>> {
-            let report = report.to_string();
-            Box::pin(async move {
-                if self.stored().iter().any(
-                    |entry| matches!(entry, Stored::SubAgentEnd { child: n, .. } if *n == child),
+                if has(
+                    &|entry| matches!(entry, Stored::SubAgentEnd { child: n, .. } if *n == child),
                 ) {
                     return Err("sub-agent already has its end record".into());
                 }
-                if let Some(notification) = notification {
-                    self.notify(parent, notification.clone());
-                }
-                Ok(Some(self.store(Stored::SubAgentEnd {
-                    parent,
+                let (conclusion, report) = match end {
+                    RunEnd::Reported(response) => {
+                        let outcome = crate::sub_agent_outcome(std::slice::from_ref(response))?;
+                        self.store(Stored::Message {
+                            agent: AgentId::Sub(child),
+                            message: response.clone(),
+                        });
+                        (outcome.conclusion, outcome.text)
+                    }
+                    RunEnd::Failed(report) => (SubAgentConclusion::Failed, report.to_owned()),
+                };
+                self.store(Stored::SubAgentEnd {
                     child,
                     conclusion,
                     report,
-                })))
+                });
+                // Sub-agents spawn none, so the parent is the main agent.
+                if let Some(notification) = notification {
+                    self.notify(AgentId::Main, notification.clone());
+                }
+                Ok(())
             })
         }
 

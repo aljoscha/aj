@@ -72,7 +72,7 @@ use aj_agent::bus::{EventSubscriptions, SubscriptionHandle, listener_from_sync};
 use aj_agent::events::{AgentEvent, AgentId, CompactionReason, SubAgentConclusion};
 use aj_agent::message::AgentMessage;
 use aj_agent::queue::{QueueEdit, WaitingKind, WaitingList};
-use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart, TurnEnd};
+use aj_agent::store::{RunEnd, SessionStore, StoreFuture, SubAgentStart, TurnEnd};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 
@@ -610,36 +610,31 @@ impl SessionStore for Journal {
         })
     }
 
-    fn sub_agent_response<'a>(
-        &'a self,
-        child: usize,
-        message: &'a AgentMessage,
-        outcome: &'a aj_agent::SubAgentOutcome,
-        notification: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, bool> {
-        Box::pin(async move {
-            Ok(self
-                .record(|log| log.append_subagent_response(child, message, outcome, notification))
-                .await?)
-        })
-    }
-
     fn sub_agent_end<'a>(
         &'a self,
-        _parent: AgentId,
         child: usize,
-        conclusion: SubAgentConclusion,
-        report: &'a str,
+        end: RunEnd<'a>,
         notification: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, Option<u64>> {
+    ) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            let seq = self
-                .record(|log| {
-                    let entry = log.append_subagent_end(child, conclusion, report, notification)?;
-                    Ok(entry.map(|entry| entry.seq))
-                })
-                .await?;
-            Ok(seq)
+            self.record(|log| {
+                match end {
+                    RunEnd::Reported(response) => {
+                        log.append_subagent_report(child, response, notification)?;
+                    }
+                    RunEnd::Failed(report) => {
+                        let failed = SubAgentConclusion::Failed;
+                        log.append_subagent_end(child, failed, report, notification)?
+                            .ok_or_else(|| {
+                                let why = format!("sub-agent {child} has no run on this branch");
+                                SessionError::InvalidAppend(why)
+                            })?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(())
         })
     }
 
@@ -1217,8 +1212,11 @@ mod tests {
         for (n, conclusion, expected) in cases {
             agent.start(sub_start(n, "task")).await.expect("start");
             assert_eq!(turns.turn(AgentId::Sub(n)), crate::TurnState::Working);
-            let ended = turns.sub_agent_end(AgentId::Main, n, conclusion, "report", None);
-            ended.await.expect("end the run");
+            let ended = |log: &mut SessionLog| {
+                let ended = log.append_subagent_end(n, conclusion, "report", None)?;
+                Ok(ended.map(drop))
+            };
+            turns.record(ended).await.expect("end the run");
             assert_eq!(turns.turn(AgentId::Sub(n)), expected, "{conclusion:?}");
         }
     }
@@ -1527,13 +1525,8 @@ mod tests {
         agent.message(AgentId::Main, user_msg("hi")).await.unwrap();
         agent.start(sub_start(1, "do thing")).await.unwrap();
         let end = |child, report, notice| {
-            agent.journal.sub_agent_end(
-                AgentId::Main,
-                child,
-                SubAgentConclusion::Failed,
-                report,
-                Some(notice),
-            )
+            let failed = aj_agent::store::RunEnd::Failed(report);
+            agent.journal.sub_agent_end(child, failed, Some(notice))
         };
         agent
             .message(AgentId::Sub(1), assistant_text("partial"))
@@ -1542,10 +1535,9 @@ mod tests {
 
         let notice = aj_agent::interrupted_run_notice(1);
         let before = persistence.committed_writes();
-        let ended = end(1, "sub-agent failed: boom", &notice)
+        end(1, "sub-agent failed: boom", &notice)
             .await
             .expect("store the end");
-        assert!(ended.is_some(), "the end has an entry of its own");
 
         assert_eq!(persistence.committed_writes() - before, 1);
         assert_eq!(agent.journal.waiting(AgentId::Main).notifications(), 1);

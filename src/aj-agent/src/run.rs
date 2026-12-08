@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{AgentId, SubAgentConclusion};
 use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
-use crate::store::SessionStore;
+use crate::store::{RunEnd, SessionStore};
 use crate::tool::{TaskEventSink, TaskKind, TaskNotice, TaskStatus};
 use crate::{BoxError, SubAgentOutcome, TurnError};
 
@@ -208,12 +208,11 @@ impl Run {
         }
         let outcome = crate::sub_agent_outcome(std::slice::from_ref(response))?;
         let notice = self.notice(Ok(&outcome));
-        let ended = store
-            .sub_agent_response(self.child, response, &outcome, notice.as_ref())
+        let end = RunEnd::Reported(response);
+        store
+            .sub_agent_end(self.child, end, notice.as_ref())
             .await?;
-        if ended {
-            self.end(Ok(outcome));
-        }
+        self.end(Ok(outcome));
         Ok(())
     }
 
@@ -226,16 +225,9 @@ impl Run {
         }
         let report = format!("sub-agent failed: {reason}");
         let notice = self.notice(Err(&report));
-        let conclusion = SubAgentConclusion::Failed;
-        // Sub-agents spawn none, so the parent is the main agent.
+        let end = RunEnd::Failed(&report);
         store
-            .sub_agent_end(
-                AgentId::Main,
-                self.child,
-                conclusion,
-                &report,
-                notice.as_ref(),
-            )
+            .sub_agent_end(self.child, end, notice.as_ref())
             .await?;
         self.end(Err(report));
         Ok(())

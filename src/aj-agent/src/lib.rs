@@ -5046,7 +5046,6 @@ mod event_protocol_tests {
             task: String,
         },
         SubAgentEnd {
-            parent: AgentId,
             child: AgentId,
         },
         StreamRetry(AgentId, u32),
@@ -5081,8 +5080,7 @@ mod event_protocol_tests {
                 child: AgentId::Sub(start.child),
                 task: start.task.clone(),
             },
-            Stored::SubAgentEnd { parent, child, .. } => EventLabel::SubAgentEnd {
-                parent: *parent,
+            Stored::SubAgentEnd { child, .. } => EventLabel::SubAgentEnd {
                 child: AgentId::Sub(*child),
             },
             Stored::CodeMode { .. } => EventLabel::Other("CodeModeStore"),
@@ -5583,7 +5581,6 @@ mod event_protocol_tests {
                 kind: "Assistant",
             },
             EventLabel::SubAgentEnd {
-                parent: AgentId::Main,
                 child: AgentId::Sub(1),
             },
             EventLabel::AgentEnd(AgentId::Sub(1)),
@@ -6042,7 +6039,6 @@ mod event_protocol_tests {
                         kind: "Assistant",
                     },
                     EventLabel::SubAgentEnd {
-                        parent: AgentId::Main,
                         child: AgentId::Sub(7)
                     },
                     EventLabel::AgentEnd(AgentId::Sub(7)),
@@ -7326,7 +7322,6 @@ mod event_protocol_tests {
         assert!(stored.iter().any(|stored| matches!(
             stored,
             Stored::SubAgentEnd {
-                parent: AgentId::Main,
                 child: 1,
                 report,
                 conclusion: SubAgentConclusion::Completed,
@@ -7563,19 +7558,11 @@ mod event_protocol_tests {
             .stored()
             .into_iter()
             .filter_map(|stored| match stored {
-                Stored::SubAgentEnd {
-                    parent,
-                    child,
-                    report,
-                    ..
-                } => Some((parent, child, report)),
+                Stored::SubAgentEnd { child, report, .. } => Some((child, report)),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            sub_agent_ends,
-            vec![(AgentId::Main, 1, "sub report".to_string())]
-        );
+        assert_eq!(sub_agent_ends, vec![(1, "sub report".to_string())]);
         // The detached run bracketed itself with `AgentStart(Sub 1)` /
         // `AgentEnd(Sub 1)` on the shared bus — while it ran, the
         // pump's running set covered it, so user submits to the
@@ -8320,23 +8307,6 @@ mod event_protocol_tests {
             })
         }
 
-        fn sub_agent_response<'a>(
-            &'a self,
-            child: usize,
-            message: &'a AgentMessage,
-            _: &'a crate::SubAgentOutcome,
-            _: Option<&'a AgentMessage>,
-        ) -> crate::store::StoreFuture<'a, bool> {
-            Box::pin(async move {
-                if self.refuse_run_end {
-                    return Err("store busy".into());
-                }
-                self.message(AgentId::Sub(child), message).await?;
-                self.note(format!("store end of {child}"));
-                Ok(true)
-            })
-        }
-
         fn sub_agent_start<'a>(
             &'a self,
             start: &'a crate::store::SubAgentStart,
@@ -8346,17 +8316,19 @@ mod event_protocol_tests {
 
         fn sub_agent_end<'a>(
             &'a self,
-            _: AgentId,
             child: usize,
-            _: SubAgentConclusion,
-            _: &'a str,
+            end: crate::store::RunEnd<'a>,
             _notification: Option<&'a AgentMessage>,
-        ) -> crate::store::StoreFuture<'a, Option<u64>> {
+        ) -> crate::store::StoreFuture<'a, ()> {
             Box::pin(async move {
                 if self.refuse_run_end {
                     return Err("store busy".into());
                 }
-                Ok(Some(self.note(format!("store end of {child}"))))
+                if let crate::store::RunEnd::Reported(response) = end {
+                    self.message(AgentId::Sub(child), response).await?;
+                }
+                self.note(format!("store end of {child}"));
+                Ok(())
             })
         }
 

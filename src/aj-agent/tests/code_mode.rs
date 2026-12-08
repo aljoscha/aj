@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use aj_agent::bus::SubscriptionHandle;
 use aj_agent::events::AgentEvent;
-use aj_agent::events::{AgentId, SubAgentConclusion};
+use aj_agent::events::AgentId;
 use aj_agent::hooks::BeforeToolCallOutcome;
 use aj_agent::message::{AgentMessage, AgentMessageKind};
 use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart};
@@ -883,29 +883,17 @@ where
         Box::pin(async { Ok(1) })
     }
 
-    fn sub_agent_response<'a>(
-        &'a self,
-        _: usize,
-        _: &'a AgentMessage,
-        _: &'a aj_agent::SubAgentOutcome,
-        _: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, bool> {
-        Box::pin(async { Ok(true) })
-    }
-
     fn sub_agent_start<'a>(&'a self, _: &'a SubAgentStart) -> StoreFuture<'a, u64> {
         Box::pin(async { Ok(1) })
     }
 
     fn sub_agent_end<'a>(
         &'a self,
-        _: AgentId,
         _: usize,
-        _: SubAgentConclusion,
-        _: &'a str,
-        _notification: Option<&'a AgentMessage>,
-    ) -> StoreFuture<'a, Option<u64>> {
-        Box::pin(async { Ok(Some(1)) })
+        _: aj_agent::store::RunEnd<'a>,
+        _: Option<&'a AgentMessage>,
+    ) -> StoreFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     fn code_mode_store<'a>(

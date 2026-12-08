@@ -2959,10 +2959,6 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
                 text_signature: None,
             }));
         let response = AgentMessage::wire(Message::Assistant(response));
-        let outcome = aj_agent::SubAgentOutcome {
-            text: "done".into(),
-            conclusion: SubAgentConclusion::Completed,
-        };
         let notice = AgentMessage::task_notification(TaskNotification::new(
             "agent 1".into(),
             TaskNotificationKind::Agent,
@@ -3007,9 +3003,17 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
         let before_writes = store.committed_writes();
         let before_turns = stored_turns(&store, &id);
         let mut stream = journal.stream();
-        let ended = journal
-            .sub_agent_response(1, &response, &outcome, Some(&notice))
-            .await;
+        // A response that does not end its turn is no report.
+        let mut aborted = AssistantMessage::empty();
+        aborted.stop_reason = aj_models::types::StopReason::Aborted;
+        let aborted = AgentMessage::wire(Message::Assistant(aborted));
+        let unfinished = aj_agent::store::RunEnd::Reported(&aborted);
+        let refused = journal.sub_agent_end(1, unfinished, None).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("ends its turn"), "{refused}");
+        assert_eq!(store.committed_writes(), before_writes, "{case}");
+        let reported = aj_agent::store::RunEnd::Reported(&response);
+        let ended = journal.sub_agent_end(1, reported, Some(&notice)).await;
         if refusal.is_some() {
             assert!(ended.is_err(), "{case}");
             assert_eq!(store.committed_writes(), before_writes, "{case}");
@@ -3023,7 +3027,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
             assert!(stream.try_recv().is_err(), "refused entries were published");
             continue;
         }
-        assert!(ended.unwrap());
+        ended.unwrap();
         assert_eq!(store.committed_writes(), before_writes + 1);
         assert_eq!(count(), before_count + 2);
         assert_eq!(pending(), 1);
@@ -3039,7 +3043,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
         assert_eq!(end_entry.thread, response_entry.thread);
         assert!(
             matches!(&end_entry.entry.entry, LogEntryKind::SubAgentEnd { conclusion, report }
-            if *conclusion == outcome.conclusion && report == "done")
+            if *conclusion == SubAgentConclusion::Completed && report == "done")
         );
         assert!(stream.try_recv().is_err());
         {
@@ -3057,45 +3061,41 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
                 [("notification", notice.id().to_owned())]
             );
         }
-        // A late kill cannot replace success. A later user-driven response
-        // still appends normally but does not complete or notify a second time.
-        assert!(
-            journal
-                .sub_agent_end(Main, 1, SubAgentConclusion::Failed, "killed", None)
-                .await
-                .is_err()
-        );
-        journal.turn_started(Sub(1)).await.unwrap();
-        let later = AgentMessage::wire(Message::Assistant(AssistantMessage::empty()));
-        let later_notice = AgentMessage::task_notification(TaskNotification::new(
-            "agent 1".into(),
-            TaskNotificationKind::Agent,
-            TaskOutcome::Succeeded,
-            "later".into(),
-        ));
+        // A run ends once. Neither a late kill nor a second report replaces
+        // its end, and neither stores anything.
+        use aj_agent::store::RunEnd;
+        let mut later = AssistantMessage::empty();
+        later
+            .content
+            .push(AssistantContent::Text(aj_models::types::TextContent {
+                text: "later".into(),
+                text_signature: None,
+            }));
+        let later = AgentMessage::wire(Message::Assistant(later));
         let before = store.committed_writes();
-        assert!(
-            !journal
-                .sub_agent_response(1, &later, &outcome, Some(&later_notice))
-                .await
-                .unwrap()
-        );
-        assert_eq!(store.committed_writes(), before + 1);
+        for (child, end) in [
+            (1, RunEnd::Failed("killed")),
+            (1, RunEnd::Reported(&later)),
+            (99, RunEnd::Reported(&later)),
+        ] {
+            let refused = journal.sub_agent_end(child, end, Some(&notice)).await;
+            let refused = refused.unwrap_err().to_string();
+            let why = if child == 1 {
+                "already has its end record"
+            } else {
+                "has no run"
+            };
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert_eq!(store.committed_writes(), before);
+        assert_eq!(count(), before_count + 2);
+        assert_eq!(pending(), 1);
+        assert!(stream.try_recv().is_err());
+        // What the child says in a later turn is a message like any other.
+        journal.turn_started(Sub(1)).await.unwrap();
+        journal.message(Sub(1), &later).await.unwrap();
         assert_eq!(count(), before_count + 3);
         assert_eq!(pending(), 1);
         assert_eq!(journal.turn(Sub(1)), TurnState::Idle);
-        let Committed::Entries(batch, _) = stream.try_recv().unwrap() else {
-            panic!("entries")
-        };
-        assert_eq!(batch.entries.len(), 1);
-        assert_eq!(batch.entries[0].entry.id, later.id());
-        assert!(
-            journal
-                .sub_agent_response(99, &later, &outcome, Some(&notice))
-                .await
-                .is_err()
-        );
-        assert_eq!(store.committed_writes(), before + 1);
-        assert!(stream.try_recv().is_err());
     }
 }

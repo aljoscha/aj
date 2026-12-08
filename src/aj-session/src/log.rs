@@ -2805,18 +2805,19 @@ impl SessionLog {
         entry: LogEntryKind,
         notification: Option<&AgentMessage>,
     ) -> Result<EntryRef, SessionError> {
-        self.put_completion(agent, start_at, entry, notification, None)
-            .map(|(entry, _)| entry)
+        self.put_chain(agent, start_at, entry, None, notification)
     }
 
-    fn put_completion(
+    /// [`Self::put`], with `then` appended after `entry` on its thread in
+    /// the same commit. Returns the last entry written.
+    fn put_chain(
         &mut self,
         agent: Option<AgentId>,
         start_at: Option<EntryId>,
         entry: LogEntryKind,
+        then: Option<LogEntryKind>,
         notification: Option<&AgentMessage>,
-        outcome: Option<&aj_agent::SubAgentOutcome>,
-    ) -> Result<(EntryRef, bool), SessionError> {
+    ) -> Result<EntryRef, SessionError> {
         self.ensure_writable()?;
         let meta = agent.is_none();
         if matches!(entry, LogEntryKind::SystemPrompt { .. }) && !(meta && self.is_empty()) {
@@ -2933,6 +2934,11 @@ impl SessionLog {
         });
 
         let on_draft = matches!(target, Target::Draft);
+        if on_draft && then.is_some() {
+            return Err(SessionError::InvalidAppend(
+                "a draft takes one entry at a time".to_string(),
+            ));
+        }
         if on_draft && (self.holding || !entry.entry.is_work()) {
             // The store sees this entry only when the draft is created,
             // so an id the entry brought is looked up now. A refusal then
@@ -2948,29 +2954,26 @@ impl SessionLog {
             }
             let draft = self.draft.as_mut().expect("the main agent is on a draft");
             draft.entries.push(entry);
-            return Ok((EntryRef { seq: 0, id }, false));
+            return Ok(EntryRef { seq: 0, id });
         }
         // The write creates the draft when it is for it, and when the
         // draft holds entries (see [`Self::write`]).
-        let completion = outcome.map(|outcome| {
-            Arc::new(LogEntry {
+        let mut entries = vec![entry];
+        if let Some(then) = then {
+            entries.push(Arc::new(LogEntry {
                 id: self.mint_id(),
                 parent_id: Some(id.clone()),
                 timestamp: Some(Utc::now()),
                 thread,
                 agent_id,
-                entry: LogEntryKind::SubAgentEnd {
-                    conclusion: outcome.conclusion,
-                    report: outcome.text.clone(),
-                },
-            })
-        });
-        let ended = match self.write(
-            Some((&entry, target)),
+                entry: then,
+            }));
+        }
+        match self.write(
+            Some((&entries, target)),
             notification.map(|notice| aj_agent::queue::Waiting::TaskNotification(notice.clone())),
-            completion.as_ref(),
         ) {
-            Ok(ended) => ended,
+            Ok(()) => {}
             Err(SessionError::Sqlite(SqliteError::EntryExists { .. })) => return Err(duplicate()),
             // Whoever asked ended a run that had ended. Nothing was
             // written, and the log is as good as before.
@@ -2978,14 +2981,12 @@ impl SessionLog {
                 return Err(SessionError::InvalidAppend(error.to_string()));
             }
             Err(error) => return Err(error),
-        };
-        Ok((
-            EntryRef {
-                seq: self.count - u64::from(ended),
-                id,
-            },
-            ended,
-        ))
+        }
+        let last = entries.pop().expect("an entry was written");
+        Ok(EntryRef {
+            seq: self.count,
+            id: last.id.clone(),
+        })
     }
 
     /// The stored thread the main agent is at the end of, `None` on a
@@ -3066,12 +3067,12 @@ impl SessionLog {
     }
 
     /// One transaction of the session: create what the draft is for,
-    /// append `entry` to the thread its target names, and save `input`
+    /// append `entries` in order to the thread their target names, and save `input`
     /// (a prompt or notification) as the main agent's pending work. Then move the threads' ends to the
     /// positions the store answers. Nothing changes here unless the
     /// transaction commits, so a refusal leaves the draft as it was.
     ///
-    /// The draft is created when the write is for it: `entry` goes to it,
+    /// The draft is created when the write is for it: `entries` go to it,
     /// or `input` is its first. The session when the store does not hold
     /// it, the thread, and the draft's entries are then written first, and the
     /// main agent is on the thread from then on. A draft that holds
@@ -3079,19 +3080,18 @@ impl SessionLog {
     /// stored before anything that was appended after them.
     fn write(
         &mut self,
-        entry: Option<(&Arc<LogEntry>, Target)>,
+        entries: Option<(&[Arc<LogEntry>], Target)>,
         input: Option<aj_agent::queue::Waiting>,
-        completion: Option<&Arc<LogEntry>>,
-    ) -> Result<bool, SessionError> {
+    ) -> Result<(), SessionError> {
         let shared = Arc::clone(&self.store);
         let mut shared = shared.lock().expect("SQLite mutex poisoned");
         shared.ensure_writable()?;
         let creates = self.draft.as_ref().is_some_and(|draft| {
-            matches!(entry, Some((_, Target::Draft))) || !draft.entries.is_empty()
+            matches!(entries, Some((_, Target::Draft))) || !draft.entries.is_empty()
         });
-        let appending = entry.is_some();
-        match self.write_locked(&mut shared, entry, input, completion) {
-            Ok(ended) => Ok(ended),
+        let appending = entries.is_some();
+        match self.write_locked(&mut shared, entries, input) {
+            Ok(()) => Ok(()),
             Err(error @ (SqliteError::EntryExists { .. } | SqliteError::RunEnded { .. })) => {
                 Err(error.into())
             }
@@ -3105,14 +3105,18 @@ impl SessionLog {
     fn write_locked(
         &mut self,
         shared: &mut StoreHandle,
-        entry: Option<(&Arc<LogEntry>, Target)>,
-        mut input: Option<aj_agent::queue::Waiting>,
-        mut completion: Option<&Arc<LogEntry>>,
-    ) -> Result<bool, SqliteError> {
+        entries: Option<(&[Arc<LogEntry>], Target)>,
+        input: Option<aj_agent::queue::Waiting>,
+    ) -> Result<(), SqliteError> {
         let for_draft = input
             .as_ref()
             .is_some_and(|item| matches!(item, aj_agent::queue::Waiting::Input(..)))
-            || matches!(entry, Some((_, Target::Draft)));
+            || matches!(entries, Some((_, Target::Draft)));
+        let ends_run = entries.as_ref().is_some_and(|(entries, _)| {
+            let ends =
+                |entry: &Arc<LogEntry>| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. });
+            entries.iter().any(ends)
+        });
         let draft = self.draft.as_ref();
         let draft = draft.filter(|draft| for_draft || !draft.entries.is_empty());
         if shared.store.is_none() {
@@ -3147,46 +3151,27 @@ impl SessionLog {
             }
             None => None,
         };
-        let appended = match &entry {
-            Some((entry, target)) => {
+        let appended = match &entries {
+            Some((entries, target)) => {
                 let thread = match target {
                     Target::Thread(thread) => stored(*thread),
                     Target::Draft => created.as_ref().expect("the draft is created").0,
                     Target::Run { agent, at, .. } => write.start_run(*agent, stored(at.0), at.1)?,
                 };
-                if matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) {
+                if ends_run {
                     write.expect_open_run(thread)?;
                 }
-                // Later user-driven turns still append their response, but
-                // only the transaction that first ends the run may notify.
-                if completion.is_some() {
-                    match write.expect_open_run(thread) {
-                        Ok(()) => {}
-                        Err(SqliteError::RunEnded { .. }) => {
-                            completion = None;
-                            input = None;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                let landed = write.append(thread, &[entry.as_ref()])?;
-                Some((thread, landed[0]))
+                let entries: Vec<&LogEntry> = entries.iter().map(Arc::as_ref).collect();
+                Some((thread, write.append(thread, &entries)?))
             }
             None => None,
-        };
-        let completed = match (completion, &appended) {
-            (Some(end), Some((thread, _))) => Some(write.append(*thread, &[end.as_ref()])?[0]),
-            _ => None,
         };
         let mut saved = None;
         if let Some(item) = input {
             // A child report belongs to the Main thread that spawned it,
             // not whichever branch the user happens to be viewing now.
-            let parent = match entry {
-                Some((entry, Target::Thread(run)))
-                    if completion.is_some()
-                        || matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }) =>
-                {
+            let parent = match entries {
+                Some((_, Target::Thread(run))) if ends_run => {
                     let parent = self
                         .threads
                         .get(run)
@@ -3219,7 +3204,8 @@ impl SessionLog {
             // An entry that carries the id of a pending row delivered it.
             if !held.waiting.is_empty() {
                 let draft = draft.iter().flat_map(|draft| draft.entries.iter());
-                for delivered in draft.chain(entry.iter().map(|(entry, _)| *entry)) {
+                let entries = entries.iter().flat_map(|(entries, _)| entries.iter());
+                for delivered in draft.chain(entries) {
                     held.let_go(&delivered.id);
                 }
             }
@@ -3230,11 +3216,10 @@ impl SessionLog {
                     note_turn(&mut held, *thread, false, landed.turn);
                 }
             }
-            if let (Some((entry, _)), Some((thread, landed))) = (&entry, &appended) {
-                let sub = entry.thread == ThreadKind::Sub;
-                note_turn(&mut held, *thread, sub, landed.turn);
-                if let Some(end) = completed {
-                    note_turn(&mut held, *thread, sub, end.turn);
+            if let (Some((entries, _)), Some((thread, landed))) = (&entries, &appended) {
+                for (entry, landed) in entries.iter().zip(landed) {
+                    let sub = entry.thread == ThreadKind::Sub;
+                    note_turn(&mut held, *thread, sub, landed.turn);
                 }
             }
         }
@@ -3256,7 +3241,7 @@ impl SessionLog {
             main = Some(index);
         }
         let mut started = main.is_some();
-        if let (Some((entry, target)), Some((thread, landed))) = (entry, appended) {
+        if let (Some((entries, target)), Some((thread, landed))) = (entries, appended) {
             let index = match target {
                 Target::Thread(index) => index,
                 Target::Draft => main.expect("the draft is created"),
@@ -3266,11 +3251,9 @@ impl SessionLog {
                     threads.start(AgentId::Sub(agent), Some(thread), Some(at), at_id)
                 }
             };
-            self.land(index, entry, landed.seq);
-            self.committed.push((landed.seq, index, Arc::clone(entry)));
-            if let (Some(end), Some(landed)) = (completion, completed) {
-                self.land(index, end, landed.seq);
-                self.committed.push((landed.seq, index, Arc::clone(end)));
+            for (entry, landed) in entries.iter().zip(landed) {
+                self.land(index, entry, landed.seq);
+                self.committed.push((landed.seq, index, Arc::clone(entry)));
             }
         }
         if started {
@@ -3278,7 +3261,7 @@ impl SessionLog {
             // that started is one of them.
             self.note_runs(shared);
         }
-        Ok(completed.is_some())
+        Ok(())
     }
 
     /// Note that the store committed `entry` at position `seq` of
@@ -3333,7 +3316,7 @@ impl SessionLog {
                     // action it was for and the log stays writable, as
                     // after a refused save of pending work or of a turn
                     // state.
-                    self.write(None, Some(item), None)?;
+                    self.write(None, Some(item))?;
                 } else {
                     self.writer().save_pending(agent, item)?;
                 }
@@ -4267,23 +4250,38 @@ impl SessionLog {
         )
     }
 
-    pub(crate) fn append_subagent_response(
+    /// Record that sub-agent `agent_id`'s run on the selected branch ended
+    /// with `response`, its final response: the response and the end
+    /// record it reports through go to the end of the run's thread in one
+    /// commit, with `notification` waiting as for
+    /// [`Self::append_subagent_end`]. Returns the end record.
+    ///
+    /// Refused as [`SessionError::InvalidAppend`], with nothing stored,
+    /// for a response that does not end a turn and for a run that ended.
+    pub fn append_subagent_report(
         &mut self,
-        child: usize,
-        message: &AgentMessage,
-        outcome: &aj_agent::SubAgentOutcome,
+        agent_id: usize,
+        response: &AgentMessage,
         notification: Option<&AgentMessage>,
-    ) -> Result<bool, SessionError> {
-        self.put_completion(
-            Some(AgentId::Sub(child)),
-            None,
-            LogEntryKind::Message {
-                message: message.clone(),
-            },
-            notification,
-            Some(outcome),
-        )
-        .map(|(_, ended)| ended)
+    ) -> Result<EntryRef, SessionError> {
+        use aj_models::types::Message;
+        let invalid = |why: String| SessionError::InvalidAppend(why);
+        if !matches!(response.as_stored_wire(), Some(Message::Assistant(it)) if it.ends_turn()) {
+            return Err(invalid(
+                "a run reports with a response that ends its turn".into(),
+            ));
+        }
+        let outcome = aj_agent::sub_agent_outcome(std::slice::from_ref(response))
+            .map_err(|error| invalid(error.to_string()))?;
+        let message = LogEntryKind::Message {
+            message: response.clone(),
+        };
+        let end = LogEntryKind::SubAgentEnd {
+            conclusion: outcome.conclusion,
+            report: outcome.text,
+        };
+        let agent = Some(AgentId::Sub(agent_id));
+        self.put_chain(agent, None, message, Some(end), notification)
     }
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,
