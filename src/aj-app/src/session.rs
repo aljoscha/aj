@@ -703,7 +703,7 @@ impl SessionCore {
         agent.seed_usage(usage);
         if run.pending_run.is_some() {
             agent.set_run_notification(move |outcome| {
-                crate::recovery::run_report_notification(n, outcome.conclusion, &outcome.text)
+                aj_agent::run_report_notice(n, outcome.conclusion, &outcome.text)
             });
         }
         let assignment = run

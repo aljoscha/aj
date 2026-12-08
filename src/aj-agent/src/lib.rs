@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod message;
 pub mod projection;
 pub mod queue;
+mod run;
 pub mod sanitize;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
@@ -23,6 +24,7 @@ pub mod types;
 
 pub use assignment::ForegroundAssignment;
 pub use error::BoxError;
+pub use run::{interrupted_run_notice, run_report_notice};
 pub use sanitize::sanitize_terminal_output;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -118,26 +120,6 @@ pub const TASK_END_SAVE_RETRIES: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
-
-/// The notification the parent of background sub-agent `n` gets when the run's
-/// host ended before the run did. The host that finds the run cut short
-/// saves it. Its id is also the id of the run's own task notification.
-/// A sub-agent number is used once per
-/// session and has one background run, so the id names one notification.
-pub fn interrupted_run_notice(n: usize) -> AgentMessage {
-    let mut notice = AgentMessage::task_notification(TaskNotification::new(
-        format!("agent {n}"),
-        TaskNotificationKind::Agent,
-        TaskOutcome::Failed { code: None },
-        format!(
-            "Background agent {n} was interrupted before it finished: the session ended \
-             while it ran. It keeps its history, and the user can continue it by sending \
-             it a message."
-        ),
-    ));
-    notice.set_id(format!("agent-{n}-run-end"));
-    notice
-}
 
 impl TaskNotice {
     /// The transcript message this notification is delivered as, with a fresh id.
@@ -4305,23 +4287,12 @@ impl SessionContextWrapper {
             };
 
             if let Some((started, kind, _)) = &background {
-                let task_id = started.id;
+                let events = started.events.clone();
                 let kind = kind.clone();
-                let owner = started.events.owner();
-                let label = started.events.label().to_string();
                 sub_agent.set_run_notification(move |outcome| {
                     let report = delivered_report(outcome.conclusion, &outcome.text);
-                    let mut notice = TaskNotice {
-                        owner,
-                        task_id,
-                        kind: kind.clone(),
-                        label: label.clone(),
-                        status: TaskStatus::Exited(Some(0)),
-                        body: format!("Background task #{task_id} finished: {label} — {report}"),
-                    }
-                    .to_message();
-                    notice.set_id(interrupted_run_notice(agent_id).id().to_owned());
-                    notice
+                    let status = TaskStatus::Exited(Some(0));
+                    run::task_notice(agent_id, &events, kind.clone(), status, &report)
                 });
             }
 
@@ -4610,17 +4581,7 @@ async fn drive_background_agent(run: BackgroundAgentRun) {
                 TaskStatus::Exited(Some(1))
             };
             let outcome_text = if killed { "killed" } else { &report };
-            let label = events.label().to_string();
-            let mut notification = TaskNotice {
-                owner: events.owner(),
-                task_id,
-                kind,
-                label: label.clone(),
-                status,
-                body: format!("Background task #{task_id} finished: {label} — {outcome_text}"),
-            }
-            .to_message();
-            notification.set_id(interrupted_run_notice(agent_id).id().to_owned());
+            let notification = run::task_notice(agent_id, &events, kind, status, outcome_text);
             if let Err(error) = store
                 .sub_agent_end(
                     parent,

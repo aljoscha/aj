@@ -526,32 +526,9 @@ pub(crate) fn finish_restored_run(
             Err(error) => (SubAgentConclusion::Failed, error.to_string()),
         },
     };
-    let notice = run_report_notification(n, conclusion, &report);
+    let notice = aj_agent::run_report_notice(n, conclusion, &report);
     log.append_subagent_end(n, conclusion, &report, Some(&notice))?;
     Ok(true)
-}
-
-pub(crate) fn run_report_notification(
-    n: usize,
-    conclusion: SubAgentConclusion,
-    report: &str,
-) -> AgentMessage {
-    use aj_agent::message::{TaskNotification, TaskNotificationKind, TaskOutcome};
-    let mut notice = AgentMessage::task_notification(TaskNotification::new(
-        format!("agent {n}"),
-        TaskNotificationKind::Agent,
-        if conclusion == SubAgentConclusion::Failed {
-            TaskOutcome::Failed { code: None }
-        } else {
-            TaskOutcome::Succeeded
-        },
-        format!(
-            "Sub-agent {n} finished: {}",
-            aj_agent::delivered_report(conclusion, report)
-        ),
-    ));
-    notice.set_id(format!("agent-{n}-run-end"));
-    notice
 }
 
 /// Pick up an abandoned turn without ending its assignment. A completed
