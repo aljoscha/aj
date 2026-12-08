@@ -1591,12 +1591,7 @@ impl Agent {
             // failed otherwise is retried or ends the turn, and the
             // transcript does not take it.
             let message = AgentMessage::wire(Message::Assistant(final_message.clone()));
-            let completed = !final_was_error
-                && !aborted_during_stream
-                && !final_message
-                    .content
-                    .iter()
-                    .any(|c| matches!(c, AssistantContent::ToolCall(_)));
+            let completed = !final_was_error && final_message.ends_turn();
             if completed && let AgentId::Sub(child) = self.agent_id {
                 self.check_code_mode_store()?;
                 let outcome =

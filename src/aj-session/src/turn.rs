@@ -100,7 +100,7 @@ impl TurnState {
 /// for example, has its end stored by its agent (see
 /// [`aj_agent::store::SessionStore::turn_ended`]).
 pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
-    use aj_models::types::{AssistantContent, Message, StopReason};
+    use aj_models::types::{Message, StopReason};
     match &entry.entry {
         crate::LogEntryKind::SubAgentSpawn { .. } => Some(TurnState::Working),
         crate::LogEntryKind::SubAgentEnd { conclusion, .. } => Some(match conclusion {
@@ -110,16 +110,15 @@ pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
         crate::LogEntryKind::CompactionFailed { .. } => Some(TurnState::Stopped),
         crate::LogEntryKind::Message { message } => match message.as_stored_wire() {
             Some(Message::Assistant(assistant)) => {
-                let calls =
-                    |content: &AssistantContent| matches!(content, AssistantContent::ToolCall(_));
                 if assistant.stop_reason == StopReason::Aborted {
                     Some(TurnState::Stopped)
-                } else if !assistant.stop_reason.completed() {
-                    None
-                } else if assistant.content.iter().any(calls) {
-                    Some(TurnState::Working)
-                } else {
+                } else if assistant.ends_turn() {
                     Some(TurnState::Idle)
+                } else {
+                    assistant
+                        .stop_reason
+                        .completed()
+                        .then_some(TurnState::Working)
                 }
             }
             Some(Message::User(_) | Message::ToolResult(_)) => Some(TurnState::Working),

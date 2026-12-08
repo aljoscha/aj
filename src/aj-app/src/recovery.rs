@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use aj_agent::events::{AgentId, SubAgentConclusion};
 use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::AgentMessage;
-use aj_models::types::{AssistantContent, Message, StopReason, ToolResultMessage, UserMessage};
+use aj_models::types::{Message, StopReason, ToolResultMessage, UserMessage};
 use aj_session::{
     LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
     answer_tool_call, repair_interrupted_tool_uses, unanswered_spawns, unanswered_tool_calls,
@@ -492,10 +492,9 @@ fn last_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
 }
 
 fn completed_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
-    last_run_message(run).filter(|message| matches!(message.as_stored_wire(),
-        Some(Message::Assistant(response))
-            if matches!(response.stop_reason, StopReason::Stop | StopReason::Length)
-                && !response.content.iter().any(|block| matches!(block, AssistantContent::ToolCall(_)))))
+    last_run_message(run).filter(|message| {
+        matches!(message.as_stored_wire(), Some(Message::Assistant(response)) if response.ends_turn())
+    })
 }
 
 /// Finish a restored run and queue its report in the same commit. The end

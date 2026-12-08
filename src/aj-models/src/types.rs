@@ -935,6 +935,17 @@ impl ToolResultMessage {
 }
 
 impl AssistantMessage {
+    /// Whether this response ends its agent's turn: it completed and calls
+    /// no tool, so nothing is left for the model to answer. A provider can
+    /// report `ToolUse` without a parsed call, and that ends the turn too.
+    pub fn ends_turn(&self) -> bool {
+        self.stop_reason.completed()
+            && !self
+                .content
+                .iter()
+                .any(|content| matches!(content, AssistantContent::ToolCall(_)))
+    }
+
     /// Create a default/empty assistant message (useful as a partial during
     /// streaming).
     pub fn empty() -> Self {
