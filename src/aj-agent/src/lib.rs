@@ -3,7 +3,6 @@
 // durable through the session's [`store::SessionStore`], and announces
 // what is in flight on its [`bus::EventBus`]. A host owns the session
 // store and sends its clients both.
-mod assignment;
 pub mod bus;
 mod code_mode;
 pub mod error;
@@ -22,9 +21,8 @@ pub mod test_scratch;
 pub mod tool;
 pub mod types;
 
-pub use assignment::ForegroundAssignment;
 pub use error::BoxError;
-pub use run::{interrupted_run_notice, run_report_notice};
+pub use run::{Run, RunOutcome, interrupted_run_notice, run_report_notice};
 pub use sanitize::sanitize_terminal_output;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -188,8 +186,6 @@ pub struct AgentSeed {
     pub code_mode_store: BTreeMap<String, serde_json::Value>,
 }
 
-type RunNotification = Arc<dyn Fn(&SubAgentOutcome) -> AgentMessage + Send + Sync>;
-
 /// A sub-agent's single-turn result, returned by [`Agent::run_single_turn`]
 /// and delivered to the parent.
 ///
@@ -331,13 +327,10 @@ pub struct Agent {
     /// [`Agent::set_sub_agent_registry`]. Sub-agents never read it
     /// (they can't spawn), and one-shot callers leave it empty.
     sub_agent_registry: SubAgentRegistry,
-    /// Present only while this child's foreground caller owns its assignment.
-    assignment: Option<Arc<ForegroundAssignment>>,
-    /// How an open run reports when no live tool call consumes its outcome.
-    run_notification: Option<RunNotification>,
-    /// Immutable outcome committed for this run. A cancelled caller reads it
-    /// after joining a continuation that may have committed during the cancel.
-    committed_report: Option<SubAgentOutcome>,
+    /// This sub-agent's run, which its turns end (see [`Run`]). It stays
+    /// after the run ended, when its turns are ordinary ones. `None` for
+    /// the main agent, and for a sub-agent a host built whose run ended.
+    run: Option<Arc<Run>>,
     /// The session's registry of background tasks, which this agent and
     /// its sub-agents start theirs in. The host holds a clone to observe
     /// and kill tasks.
@@ -445,9 +438,7 @@ impl Agent {
             before_continuation: None,
             block_images: false,
             sub_agent_registry: SubAgentRegistry::default(),
-            assignment: None,
-            run_notification: None,
-            committed_report: None,
+            run: None,
             task_registry,
             goal_control: None,
             goal_admission: None,
@@ -647,14 +638,17 @@ impl Agent {
         self.session_state.account_usage(delta);
     }
 
-    /// Rebuild the lifetime of a foreground assignment whose caller was lost.
-    /// The final response releases this gate after committing its report.
-    /// A host that ends the run without a response releases it after that commit.
-    /// Install only while constructing a restored agent, before any turn runs.
-    pub fn restore_foreground_assignment(&mut self) -> Arc<ForegroundAssignment> {
-        let assignment = ForegroundAssignment::restored();
-        self.assignment = Some(Arc::clone(&assignment));
-        assignment
+    /// Give this sub-agent the unfinished run a host found stored for it,
+    /// whose call or task did not survive. Its parent waits for a
+    /// `foreground` one. Install only while building the agent, before any
+    /// turn runs.
+    pub fn restore_run(&mut self, foreground: bool) -> Arc<Run> {
+        let AgentId::Sub(child) = self.agent_id else {
+            panic!("only a sub-agent has a run");
+        };
+        let run = Run::restored(child, foreground);
+        self.run = Some(Arc::clone(&run));
+        run
     }
 
     /// Borrow the agent's in-memory transcript. The binary uses
@@ -1195,8 +1189,6 @@ impl Agent {
         prompt: Option<AgentMessage>,
         stored: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), TurnError> {
-        let mut assignment_guard =
-            assignment::AssignmentTurnGuard(self.assignment.clone().filter(|a| a.is_pending()));
         self.store
             .turn_started(self.agent_id)
             .await
@@ -1207,7 +1199,7 @@ impl Agent {
         self.bus
             .emit(AgentEvent::AgentStart {
                 agent_id: self.agent_id,
-                assignment_pending: self.assignment.as_ref().is_some_and(|a| a.is_pending()),
+                assignment_pending: self.run.as_ref().is_some_and(|run| run.is_pending()),
             })
             .await;
 
@@ -1238,28 +1230,24 @@ impl Agent {
             outcome = Err(TurnError::Fatal(error));
         }
 
-        let reply = if matches!(outcome, Err(TurnError::Aborted)) {
-            None
-        } else {
-            assignment_guard.0.as_ref().and_then(|a| a.take_reply())
-        };
+        // A turn that failed may end its run with it. The end is stored
+        // before `AgentEnd` says whether the parent still waits. A store
+        // that refuses it leaves the run open, and whoever joins this turn
+        // tries again and fails over the refusal.
+        if let (Some(run), Err(error)) = (&self.run, &outcome)
+            && let Err(refused) = run.turn_failed(&*self.store, error).await
+        {
+            tracing::warn!("could not end the sub-agent's run: {refused:#}");
+        }
 
         let waiting = outcome.is_ok() && self.session_state.lock().wait_requested;
         self.bus
             .emit(AgentEvent::AgentEnd {
                 agent_id: self.agent_id,
                 waiting,
-                assignment_pending: self.assignment.as_ref().is_some_and(|a| a.is_pending()),
+                assignment_pending: self.run.as_ref().is_some_and(|run| run.is_pending()),
             })
             .await;
-
-        if let Some(reply) = reply {
-            let _ = reply.send(match &outcome {
-                Ok(()) => self.sub_agent_outcome(),
-                Err(err) => Err(err.to_string().into()),
-            });
-        }
-        assignment_guard.0 = None;
 
         outcome
     }
@@ -1308,10 +1296,10 @@ impl Agent {
                     biased;
                     _ = self.cancellation.cancelled() => {
                         for (_, pending) in &assignments { pending.cancel(); }
-                        for (_, pending) in &assignments { pending.wait_report().await; }
+                        for (_, pending) in &assignments { pending.ended().await; }
                         return Err(TurnError::Aborted);
                     }
-                    _ = assignment.wait_report() => {}
+                    _ = assignment.ended() => {}
                 }
             }
             // The child reports were committed while this turn waited.
@@ -1328,26 +1316,20 @@ impl Agent {
     /// transcript, runs the round loop, and returns the
     /// final assistant text the sub-agent produced.
     pub async fn run_single_turn(&mut self, prompt: String) -> Result<SubAgentOutcome, BoxError> {
-        let prompt = AgentMessage::wire(Message::User(UserMessage::text(prompt)));
-        let already_completed = self.committed_report.is_some();
-        let ended = self.run_top_level_turn(Some(prompt), None).await;
-        if !already_completed && let Some(outcome) = &self.committed_report {
-            if let Err(error) = ended {
-                tracing::warn!("turn failed after its run completed: {error}");
-            }
-            return Ok(outcome.clone());
+        let open = self.run.clone().filter(|run| !run.is_ended());
+        let turn = self.run_turn(prompt).await;
+        // The turn that ended the run reports as the run did.
+        if let Some(outcome) = open.as_ref().and_then(|run| run.outcome()) {
+            return outcome.clone().map_err(Into::into);
         }
-        ended?;
+        turn?;
         self.sub_agent_outcome()
     }
 
-    /// Configure delivery of an open run's report. The notification commits
-    /// with its successful final response and run end, before any wake.
-    pub fn set_run_notification(
-        &mut self,
-        build: impl Fn(&SubAgentOutcome) -> AgentMessage + Send + Sync + 'static,
-    ) {
-        self.run_notification = Some(Arc::new(build));
+    /// Run one turn that starts with `prompt`.
+    async fn run_turn(&mut self, prompt: String) -> Result<(), TurnError> {
+        let prompt = AgentMessage::wire(Message::User(UserMessage::text(prompt)));
+        self.run_top_level_turn(Some(prompt), None).await
     }
 
     fn sub_agent_outcome(&self) -> Result<SubAgentOutcome, BoxError> {
@@ -1574,25 +1556,11 @@ impl Agent {
             // transcript does not take it.
             let message = AgentMessage::wire(Message::Assistant(final_message.clone()));
             let completed = !final_was_error && final_message.ends_turn();
-            if completed && let AgentId::Sub(child) = self.agent_id {
+            if completed && let Some(run) = &self.run {
                 self.check_code_mode_store()?;
-                let outcome =
-                    sub_agent_outcome(std::slice::from_ref(&message)).map_err(TurnError::Fatal)?;
-                let notice = self.run_notification.as_ref().map(|build| build(&outcome));
-                let ended = self
-                    .store
-                    .sub_agent_response(child, &message, &outcome, notice.as_ref())
+                run.complete(&*self.store, &message)
                     .await
                     .map_err(TurnError::Fatal)?;
-                if ended {
-                    self.committed_report = Some(outcome.clone());
-                    if let Some(assignment) = &self.assignment {
-                        assignment.report_committed();
-                        if let Some(reply) = assignment.take_reply() {
-                            let _ = reply.send(Ok(outcome));
-                        }
-                    }
-                }
             } else {
                 self.store_message(&message).await?;
             }
@@ -2353,28 +2321,23 @@ pub struct SubAgentRegistry {
 
 struct RetainedAgent {
     agent: SharedAgent,
-    assignment: Option<Arc<ForegroundAssignment>>,
+    run: Option<Arc<Run>>,
 }
 
 impl SubAgentRegistry {
-    /// Retain `agent` under key `n`, with no foreground assignment. For a
-    /// host that built the agent from a stored run. A handle already
-    /// retained under `n` is replaced.
+    /// Retain `agent` under key `n`, with no run. For a host that built
+    /// the agent from a stored run that ended. A handle already retained
+    /// under `n` is replaced.
     pub fn insert(&self, n: usize, agent: SharedAgent) {
-        self.insert_with_assignment(n, agent, None);
+        self.insert_with_run(n, agent, None);
     }
 
-    /// Retain an agent with the foreground assignment its host restored.
-    pub fn insert_with_assignment(
-        &self,
-        n: usize,
-        agent: SharedAgent,
-        assignment: Option<Arc<ForegroundAssignment>>,
-    ) {
+    /// Retain an agent with the unfinished run its host restored.
+    pub fn insert_with_run(&self, n: usize, agent: SharedAgent, run: Option<Arc<Run>>) {
         self.inner
             .lock()
             .expect("registry mutex poisoned")
-            .insert(n, RetainedAgent { agent, assignment });
+            .insert(n, RetainedAgent { agent, run });
     }
 
     /// Resolve the live handle for `Sub(n)`, if one is retained.
@@ -2386,59 +2349,36 @@ impl SubAgentRegistry {
             .map(|entry| Arc::clone(&entry.agent))
     }
 
-    /// The pending foreground assignment, if this child still has a caller.
-    pub fn assignment(&self, n: usize) -> Option<Arc<ForegroundAssignment>> {
-        self.inner
-            .lock()
-            .expect("registry mutex poisoned")
-            .get(&n)
-            .and_then(|entry| entry.assignment.clone())
-            .filter(|assignment| assignment.is_pending())
+    /// The run of `Sub(n)`, open or ended, if this process holds it.
+    pub fn run(&self, n: usize) -> Option<Arc<Run>> {
+        let inner = self.inner.lock().expect("registry mutex poisoned");
+        inner.get(&n).and_then(|entry| entry.run.clone())
     }
 
-    /// Restored foreground assignments still owing a durable report, including
-    /// cancelled ones whose host has not recorded the end yet.
-    pub fn restored_assignments(&self) -> Vec<(usize, Arc<ForegroundAssignment>)> {
-        self.inner
-            .lock()
-            .expect("registry mutex poisoned")
+    /// The run of `Sub(n)` while a parent waits for it.
+    pub fn assignment(&self, n: usize) -> Option<Arc<Run>> {
+        self.run(n).filter(|run| run.is_pending())
+    }
+
+    /// The restored runs a parent's next turn waits for, including
+    /// cancelled ones whose end is not stored yet.
+    pub fn restored_assignments(&self) -> Vec<(usize, Arc<Run>)> {
+        let inner = self.inner.lock().expect("registry mutex poisoned");
+        let runs = inner
             .iter()
-            .filter_map(|(n, retained)| {
-                retained
-                    .assignment
-                    .as_ref()
-                    .filter(|a| a.needs_host_report())
-                    .map(|a| (*n, Arc::clone(a)))
-            })
+            .filter_map(|(n, entry)| Some((*n, entry.run.clone()?)));
+        runs.filter(|(_, run)| run.holds_restored_parent())
             .collect()
     }
 
-    pub fn restored_assignment(&self, n: usize) -> Option<Arc<ForegroundAssignment>> {
-        self.inner
-            .lock()
-            .expect("registry mutex poisoned")
-            .get(&n)
-            .and_then(|retained| retained.assignment.clone())
-            .filter(|a| a.needs_host_report())
+    pub fn restored_assignment(&self, n: usize) -> Option<Arc<Run>> {
+        self.run(n).filter(|run| run.holds_restored_parent())
     }
 
-    /// Whether the original tool call, rather than a restored host, handles
-    /// this run's failure. Successful completion is owned by the child.
-    pub fn returns_to_call(&self, n: usize) -> bool {
-        self.inner
-            .lock()
-            .expect("registry mutex poisoned")
-            .get(&n)
-            .and_then(|retained| retained.assignment.as_ref())
-            .is_some_and(|assignment| assignment.returns_to_call())
-    }
-
-    /// Whether the original foreground call dropped without settling. A
-    /// completed run may already be stored when its caller unwinds.
+    /// Whether the call that waited for `Sub(n)` was dropped without
+    /// settling its run. The child may have ended the run all the same.
     pub fn abandoned_call(&self, n: usize) -> bool {
-        let inner = self.inner.lock().expect("registry mutex poisoned");
-        let assignment = inner.get(&n).and_then(|entry| entry.assignment.as_ref());
-        assignment.is_some_and(|assignment| assignment.abandoned_call())
+        self.run(n).is_some_and(|run| run.abandoned_call())
     }
 
     /// Stop retaining `Sub(n)`. For a host whose store no longer holds
@@ -4249,24 +4189,14 @@ impl SessionContextWrapper {
                 code_mode_store: BTreeMap::new(),
             });
 
-            // Foreground assignment ownership survives an interrupted turn.
-            // Background work must outlive the parent's turn, so it hangs off the
-            // background task's token instead: `task_stop`, the TUI's
-            // kill action, cancellation aimed at this sub-agent, and
-            // shutdown all reach the run through it. Cancelling the
-            // parent's turn deliberately does not.
-            let foreground = matches!(mode, SpawnMode::Blocking)
-                .then(|| ForegroundAssignment::new(&self.cancellation));
-            let mut assignment_guard = foreground
-                .as_ref()
-                .map(|(assignment, _)| assignment::AssignmentGuard::new(Arc::clone(assignment)));
-            let background = match mode {
-                SpawnMode::Blocking => {
-                    let assignment = &foreground.as_ref().expect("foreground assignment").0;
-                    sub_agent.set_cancellation(assignment.initial_token());
-                    sub_agent.assignment = Some(Arc::clone(assignment));
-                    None
-                }
+            // A foreground run hangs off this call's turn, and survives an
+            // interrupted turn of the child. Background work must outlive
+            // the parent's turn, so its run hangs off the task's token
+            // instead: `task_stop`, the TUI's kill action, cancellation
+            // aimed at this sub-agent, and shutdown all reach the run
+            // through it. Cancelling the parent's turn deliberately does not.
+            let (run, background) = match mode {
+                SpawnMode::Blocking => (Run::call(agent_id, &self.cancellation), None),
                 SpawnMode::Background => {
                     let output = Arc::new(AgentTaskOutput::default());
                     let output_dyn: Arc<dyn TaskOutputSource> =
@@ -4281,37 +4211,25 @@ impl SessionContextWrapper {
                         format!("agent {agent_id}"),
                         output_dyn,
                     );
-                    sub_agent.set_cancellation(started.cancel.clone());
-                    Some((started, kind, output))
+                    let events = started.events.clone();
+                    let run = Run::task(agent_id, events, kind.clone(), started.cancel.clone());
+                    (run, Some((started, kind, output)))
                 }
             };
-
-            if let Some((started, kind, _)) = &background {
-                let events = started.events.clone();
-                let kind = kind.clone();
-                sub_agent.set_run_notification(move |outcome| {
-                    let report = delivered_report(outcome.conclusion, &outcome.text);
-                    let status = TaskStatus::Exited(Some(0));
-                    run::task_notice(agent_id, &events, kind.clone(), status, &report)
-                });
-            }
+            sub_agent.set_cancellation(run.initial_token());
+            sub_agent.run = Some(Arc::clone(&run));
+            let mut call_guard = background
+                .is_none()
+                .then(|| run::CallGuard::new(Arc::clone(&run)));
 
             // Retain the sub-agent in the shared registry (both
             // modes) so the binary can drive later continuations.
             let shared: SharedAgent = Arc::new(tokio::sync::Mutex::new(sub_agent));
-            self.sub_agent_registry
-                .inner
-                .lock()
-                .expect("registry mutex poisoned")
-                .insert(
-                    agent_id,
-                    RetainedAgent {
-                        agent: Arc::clone(&shared),
-                        assignment: foreground
-                            .as_ref()
-                            .map(|(assignment, _)| Arc::clone(assignment)),
-                    },
-                );
+            self.sub_agent_registry.insert_with_run(
+                agent_id,
+                Arc::clone(&shared),
+                Some(Arc::clone(&run)),
+            );
 
             // The registry insertion, retained sub-agent, and driver spawn are
             // one synchronous ownership handoff. If this future is dropped
@@ -4329,11 +4247,10 @@ impl SessionContextWrapper {
                 } = started;
                 driver.spawn(drive_background_agent(BackgroundAgentRun {
                     shared,
+                    run,
                     task,
                     kind,
-                    agent_id,
                     task_id: id,
-                    parent: self.agent_id,
                     store: Arc::clone(&self.store),
                     cancel,
                     events,
@@ -4345,42 +4262,37 @@ impl SessionContextWrapper {
                 });
             }
 
-            // Every turn settles the same assignment. An aborted turn leaves
-            // its caller waiting while ordinary prompts or wakes can continue
-            // the retained child.
+            // The child ends its run from the turn that reports or fails.
+            // An interrupted turn leaves the run open and this call
+            // waiting, while ordinary prompts or wakes continue the
+            // retained child.
             //
             // A cancel of this call's turn does not drop this future (see
             // `ToolRunner::run_with`). The child's turn sees the cancel
             // through its token and ends as any cancelled turn does, with
             // its open tool calls answered and its turn stored as stopped.
-            let _ = shared.lock().await.run_single_turn(task).await;
-            let (assignment, reply) = foreground.expect("blocking assignment");
-            let mut result = assignment.wait(reply).await;
-            if result.is_err() && assignment.is_cancelled() {
-                // A continuation can finish its commit while the caller is
-                // reacting to cancellation. Join it before deciding failure.
-                let child = shared.lock().await;
-                if let Some(committed) = &child.committed_report {
-                    result = Ok(committed.clone());
-                }
+            let turn = shared.lock().await.run_turn(task).await;
+            let store = &*self.store;
+            // A turn that could not store the run's end fails this call
+            // over the same refusal.
+            if let Err(error) = &turn {
+                let ended = run.turn_failed(store, error).await;
+                ended.map_err(store::Refused)?;
             }
-
-            // Success was committed by the child. A failed call has no final
-            // successful response to carry its run end.
-            if let Err(error) = &result {
-                assignment.cancel();
-                self.store
-                    .sub_agent_end(
-                        self.agent_id,
-                        agent_id,
-                        SubAgentConclusion::Failed,
-                        &format!("sub-agent failed: {error:#}"),
-                        None,
-                    )
-                    .await
-                    .map_err(store::Refused)?;
+            run.settled().await;
+            if !run.is_ended() {
+                // The run was cancelled. A turn the host drives on the
+                // child ends it. Join that turn, so the end follows the
+                // child's entries, and end the run here when none ran.
+                let _child = shared.lock().await;
+                let ended = run.fail(store, run::CANCELLED).await;
+                ended.map_err(store::Refused)?;
             }
-            if let Some(guard) = &mut assignment_guard {
+            let result = run.outcome().cloned().expect("the run ended");
+            if result.is_err() {
+                run.cancel();
+            }
+            if let Some(guard) = &mut call_guard {
                 guard.settled();
             }
 
@@ -4389,13 +4301,14 @@ impl SessionContextWrapper {
             // Errors still propagate via `?` so the agent runtime keeps
             // synthesizing a generic tool-error result for failed
             // spawns.
-            result.map(|r| {
-                SpawnResult::Completed(SpawnedAgent {
+            match result {
+                Ok(outcome) => Ok(SpawnResult::Completed(SpawnedAgent {
                     agent_id,
-                    report: r.text,
-                    conclusion: r.conclusion,
-                })
-            })
+                    report: outcome.text,
+                    conclusion: outcome.conclusion,
+                })),
+                Err(report) => Err(report.into()),
+            }
         })
     }
 }
@@ -4527,76 +4440,58 @@ impl TaskOutputSource for AgentTaskOutput {
 /// [`drive_background_agent`].
 struct BackgroundAgentRun {
     shared: SharedAgent,
+    run: Arc<Run>,
     task: String,
     kind: TaskKind,
-    agent_id: usize,
     task_id: TaskId,
-    parent: AgentId,
     store: Arc<dyn SessionStore>,
     cancel: CancellationToken,
     events: TaskEventSink,
     output: Arc<AgentTaskOutput>,
 }
 
-/// Run the child and publish its committed outcome as terminal task status.
-/// Success commits in the child. Failure without a successful response is
-/// committed here. Host loss leaves unfinished runs for recovery.
-async fn drive_background_agent(run: BackgroundAgentRun) {
+/// Run the child and publish how its run ended as the task's terminal
+/// status. The child's turn ends the run. A run its turn left open is one
+/// the session ended under, which the next open preserves for Continue.
+async fn drive_background_agent(driven: BackgroundAgentRun) {
     let BackgroundAgentRun {
         shared,
+        run,
         task,
         kind,
-        agent_id,
         task_id,
-        parent,
         store,
         cancel,
         events,
         output,
-    } = run;
+    } = driven;
 
-    events.started(kind.clone()).await;
+    events.started(kind).await;
 
-    let result = shared.lock().await.run_single_turn(task).await;
-
-    // A token that fired without a kill is the session ending under the
-    // run. The run is then left as a host that died leaves it: without an
-    // end record, for the next open to preserve for Continue. A run that completed before
-    // the token fired still ends as completed below.
-    if result.is_err() && cancel.is_cancelled() && !events.kill_requested() {
+    let turn = shared.lock().await.run_turn(task).await;
+    if let Err(error) = &turn
+        && let Err(refused) = run.turn_failed(&*store, error).await
+    {
+        tracing::warn!(task_id, "could not end the sub-agent's run: {refused:#}");
         return;
     }
+    let Some(outcome) = run.outcome() else {
+        return;
+    };
 
-    let (status, report_text) = match result {
+    // Agent runs have no process exit code, so the status borrows the
+    // process conventions the shared rendering reads: a report is
+    // `Exited(Some(0))`, a failure `Exited(Some(1))`, and any failure
+    // under a fired token `Killed`. A run that reported before a late
+    // kill still counts as completed. A truncated report is flagged for
+    // the parent model, as in the blocking `agent` tool result.
+    let (status, report_text) = match outcome {
         Ok(outcome) => (
             TaskStatus::Exited(Some(0)),
             Some(delivered_report(outcome.conclusion, &outcome.text)),
         ),
-        Err(error) => {
-            let report = format!("sub-agent failed: {error:#}");
-            let killed = cancel.is_cancelled();
-            let status = if killed {
-                TaskStatus::Killed
-            } else {
-                TaskStatus::Exited(Some(1))
-            };
-            let outcome_text = if killed { "killed" } else { &report };
-            let notification = run::task_notice(agent_id, &events, kind, status, outcome_text);
-            if let Err(error) = store
-                .sub_agent_end(
-                    parent,
-                    agent_id,
-                    SubAgentConclusion::Failed,
-                    &report,
-                    Some(&notification),
-                )
-                .await
-            {
-                tracing::warn!(task_id, "could not end the sub-agent's run: {error:#}");
-                return;
-            }
-            (status, (!killed).then_some(report))
-        }
+        Err(_) if cancel.is_cancelled() => (TaskStatus::Killed, None),
+        Err(report) => (TaskStatus::Exited(Some(1)), Some(report.clone())),
     };
 
     // Store the report before the status flips terminal so a
@@ -5364,6 +5259,7 @@ mod event_protocol_tests {
             .await
             .unwrap();
         agent.set_agent_id(AgentId::Sub(child));
+        agent.restore_run(true);
     }
 
     fn build_agent_on(
@@ -6069,6 +5965,33 @@ mod event_protocol_tests {
             &messages[5].kind,
             AgentMessageKind::Wire(Message::User(_))
         ));
+    }
+
+    /// A turn that fails ends its run before it announces its own end, so
+    /// whoever hears `AgentEnd` finds a parent that no longer waits.
+    #[tokio::test]
+    async fn a_failed_turn_ends_its_run_before_it_announces_its_end() {
+        let store = MemoryStore::default();
+        let scripts = vec![overflow_error_script()];
+        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, Vec::new());
+        start_sub_agent(&mut agent, 3).await;
+        let (_handle, recorded) = observe_with(&agent, &store);
+
+        let failed = agent.run_single_turn("task".into()).await.unwrap_err();
+        assert!(
+            failed.to_string().starts_with("sub-agent failed: "),
+            "{failed}"
+        );
+
+        let events = recorded.lock().unwrap().clone();
+        let at = |wanted: &dyn Fn(&EventLabel) -> bool| events.iter().position(wanted);
+        let ended = at(&|event| matches!(event, EventLabel::SubAgentEnd { .. }));
+        let announced = at(&|event| *event == EventLabel::AgentEnd(AgentId::Sub(3)));
+        assert!(
+            ended.expect("the run ended") < announced.unwrap(),
+            "{events:#?}"
+        );
+        assert!(!agent.run.as_ref().unwrap().is_pending());
     }
 
     #[tokio::test]

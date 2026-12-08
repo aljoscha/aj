@@ -47,6 +47,11 @@ waits for one terminal report from the child.
   result, so every client reads the same conclusion. The child's tools are
   stopped as the parent's are, so this takes no longer than the parent's
   own cancel.
+- The child's own turn stores the run's end: with its final response, or
+  when the turn fails or is cancelled with its assignment. Whoever started
+  the run stores the end only when no turn is left to, as for a kill while
+  the child is idle or a turn that panicked. A failed end reports
+  `sub-agent failed:` and the reason, whoever stored it.
 - A successful final response commits with the run's end and, when needed,
   the parent notification. The caller consumes that committed outcome.
   A kill or parent cancel after this commit cannot replace the child's success.
@@ -59,9 +64,10 @@ waits for one terminal report from the child.
   that panicked for example, drops the child where it stands. The host
   closes an unfinished run once the call is gone, regardless of whether its
   turn is working, stopped, or idle. A run already completed by its child is
-  left unchanged. The sub-agent is built from the store when next used. It looks when it joins a turn and when a task
-  ends. A run whose call lives is never closed by the host. This differs
-  from host shutdown, which preserves unfinished runs (section 4).
+  left unchanged. The sub-agent is built from the store when next used. It
+  looks when it joins a turn and when a task ends. A child whose call lives
+  is never dropped by the host. This differs from host shutdown, which
+  preserves unfinished runs (section 4).
 - A run has one end record. The store refuses a second.
 - A store that refuses the start or the end of a run fails the parent's
   turn. It is not a tool error.

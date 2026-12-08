@@ -423,12 +423,17 @@ impl Driver {
     /// on pending work, and surface the outcome.
     async fn on_join(&mut self, joined: Joined) {
         let Joined { agent, outcome } = joined;
-        // Success already committed with the child's final response. A turn
-        // that failed without one still needs its run's failure recorded.
-        if let AgentId::Sub(n) = agent
-            && let Err(error) = self.finish_joined_run(n, &outcome).await
-        {
-            self.stop_with(turn_end_unsaved_message(&error)).await;
+        if let AgentId::Sub(n) = agent {
+            if let Err(error) = self.settle_joined_run(n, &outcome).await {
+                self.stop_with(turn_end_unsaved_message(&error)).await;
+            }
+            // A turn that ended its run may have left the parent the
+            // run's notification, and no task ends to wake the parent.
+            if self.session.waiting(AgentId::Main).notifications() > 0
+                && self.may_start_unasked(AgentId::Main)
+            {
+                self.wake(AgentId::Main);
+            }
         }
         // Fold a turn's final events before goal accounting and publication.
         self.drain_events();
@@ -510,50 +515,50 @@ impl Driver {
         self.shared.fanout.mark_list_dirty();
     }
 
-    /// Settle a restored run that failed without committing a final response.
-    /// Live calls and tasks still own their failure paths.
-    async fn finish_joined_run(
-        &mut self,
+    /// A sub-agent's turn ends its own run (see [`aj_agent::Run`]). This
+    /// ends the run of a turn that could not: its task panicked, or the
+    /// store refused the end, which is tried once more here.
+    async fn settle_joined_run(
+        &self,
         n: usize,
         outcome: &Result<Result<(), TurnError>, tokio::task::JoinError>,
     ) -> anyhow::Result<()> {
-        let registry = &self.session.core.registry;
-        let restored = registry.restored_assignment(n);
-        if registry.returns_to_call(n) {
-            return Ok(());
-        }
-        if self
-            .session
-            .core
-            .task_registry
-            .latest_agent_task(n)
-            .is_some_and(|(_, status)| status == TaskStatus::Running)
-        {
-            return Ok(());
-        }
-        let pending = self.pending_run(n).await?;
-        let Some(pending) = pending else {
-            if self.session.waiting(AgentId::Main).notifications() > 0
-                && self.may_start_unasked(AgentId::Main)
-            {
-                self.wake(AgentId::Main);
-            }
+        let Some(run) = self.session.core.registry.run(n) else {
             return Ok(());
         };
-        let killed = restored.is_some_and(|assignment| assignment.is_cancelled());
-        if !pending.background && !killed && matches!(outcome, Ok(Err(TurnError::Aborted))) {
-            return Ok(());
-        }
-        let failure = if killed {
-            Some("sub-agent assignment cancelled by user".to_owned())
-        } else {
-            match outcome {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(error) => Some(format!("sub-agent task panicked: {error}")),
+        let store = &self.session.core.journal;
+        let settled = match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => run.turn_failed(store, error).await,
+            Err(error) => {
+                let reason = format!("sub-agent task panicked: {error}");
+                run.fail(store, &reason).await
             }
         };
-        Ok(self.finish_restored(n, failure.as_deref()).await?)
+        settled.map_err(|error| anyhow::anyhow!(error))
+    }
+
+    /// End the run of sub-agent `n`, which no turn of it is left to end,
+    /// and let its parent hear of it.
+    async fn fail_run(&mut self, n: usize, reason: &str) -> anyhow::Result<()> {
+        let journal = &self.session.core.journal;
+        match self.session.core.registry.run(n) {
+            Some(run) => run
+                .fail(journal, reason)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?,
+            // A sub-agent this process has not built has no run object,
+            // and its stored run is ended as an open ends one.
+            None => {
+                let failed =
+                    |log: &mut _| crate::recovery::finish_restored_run(log, n, Some(reason));
+                journal.record(failed).await?;
+            }
+        }
+        if self.may_start_unasked(AgentId::Main) {
+            self.wake(AgentId::Main);
+        }
+        Ok(())
     }
 
     async fn pending_run(&self, n: usize) -> anyhow::Result<Option<crate::recovery::PendingRun>> {
@@ -570,35 +575,16 @@ impl Driver {
             .and_then(|branch| crate::recovery::pending_run(&branch)))
     }
 
-    async fn finish_restored(
-        &mut self,
-        n: usize,
-        failure: Option<&str>,
-    ) -> Result<(), aj_session::SessionError> {
-        let finished = self
-            .session
-            .core
-            .journal
-            .record(|log| crate::recovery::finish_restored_run(log, n, failure))
-            .await?;
-        if finished && let Some(assignment) = self.session.core.registry.restored_assignment(n) {
-            assignment.report_committed();
-        }
-        if finished && self.may_start_unasked(AgentId::Main) {
-            self.wake(AgentId::Main);
-        }
-        Ok(())
-    }
-
     async fn kill_restored(&mut self, n: usize) -> Result<(), HostError> {
         let Some(assignment) = self.session.core.registry.restored_assignment(n) else {
             return Ok(());
         };
         assignment.cancel();
+        // A running turn ends the run as it is cancelled.
         if !self.turns.cancel(AgentId::Sub(n)) {
-            self.finish_restored(n, Some("sub-agent assignment cancelled by user"))
+            self.fail_run(n, CANCELLED_RUN)
                 .await
-                .map_err(internal)?;
+                .map_err(internal_error)?;
         }
         Ok(())
     }
@@ -1153,9 +1139,9 @@ impl Driver {
                 .map_err(|error| HostError::Internal(error.into_boxed_dyn_error()))?
                 .is_some_and(|run| run.background)
         {
-            self.finish_restored(n, Some("sub-agent assignment cancelled by user"))
+            self.fail_run(n, CANCELLED_RUN)
                 .await
-                .map_err(internal)?;
+                .map_err(internal_error)?;
             return Ok(CommandOutcome::Accepted);
         }
         self.cancel(agent)
@@ -2206,6 +2192,12 @@ fn turn_end_unsaved_message(error: &anyhow::Error) -> String {
         "Could not save this session: the end of a turn was not saved ({error}). The session \
          reopens from what was saved."
     )
+}
+
+const CANCELLED_RUN: &str = "sub-agent assignment cancelled by user";
+
+fn internal_error(error: anyhow::Error) -> HostError {
+    HostError::Internal(error.into_boxed_dyn_error())
 }
 
 fn internal(err: impl std::error::Error + Send + Sync + 'static) -> HostError {

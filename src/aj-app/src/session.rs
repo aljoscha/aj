@@ -701,19 +701,13 @@ impl SessionCore {
             code_mode_store: run.code_mode_store,
         });
         agent.seed_usage(usage);
-        if run.pending_run.is_some() {
-            agent.set_run_notification(move |outcome| {
-                aj_agent::run_report_notice(n, outcome.conclusion, &outcome.text)
-            });
-        }
-        let assignment = run
-            .pending_run
-            .as_ref()
-            .filter(|run| !run.background)
-            .map(|_| agent.restore_foreground_assignment());
+        // A run no call or task survived for is ended by the agent's own
+        // turns, or by this host for one that is killed.
+        let restored = run.pending_run.as_ref();
+        let restored = restored.map(|pending| agent.restore_run(!pending.background));
         let agent: SharedAgent = Arc::new(TokioMutex::new(agent));
         self.registry
-            .insert_with_assignment(n, Arc::clone(&agent), assignment);
+            .insert_with_run(n, Arc::clone(&agent), restored);
         agent
     }
 
