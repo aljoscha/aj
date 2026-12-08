@@ -50,8 +50,10 @@ waits for one terminal report from the child.
 - The child's own turn stores the run's end: with its final response, or
   when the turn fails or is cancelled with its assignment. Whoever started
   the run stores the end only when no turn is left to, as for a kill while
-  the child is idle or a turn that panicked. A failed end reports
-  `sub-agent failed:` and the reason, whoever stored it.
+  the child is idle or a turn that panicked. Either way the failed end
+  reports `sub-agent failed:` and the reason. A run that recovery closes
+  at open, or the host closes after its call was dropped, says so in its
+  own words.
 - A successful final response commits with the run's end and, when needed,
   the parent notification. The caller consumes that committed outcome.
   A kill or parent cancel after this commit cannot replace the child's success.

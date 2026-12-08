@@ -22,7 +22,9 @@ pub mod tool;
 pub mod types;
 
 pub use error::BoxError;
-pub use run::{Run, RunOutcome, interrupted_run_notice, run_report_notice};
+pub use run::{
+    Run, RunFailure, RunOutcome, failure_report, interrupted_run_notice, run_report_notice,
+};
 pub use sanitize::sanitize_terminal_output;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1234,8 +1236,10 @@ impl Agent {
         // before `AgentEnd` says whether the parent still waits. A store
         // that refuses it leaves the run open, and whoever joins this turn
         // tries again and fails over the refusal.
-        if let (Some(run), Err(error)) = (&self.run, &outcome)
-            && let Err(refused) = run.turn_failed(&*self.store, error).await
+        if let Some(run) = &self.run
+            && let Err(refused) = run
+                .turn_ended(&*self.store, outcome.as_ref().map(drop))
+                .await
         {
             tracing::warn!("could not end the sub-agent's run: {refused:#}");
         }
@@ -1320,7 +1324,7 @@ impl Agent {
         let turn = self.run_turn(prompt).await;
         // The turn that ended the run reports as the run did.
         if let Some(outcome) = open.as_ref().and_then(|run| run.outcome()) {
-            return outcome.clone().map_err(Into::into);
+            return outcome.clone().map_err(|failure| failure.reason.into());
         }
         turn?;
         self.sub_agent_outcome()
@@ -4241,7 +4245,7 @@ impl SessionContextWrapper {
             if let Some((started, kind, output)) = background {
                 let StartedTask {
                     id,
-                    cancel,
+                    cancel: _,
                     events,
                     driver,
                 } = started;
@@ -4252,7 +4256,6 @@ impl SessionContextWrapper {
                     kind,
                     task_id: id,
                     store: Arc::clone(&self.store),
-                    cancel,
                     events,
                     output,
                 }));
@@ -4275,10 +4278,8 @@ impl SessionContextWrapper {
             let store = &*self.store;
             // A turn that could not store the run's end fails this call
             // over the same refusal.
-            if let Err(error) = &turn {
-                let ended = run.turn_failed(store, error).await;
-                ended.map_err(store::Refused)?;
-            }
+            let ended = run.first_turn_ended(store, turn.as_ref().map(drop)).await;
+            ended.map_err(store::Refused)?;
             run.settled().await;
             if !run.is_ended() {
                 // The run was cancelled. A turn the host drives on the
@@ -4307,7 +4308,7 @@ impl SessionContextWrapper {
                     report: outcome.text,
                     conclusion: outcome.conclusion,
                 })),
-                Err(report) => Err(report.into()),
+                Err(failure) => Err(failure.reason.into()),
             }
         })
     }
@@ -4445,14 +4446,14 @@ struct BackgroundAgentRun {
     kind: TaskKind,
     task_id: TaskId,
     store: Arc<dyn SessionStore>,
-    cancel: CancellationToken,
     events: TaskEventSink,
     output: Arc<AgentTaskOutput>,
 }
 
 /// Run the child and publish how its run ended as the task's terminal
-/// status. The child's turn ends the run. A run its turn left open is one
-/// the session ended under, which the next open preserves for Continue.
+/// status. The child's turn ends the run. A run left open has no status to
+/// publish: the session ended under it, and the next open preserves it for
+/// Continue, or the store refused its end.
 async fn drive_background_agent(driven: BackgroundAgentRun) {
     let BackgroundAgentRun {
         shared,
@@ -4461,7 +4462,6 @@ async fn drive_background_agent(driven: BackgroundAgentRun) {
         kind,
         task_id,
         store,
-        cancel,
         events,
         output,
     } = driven;
@@ -4469,9 +4469,7 @@ async fn drive_background_agent(driven: BackgroundAgentRun) {
     events.started(kind).await;
 
     let turn = shared.lock().await.run_turn(task).await;
-    if let Err(error) = &turn
-        && let Err(refused) = run.turn_failed(&*store, error).await
-    {
+    if let Err(refused) = run.first_turn_ended(&*store, turn.as_ref().map(drop)).await {
         tracing::warn!(task_id, "could not end the sub-agent's run: {refused:#}");
         return;
     }
@@ -4490,8 +4488,8 @@ async fn drive_background_agent(driven: BackgroundAgentRun) {
             TaskStatus::Exited(Some(0)),
             Some(delivered_report(outcome.conclusion, &outcome.text)),
         ),
-        Err(_) if cancel.is_cancelled() => (TaskStatus::Killed, None),
-        Err(report) => (TaskStatus::Exited(Some(1)), Some(report.clone())),
+        Err(failure) if failure.cancelled => (TaskStatus::Killed, None),
+        Err(failure) => (TaskStatus::Exited(Some(1)), Some(failure.report())),
     };
 
     // Store the report before the status flips terminal so a
@@ -5976,7 +5974,7 @@ mod event_protocol_tests {
 
         let failed = agent.run_single_turn("task".into()).await.unwrap_err();
         assert!(
-            failed.to_string().starts_with("sub-agent failed: "),
+            failed.to_string().contains("prompt is too long"),
             "{failed}"
         );
 

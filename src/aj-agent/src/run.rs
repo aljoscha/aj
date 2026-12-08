@@ -33,8 +33,33 @@ use crate::{BoxError, SubAgentOutcome, TurnError};
 /// What ends a run that its user ended.
 pub(crate) const CANCELLED: &str = "sub-agent assignment cancelled by user";
 
+/// What ends a run whose first turn returned without a final response.
+const NO_REPORT: &str = "its turn ended without a report";
+
 /// How a run ended: the child's report, or why there is none.
-pub type RunOutcome = Result<SubAgentOutcome, String>;
+pub type RunOutcome = Result<SubAgentOutcome, RunFailure>;
+
+/// Why a run ended without a report.
+#[derive(Debug, Clone)]
+pub struct RunFailure {
+    /// What went wrong, as the caller of a foreground run reads it.
+    pub reason: String,
+    /// Whether the run was cancelled when it ended. Decided once, so the
+    /// notification and the task's status agree.
+    pub cancelled: bool,
+}
+
+impl RunFailure {
+    /// The report of the run's end record.
+    pub fn report(&self) -> String {
+        failure_report(&self.reason)
+    }
+}
+
+/// The report a run's end record carries when the run failed for `reason`.
+pub fn failure_report(reason: &str) -> String {
+    format!("sub-agent failed: {reason}")
+}
 
 /// Who learns that the run ended, and how.
 enum Report {
@@ -68,6 +93,9 @@ pub struct Run {
     ended: CancellationToken,
     /// Set when the call that waited was dropped (see [`CallGuard`]).
     abandoned_call: AtomicBool,
+    /// Set when the end left the parent a notification that nothing but
+    /// the host will wake it for (see [`Self::take_parent_wake`]).
+    parent_wake: AtomicBool,
 }
 
 impl Run {
@@ -86,6 +114,7 @@ impl Run {
             outcome: OnceLock::new(),
             ended: CancellationToken::new(),
             abandoned_call: AtomicBool::new(false),
+            parent_wake: AtomicBool::new(false),
         })
     }
 
@@ -153,6 +182,12 @@ impl Run {
     /// The child may have ended the run all the same.
     pub fn abandoned_call(&self) -> bool {
         self.abandoned_call.load(Ordering::Acquire)
+    }
+
+    /// Whether the run's end left its parent a notification that no task
+    /// announces, asked once. A host wakes the parent for it.
+    pub fn take_parent_wake(&self) -> bool {
+        self.parent_wake.swap(false, Ordering::AcqRel)
     }
 
     /// Interrupt only the turn the run started with. A turn the host
@@ -223,47 +258,74 @@ impl Run {
         if self.is_ended() {
             return Ok(());
         }
-        let report = format!("sub-agent failed: {reason}");
-        let notice = self.notice(Err(&report));
+        let failure = RunFailure {
+            reason: reason.to_owned(),
+            cancelled: self.lifetime.is_cancelled(),
+        };
+        let report = failure.report();
+        let notice = self.notice(Err(&failure));
         let end = RunEnd::Failed(&report);
         store
             .sub_agent_end(self.child, end, notice.as_ref())
             .await?;
-        self.end(Err(report));
+        self.end(Err(failure));
         Ok(())
     }
 
-    /// End the run if the turn that failed with `error` ends it.
+    /// End the run if the turn that ended with `outcome` ends it. A turn
+    /// that stored its final response ended the run already.
     ///
-    /// A cancelled run ends as cancelled, whatever its turn failed with.
-    /// An interrupted turn leaves a foreground run open: its parent still
+    /// A cancelled run ends as cancelled, however its turn ended. An
+    /// interrupted turn leaves a foreground run open: its parent still
     /// waits, and the user continues the child or kills it. A background
     /// run whose task was stopped without a kill is left open as well: its
     /// session is ending, and the next open offers to continue it. Every
     /// other failure ends the run.
-    pub async fn turn_failed(
+    pub async fn turn_ended(
         &self,
         store: &dyn SessionStore,
-        error: &TurnError,
+        outcome: Result<(), &TurnError>,
     ) -> Result<(), BoxError> {
         let cancelled = self.lifetime.is_cancelled();
-        let reason = match &self.report {
-            Report::Task { events, .. } if cancelled && !events.kill_requested() => return Ok(()),
-            Report::Task { .. } => error.to_string(),
+        let reason = match (&self.report, outcome) {
+            (Report::Task { events, .. }, _) if cancelled && !events.kill_requested() => {
+                return Ok(());
+            }
+            (Report::Task { .. }, Err(error)) => error.to_string(),
+            (Report::Task { .. }, Ok(())) => return Ok(()),
             _ if cancelled => CANCELLED.to_owned(),
-            _ if matches!(error, TurnError::Aborted) && self.is_foreground() => return Ok(()),
-            _ => error.to_string(),
+            (_, Ok(())) => return Ok(()),
+            (_, Err(TurnError::Aborted)) if self.is_foreground() => return Ok(()),
+            (_, Err(error)) => error.to_string(),
         };
         self.fail(store, &reason).await
     }
 
+    /// [`Self::turn_ended`] for the turn the run started with, which runs
+    /// the model. If it returns without a final response and without an
+    /// error, nothing would ever end the run, so it ends here.
+    pub(crate) async fn first_turn_ended(
+        &self,
+        store: &dyn SessionStore,
+        outcome: Result<(), &TurnError>,
+    ) -> Result<(), BoxError> {
+        self.turn_ended(store, outcome).await?;
+        match outcome {
+            Ok(()) => self.fail(store, NO_REPORT).await,
+            Err(_) => Ok(()),
+        }
+    }
+
     fn end(&self, outcome: RunOutcome) {
+        if matches!(self.report, Report::Host { .. }) {
+            self.parent_wake.store(true, Ordering::Release);
+        }
         let _ = self.outcome.set(outcome);
         self.ended.cancel();
     }
 
     /// What the parent is told of `outcome`, for a run no call returns.
-    fn notice(&self, outcome: Result<&SubAgentOutcome, &str>) -> Option<AgentMessage> {
+    fn notice(&self, outcome: Result<&SubAgentOutcome, &RunFailure>) -> Option<AgentMessage> {
         let n = self.child;
         match &self.report {
             Report::Call => None,
@@ -274,14 +336,17 @@ impl Run {
                         report = crate::delivered_report(outcome.conclusion, &outcome.text);
                         (TaskStatus::Exited(Some(0)), report.as_str())
                     }
-                    Err(_) if self.lifetime.is_cancelled() => (TaskStatus::Killed, "killed"),
-                    Err(report) => (TaskStatus::Exited(Some(1)), report),
+                    Err(failure) if failure.cancelled => (TaskStatus::Killed, "killed"),
+                    Err(failure) => {
+                        report = failure.report();
+                        (TaskStatus::Exited(Some(1)), report.as_str())
+                    }
                 };
                 Some(task_notice(n, events, kind.clone(), status, text))
             }
             Report::Host { .. } => Some(match outcome {
                 Ok(outcome) => run_report_notice(n, outcome.conclusion, &outcome.text),
-                Err(report) => run_report_notice(n, SubAgentConclusion::Failed, report),
+                Err(failure) => run_report_notice(n, SubAgentConclusion::Failed, &failure.report()),
             }),
         }
     }

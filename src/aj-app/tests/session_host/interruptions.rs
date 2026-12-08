@@ -738,12 +738,13 @@ async fn kill_paused_or_resumed_child_releases_parent_with_one_cancellation_resu
         if let Some(continuation) = continuation {
             assert!(continuation.cancel.is_cancelled());
         }
-        let result = parent_result(&parent);
+        // The call reads the bare reason. Only the run's end record says
+        // that the sub-agent failed.
+        let result = serde_json::to_string(&parent_result(&parent).content).unwrap();
         assert!(
-            serde_json::to_string(&result.content)
-                .unwrap()
-                .to_lowercase()
-                .contains("cancel")
+            result.contains("sub-agent assignment cancelled by user")
+                && !result.contains("sub-agent failed:"),
+            "{result}"
         );
         parent.answer(finalized_text_message("acknowledged cancellation"));
         frames.extend(client.pump_until_idle().await);

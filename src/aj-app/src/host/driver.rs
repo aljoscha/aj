@@ -427,13 +427,7 @@ impl Driver {
             if let Err(error) = self.settle_joined_run(n, &outcome).await {
                 self.stop_with(turn_end_unsaved_message(&error)).await;
             }
-            // A turn that ended its run may have left the parent the
-            // run's notification, and no task ends to wake the parent.
-            if self.session.waiting(AgentId::Main).notifications() > 0
-                && self.may_start_unasked(AgentId::Main)
-            {
-                self.wake(AgentId::Main);
-            }
+            self.wake_parent_of(n);
         }
         // Fold a turn's final events before goal accounting and publication.
         self.drain_events();
@@ -528,8 +522,7 @@ impl Driver {
         };
         let store = &self.session.core.journal;
         let settled = match outcome {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => run.turn_failed(store, error).await,
+            Ok(turn) => run.turn_ended(store, turn.as_ref().map(drop)).await,
             Err(error) => {
                 let reason = format!("sub-agent task panicked: {error}");
                 run.fail(store, &reason).await
@@ -550,15 +543,26 @@ impl Driver {
             // A sub-agent this process has not built has no run object,
             // and its stored run is ended as an open ends one.
             None => {
+                let report = aj_agent::failure_report(reason);
                 let failed =
-                    |log: &mut _| crate::recovery::finish_restored_run(log, n, Some(reason));
+                    |log: &mut _| crate::recovery::finish_restored_run(log, n, Some(&report));
                 journal.record(failed).await?;
+                if self.may_start_unasked(AgentId::Main) {
+                    self.wake(AgentId::Main);
+                }
             }
         }
-        if self.may_start_unasked(AgentId::Main) {
+        self.wake_parent_of(n);
+        Ok(())
+    }
+
+    /// Wake the parent of sub-agent `n` for the notification the end of
+    /// its run left, when no task ends to wake it.
+    fn wake_parent_of(&mut self, n: usize) {
+        let run = self.session.core.registry.run(n);
+        if run.is_some_and(|run| run.take_parent_wake()) && self.may_start_unasked(AgentId::Main) {
             self.wake(AgentId::Main);
         }
-        Ok(())
     }
 
     async fn pending_run(&self, n: usize) -> anyhow::Result<Option<crate::recovery::PendingRun>> {
