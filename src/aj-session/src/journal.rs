@@ -1076,30 +1076,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn user_message_appends_to_empty_user_thread() {
-        // First user message on a fresh thread anchors at the
-        // SystemPrompt root entry.
-        let (_dir, log) = fresh_log();
-        let agent = TestAgent::new(&log);
-
-        agent
-            .message(AgentId::Main, user_msg("hi"))
-            .await
-            .expect("emit");
-
-        let log_guard = log.lock().await;
-        let head = log_guard
-            .latest_leaf(AgentId::Main)
-            .expect("main-thread head exists after emit");
-        let convo = log_guard.all().linearize(&head, AgentId::Main);
-        let last = convo
-            .messages(TaskNotification::as_stored)
-            .pop()
-            .expect("at least one message");
-        assert!(matches!(last, Message::User(_)));
-    }
-
     /// The start of a turn stores nothing. The turn's entries store its
     /// state with themselves, so a reopen finds a turn its process did
     /// not end.
@@ -1253,34 +1229,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assistant_message_appends_to_user_thread() {
-        let (_dir, log) = fresh_log();
-        {
-            let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("user msg");
-        }
-
-        let agent = TestAgent::new(&log);
-
-        agent
-            .message(AgentId::Main, assistant_text("hello"))
-            .await
-            .expect("emit");
-
-        let log_guard = log.lock().await;
-        let head = log_guard
-            .latest_leaf(AgentId::Main)
-            .expect("main-thread head exists");
-        let convo = log_guard.all().linearize(&head, AgentId::Main);
-        let last = convo
-            .messages(TaskNotification::as_stored)
-            .pop()
-            .expect("at least one message");
-        assert!(matches!(last, Message::Assistant(_)));
-    }
-
-    #[tokio::test]
     async fn assistant_account_reaches_the_durable_log() {
         let (dir, log) = fresh_log();
         {
@@ -1326,53 +1274,6 @@ mod tests {
             jsonl.contains(r#""account":"work""#),
             "the persisted assistant record must carry the account key: {jsonl}"
         );
-    }
-
-    #[tokio::test]
-    async fn tool_result_message_appends_to_user_thread() {
-        let (_dir, log) = fresh_log();
-        {
-            let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("u");
-            // Assistant message carrying a tool call.
-            let assistant = AgentMessage::wire(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContent::ToolCall(aj_models::types::ToolCall {
-                    is_raw: false,
-                    id: "tu-1".into(),
-                    name: "ping".into(),
-                    arguments: serde_json::json!({}),
-                })],
-                ..AssistantMessage::empty()
-            }));
-            view.add_message(assistant).expect("a");
-        }
-
-        let agent = TestAgent::new(&log);
-
-        agent
-            .message(AgentId::Main, tool_result("tu-1", "ping", "pong"))
-            .await
-            .expect("emit tool result");
-
-        let log_guard = log.lock().await;
-        let entries: Vec<_> = log_guard
-            .all()
-            .entries_in_order()
-            .into_iter()
-            .cloned()
-            .collect();
-        let last = entries.last().expect("log has entries");
-        match &last.entry {
-            LogEntryKind::Message { message: m } => match m.as_stored_wire() {
-                Some(Message::ToolResult(tr)) => {
-                    assert_eq!(tr.tool_call_id, "tu-1");
-                    assert!(!tr.is_error);
-                }
-                other => panic!("expected ToolResult wire message, got {other:?}"),
-            },
-            other => panic!("expected Message entry, got {other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -2460,6 +2361,26 @@ mod tests {
             tagged_results, expected,
             "each result is published under its own message id"
         );
+
+        // The main thread reads back as the messages that were stored.
+        let guard = log.lock().await;
+        let head = guard.latest_leaf(AgentId::Main).expect("a main head");
+        let convo = guard.all().linearize(&head, AgentId::Main);
+        let stored = convo.messages(TaskNotification::as_stored);
+        let [
+            Message::User(_),
+            Message::Assistant(_),
+            Message::ToolResult(first),
+            Message::ToolResult(second),
+            Message::ToolResult(third),
+        ] = stored.as_slice()
+        else {
+            panic!("the prompt, the batch and its three results: {stored:?}");
+        };
+        for (n, result) in [first, second, third].into_iter().enumerate() {
+            assert_eq!(result.tool_call_id, format!("tu-{}", n + 1));
+            assert!(!result.is_error);
+        }
     }
 
     #[tokio::test]

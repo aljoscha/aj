@@ -4436,36 +4436,6 @@ pub fn sub_agent_outcome(transcript: &[AgentMessage]) -> Result<SubAgentOutcome,
     })
 }
 
-/// Inspect a freshly-seeded transcript for `tool_call` blocks that
-/// never received a matching `tool_result`. This is the in-memory
-/// counterpart of `aj_session::repair_interrupted_tool_uses`: the
-/// binary calls the session-side helper to write recovery entries
-/// to disk, then re-seeds the agent; if the binary instead seeds
-/// without repairing, [`scan_dangling_tool_uses`] surfaces the
-/// invariant violation here. Used by the agent's tests; not part
-/// of the run-time path.
-#[cfg(test)]
-fn scan_dangling_tool_uses(transcript: &[AgentMessage]) -> std::collections::HashSet<String> {
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for msg in transcript {
-        match msg.as_stored_wire() {
-            Some(Message::Assistant(a)) => {
-                for c in &a.content {
-                    if let AssistantContent::ToolCall(tc) = c {
-                        used.insert(tc.id.clone());
-                    }
-                }
-            }
-            Some(Message::ToolResult(tr)) => {
-                resolved.insert(tr.tool_call_id.clone());
-            }
-            _ => {}
-        }
-    }
-    used.difference(&resolved).cloned().collect()
-}
-
 /// Error returned from [`Agent::prompt`] / [`Agent::continue_turn`] /
 /// [`Agent::run_single_turn`].
 ///
@@ -5485,6 +5455,37 @@ mod event_protocol_tests {
             [("ping".to_string(), "pong".to_string(), false)],
             "the stored result carries the tool's payload"
         );
+        // What each round stored: the tool-use response and the ping
+        // result, then the text reply with no tools.
+        let stored: Vec<String> = stored_messages(&store)
+            .iter()
+            .map(|message| match message.as_stored_wire() {
+                Some(Message::User(_)) => "user".to_string(),
+                Some(Message::Assistant(assistant)) => {
+                    let calls = assistant.content.iter();
+                    let calls = calls.filter(|c| matches!(c, AssistantContent::ToolCall(_)));
+                    let texts = assistant.content.iter();
+                    let texts = texts.filter(|c| matches!(c, AssistantContent::Text(_)));
+                    format!("assistant calls={} texts={}", calls.count(), texts.count())
+                }
+                Some(Message::ToolResult(result)) => format!("result of {}", result.tool_name),
+                None => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "user",
+                "assistant calls=1 texts=0",
+                "result of ping",
+                "assistant calls=0 texts=1",
+            ]
+        );
+        assert_eq!(
+            agent.messages().len(),
+            4,
+            "transcript: user + assistant + tool_result + assistant"
+        );
     }
 
     /// Summary, body and error flag of every tool result in `agent`'s
@@ -5502,70 +5503,6 @@ mod event_protocol_tests {
             Some((summary, body, result.is_error))
         });
         results.collect()
-    }
-
-    #[tokio::test]
-    async fn a_turn_ends_after_the_messages_of_its_rounds_are_stored() {
-        // A tool-use round followed by a text round. The tool round
-        // stores its response and its one tool result, the text round its
-        // response. `AgentEnd` follows, with the whole turn in the
-        // transcript.
-        let scripts = vec![
-            finalize_script(finalize_tool_use("tu-1", "ping")),
-            finalize_script(finalize_text("done")),
-        ];
-        let store = MemoryStore::default();
-        let mut agent = build_agent_on(Arc::new(store.clone()), scripts, vec![PingTool.into()]);
-        agent.set_agent_id(AgentId::Main);
-
-        let timeline: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let stored = Arc::clone(&timeline);
-        store.watch(move |item| {
-            let Stored::Message { message, .. } = item else {
-                return;
-            };
-            let what = match message.as_stored_wire() {
-                Some(Message::User(_)) => "user".to_string(),
-                Some(Message::Assistant(assistant)) => {
-                    let calls = assistant.content.iter();
-                    let calls = calls.filter(|c| matches!(c, AssistantContent::ToolCall(_)));
-                    let texts = assistant.content.iter();
-                    let texts = texts.filter(|c| matches!(c, AssistantContent::Text(_)));
-                    format!("assistant calls={} texts={}", calls.count(), texts.count())
-                }
-                Some(Message::ToolResult(result)) => format!("result of {}", result.tool_name),
-                None => "other".to_string(),
-            };
-            stored.lock().unwrap().push(what);
-        });
-        let announced = Arc::clone(&timeline);
-        let _handle = agent.subscribe(listener_from_sync(move |event| match event {
-            AgentEvent::AgentEnd { .. } => announced.lock().unwrap().push("agent end".into()),
-            _ => {}
-        }));
-
-        agent
-            .run_single_turn("run ping".to_string())
-            .await
-            .expect("run");
-
-        assert_eq!(
-            *timeline.lock().unwrap(),
-            [
-                "user",
-                // First round: the tool-use response and the ping result.
-                "assistant calls=1 texts=0",
-                "result of ping",
-                // Second round: the text reply, no tools.
-                "assistant calls=0 texts=1",
-                "agent end",
-            ]
-        );
-        assert_eq!(
-            agent.messages().len(),
-            4,
-            "transcript: user + assistant + tool_result + assistant"
-        );
     }
 
     #[tokio::test]
@@ -6629,35 +6566,6 @@ mod event_protocol_tests {
             crate::delivered_report(SubAgentConclusion::Failed, "boom"),
             "boom"
         );
-    }
-
-    #[test]
-    fn scan_dangling_tool_uses_finds_unmatched_ids() {
-        // Sanity check on the test-only helper: a transcript
-        // ending in an assistant tool_call without a matching
-        // tool_result reports the dangling id.
-        use aj_models::types::ToolResultMessage;
-
-        let transcript = vec![
-            AgentMessage::wire(Message::User(UserMessage::text("hi"))),
-            AgentMessage::wire(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContent::ToolCall(ToolCall {
-                    is_raw: false,
-                    id: "tu-1".to_string(),
-                    name: "ping".to_string(),
-                    arguments: serde_json::json!({}),
-                })],
-                ..AssistantMessage::empty()
-            })),
-        ];
-        let dangling = super::scan_dangling_tool_uses(&transcript);
-        assert!(dangling.contains("tu-1"));
-
-        let mut transcript_with_resolution = transcript.clone();
-        transcript_with_resolution.push(AgentMessage::wire(Message::ToolResult(
-            ToolResultMessage::text("tu-1", "ping", "done", false),
-        )));
-        assert!(super::scan_dangling_tool_uses(&transcript_with_resolution).is_empty());
     }
 
     #[tokio::test]

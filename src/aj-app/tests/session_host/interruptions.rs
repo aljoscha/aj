@@ -891,6 +891,7 @@ async fn parent_cancel_ends_the_foreground_run_its_call_waited_for() {
         )
         .await;
         let frames = watcher.pump_until_idle().await;
+        assert!(!watcher.client.working(), "the main turn stopped");
         assert!(child.cancel.is_cancelled());
         assert!(notice(&frames, CANCELLED));
 

@@ -208,7 +208,8 @@ async fn a_compaction_of_a_reopened_session_keeps_messages_from_before_its_conte
 /// The queue a restart restores is the queue as the session left it:
 /// steering is saved like a follow-up and a withdrawn message stays
 /// withdrawn. What was queued on a branch holds the head there until it is
-/// delivered or withdrawn.
+/// delivered or withdrawn. A restored message starts no turn, and the next
+/// prompt delivers it once.
 #[tokio::test]
 async fn a_restart_restores_the_queue_as_the_session_left_it() {
     let slow = || {
@@ -288,6 +289,51 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
         .command(&session, head(&root))
         .await
         .expect("nothing waits on the branch");
+    again.host.shutdown().await;
+
+    // A follow-up queued behind a busy turn waits in the restored queue
+    // without starting a turn. An agent has one pending message, so the
+    // prompt that starts the next turn joins it: the two are one message,
+    // the restored text first, delivered once.
+    let prompts = |harness: &Harness| {
+        let mut history = Vec::new();
+        aj_session::prompt_history::recent_history_streaming(
+            &harness.persistence,
+            false,
+            10,
+            &|| false,
+            &mut |p| history = p,
+        )
+        .unwrap();
+        let texts = history.into_iter().rev();
+        texts.map(|prompt| prompt.entry.text).collect::<Vec<_>>()
+    };
+    let harness = slow();
+    let session = harness.create().await;
+    harness.prompt(&session, "first").await;
+    harness.prompt(&session, "queued").await;
+    harness.host.shutdown().await;
+    assert_eq!(prompts(&harness), ["first"], "the turn never reached it");
+    let revived = harness.revive(vec![finalized_text_message("second answer")]);
+    let mut client = Client::attach(&revived.host, &session).await;
+    let (revived, _, text) = queued(revived, session.clone()).await;
+    assert_eq!(text, "queued");
+    assert_eq!(prompts(&revived), ["first"], "restoring starts no turn");
+    revived.prompt(&session, "second").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while prompts(&revived).len() < 2 {
+            client.pump_until_idle().await;
+        }
+    })
+    .await
+    .expect("the next turn delivers the restored message with its prompt");
+    client.pump_until_idle().await;
+    assert_eq!(prompts(&revived), ["first", "queued\nsecond"]);
+    revived.host.shutdown().await;
+    let again = revived.revive(Vec::new());
+    let (again, _, text) = queued(again, session).await;
+    assert!(text.is_empty(), "the message was delivered: {text:?}");
+    assert_eq!(prompts(&again), ["first", "queued\nsecond"]);
     again.host.shutdown().await;
 
     // A message withdrawn from the queue does not come back either.

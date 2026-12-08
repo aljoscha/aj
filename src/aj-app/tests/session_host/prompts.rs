@@ -133,8 +133,8 @@ async fn an_idle_prompt_is_stored_before_it_is_acknowledged() {
 /// What a later host does with a prompt that was acknowledged and whose
 /// turn got no answer: the prompt is in the transcript, nothing is pending
 /// and no turn starts. The turn reads as interrupted, Continue resumes it
-/// with the user messages `context` and no second copy of the prompt, and
-/// a third host has nothing left to continue.
+/// with the user messages `context` and no second copy of the prompt. The
+/// finished turn has nothing to continue, on this host or on a third.
 async fn continued_once_by(
     revived: Harness,
     mut requests: UnboundedReceiver<Inference>,
@@ -169,14 +169,22 @@ async fn continued_once_by(
     // The prompts, then what the model is told about the interruption.
     assert_eq!(asked.len(), context.len() + 1, "{asked:?}");
     inference.answer(finalized_text_message("done"));
-    client.pump_until_idle().await;
+    assert_eq!(assistant_text(&client.pump_until_idle().await), "done");
     assert_eq!(stored_prompts(&revived, session), prompts);
+    let nothing = revived.host.command(session, Command::Continue).await;
+    assert!(
+        matches!(nothing, Err(HostError::Conflict { .. })),
+        "{nothing:?}"
+    );
     drop(client);
     revived.host.shutdown().await;
 
     let third = revived.revive(Vec::new());
     let nothing = third.host.command(session, Command::Continue).await;
-    assert!(nothing.is_err(), "{nothing:?}");
+    assert!(
+        matches!(nothing, Err(HostError::Conflict { .. })),
+        "{nothing:?}"
+    );
     assert_eq!(stored_prompts(&third, session), prompts);
     third.host.shutdown().await;
 }

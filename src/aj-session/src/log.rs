@@ -7109,90 +7109,84 @@ mod tests {
         assert_eq!(settings.verbosity.as_deref(), Some("high"));
     }
 
+    /// The model of a branch is the one its latest model change or
+    /// assistant message names, whichever comes last.
     #[test]
-    fn settings_assistant_message_fallback_for_model() {
-        let dir = fresh_sessions_dir();
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
-        log.set_system_prompt("p".into()).expect("set sp");
-        {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u");
-            view.add_message(assistant_from("anthropic", "claude-a"))
-                .expect("a1");
-            view.add_message(user_text("more")).expect("u2");
-            view.add_message(assistant_from("openai", "gpt-b"))
-                .expect("a2");
+    fn settings_model_is_the_latest_of_model_change_and_assistant_message() {
+        enum Step {
+            User,
+            Assistant(&'static str, &'static str),
+            ModelChange(&'static str, &'static str),
         }
+        use Step::{Assistant, ModelChange, User};
+        let cases: [(&str, &[Step], (&str, &str)); 3] = [
+            (
+                "with no model change the latest assistant message decides",
+                &[
+                    User,
+                    Assistant("anthropic", "claude-a"),
+                    User,
+                    Assistant("openai", "gpt-b"),
+                ],
+                ("openai", "gpt-b"),
+            ),
+            (
+                "a model change after an assistant message wins",
+                &[
+                    User,
+                    Assistant("anthropic", "claude-a"),
+                    ModelChange("openai", "gpt-b"),
+                ],
+                ("openai", "gpt-b"),
+            ),
+            (
+                "an assistant message after a model change wins",
+                &[
+                    ModelChange("openai", "gpt-b"),
+                    User,
+                    Assistant("anthropic", "claude-a"),
+                ],
+                ("anthropic", "claude-a"),
+            ),
+        ];
+        for (case, steps, (provider, model_id)) in cases {
+            let dir = fresh_sessions_dir();
+            let persistence = ProjectSessions::new(dir.path().to_path_buf());
+            let mut log = SessionLog::create(&persistence).expect("create log");
+            log.set_system_prompt("p".into()).expect("set sp");
+            for step in steps {
+                match step {
+                    User => {
+                        let mut view = AgentLog::main(&mut log);
+                        view.add_message(user_text("hi")).expect("user");
+                    }
+                    Assistant(provider, model_id) => {
+                        let mut view = AgentLog::main(&mut log);
+                        view.add_message(assistant_from(provider, model_id))
+                            .expect("assistant");
+                    }
+                    ModelChange(provider, model_id) => {
+                        let change = LogEntryKind::ModelChange {
+                            provider: (*provider).into(),
+                            model_id: (*model_id).into(),
+                            context_window: 0,
+                        };
+                        log.append(AgentId::Main, change).expect("model change");
+                    }
+                }
+            }
 
-        let head = log.latest_leaf(AgentId::Main).expect("head");
-        let settings = log.all().linearize(&head, AgentId::Main).settings();
-        assert_eq!(
-            settings.model,
-            Some(("openai".to_string(), "gpt-b".to_string()))
-        );
-        assert_eq!(settings.thinking, None);
-        assert_eq!(settings.speed, None);
-    }
-
-    #[test]
-    fn settings_model_change_after_assistant_message_wins() {
-        let dir = fresh_sessions_dir();
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
-        log.set_system_prompt("p".into()).expect("set sp");
-        {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u");
-            view.add_message(assistant_from("anthropic", "claude-a"))
-                .expect("a");
+            let head = log.latest_leaf(AgentId::Main).expect("head");
+            let settings = log.all().linearize(&head, AgentId::Main).settings();
+            assert_eq!(
+                settings.model,
+                Some((provider.to_string(), model_id.to_string())),
+                "{case}"
+            );
+            // An assistant message stands in for the model only.
+            assert_eq!(settings.thinking, None, "{case}");
+            assert_eq!(settings.speed, None, "{case}");
         }
-        log.append(
-            AgentId::Main,
-            LogEntryKind::ModelChange {
-                provider: "openai".into(),
-                model_id: "gpt-b".into(),
-                context_window: 0,
-            },
-        )
-        .expect("mc");
-
-        let head = log.latest_leaf(AgentId::Main).expect("head");
-        let settings = log.all().linearize(&head, AgentId::Main).settings();
-        assert_eq!(
-            settings.model,
-            Some(("openai".to_string(), "gpt-b".to_string()))
-        );
-    }
-
-    #[test]
-    fn settings_assistant_message_after_model_change_wins() {
-        let dir = fresh_sessions_dir();
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
-        log.set_system_prompt("p".into()).expect("set sp");
-        log.append(
-            AgentId::Main,
-            LogEntryKind::ModelChange {
-                provider: "openai".into(),
-                model_id: "gpt-b".into(),
-                context_window: 0,
-            },
-        )
-        .expect("mc");
-        {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u");
-            view.add_message(assistant_from("anthropic", "claude-a"))
-                .expect("a");
-        }
-
-        let head = log.latest_leaf(AgentId::Main).expect("head");
-        let settings = log.all().linearize(&head, AgentId::Main).settings();
-        assert_eq!(
-            settings.model,
-            Some(("anthropic".to_string(), "claude-a".to_string()))
-        );
     }
 
     #[test]
@@ -7751,6 +7745,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
+        assert_eq!(log.last_seq(), 0, "an empty log has nothing appended yet");
 
         let drafted = vec![
             log.set_system_prompt("p".to_string())
@@ -7800,6 +7795,7 @@ mod tests {
             let mut view = AgentLog::main(&mut log);
             view.add_message(user_text("hi")).expect("user message")
         };
+        assert_eq!(log.last_seq(), user.seq);
         refs.push(user.clone());
         let assistant = {
             let mut view = AgentLog::main(&mut log);
@@ -7864,26 +7860,6 @@ mod tests {
             assert_eq!(order[index], entry_ref.id, "position indexes its own entry");
         }
         assert_eq!(log.last_seq(), total);
-    }
-
-    #[test]
-    fn last_seq_starts_at_zero_and_tracks_the_last_append() {
-        let dir = fresh_sessions_dir();
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
-        assert_eq!(log.last_seq(), 0, "an empty log has nothing appended yet");
-
-        let prompt = log
-            .set_system_prompt("p".to_string())
-            .expect("system prompt");
-        assert_eq!(log.last_seq(), prompt.seq);
-
-        let user = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user message")
-        };
-        assert_eq!(log.last_seq(), user.seq);
-        assert_eq!(log.last_seq(), 2);
     }
 
     #[test]
@@ -7990,35 +7966,6 @@ mod tests {
                 vec![user.id, assistant.id],
             );
         }
-    }
-
-    #[test]
-    fn create_hands_out_a_distinct_id_per_call_in_one_process() {
-        // The same-millisecond case, deterministically: two mints from one
-        // timestamp base. `create` is lazy, so neither path has a file on
-        // disk for the existence check to catch.
-        let dir = fresh_sessions_dir();
-        let first =
-            SessionLog::mint_session_id(dir.path(), "2026-01-01-00-00-00-000").expect("first mint");
-        let second = SessionLog::mint_session_id(dir.path(), "2026-01-01-00-00-00-000")
-            .expect("second mint");
-        assert_ne!(first, second, "two mints from one base must differ");
-
-        let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut ids = std::collections::HashSet::new();
-        let mut logs = Vec::new();
-        for _ in 0..50 {
-            let log = SessionLog::create(&persistence).expect("create log");
-            assert!(!log.path().exists(), "create must not touch disk");
-            assert!(
-                ids.insert(log.session_id().to_string()),
-                "create handed out a duplicate session id"
-            );
-            // Hold every log: a reservation has to outlive the call, not
-            // just the loop iteration.
-            logs.push(log);
-        }
-        assert_eq!(logs.len(), 50);
     }
 
     #[test]

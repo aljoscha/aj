@@ -1667,47 +1667,6 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
     revived.host.shutdown().await;
 }
 
-/// A turn the host was stopped in the middle of can be resumed with one
-/// Continue, which adds no user message. A finished turn has nothing to
-/// continue.
-#[tokio::test]
-async fn continue_resumes_an_interrupted_turn_once() {
-    let harness = Harness::with_provider(scripted(
-        vec![finalized_text_message("an answer the restart cuts short")],
-        1,
-        Duration::from_millis(30),
-    ));
-    let session = harness.create().await;
-    harness.prompt(&session, "do the thing").await;
-    harness.host.shutdown().await;
-
-    let revived = harness.revive(vec![finalized_text_message("the thing is done")]);
-    let mut client = Client::attach(&revived.host, &session).await;
-    revived
-        .host
-        .command(&session, Command::Continue)
-        .await
-        .expect("an interrupted turn continues");
-    assert_eq!(
-        assistant_text(&client.pump_until_idle().await),
-        "the thing is done"
-    );
-    let mut prompts = Vec::new();
-    aj_session::prompt_history::recent_history_streaming(
-        &revived.persistence,
-        false,
-        10,
-        &|| false,
-        &mut |p| prompts = p,
-    )
-    .unwrap();
-    assert_eq!(prompts.len(), 1, "continuing adds no user message");
-    assert!(matches!(
-        revived.host.command(&session, Command::Continue).await,
-        Err(HostError::Conflict { .. })
-    ));
-}
-
 /// A finished task's notification that no turn delivered survives the host. The
 /// last turn finished, so Continue delivers it, exactly once.
 #[tokio::test]
@@ -1765,68 +1724,6 @@ async fn an_undelivered_task_notice_survives_a_restart_and_continue_delivers_it(
     let again = revived.revive(Vec::new());
     let handles = again.host.local_handles(&session).await.unwrap();
     assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
-}
-
-/// A message queued behind a busy agent is saved when it is accepted. It
-/// survives the host, waits in the restored queue without starting a turn,
-/// and the next turn delivers it exactly once. An agent has one pending
-/// message, so the prompt that starts that turn joins it: the two are one
-/// message, the restored text first.
-#[tokio::test]
-async fn queued_input_survives_a_restart_and_is_delivered_once() {
-    let harness = Harness::with_provider(scripted(
-        vec![finalized_text_message(
-            "an answer slow enough to queue behind",
-        )],
-        1,
-        Duration::from_millis(30),
-    ));
-    let session = harness.create().await;
-    harness.prompt(&session, "first").await;
-    harness.prompt(&session, "queued").await;
-    harness.host.shutdown().await;
-    let prompts = |harness: &Harness| {
-        let mut history = Vec::new();
-        aj_session::prompt_history::recent_history_streaming(
-            &harness.persistence,
-            false,
-            10,
-            &|| false,
-            &mut |p| history = p,
-        )
-        .unwrap();
-        let mut texts: Vec<_> = history
-            .into_iter()
-            .map(|prompt| prompt.entry.text)
-            .collect();
-        texts.reverse();
-        texts
-    };
-    assert_eq!(prompts(&harness), ["first"], "the turn never reached it");
-
-    let revived = harness.revive(vec![finalized_text_message("second answer")]);
-    let mut client = Client::attach(&revived.host, &session).await;
-    let handles = revived.host.local_handles(&session).await.unwrap();
-    assert_eq!(queued_text(&handles.journal, AgentId::Main), "queued");
-    assert_eq!(prompts(&revived), ["first"], "restoring starts no turn");
-
-    revived.prompt(&session, "second").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while prompts(&revived).len() < 2 {
-            client.pump_until_idle().await;
-        }
-    })
-    .await
-    .expect("the next turn delivers the restored message with its prompt");
-    client.pump_until_idle().await;
-    assert_eq!(prompts(&revived), ["first", "queued\nsecond"]);
-    drop(handles);
-    revived.host.shutdown().await;
-
-    let again = revived.revive(Vec::new());
-    let handles = again.host.local_handles(&session).await.unwrap();
-    assert!(queued_text(&handles.journal, AgentId::Main).is_empty());
-    assert_eq!(prompts(&again), ["first", "queued\nsecond"]);
 }
 
 /// A session that a host from before the database left as a JSONL file. The
@@ -5978,10 +5875,19 @@ async fn a_cancel_stops_the_turn_and_publishes_its_notice() {
         .expect("cancel");
     let frames = client.pump_until_idle().await;
 
+    assert!(!client.client.working(), "the session is idle again");
     assert!(
         notice(&frames, CANCELLED),
         "the cancel is confirmed on the stream: {:?}",
         events(&frames).iter().map(event_kind).collect::<Vec<_>>(),
+    );
+    // The frames of a cancelled turn still bracket the transcript: the
+    // aborted message's terminal `MessageEnd` reaches attached clients.
+    assert_no_dangling(&client.chat);
+    let state = format!("{:?}", client.canonical());
+    assert!(
+        state.contains("finalized: true"),
+        "the aborted turn's message was finalized: {state}",
     );
     assert_eq!(
         tool_cells(&client.chat, AgentId::Main),
@@ -5995,90 +5901,6 @@ async fn a_cancel_stops_the_turn_and_publishes_its_notice() {
             .any(|text| text.contains("the answer after the tool")),
         "and never ran the inference that would have answered it: {answers:?}",
     );
-    harness.host.shutdown().await;
-}
-
-/// Cancelling the parent also stops the foreground child it owns.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: paced streaming on the successful path"
-)]
-async fn cancelling_main_stops_its_foreground_sub() {
-    let harness = Harness::with_provider(scripted(
-        vec![
-            calling(
-                "delegating",
-                "call-sub",
-                "agent",
-                serde_json::json!({"task": "take your time"}),
-            ),
-            finalized_text_message("a slowly streamed sub answer"),
-            finalized_text_message("done"),
-        ],
-        1,
-        Duration::from_millis(30),
-    ));
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "delegate it").await;
-
-    // Wait until the sub-agent's run has started, then cancel its parent.
-    frames_until(&mut client.stream, "the sub-agent to start", |frame| {
-        matches!(
-            frame,
-            Frame::Event { event, .. }
-                if matches!(event.known(), Some(AgentEvent::AgentStart { agent_id: AgentId::Sub(1), .. }))
-        )
-    })
-    .await
-    .into_iter()
-    .for_each(|frame| {
-        let _ = client.client.apply(&mut client.chat, frame);
-    });
-    harness
-        .host
-        .command(
-            &session,
-            Command::Cancel {
-                agent: AgentId::Main,
-            },
-        )
-        .await
-        .expect("cancel the parent");
-
-    let frames = client.pump_until_idle().await;
-    assert!(!client.client.working(), "the main turn stopped",);
-    assert!(
-        notice(&frames, CANCELLED),
-        "the main turn was cancelled: {:?}",
-        events(&frames).iter().map(event_kind).collect::<Vec<_>>(),
-    );
-    let sub_reply = assistant_rows(&client.chat, AgentId::Sub(1));
-    assert!(
-        !sub_reply
-            .iter()
-            .any(|text| text.contains("a slowly streamed sub answer")),
-        "the child's own run was cut short mid-stream: {sub_reply:?}",
-    );
-    let answers = assistant_rows(&client.chat, AgentId::Main);
-    assert!(
-        !answers.iter().any(|text| text == "done"),
-        "and the parent never ran its concluding inference: {answers:?}",
-    );
-    // A sub whose run was cut short emits no `AgentEnd` of its own, so the
-    // reap at the parent turn's join sweeps it and the host publishes the
-    // conclusion as the event it stands for. Without that frame the box would
-    // spin forever, and a client cannot conclude one by reaching into its own
-    // model.
-    let (status, finished) = sub_box(&client.canonical(), 1);
-    assert_ne!(
-        status,
-        aj_app::chat::SubAgentStatus::Running,
-        "the swept sub's box is concluded",
-    );
-    assert!(finished, "and its runtime clock stopped");
-    assert_no_dangling(&client.chat);
     harness.host.shutdown().await;
 }
 
@@ -6985,73 +6807,54 @@ async fn nothing_to_compact_leaves_every_usage_surface_unchanged() {
     harness.host.shutdown().await;
 }
 
-/// Failure and cancellation on the first summarizer call account nothing,
-/// even when the terminal provider message carries nonzero usage. Only a
+/// Failure and cancellation of a summarizer call account nothing, even when
+/// the terminal provider message carries nonzero usage. That holds on the
+/// first call and on the split-turn call, where a successful first summary
+/// remains uncommitted spend because no checkpoint was persisted. Only a
 /// failure writes a transcript error.
 #[tokio::test]
-async fn first_unsuccessful_summary_leaves_every_usage_surface_unchanged() {
-    for (stop_reason, error) in [
-        (StopReason::Error, Some("first summary failed")),
-        (StopReason::Aborted, None),
-    ] {
-        let terminal = unsuccessful_summary(
-            stop_reason,
-            error.unwrap_or("first summary canceled"),
-            [1_000, 2_000, 3_000, 4_000],
-        );
-        let (harness, session, mut client, before) =
-            prime_compaction_accounting_case(vec![terminal], 100).await;
-        harness
-            .host
-            .command(&session, Command::Compact { instructions: None })
-            .await
-            .expect("compact accepted");
-        let frames = client.pump_until_idle().await;
-        assert_unsuccessful_summary_frames(&frames, error, false);
-        let after = compaction_accounting_snapshot(&harness, &session, &client).await;
-        assert_eq!(
-            after,
-            CompactionAccountingSnapshot {
-                log_len: before.log_len + usize::from(error.is_some()),
-                ..before
-            }
-        );
-        harness.host.shutdown().await;
-    }
-}
-
-/// A successful first summary remains uncommitted spend when the required
-/// split-turn summary fails or is canceled before checkpoint persistence.
-#[tokio::test]
-async fn unsuccessful_split_summary_leaves_every_usage_surface_unchanged() {
-    for (stop_reason, error) in [
-        (StopReason::Error, Some("split summary failed")),
-        (StopReason::Aborted, None),
-    ] {
-        let summary = priced_compaction_message("SUMMARY", [1_000, 2_000, 3_000, 4_000]);
-        let terminal = unsuccessful_summary(
-            stop_reason,
-            error.unwrap_or("split summary canceled"),
-            [10_000, 20_000, 30_000, 40_000],
-        );
-        let (harness, session, mut client, before) =
-            prime_compaction_accounting_case(vec![summary, terminal], 100).await;
-        harness
-            .host
-            .command(&session, Command::Compact { instructions: None })
-            .await
-            .expect("compact accepted");
-        let frames = client.pump_until_idle().await;
-        assert_unsuccessful_summary_frames(&frames, error, true);
-        let after = compaction_accounting_snapshot(&harness, &session, &client).await;
-        assert_eq!(
-            after,
-            CompactionAccountingSnapshot {
-                log_len: before.log_len + usize::from(error.is_some()),
-                ..before
-            }
-        );
-        harness.host.shutdown().await;
+async fn unsuccessful_summary_leaves_every_usage_surface_unchanged() {
+    for split in [false, true] {
+        let call = if split { "split" } else { "first" };
+        for failed in [true, false] {
+            let error = failed.then(|| format!("{call} summary failed"));
+            let error = error.as_deref();
+            let stop_reason = if failed {
+                StopReason::Error
+            } else {
+                StopReason::Aborted
+            };
+            let canceled = format!("{call} summary canceled");
+            let terminal =
+                |usage| unsuccessful_summary(stop_reason, error.unwrap_or(&canceled), usage);
+            let script = if split {
+                vec![
+                    priced_compaction_message("SUMMARY", [1_000, 2_000, 3_000, 4_000]),
+                    terminal([10_000, 20_000, 30_000, 40_000]),
+                ]
+            } else {
+                vec![terminal([1_000, 2_000, 3_000, 4_000])]
+            };
+            let (harness, session, mut client, before) =
+                prime_compaction_accounting_case(script, 100).await;
+            harness
+                .host
+                .command(&session, Command::Compact { instructions: None })
+                .await
+                .expect("compact accepted");
+            let frames = client.pump_until_idle().await;
+            assert_unsuccessful_summary_frames(&frames, error, split);
+            let after = compaction_accounting_snapshot(&harness, &session, &client).await;
+            assert_eq!(
+                after,
+                CompactionAccountingSnapshot {
+                    log_len: before.log_len + usize::from(failed),
+                    ..before
+                },
+                "{call} summary, failed: {failed}"
+            );
+            harness.host.shutdown().await;
+        }
     }
 }
 
@@ -8829,7 +8632,12 @@ async fn attaching_mid_turn_converges_with_a_client_attached_all_along() {
     harness.host.shutdown().await;
 }
 
-/// Attaching while a sub-agent runs leaves its bracket open: no
+/// A client attaching while a sub-agent runs receives the opening half of
+/// the bracket repair: the block's opening state names the live run, before
+/// `caught_up`, so the joiner's lifecycle set matches a continuously
+/// attached client's the moment the attach flips live. Without it the
+/// footer's agent count, the picker, the spinner, and every busy-gated
+/// gesture read the inherited sub as idle. The bracket stays open: no
 /// force-closed box, no spurious conclusion. Once the sub finishes both
 /// clients converge.
 #[tokio::test]
@@ -8837,7 +8645,7 @@ async fn attaching_mid_turn_converges_with_a_client_attached_all_along() {
     not(feature = "slow-tests"),
     ignore = "slow: paced streaming on the successful path"
 )]
-async fn attaching_mid_sub_run_leaves_the_bracket_open() {
+async fn attaching_mid_sub_run_opens_the_bracket_and_leaves_it_open() {
     let harness = Harness::with_provider(scripted(sub_agent_turn(), 1, Duration::from_millis(20)));
     let session = harness.create().await;
     let mut all_along = Client::attach(&harness.host, &session).await;
@@ -8859,6 +8667,33 @@ async fn attaching_mid_sub_run_leaves_the_bracket_open() {
     });
     let mut joiner = Client::attach(&harness.host, &session).await;
 
+    // What the joiner has applied is its attach block, up to and including
+    // `caught_up`, so presence there is itself the ordering guarantee: a
+    // bracket emitted after `caught_up` never enters the block and fails
+    // the assertion below as missing.
+    assert!(
+        matches!(joiner.applied.last(), Some(Frame::CaughtUp { .. })),
+        "the joiner applied its attach block and nothing after it"
+    );
+    let running = joiner.applied.iter().find_map(|frame| match frame {
+        Frame::State {
+            opens_block: true,
+            sub_agents,
+            ..
+        } => Some(sub_agents.running.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        running,
+        Some(vec![1]),
+        "the block's opening state names the live sub"
+    );
+    // And the fold turns it into the mark every reader derives from.
+    assert!(
+        joiner.client.lifecycle().is_running(AgentId::Sub(1)),
+        "the joiner reads the inherited sub as running",
+    );
+
     let joined = sub_box(&joiner.canonical(), 1);
     assert_eq!(
         joined.0,
@@ -8873,87 +8708,6 @@ async fn attaching_mid_sub_run_leaves_the_bracket_open() {
         &joiner.canonical(),
         &all_along.canonical(),
         "the sub-run converges once it finishes",
-    );
-    harness.host.shutdown().await;
-}
-
-/// A client attaching while a sub-agent runs receives the opening half of
-/// the bracket repair: the block synthesizes an untagged `AgentStart(Sub n)`
-/// for the live run, before `caught_up`, so the joiner's lifecycle set
-/// matches a continuously attached client's the moment the attach flips
-/// live. Without it the footer's agent count, the picker, the spinner, and
-/// every busy-gated gesture read the inherited sub as idle.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: paced streaming on the successful path"
-)]
-async fn an_attach_block_opens_the_bracket_of_a_live_sub() {
-    let harness = Harness::with_provider(scripted(sub_agent_turn(), 1, Duration::from_millis(20)));
-    let session = harness.create().await;
-    let mut all_along = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "delegate it").await;
-
-    // Join once the sub-agent's first message is durable, so its spawn
-    // root is in the log and its run is still live.
-    frames_until(&mut all_along.stream, "the sub-agent to start", |frame| {
-        matches!(
-            frame,
-            Frame::Event { event, .. }
-                if matches!(event.known(), Some(AgentEvent::AgentStart { agent_id: AgentId::Sub(1), .. }))
-        )
-    })
-    .await
-    .into_iter()
-    .for_each(|frame| {
-        let _ = all_along.client.apply(&mut all_along.chat, frame);
-    });
-
-    // Raw attach so the block's frames themselves are assertable.
-    let mut stream = harness
-        .host
-        .attach(&[AttachRequest {
-            session: session.to_string(),
-            cursor: None,
-        }])
-        .await
-        .expect("attach");
-    let frames = frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
-
-    // Collected up to and including `caught_up`, so presence in `frames`
-    // is itself the ordering guarantee: a bracket emitted after
-    // `caught_up` never enters the block and fails the expect below as
-    // missing (verified by mutation, moving the synthesis after the
-    // `caught_up` send reddens exactly that expect).
-    let running = frames.iter().find_map(|frame| match frame {
-        Frame::State {
-            opens_block: true,
-            sub_agents,
-            ..
-        } => Some(sub_agents.running.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        running,
-        Some(vec![1]),
-        "the block's opening state names the live sub"
-    );
-
-    // And the fold turns it into the mark every reader derives from.
-    let mut joiner = SessionClient::new(session.to_string());
-    let mut chat = ChatState::new(aj_agent::events::AgentSettings {
-        context_window: 200_000,
-        ..settings()
-    });
-    for frame in frames {
-        let _ = joiner.apply(&mut chat, frame);
-    }
-    assert!(
-        joiner.lifecycle().is_running(AgentId::Sub(1)),
-        "the joiner reads the inherited sub as running",
     );
     harness.host.shutdown().await;
 }
@@ -10561,11 +10315,12 @@ async fn tag_of(host: &SessionHost, session: &str) -> Option<String> {
     summary(host, session).await.and_then(|row| row.tag)
 }
 
-/// Setting a tag puts it on the session's row and on the stream, and clearing
-/// it takes it off both. It is display metadata, so this is the only place it
-/// shows: no log entry, no `state` frame.
+/// Setting a tag or archiving puts it on the session's row and on the stream,
+/// and clearing or unarchiving takes it off both. Both are display metadata, so
+/// the directory is the only place they show: nothing about the session's
+/// state changed, so there is no `state` frame and no entry in the log.
 #[tokio::test]
-async fn a_tag_reaches_the_row_and_the_directory() {
+async fn a_tag_and_an_archive_reach_the_row_and_the_directory() {
     let harness = Harness::new(vec![finalized_text_message("stored")]);
     let session = stored_session(&harness).await;
     let mut stream = harness
@@ -10580,7 +10335,9 @@ async fn a_tag_reaches_the_row_and_the_directory() {
         matches!(frame, Frame::CaughtUp { .. })
     })
     .await;
-    assert_eq!(tag_of(&harness.host, &session).await, None);
+    let before = summary(&harness.host, &session).await.expect("listed");
+    assert_eq!(before.tag, None);
+    assert!(!before.archived);
     // Past the debounce of everything above, so a directory frame from here on
     // can only be one the tag earned.
     list_publisher_windows(&mut stream).await;
@@ -10596,7 +10353,7 @@ async fn a_tag_reaches_the_row_and_the_directory() {
         .await
         .expect("the tag is accepted");
     tokio::time::pause();
-    frames_until(&mut stream, "the label to be published", |frame| {
+    let mut frames = frames_until(&mut stream, "the label to be published", |frame| {
         matches!(frame, Frame::List { sessions, .. }
         if sessions.iter().any(|entry| {
             entry.id == session && entry.tag.as_deref() == Some("fix-auth")
@@ -10616,6 +10373,46 @@ async fn a_tag_reaches_the_row_and_the_directory() {
             .expect("the metadata reads"),
         Some("fix-auth".to_string()),
         "the label is in the store, where another host would find it",
+    );
+
+    // Past the tag's debounce, so the next directory frame is the archive's.
+    list_publisher_windows(&mut stream).await;
+    harness
+        .host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .expect("the archive is accepted");
+    tokio::time::pause();
+    let archive_frames = frames_until(&mut stream, "the bit to be published", |frame| {
+        matches!(frame, Frame::List { sessions, .. }
+        if sessions.iter().any(|entry| entry.id == session && entry.archived))
+    })
+    .await;
+    frames.extend(archive_frames);
+    tokio::time::resume();
+    let after = summary(&harness.host, &session).await.expect("listed");
+    assert!(
+        after.archived,
+        "and the row a fresh listing builds carries it too",
+    );
+    assert_eq!(
+        after.last_seq, before.last_seq,
+        "neither the tag nor the archive appended anything to the log",
+    );
+    let published: Vec<&Frame> = frames
+        .iter()
+        .filter(|frame| !matches!(frame, Frame::List { .. }))
+        .collect();
+    assert!(
+        published.is_empty(),
+        "the tag or the archive published something besides the directory: {published:?}",
+    );
+    assert!(
+        harness
+            .persistence
+            .read_archived(&session)
+            .expect("the metadata reads"),
+        "the bit is in the store, where another host would find it",
     );
 
     list_publisher_windows(&mut stream).await;
@@ -10639,6 +10436,28 @@ async fn a_tag_reaches_the_row_and_the_directory() {
             .expect("the metadata reads"),
         None,
         "clearing removes the stored label",
+    );
+
+    list_publisher_windows(&mut stream).await;
+    harness
+        .host
+        .command(&session, Command::Archive { archived: false })
+        .await
+        .expect("unarchiving is accepted");
+    tokio::time::pause();
+    frames_until(&mut stream, "the bit to be dropped", |frame| {
+        matches!(frame, Frame::List { sessions, .. }
+            if sessions.iter().any(|entry| entry.id == session && !entry.archived))
+    })
+    .await;
+    tokio::time::resume();
+    assert_eq!(archived_of(&harness.host, &session).await, Some(false));
+    assert!(
+        !harness
+            .persistence
+            .read_archived(&session)
+            .expect("the metadata reads"),
+        "unarchiving clears the stored bit",
     );
 
     drop(stream);
@@ -10668,16 +10487,21 @@ async fn a_session_can_be_created_already_tagged() {
     harness.host.shutdown().await;
 }
 
-/// A release carries the label into the cold row, so the liveness flip does
-/// not blank it. The row is published without an enumeration, so
-/// the driver's own answer is the only one available at that moment, and it is
-/// also the only current one: the label may have been set since the last scan.
+/// A release carries the label and the archived bit into the cold row, so the
+/// liveness flip does not blank them. The row is published without an
+/// enumeration, so the driver's own answer is the only one available at that
+/// moment, and it is also the only current one: either may have been set since
+/// the last scan.
+///
+/// Read off the `list` frames rather than off a fresh listing, because a
+/// listing is an enumeration point: it would read stored metadata and
+/// repair a handover that never happened.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 200ms idle-retention windows"
 )]
-async fn a_released_session_keeps_its_label_without_an_enumeration() {
+async fn a_released_session_keeps_its_label_and_archived_bit_without_an_enumeration() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
     // Attached throughout, so this one is never released and the stream stays
     // open to watch the other one go.
@@ -10708,6 +10532,11 @@ async fn a_released_session_keeps_its_label_without_an_enumeration() {
         )
         .await
         .expect("the tag is accepted");
+    harness
+        .host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .expect("the archive is accepted");
     let listings = harness.host.store_listings();
 
     let frames = frames_until(&mut stream, "the release to be published", |frame| {
@@ -10726,26 +10555,30 @@ async fn a_released_session_keeps_its_label_without_an_enumeration() {
         Some("fix-auth"),
         "the cold row kept the label the driver held",
     );
+    assert!(
+        released.archived,
+        "the row the release recorded lost the bit its driver held: {released:?}",
+    );
     assert_eq!(
         harness.host.store_listings(),
         listings,
         "release publication does not read the store's listing, which is \
-         where an enumeration gets its labels",
+         where an enumeration gets its labels and bits",
     );
 
     drop(stream);
     harness.host.shutdown().await;
 }
 
-/// A label outlives the host that set it: it is in the store, so a host that
-/// starts over the same directory finds it at its startup enumeration and
-/// keeps it when it materializes the session.
+/// A label and an archived bit outlive the host that set them: they are in
+/// the store, so a host that starts over the same directory finds them at its
+/// startup enumeration and keeps them when it materializes the session.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 200ms idle-retention windows"
 )]
-async fn a_tag_survives_a_restart() {
+async fn a_tag_and_an_archived_bit_survive_a_release_and_a_restart() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
     let session = harness.create().await;
     harness.prompt(&session, "hi").await;
@@ -10759,7 +10592,17 @@ async fn a_tag_survives_a_restart() {
         )
         .await
         .expect("the tag is accepted");
-    until_released(&harness.host, &session).await;
+    harness
+        .host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .expect("the archive is accepted");
+    // Every poll here is an enumeration point, so what this asserts is that a
+    // cold row carries the bit at all. The release's own handover is
+    // `a_released_session_keeps_its_label_and_archived_bit_without_an_enumeration`,
+    // which reads the frames instead for exactly that reason.
+    let released = until_released(&harness.host, &session).await;
+    assert!(released.archived, "the cold row carries the bit");
     harness.host.shutdown().await;
 
     let revived = harness.revive(Vec::new());
@@ -10767,6 +10610,11 @@ async fn a_tag_survives_a_restart() {
         tag_of(&revived.host, &session).await.as_deref(),
         Some("fix-auth"),
         "a host that starts over the store finds the label on disk",
+    );
+    assert_eq!(
+        archived_of(&revived.host, &session).await,
+        Some(true),
+        "a host that starts over the store finds the bit on disk",
     );
 
     // And materializing the session keeps it: a live row answers from the
@@ -10786,6 +10634,10 @@ async fn a_tag_survives_a_restart() {
         live.tag.as_deref(),
         Some("fix-auth"),
         "and it did not lose its label on the way to being live",
+    );
+    assert!(
+        live.archived,
+        "and it did not lose the bit on the way to being live",
     );
     revived.host.shutdown().await;
 }
@@ -10857,11 +10709,11 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
     revived.host.shutdown().await;
 }
 
-/// A tag is session-scoped, deliberately not branch-scoped, so a head switch
-/// cannot move it. A switch rewrites history without changing the row's
-/// label or its stored metadata.
+/// A tag and the archived bit are session-scoped, deliberately not
+/// branch-scoped, so a head switch cannot move them. A switch rewrites history
+/// without changing the row's label, its bit or their stored metadata.
 #[tokio::test]
-async fn a_head_switch_does_not_move_the_tag() {
+async fn a_head_switch_moves_neither_the_tag_nor_the_archived_bit() {
     let harness = Harness::new(vec![
         finalized_text_message("first"),
         finalized_text_message("second"),
@@ -10879,6 +10731,11 @@ async fn a_head_switch_does_not_move_the_tag() {
         )
         .await
         .expect("the tag is accepted");
+    harness
+        .host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .expect("the archive is accepted");
     assert_eq!(
         tag_of(&harness.host, &session).await.as_deref(),
         Some("fix-auth"),
@@ -10929,6 +10786,18 @@ async fn a_head_switch_does_not_move_the_tag() {
         Some("fix-auth".to_string()),
         "and the stored metadata the switch could not touch still holds it",
     );
+    assert_eq!(
+        archived_of(&harness.host, &session).await,
+        Some(true),
+        "the bit is the session's, not the branch's",
+    );
+    assert!(
+        harness
+            .persistence
+            .read_archived(&session)
+            .expect("read the metadata"),
+        "and the stored metadata the switch could not touch still holds it",
+    );
     harness.host.shutdown().await;
 }
 
@@ -10940,95 +10809,6 @@ async fn a_head_switch_does_not_move_the_tag() {
 /// names no such session.
 async fn archived_of(host: &SessionHost, session: &str) -> Option<bool> {
     summary(host, session).await.map(|row| row.archived)
-}
-
-/// Archiving puts the bit on the session's row and on the stream, and
-/// unarchiving takes it off both. It is display metadata, so the directory is
-/// the only place it shows: nothing about the session's state changed, so
-/// there is no `state` frame and no entry in the log.
-#[tokio::test]
-async fn an_archive_reaches_the_row_and_the_directory() {
-    let harness = Harness::new(vec![finalized_text_message("stored")]);
-    let session = stored_session(&harness).await;
-    let mut stream = harness
-        .host
-        .attach(&[AttachRequest {
-            session: session.clone(),
-            cursor: None,
-        }])
-        .await
-        .expect("attach");
-    frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
-    let before = summary(&harness.host, &session).await.expect("listed");
-    assert!(!before.archived);
-    // Past the debounce of everything above, so a directory frame from here on
-    // can only be one the archive earned.
-    list_publisher_windows(&mut stream).await;
-
-    harness
-        .host
-        .command(&session, Command::Archive { archived: true })
-        .await
-        .expect("the archive is accepted");
-    tokio::time::pause();
-    let frames = frames_until(&mut stream, "the bit to be published", |frame| {
-        matches!(frame, Frame::List { sessions, .. }
-        if sessions.iter().any(|entry| entry.id == session && entry.archived))
-    })
-    .await;
-    tokio::time::resume();
-    let after = summary(&harness.host, &session).await.expect("listed");
-    assert!(
-        after.archived,
-        "and the row a fresh listing builds carries it too",
-    );
-    assert_eq!(
-        after.last_seq, before.last_seq,
-        "the archive appended nothing to the log",
-    );
-    let published: Vec<&Frame> = frames
-        .iter()
-        .filter(|frame| !matches!(frame, Frame::List { .. }))
-        .collect();
-    assert!(
-        published.is_empty(),
-        "the archive published something besides the directory: {published:?}",
-    );
-    assert!(
-        harness
-            .persistence
-            .read_archived(&session)
-            .expect("the metadata reads"),
-        "the bit is in the store, where another host would find it",
-    );
-
-    list_publisher_windows(&mut stream).await;
-    harness
-        .host
-        .command(&session, Command::Archive { archived: false })
-        .await
-        .expect("unarchiving is accepted");
-    tokio::time::pause();
-    frames_until(&mut stream, "the bit to be dropped", |frame| {
-        matches!(frame, Frame::List { sessions, .. }
-            if sessions.iter().any(|entry| entry.id == session && !entry.archived))
-    })
-    .await;
-    tokio::time::resume();
-    assert_eq!(archived_of(&harness.host, &session).await, Some(false));
-    assert!(
-        !harness
-            .persistence
-            .read_archived(&session)
-            .expect("the metadata reads"),
-        "unarchiving clears the stored bit",
-    );
-
-    drop(stream);
-    harness.host.shutdown().await;
 }
 
 /// Archiving a session that is working is allowed and does nothing to the
@@ -11124,166 +10904,6 @@ async fn a_prompt_does_not_un_archive_a_session() {
     );
 
     drop(client);
-    harness.host.shutdown().await;
-}
-
-/// A release hands the bit to the row it leaves behind, so a session archived
-/// while it was live is archived the instant it goes cold, with no enumeration
-/// in between.
-///
-/// Read off the `list` frames rather than off a fresh listing, because a
-/// listing is an enumeration point: it would read stored metadata and
-/// repair a handover that never happened, which is exactly the bug this test
-/// is for. The stream names no session, so it holds nothing live.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: 200ms idle-retention windows"
-)]
-async fn a_release_hands_the_archived_bit_to_the_row_it_leaves() {
-    let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
-    let session = harness.create().await;
-    harness.prompt(&session, "hi").await;
-    harness
-        .host
-        .command(&session, Command::Archive { archived: true })
-        .await
-        .expect("the archive is accepted");
-    // The last enumeration point of this test: from here the directory is
-    // served from what the host records about itself.
-    let mut stream = harness.host.attach(&[]).await.expect("attach");
-
-    let frames = frames_until(&mut stream, "the session to go cold", |frame| {
-        matches!(frame, Frame::List { sessions, .. }
-            if sessions.iter().any(|entry| entry.id == session && !entry.live))
-    })
-    .await;
-    let Some(Frame::List { sessions, .. }) = frames.last() else {
-        panic!("the frame that ended the wait is the list frame");
-    };
-    let row = sessions
-        .iter()
-        .find(|entry| entry.id == session)
-        .expect("the released session is in the directory");
-    assert!(
-        row.archived,
-        "the row the release recorded lost the bit its driver held: {row:?}",
-    );
-
-    drop(stream);
-    harness.host.shutdown().await;
-}
-
-/// The bit survives a release and a restart. A host that starts over the store
-/// finds it on disk, and materializing the session keeps it.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: 200ms idle-retention windows"
-)]
-async fn an_archived_bit_survives_a_release_and_a_restart() {
-    let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
-    let session = harness.create().await;
-    harness.prompt(&session, "hi").await;
-    harness
-        .host
-        .command(&session, Command::Archive { archived: true })
-        .await
-        .expect("the archive is accepted");
-    // Every poll here is an enumeration point, so what this asserts is that a
-    // cold row carries the bit at all. The release's own handover is
-    // `a_release_hands_the_archived_bit_to_the_row_it_leaves`, which reads the
-    // frames instead for exactly that reason.
-    let released = until_released(&harness.host, &session).await;
-    assert!(released.archived, "the cold row carries the bit");
-    harness.host.shutdown().await;
-
-    let revived = harness.revive(Vec::new());
-    assert_eq!(
-        archived_of(&revived.host, &session).await,
-        Some(true),
-        "a host that starts over the store finds the bit on disk",
-    );
-
-    let row = summary(&revived.host, &session).await;
-    assert!(row.is_some_and(|row| !row.live), "cold to begin with");
-    revived
-        .host
-        .local_handles(&session)
-        .await
-        .expect("materialize the session");
-    let live = summary(&revived.host, &session)
-        .await
-        .expect("the session is listed");
-    assert!(live.live, "materialized");
-    assert!(
-        live.archived,
-        "and it did not lose the bit on the way to being live",
-    );
-    revived.host.shutdown().await;
-}
-
-/// A head switch does not move the bit. Archive metadata is session-scoped,
-/// so a branch the switch mints cannot carry a different answer.
-#[tokio::test]
-async fn a_head_switch_does_not_move_the_archived_bit() {
-    let harness = Harness::new(vec![
-        finalized_text_message("first"),
-        finalized_text_message("second"),
-    ]);
-    let session = harness.create().await;
-    harness.prompt(&session, "one").await;
-    harness.prompt(&session, "two").await;
-    harness
-        .host
-        .command(&session, Command::Archive { archived: true })
-        .await
-        .expect("the archive is accepted");
-
-    // Branch back to an earlier head, which mints a fresh epoch and replaces
-    // the session's projection wholesale.
-    let head = {
-        let handles = harness
-            .host
-            .local_handles(&session)
-            .await
-            .expect("live session");
-        let log = handles.log.lock().await;
-        let head = log.head().cloned().expect("a head");
-        let branch = log.all().linearize(&head, AgentId::Main);
-        branch
-            .entries()
-            .iter()
-            .rev()
-            .nth(2)
-            .expect("an earlier entry")
-            .id
-            .clone()
-    };
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(head),
-            },
-        )
-        .await
-        .expect("head switch on an idle session");
-
-    assert_eq!(
-        archived_of(&harness.host, &session).await,
-        Some(true),
-        "the bit is the session's, not the branch's",
-    );
-    assert!(
-        harness
-            .persistence
-            .read_archived(&session)
-            .expect("read the metadata"),
-        "and the stored metadata the switch could not touch still holds it",
-    );
     harness.host.shutdown().await;
 }
 
@@ -11789,89 +11409,6 @@ fn thinking_levels_on_disk(harness: &Harness, session: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// The frames a cancelled turn publishes still bracket the transcript: the
-/// aborted turn's terminal `MessageEnd` reaches attached clients before the
-/// stream closes.
-#[tokio::test]
-async fn a_cancelled_turn_publishes_its_terminal_message() {
-    let harness = Harness::with_provider(scripted(
-        vec![finalized_text_message(
-            "an answer streamed slowly enough to be interrupted",
-        )],
-        1,
-        Duration::from_millis(40),
-    ));
-    let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "hi").await;
-    frames_until(&mut client.stream, "the turn to start streaming", |frame| {
-        matches!(
-            frame,
-            Frame::Event { event, .. }
-                if matches!(event.known(), Some(AgentEvent::MessageUpdate { .. }))
-        )
-    })
-    .await;
-
-    harness
-        .host
-        .command(
-            &session,
-            Command::Cancel {
-                agent: AgentId::Main,
-            },
-        )
-        .await
-        .expect("cancel");
-    let frames = client.pump_until_idle().await;
-
-    assert!(!client.client.working(), "the session is idle again");
-    assert!(
-        notice(&frames, CANCELLED),
-        "the turn ended as a cancellation rather than on its own: {:?}",
-        events(&frames).iter().map(event_kind).collect::<Vec<_>>(),
-    );
-    assert_no_dangling(&client.chat);
-    let state = format!("{:?}", client.canonical());
-    assert!(
-        state.contains("finalized: true"),
-        "the aborted turn's message was finalized: {state}",
-    );
-    harness.host.shutdown().await;
-}
-
-/// Every session the host holds is torn down, not just the first.
-#[tokio::test]
-async fn shutdown_releases_every_session() {
-    let harness = Harness::new(Vec::new());
-    let first = harness.create().await;
-    let second = harness.create().await;
-    let subscriber = harness
-        .host
-        .attach(&[AttachRequest {
-            session: first.clone(),
-            cursor: None,
-        }])
-        .await
-        .expect("attach");
-
-    harness.host.shutdown().await;
-
-    for session in [&first, &second] {
-        let lock = SessionLock::try_acquire(&harness.persistence, session, "a-rival-writer")
-            .expect("try_acquire")
-            .expect("every session's lock is released");
-        drop(lock);
-    }
-    // The stream ends rather than stalling: `recv` yields whatever was
-    // queued and then `None`.
-    let mut subscriber = subscriber;
-    while bounded("the subscriber stream to close", subscriber.recv())
-        .await
-        .is_some()
-    {}
 }
 
 /// A detached sub-agent is a real background task, not part of the parent
@@ -13284,7 +12821,8 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
     drop(lock);
 }
 
-/// A healthy multi-session host completes teardown without consuming its graces.
+/// A healthy multi-session host completes teardown without consuming its
+/// graces. Every session it holds is torn down, and a subscriber's stream ends.
 #[tokio::test]
 async fn shutdown_of_idle_sessions_is_fast_and_releases_every_lock() {
     let harness = Harness::new(Vec::new());
@@ -13292,6 +12830,14 @@ async fn shutdown_of_idle_sessions_is_fast_and_releases_every_lock() {
     for _ in 0..16 {
         sessions.push(harness.create().await);
     }
+    let mut subscriber = harness
+        .host
+        .attach(&[AttachRequest {
+            session: sessions[0].clone(),
+            cursor: None,
+        }])
+        .await
+        .expect("attach");
     let began = Instant::now();
 
     tokio::time::timeout(Duration::from_secs(2), harness.host.shutdown())
@@ -13309,6 +12855,12 @@ async fn shutdown_of_idle_sessions_is_fast_and_releases_every_lock() {
             .expect("healthy shutdown released every session lock");
         drop(lock);
     }
+    // The stream ends rather than stalling: `recv` yields whatever was
+    // queued and then `None`.
+    while bounded("the subscriber stream to close", subscriber.recv())
+        .await
+        .is_some()
+    {}
 }
 
 // ---------------------------------------------------------------------------
