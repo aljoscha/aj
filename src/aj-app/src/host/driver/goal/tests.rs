@@ -36,7 +36,8 @@ fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> SessionHos
 /// (`goal_usage_sums_what_is_stored_while_the_goal_is_active` in
 /// `aj-session` runs the log over a timeline like this one). An earlier
 /// goal, a paused stretch and what follows the completion are outside it,
-/// and so is the time before a prompt, a context entry or a record.
+/// and so is the time an agent waited for a prompt. The time a background
+/// task ran until its notification is inside it.
 #[test]
 fn the_driver_counts_usage_as_the_log_sums_it() {
     use aj_agent::message::AgentMessage;
@@ -85,6 +86,19 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
         message(AgentMessage::wire(Message::ToolResult(result)))
     };
     let context = || message(AgentMessage::internal_context("goal state".into()));
+    let notification = || {
+        let notice = aj_agent::tool::TaskNotice {
+            owner: AgentId::Main,
+            task_id: 1,
+            kind: aj_agent::tool::TaskKind::Bash {
+                command: "make".into(),
+            },
+            label: "make".into(),
+            status: aj_agent::tool::TaskStatus::Exited(Some(0)),
+            body: "done".into(),
+        };
+        message(notice.to_message())
+    };
 
     let mut run = GoalRun::new(Some(goal("g", GoalStatus::Active)));
     for entry in [
@@ -96,12 +110,15 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
         // The sub-agent's prompt, then its 8 tokens in 8 seconds.
         at(22, Some(1), prompt()),
         at(30, Some(1), response(8)),
-        // The agents waited for this prompt.
+        // The agents waited for this prompt. The context a host stores
+        // ahead of it does not hide that.
+        at(1000, None, context()),
         at(1000, None, prompt()),
         at(1010, None, response(2)),
         at(1012, None, result()),
-        // And for whatever woke the turn this context starts.
+        // A background task ran until its notification woke the agent.
         at(3000, None, context()),
+        at(3000, None, notification()),
         at(3001, None, response(3)),
         // A record that repeats active is no entry to count from.
         at(3002, None, record("g", GoalStatus::Active)),
@@ -117,7 +134,7 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
     }
     let counted = run.current.expect("the goal in effect");
     assert_eq!(counted.tokens_used, 5 + 8 + 2 + 3 + 4 + 6);
-    let worked = 10 + 8 + 10 + 2 + 1 + (3004 - 3001) + 4;
+    let worked = 10 + 8 + 10 + 2 + (3000 - 1012) + 1 + (3004 - 3001) + 4;
     assert_eq!(counted.time_used_seconds, worked);
 }
 

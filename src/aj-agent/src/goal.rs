@@ -60,11 +60,13 @@ impl Goal {
 /// - `tokens`: what each response and compaction stored then spent (see
 ///   [`tokens_spent`]). One stored after the record that ended the stretch
 ///   does not count, even when its turn began before it.
-/// - `time`: what it took to produce each response, tool result and
-///   compaction stored then, of every agent: the time since the entry
-///   stored before it (see [`counts_time`]). The time before any other
-///   entry is left out. An agent was waiting then: for the user's message,
-///   for a background task's notification, or for a host to come back.
+/// - `time`: what it took to produce each response, tool result,
+///   compaction and task notification stored then, of every agent: the
+///   time since the entry stored before it (see [`counts_time`]). A
+///   notification's time is what its background task ran for while no
+///   agent did anything else. The time before any other entry is left out:
+///   an agent was waiting then, for the user's message or for a host to
+///   come back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GoalUsage {
     pub tokens: u64,
@@ -76,8 +78,18 @@ pub struct GoalUsage {
 pub fn counts_time(entry_type: &str) -> bool {
     matches!(
         entry_type,
-        "assistant" | "tool_result" | "tool_activity" | "compaction"
+        "assistant" | "tool_result" | "tool_activity" | "compaction" | "task_notification"
     )
+}
+
+/// Whether an entry of this type is no point in time to count from, so
+/// that the entry after it counts from the one before it. A host stores
+/// the goal's context ahead of whatever starts a turn, at the moment the
+/// turn starts: what started it says whether the time before it counts. A
+/// record that repeats active is one older hosts wrote whenever usage
+/// changed.
+pub fn passes_time(entry_type: &str) -> bool {
+    matches!(entry_type, "internal_context" | "goal_change")
 }
 
 /// What a response or a compaction spent of a goal's budget. Cache writes

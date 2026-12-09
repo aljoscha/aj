@@ -20,7 +20,7 @@ use std::time::Duration;
 use aj_agent::TurnError;
 use aj_agent::events::{AgentEvent, AgentId};
 use aj_agent::goal::{
-    Goal, GoalAction, GoalError, GoalRequest, GoalStatus, counts_time, tokens_spent,
+    Goal, GoalAction, GoalError, GoalRequest, GoalStatus, counts_time, passes_time, tokens_spent,
 };
 use aj_models::types::{AssistantContent, ErrorCategory, Message};
 use aj_session::{LogEntryKind, ThreadKind, TurnState};
@@ -219,7 +219,9 @@ impl GoalRun {
             {
                 self.counted.time += (at - last).to_std().unwrap_or_default();
             }
-            self.counted.last = Some(at);
+            if !entry_type.is_some_and(passes_time) {
+                self.counted.last = Some(at);
+            }
         }
         let Some(goal) = &mut self.current else {
             return;

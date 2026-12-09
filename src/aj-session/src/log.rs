@@ -86,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, path::PathBuf, sync::Arc};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::goal::{Goal, GoalStatus, GoalUsage, counts_time, tokens_spent};
+use aj_agent::goal::{Goal, GoalStatus, GoalUsage, counts_time, passes_time, tokens_spent};
 use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
 use chrono::{DateTime, Utc};
@@ -1131,9 +1131,9 @@ impl BranchPlan {
             }
             let (mut before, mut stretch) = (At::Record(*at), None);
             store.walk(&spans, false, None, |row| {
-                // A record that repeats active is not an entry to count
-                // from: older hosts wrote one whenever usage changed.
-                if row.kind == "goal_change" {
+                // The only records in a stretch are ones that repeat
+                // active.
+                if passes_time(row.kind) {
                     return true;
                 }
                 if counts_time(row.kind) {
@@ -6738,7 +6738,12 @@ mod tests {
         // seconds before the spawn produced no response.
         said(&mut log, AgentId::Sub(1), 8);
         at(30);
-        // The agents waited for this message.
+        // The agents waited for this message. The context a host stores
+        // ahead of it does not hide that.
+        let mut view = AgentLog::main(&mut log);
+        view.add_message(AgentMessage::internal_context("goal state".into()))
+            .expect("context");
+        at(1000);
         let kept = say(&mut log, "more").expect("prompt").id;
         at(1000);
         said(&mut log, AgentId::Main, 2);
@@ -6748,9 +6753,21 @@ mod tests {
         view.add_message(AgentMessage::wire(Message::ToolResult(result)))
             .expect("tool result");
         at(1012);
-        // And for whatever woke the turn this context starts.
+        // A background task ran until its notification woke the agent.
         view.add_message(AgentMessage::internal_context("goal state".into()))
             .expect("context");
+        at(3000);
+        let notice = aj_agent::tool::TaskNotice {
+            owner: AgentId::Main,
+            task_id: 1,
+            kind: aj_agent::tool::TaskKind::Bash {
+                command: "make".into(),
+            },
+            label: "make".into(),
+            status: aj_agent::tool::TaskStatus::Exited(Some(0)),
+            body: "done".into(),
+        };
+        view.add_message(notice.to_message()).expect("notification");
         at(3000);
         said(&mut log, AgentId::Main, 3);
         at(3001);
@@ -6815,7 +6832,7 @@ mod tests {
         let log = SessionLog::resume(&imported, &id).expect("resume");
         let used = log.goal_usage().expect("usage");
         assert_eq!(used.tokens, 5 + 8 + 2 + 3 + 4 + 3);
-        let worked = 10 + 8 + 10 + 2 + 1 + (3004 - 3001) + 4;
+        let worked = 10 + 8 + 10 + 2 + (3000 - 1012) + 1 + (3004 - 3001) + 4;
         assert_eq!(used.time, std::time::Duration::from_secs(worked));
     }
 
