@@ -797,7 +797,9 @@ stored after it is outside that subtotal, the turn's closing response and
 late descendant results included. Clearing a goal also stops its continuations.
 Creation, replacement and resume are accepted during work. What is stored
 after their record counts for the goal it names, whichever inference
-produced it.
+produced it. A replacement is therefore charged for what the replaced goal's
+turn and sub-agents still store, and a small budget can be spent by that
+alone.
 `edit` steers a changed active objective into the current turn at its next
 inference opportunity. Editing preserves identity,
 budget and usage. Active, paused, blocked and usage-limited states are preserved.
@@ -811,7 +813,9 @@ Lowering an active goal's budget to or below its usage makes it budget-limited.
 An exhausted goal can resume after the user increases or removes its budget.
 The token budget is soft: usage includes
 uncached input, output, cache writes, and descendant agents, but not cache
-reads. A running turn can exceed the budget. No time budget is supported.
+reads. A running turn can exceed the budget, and what it stores after the goal
+became budget-limited is not counted: `tokens_used` stops at the entry that
+reached the budget. No time budget is supported.
 Three goal turns with `bash` tool errors and no successful Main tool calls stop
 pursuit as blocked. Any successful Main tool call resets that audit, including
 `get_goal`. Text-only turns do not. A normally completed command with a nonzero

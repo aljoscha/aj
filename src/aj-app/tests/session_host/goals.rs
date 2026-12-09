@@ -336,21 +336,13 @@ async fn goal_create_resume_and_replace_adopt_busy_work_and_count_what_is_stored
 /// Usage belongs to the goal whose record says active when a response is
 /// stored. Nothing remembers which goal an inference began under: what the
 /// old goal's inference and the sub-agent it asked for store after a
-/// replacement counts for the replacement.
+/// replacement counts for the replacement. That alone can spend the
+/// replacement's budget, before any inference of its own.
 #[tokio::test]
-async fn a_response_stored_after_a_replacement_counts_for_the_replacement() {
+async fn a_replacement_is_charged_for_what_the_replaced_goal_stores_after_it() {
     let (h, provider) = recorded(vec![
         used(finalized_text_message("old descendant finished"), 13),
-        used(
-            calling(
-                "new objective verified",
-                "complete",
-                "update_goal",
-                json!({"status":"complete"}),
-            ),
-            7,
-        ),
-        used(finalized_text_message("finished"), 3),
+        used(finalized_text_message("budget reached"), 7),
     ]);
     let session = h.create().await;
     let held = hold_first(&h, &session, Arc::clone(&provider)).await;
@@ -363,7 +355,7 @@ async fn a_response_stored_after_a_replacement_counts_for_the_replacement() {
             &original.id,
             GoalAction::Replace {
                 objective: "new objective".into(),
-                token_budget: None,
+                token_budget: Some(60),
             },
         ),
     )
@@ -382,16 +374,16 @@ async fn a_response_stored_after_a_replacement_counts_for_the_replacement() {
             50,
         ),
     );
-    let finished = wait_goal(&h, &session, GoalStatus::Complete).await;
+    let finished = wait_goal(&h, &session, GoalStatus::BudgetLimited).await;
     assert_eq!(finished.id, replacement.id);
     assert_eq!(
-        finished.tokens_used, 70,
-        "50 of the old inference, 13 of its sub-agent and 7 of the new work, \
-         all stored while the replacement was active"
+        finished.tokens_used, 63,
+        "50 of the old inference and 13 of its sub-agent, stored while the          replacement was active. Its own first inference, the 7 of the          wrap-up, came after they had spent its budget"
     );
     let contexts = provider.contexts.lock().unwrap().clone();
-    assert_eq!(contexts.len(), 4, "old Main, its sub-agent, then new Main");
+    assert_eq!(contexts.len(), 3, "old Main, its sub-agent, then new Main");
     assert!(latest_goal_context(&contexts[2]).contains("new objective"));
+    assert!(latest_goal_context(&contexts[2]).contains("Do not start new substantive goal work"));
     h.host.shutdown().await;
 }
 
