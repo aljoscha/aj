@@ -1049,35 +1049,18 @@ impl TaskEventSink {
             .await;
     }
 
-    /// Commit the task's end (see [`TaskRegistry::save_end`]), trying
-    /// again for as long as [`crate::TASK_END_SAVE_RETRIES`] says. From
+    /// Commit the task's end (see [`TaskRegistry::save_end`]). From
     /// `true` on the notification waits for the owner in the session's
     /// store. `false` means the end is not saved and the driver lets go
     /// of the task: its owner is told nothing by this host, and the task's
-    /// record, if it has one, is the account a later host settles. A session that ends meanwhile is not
-    /// waited out.
-    pub async fn save_end(&self, notice: &TaskNotice) -> bool {
-        let mut retries = crate::TASK_END_SAVE_RETRIES.iter();
-        let session_over = self.registry.root_cancel.clone();
-        loop {
-            let error = match self.registry.save_end(self.task_id, notice) {
-                Ok(()) => return true,
-                Err(error) => error,
-            };
+    /// record, if it has one, is the account a later host settles.
+    pub fn save_end(&self, notice: &TaskNotice) -> bool {
+        let saved = self.registry.save_end(self.task_id, notice);
+        if let Err(error) = &saved {
             let task_id = self.task_id;
-            let wait = match retries.next() {
-                Some(wait) if !session_over.is_cancelled() => *wait,
-                _ => {
-                    tracing::error!(task_id, "could not save a task's end, letting go: {error}");
-                    return false;
-                }
-            };
-            tracing::warn!(task_id, "could not save a task's end: {error}");
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = session_over.cancelled() => return false,
-            }
+            tracing::error!(task_id, "could not save a task's end, letting go: {error}");
         }
+        saved.is_ok()
     }
 
     /// Record the terminal `status` of a task whose end
@@ -1101,7 +1084,7 @@ impl TaskEventSink {
     /// `false` means the end could not be saved. Nothing waits or was
     /// emitted then, and the task still runs as far as anyone can tell.
     pub async fn finished(&self, status: TaskStatus, notice: TaskNotice) -> bool {
-        if !self.save_end(&notice).await {
+        if !self.save_end(&notice) {
             return false;
         }
         self.publish_end(status).await;

@@ -3469,8 +3469,7 @@ impl SessionLog {
 
     /// Set how long a write of this log waits, blocking its thread, for
     /// another connection's lock on the database before it fails as busy
-    /// (see [`SessionError::is_busy`]). Five seconds unless set. A hosted
-    /// session's journal sets it once (see [`crate::journal`]).
+    /// (see [`SessionError::is_busy`]). Five seconds unless set.
     pub fn set_busy_wait(&mut self, wait: std::time::Duration) -> Result<(), SessionError> {
         if wait == self.busy_wait {
             return Ok(());

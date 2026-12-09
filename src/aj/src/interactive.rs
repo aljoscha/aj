@@ -11042,7 +11042,6 @@ mod tests {
                 .handles()
                 .journal
                 .set_turn(agent, aj_session::TurnState::Working)
-                .await
                 .unwrap();
         }
         let session = original.session().to_string();
@@ -33593,7 +33592,6 @@ mod tests {
         handles
             .journal
             .set_turn(AgentId::Sub(1), aj_session::TurnState::Working)
-            .await
             .expect("the store takes the turn state");
         sub.lock()
             .await

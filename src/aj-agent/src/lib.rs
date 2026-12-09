@@ -114,13 +114,6 @@ fn task_outcome(kind: TaskNotificationKind, status: TaskStatus) -> TaskOutcome {
     }
 }
 
-/// How long a task's driver waits between tries to save the task's end.
-pub const TASK_END_SAVE_RETRIES: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
-
 impl TaskNotice {
     /// The transcript message this notification is delivered as, with a fresh id.
     pub fn to_message(&self) -> AgentMessage {

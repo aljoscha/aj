@@ -47,26 +47,16 @@
 //!
 //! # A busy database
 //!
-//! This module holds the one policy for a hosted session's write that
-//! finds the database locked by another connection. Such a write has
-//! changed nothing. A journal sets its session's write connection, once,
-//! to wait [`BUSY_WAIT`] for the lock, so no single try holds a thread or
-//! the connection for longer. The write is then made again, with pauses
-//! in between, until it lands or [`BUSY_PATIENCE`] has passed since its
-//! first try. Then it fails with the busy error. That refuses the one
-//! action it was for, a turn for example, and the log stays writable.
-//!
-//! [`JournalGuard::record`] does this for every write under the log
-//! lock: an entry, an input, a label, a head switch. [`Journal::set_turn`]
-//! does it for a turn's end. Both pause without holding a thread. A task
-//! record is written by a caller that cannot await, so its pauses sleep
-//! on the calling thread. A task's end is tried once: its driver makes
-//! the write again itself.
+//! A write that finds the database locked by another connection waits for
+//! it inside SQLite, on the thread that makes the write, for as long as
+//! the store's busy timeout says. A write still refused then has changed
+//! nothing and fails with the busy error ([`SessionError::is_busy`]). That
+//! refuses the one action it was for, a turn for example, and the log
+//! stays writable.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
 use aj_agent::bus::{EventSubscriptions, SubscriptionHandle, listener_from_sync};
 use aj_agent::events::{AgentEvent, AgentId, CompactionReason, SubAgentConclusion};
@@ -79,71 +69,6 @@ use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 use crate::log::{AgentLog, Entries, EntryRef, LogEntryKind, SessionError, SessionLog};
 use crate::tasks::TaskRecord;
 use crate::turn::TurnState;
-
-/// How long one try of a write waits for another connection's lock on the
-/// session database. The wait blocks the thread that runs the write, so it
-/// is short, and the pauses between tries do the waiting.
-pub const BUSY_WAIT: Duration = Duration::from_millis(50);
-
-/// The pause before a busy write is tried again. It doubles from the first
-/// value up to the second.
-const BUSY_PAUSE: (Duration, Duration) = (Duration::from_millis(25), Duration::from_millis(200));
-
-/// How long a busy write is tried for, counted from its first try. A
-/// writer that holds the database longer than this, a bulk import of a
-/// very large session for example, fails the write.
-pub const BUSY_PATIENCE: Duration = Duration::from_secs(5);
-
-/// The pause before the next try of a busy write whose first try was
-/// `elapsed` ago, or `None` when the pause would end after
-/// [`BUSY_PATIENCE`]. `pause` is the pause to make, and is lengthened for
-/// the try after.
-fn next_pause(elapsed: Duration, pause: &mut Duration) -> Option<Duration> {
-    let now = *pause;
-    (elapsed + now <= BUSY_PATIENCE).then(|| {
-        *pause = (now * 2).min(BUSY_PAUSE.1);
-        now
-    })
-}
-
-/// Make `write`, a write of a hosted session, again for as long as it
-/// fails because the database is busy (see the [module docs](self)). The
-/// pauses hold no thread. `write` must have changed nothing when it fails
-/// as busy, which every write on a session's connection guarantees.
-async fn retry_busy<T>(
-    mut write: impl FnMut() -> Result<T, SessionError>,
-) -> Result<T, SessionError> {
-    let started = tokio::time::Instant::now();
-    let mut pause = BUSY_PAUSE.0;
-    loop {
-        match write() {
-            Err(error) if error.is_busy() => match next_pause(started.elapsed(), &mut pause) {
-                Some(wait) => tokio::time::sleep(wait).await,
-                None => return Err(error),
-            },
-            result => return result,
-        }
-    }
-}
-
-/// [`retry_busy`] for a caller that cannot await: the pauses sleep on the
-/// calling thread, so it is held for up to [`BUSY_PATIENCE`]. The
-/// connection is not held across a pause.
-fn retry_busy_blocking<T>(
-    mut write: impl FnMut() -> Result<T, SessionError>,
-) -> Result<T, SessionError> {
-    let started = std::time::Instant::now();
-    let mut pause = BUSY_PAUSE.0;
-    loop {
-        match write() {
-            Err(error) if error.is_busy() => match next_pause(started.elapsed(), &mut pause) {
-                Some(wait) => std::thread::sleep(wait),
-                None => return Err(error),
-            },
-            result => return result,
-        }
-    }
-}
 
 /// One item of a journal's stream.
 #[derive(Debug, Clone)]
@@ -190,9 +115,7 @@ pub struct JournalGuard<'a> {
 }
 
 impl Journal {
-    /// The journal of `log`, which nothing holds locked yet. From here on
-    /// a write of the session waits [`BUSY_WAIT`] for a busy database and
-    /// is made again (see the [module docs](self)).
+    /// The journal of `log`, which nothing holds locked yet.
     pub fn new(log: Arc<TokioMutex<SessionLog>>) -> Self {
         let (writer, held) = {
             let mut log = log
@@ -201,10 +124,6 @@ impl Journal {
             // What was committed before there was a journal has no reader
             // of its stream.
             log.take_committed();
-            if let Err(error) = log.set_busy_wait(BUSY_WAIT) {
-                // Each try then waits as long as an open does.
-                tracing::warn!("could not set the session database's busy wait: {error}");
-            }
             (log.share_writer(), log.share_held())
         };
         Self(Arc::new(JournalInner {
@@ -334,8 +253,8 @@ impl Journal {
     /// so. A refused save leaves the state as it was, and the caller does
     /// not go on. A busy database is waited out (see the
     /// [module docs](self)). Takes no log lock.
-    pub async fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
-        retry_busy(|| self.writer().set_turn(agent, turn)).await
+    pub fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
+        self.writer().set_turn(agent, turn)
     }
 
     /// Allocate a task id that no later process can reuse. A draft cannot
@@ -344,13 +263,13 @@ impl Journal {
     /// This and the two writes after it are for a caller that cannot
     /// await: a busy database is waited out on the calling thread.
     pub fn allocate_task(&self) -> Result<usize, SessionError> {
-        retry_busy_blocking(|| self.writer().allocate_task())
+        self.writer().allocate_task()
     }
 
     /// Record a running task that outlives this process. `Ok` means a
     /// later process will find it. An owner without a thread is an error.
     pub fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
-        retry_busy_blocking(|| self.writer().start_task(task))
+        self.writer().start_task(task)
     }
 
     /// End task `id` of `owner`: remove its record, if it has one, and
@@ -358,9 +277,6 @@ impl Journal {
     /// notification as waiting for the owner's agent. On an error nothing
     /// happened. A task without a record, a sub-agent run for example,
     /// only has its notification saved.
-    ///
-    /// Tried once: a busy database reports [`SessionError::is_busy`], and
-    /// the task's driver makes the write again without holding a thread.
     pub fn finish_task(
         &self,
         id: usize,
@@ -402,9 +318,9 @@ impl Journal {
     /// Take the log lock and [`JournalGuard::record`] one write.
     pub async fn record<T>(
         &self,
-        write: impl FnMut(&mut SessionLog) -> Result<T, SessionError>,
+        write: impl FnOnce(&mut SessionLog) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
-        self.lock().await.record(write).await
+        self.lock().await.record(write)
     }
 
     /// Publish what `log` committed since it was last published.
@@ -430,31 +346,11 @@ impl JournalGuard<'_> {
     /// A closed journal refuses, and `write` does not run. When `write`
     /// fails, what it had committed before the failure is still published.
     ///
-    /// `write` runs again when it fails because the database is busy (see
-    /// [`SessionError::is_busy`]) and has appended nothing, for as
-    /// long as the module docs say. So it must leave nothing behind when
-    /// it fails. One that had appended before it met a busy database is
-    /// not run again, and fails with what it appended in place. The log
-    /// lock is held across the pauses, so no other write comes between.
-    pub async fn record<T>(
+    /// A busy database is waited out inside the write (see the
+    /// [module docs](self)).
+    pub fn record<T>(
         &mut self,
-        mut write: impl FnMut(&mut SessionLog) -> Result<T, SessionError>,
-    ) -> Result<T, SessionError> {
-        let tried = retry_busy(|| {
-            // Entries that joined a draft count: they are appended too.
-            let before = self.log.len();
-            match self.attempt(&mut write) {
-                Err(error) if error.is_busy() && self.log.len() == before => Err(error),
-                done => Ok(done),
-            }
-        });
-        tried.await.unwrap_or_else(Err)
-    }
-
-    /// One try of [`Self::record`].
-    fn attempt<T>(
-        &mut self,
-        write: &mut impl FnMut(&mut SessionLog) -> Result<T, SessionError>,
+        write: impl FnOnce(&mut SessionLog) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         // A write that reaches the store is refused there once the
         // session is closed. This refuses the ones that would not: an
@@ -513,21 +409,10 @@ impl SessionStore for Journal {
                 TurnEnd::Finished | TurnEnd::Failed => TurnState::Idle,
                 TurnEnd::Cancelled => TurnState::Stopped,
             };
-            let ended = retry_busy(|| {
-                let mut writer = self.writer();
-                let ended = writer.set_turn(agent, turn);
-                if let Err(error) = &ended
-                    && !error.is_busy()
-                {
-                    writer.fail(format!("the end of a turn could not be stored ({error})"));
-                }
-                ended
-            })
-            .await;
-            // Exhausting the busy retry budget also ends the session.
+            let mut writer = self.writer();
+            let ended = writer.set_turn(agent, turn);
             if let Err(error) = &ended {
-                self.writer()
-                    .fail(format!("the end of a turn could not be stored ({error})"));
+                writer.fail(format!("the end of a turn could not be stored ({error})"));
             }
             Ok(ended?)
         })
@@ -795,129 +680,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_busy_commit_is_tried_again_until_the_database_is_free() {
-        let (_dir, log) = fresh_log();
-        let other = {
-            let mut guard = log.lock().await;
-            AgentLog::main(&mut guard)
-                .add_message(user_msg("stored"))
-                .expect("store the session");
-            lock_database(&guard)
-        };
-        let journal = Journal::new(Arc::clone(&log));
-        let mut events = journal.stream();
-        // Held for longer than one try waits, so the first try is refused.
-        let held = super::BUSY_WAIT * 6;
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(held);
-            other.execute_batch("COMMIT").expect("release the lock");
-        });
-        let started = std::time::Instant::now();
-        journal
-            .message(AgentId::Main, &user_msg("waits"))
-            .await
-            .expect("the commit lands");
-        assert!(started.elapsed() >= held, "the commit did not have to wait");
-        release.join().expect("release thread");
-
-        // It landed once, and was published once.
-        let guard = log.lock().await;
-        assert!(guard.write_failure().is_none());
-        assert_eq!(guard.last_seq(), 3);
-        assert!(matches!(
-            events.try_recv(),
-            Ok(Committed::Entries(entries, _)) if entries.last_seq() == Some(3)
-        ));
-        assert!(events.try_recv().is_err());
-        drop(guard);
-
-        // An input is written the same way.
-        let other = lock_database(&*log.lock().await);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(held);
-            other.execute_batch("COMMIT").expect("release the lock");
-        });
-        let text = [aj_models::types::UserContent::text("queued")];
-        let edit = aj_agent::queue::QueueEdit::FollowUp(&text);
-        let edited = journal.edit_input(AgentId::Main, edit).await;
-        edited.expect("the input is saved");
-        release.join().expect("release thread");
-        assert!(journal.waiting(AgentId::Main).input().is_some());
-    }
-
-    /// Every kind of write a hosted session makes beside its entries is
-    /// refused by a busy database after one short try, changes nothing,
-    /// and lands when it is made again.
-    #[tokio::test(start_paused = true)]
-    async fn a_busy_label_turn_end_and_task_record_are_tried_again() {
-        let (dir, log) = fresh_log();
-        {
-            let mut guard = log.lock().await;
-            AgentLog::main(&mut guard)
-                .add_message(user_msg("stored"))
-                .expect("store the session");
-        }
-        let journal = Journal::new(Arc::clone(&log));
-        let path = log.lock().await.path().to_owned();
-        // Holds the database for the first try of `write` and lets go
-        // after it, so the second try is the one that lands.
-        let busy_once = |write: &mut dyn FnMut() -> Result<(), crate::SessionError>| {
-            let other = rusqlite::Connection::open(&path).expect("open the database");
-            other.execute_batch("BEGIN IMMEDIATE").expect("take it");
-            let started = std::time::Instant::now();
-            let refused = write().expect_err("the database is held");
-            assert!(refused.is_busy(), "{refused}");
-            assert!(started.elapsed() < crate::sqlite::BUSY_TIMEOUT / 2);
-            other.execute_batch("COMMIT").expect("let go");
-            Err(refused)
-        };
-
-        let mut tries = 0;
-        let label = journal.record(|log| {
-            tries += 1;
-            let mut set = || log.set_tag(Some("label"));
-            if tries == 1 {
-                busy_once(&mut set)
-            } else {
-                set()
-            }
-        });
-        label.await.expect("the label is stored");
-        assert_eq!(tries, 2);
-
-        // The journal makes these two writes again itself. The database
-        // is held for longer than one try waits, so the first is refused.
-        let held = super::BUSY_WAIT * 2;
-        let hold = || {
-            let other = rusqlite::Connection::open(&path).expect("open the database");
-            other.execute_batch("BEGIN IMMEDIATE").expect("take it");
-            let release = std::thread::spawn(move || {
-                std::thread::sleep(held);
-                other.execute_batch("COMMIT").expect("let go");
-            });
-            (std::time::Instant::now(), release)
-        };
-
-        let (started, release) = hold();
-        let ended = journal.set_turn(AgentId::Main, crate::TurnState::Idle);
-        ended.await.expect("the turn's end is stored");
-        assert!(started.elapsed() >= held, "the write did not have to wait");
-        release.join().expect("release thread");
-        assert_eq!(journal.turn(AgentId::Main), crate::TurnState::Idle);
-
-        let (started, release) = hold();
-        assert_eq!(journal.allocate_task().expect("the task id is stored"), 1);
-        assert!(started.elapsed() >= held, "the write did not have to wait");
-        release.join().expect("release thread");
-        assert_eq!(log.lock().await.last_task_id().expect("read"), 1);
-
-        let id = log.lock().await.session_id().to_owned();
-        let sessions = ProjectSessions::new(dir.path().join("sessions"));
-        let label = sessions.read_tag(&id).expect("read the label");
-        assert_eq!(label.as_deref(), Some("label"));
-    }
-
     /// What waits for an agent and the state of a turn are answered from
     /// memory while a write holds the session's connection.
     #[tokio::test]
@@ -958,8 +720,8 @@ mod tests {
         assert_eq!(read.expect("the reads answered"), expected);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_commit_still_busy_after_the_bound_fails_and_leaves_the_log_writable() {
+    #[tokio::test]
+    async fn a_commit_still_busy_after_the_wait_fails_and_leaves_the_log_writable() {
         let (_dir, log) = fresh_log();
         let (failure_signal, mut failures) = tokio::sync::oneshot::channel();
         let other = {
@@ -968,11 +730,12 @@ mod tests {
                 .add_message(user_msg("stored"))
                 .expect("store the session");
             guard.install_failure_signal(failure_signal);
+            let short = std::time::Duration::from_millis(10);
+            guard.set_busy_wait(short).expect("shorten the wait");
             lock_database(&guard)
         };
         let journal = Journal::new(Arc::clone(&log));
         let mut events = journal.stream();
-        let started = tokio::time::Instant::now();
         let refused = journal
             .message(AgentId::Main, &user_msg("refused"))
             .await
@@ -981,13 +744,6 @@ mod tests {
             .downcast_ref::<crate::SessionError>()
             .expect("the log's own error");
         assert!(refused.is_busy(), "{refused}");
-        // The pauses between tries are what the clock here counts.
-        let waited = started.elapsed();
-        let longest_pause = super::BUSY_PAUSE.1;
-        assert!(
-            waited <= super::BUSY_PATIENCE && waited + longest_pause > super::BUSY_PATIENCE,
-            "tried for {waited:?}"
-        );
         // Nothing was written or published, and the session goes on.
         assert!(events.try_recv().is_err());
         assert!(failures.try_recv().is_err(), "a busy store ended the log");
@@ -1212,7 +968,7 @@ mod tests {
         let first = guard.write_failure().expect("writer stopped");
         for refused in [
             guard.set_tag(Some("after-failure")),
-            agent.journal.set_turn(main, crate::TurnState::Idle).await,
+            agent.journal.set_turn(main, crate::TurnState::Idle),
             agent.journal.allocate_task().map(drop),
         ] {
             assert_eq!(refused.unwrap_err().persistence_failure(), Some(&first));
@@ -2245,7 +2001,7 @@ mod tests {
         );
         // So is what is written beside the entries.
         let ended = journal.set_turn(AgentId::Main, crate::TurnState::Idle);
-        assert!(ended.await.is_err(), "a turn's end was stored");
+        assert!(ended.is_err(), "a turn's end was stored");
         assert_eq!(journal.turn(AgentId::Main), crate::TurnState::Working);
         assert!(journal.allocate_task().is_err(), "a task id was stored");
         assert_eq!(log.lock().await.last_task_id().expect("read"), 0);

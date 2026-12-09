@@ -6492,7 +6492,6 @@ async fn a_cancel_that_can_end_nothing_refuses_instead_of_accepting() {
     handles
         .journal
         .set_turn(AgentId::Sub(1), aj_session::TurnState::Working)
-        .await
         .expect("the store takes the turn state");
 
     let refusal = harness
@@ -8192,7 +8191,6 @@ async fn an_entry_committed_before_a_block_is_read_reaches_the_client_once() {
                 },
             )
         })
-        .await
         .expect("commit")
         .seq;
     drop(log);
@@ -9404,7 +9402,6 @@ async fn background_directory_commit(journal: &aj_session::Journal) -> u64 {
                 },
             )
         })
-        .await
         .expect("background commit")
         .seq
 }

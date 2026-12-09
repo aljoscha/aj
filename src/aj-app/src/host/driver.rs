@@ -668,10 +668,9 @@ impl Driver {
                 AgentId::Sub(n) if self.session.core.registry.abandoned_call(n) => {
                     self.close_dropped_run(n).await
                 }
-                _ if journal.turn(owner) == TurnState::Working => journal
-                    .set_turn(owner, TurnState::Idle)
-                    .await
-                    .map_err(Into::into),
+                _ if journal.turn(owner) == TurnState::Working => {
+                    journal.set_turn(owner, TurnState::Idle).map_err(Into::into)
+                }
                 _ => continue,
             };
             if let Err(error) = ended {
@@ -1849,11 +1848,9 @@ impl Driver {
                 // values stay, and an evaluator is built again when needed.
                 Ok(prepared) => match self.shutdown_evaluator().await {
                     // Moving to a thread whose turn a host left open
-                    // stores it idle. A refused move changed nothing, so a
-                    // busy database is waited out as for any write.
+                    // stores it idle.
                     Ok(()) => log
                         .record(|log| log.set_head(entry.clone()))
-                        .await
                         .map(|()| prepared)
                         .map_err(|error| not_saved("the branch switch", error)),
                     Err(error) => Err(error),
@@ -1865,28 +1862,26 @@ impl Driver {
             // lands on, in one write. At a fork point all of it joins the
             // branch's draft and is stored with the branch's first input. The
             // `reset` below makes every client read the new branch again.
-            let appended = log
-                .record(|log| {
-                    log.in_draft(|log| {
-                        let goal = crate::recovery::goal_of(&landing);
-                        let goal = crate::recovery::pause_goal(log, goal)?;
-                        // A fork point can sit between a tool call and its result.
-                        // No task launch is left unanswered on the target: those are
-                        // answered when a session opens, and none runs across a switch.
-                        let main = AgentId::Main;
-                        let branch = landing.agent_branch(main);
-                        let mut branch = branch.expect("the head was just set");
-                        if aj_session::repair_interrupted_tool_uses(log, main, &branch)? {
-                            // The answers are part of the agent's context. They
-                            // are few, and so is a read that follows them.
-                            let answered = log.branch(main)?.agent_branch(main);
-                            branch = answered.expect("repair keeps a head");
-                        }
-                        super::head::append_changes(log, &changes, &prepared)?;
-                        Ok((goal, branch))
-                    })
+            let appended = log.record(|log| {
+                log.in_draft(|log| {
+                    let goal = crate::recovery::goal_of(&landing);
+                    let goal = crate::recovery::pause_goal(log, goal)?;
+                    // A fork point can sit between a tool call and its result.
+                    // No task launch is left unanswered on the target: those are
+                    // answered when a session opens, and none runs across a switch.
+                    let main = AgentId::Main;
+                    let branch = landing.agent_branch(main);
+                    let mut branch = branch.expect("the head was just set");
+                    if aj_session::repair_interrupted_tool_uses(log, main, &branch)? {
+                        // The answers are part of the agent's context. They
+                        // are few, and so is a read that follows them.
+                        let answered = log.branch(main)?.agent_branch(main);
+                        branch = answered.expect("repair keeps a head");
+                    }
+                    super::head::append_changes(log, &changes, &prepared)?;
+                    Ok((goal, branch))
                 })
-                .await;
+            });
             // What the switch appended reports no usage.
             let usage = landing.usage_reported(AgentId::Main);
             match appended {

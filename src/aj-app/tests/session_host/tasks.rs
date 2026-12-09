@@ -428,51 +428,41 @@ async fn a_reopened_host_stops_the_real_process() {
 }
 
 /// A task's end that cannot be saved has not happened as far as anyone is
-/// told: the task stays recorded and running, and nothing is delivered from
-/// memory. The save is tried again, and the notice is then delivered once.
+/// told: the task stays recorded, and nothing is delivered from memory. The
+/// record is what the next host settles, and the notice is then delivered
+/// once.
 #[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: waits for the driver to try the save again"
-)]
 async fn a_task_end_that_cannot_be_saved_leaves_the_task_recorded() {
     let scratch = TempDir::new().unwrap();
     let gate = scratch.path().join("gate");
     let harness = Harness::new(vec![
         starting(&[gated(&gate)]).remove(0),
         finalized_text_message("started"),
-        finalized_text_message("noted"),
     ]);
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "start it").await;
     client.pump_until_idle().await;
     let recorded = harness.persistence.recorded_tasks(&session);
-    let [(task, pid)] = recorded[..] else {
+    let [(_, pid)] = recorded[..] else {
         panic!("one task: {recorded:?}");
     };
-    let tasks = registry(&harness, &session).await;
 
     harness.persistence.refuse_sqlite_pending_writes();
     std::fs::write(&gate, "").unwrap();
     eventually("the command to finish", || !process_running(pid)).await;
-    // Long enough for the driver to see the end and be refused once.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    harness.host.shutdown().await;
     assert_eq!(
         harness.persistence.recorded_tasks(&session),
         recorded,
         "the record outlives a notice that could not be saved"
     );
-    assert_eq!(tasks.status(task), Some(TaskStatus::Running));
-    assert_eq!(notices_waiting(&harness, &session, AgentId::Main).await, 0);
 
     harness.persistence.allow_sqlite_pending_writes();
-    let ended = bounded("the save to be tried again", tasks.wait_terminal(task)).await;
-    assert_eq!(ended, Some(TaskStatus::Exited(Some(0))));
-    quiet(&harness, &session).await;
-    assert!(harness.persistence.recorded_tasks(&session).is_empty());
-    assert_eq!(delivered(&harness, &session).await.len(), 1);
-    harness.host.shutdown().await;
+    let revived = harness.revive(vec![finalized_text_message("noted")]);
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
+    assert!(revived.persistence.recorded_tasks(&session).is_empty());
+    revived.host.shutdown().await;
 }
 
 /// A launch whose record is refused fails, and no command runs: nothing is

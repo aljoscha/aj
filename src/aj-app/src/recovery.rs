@@ -584,9 +584,7 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
 /// [`close_abandoned_run`] as one write of a live session, for the
 /// host that finds a run of its own that nothing will end.
 ///
-/// A busy database is waited out as for every write of the journal (see
-/// [`aj_session::JournalGuard::record`]): an error of the store is the
-/// write's own error, and settling is safe to repeat.
+/// An error of the store is the write's own error.
 pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -> Result<()> {
     let mut failed = None;
     let recorded = journal.record(|log| {
@@ -637,60 +635,4 @@ pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<Turn
     )?;
 
     Ok(TurnState::Stopped)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use aj_agent::events::AgentSettings;
-    use aj_models::types::{Message, UserMessage};
-    use aj_session::{Journal, ProjectSessions, lock_database};
-
-    use super::*;
-
-    /// Closing a run waits out a database another writer holds, as every
-    /// write of a live session does, and closes the run once.
-    #[tokio::test]
-    async fn closing_a_run_waits_out_a_busy_database() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let sessions = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = SessionLog::create(&sessions).unwrap();
-        let asked = AgentMessage::wire(Message::User(UserMessage::text("delegate it")));
-        let asked = LogEntryKind::Message { message: asked };
-        let at = log.append(AgentId::Main, asked).unwrap().id;
-        let settings = AgentSettings {
-            context_window: 0,
-            provider: "p".into(),
-            model_id: "m".into(),
-            thinking: "off".into(),
-            thinking_display: String::new(),
-            speed: "default".into(),
-            verbosity: "default".into(),
-        };
-        let spawned = log.append_subagent_spawn(1, at, "look", "agent", None, false, &settings);
-        spawned.unwrap();
-        assert_eq!(log.turn(AgentId::Sub(1)), TurnState::Working);
-
-        // Held for several times as long as one try of a write waits, so
-        // the first try is refused.
-        let other = lock_database(&log);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(other);
-        });
-        let journal = Journal::new(Arc::new(tokio::sync::Mutex::new(log)));
-        close_working_run(&journal, 1)
-            .await
-            .expect("the run closes");
-        release.join().unwrap();
-
-        assert_eq!(journal.turn(AgentId::Sub(1)), TurnState::Stopped);
-        let log = journal.lock().await;
-        let run = log.branch(AgentId::Sub(1)).unwrap();
-        let run = run.agent_branch(AgentId::Sub(1)).unwrap();
-        let ended =
-            |entry: &&aj_session::LogEntry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. });
-        assert_eq!(run.entries().iter().filter(ended).count(), 1);
-    }
 }

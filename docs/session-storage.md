@@ -148,24 +148,19 @@ SQLite runs in WAL mode with `synchronous=NORMAL`. A commit survives a crash
 of the host. The newest commits can be lost when the machine loses power.
 
 A write that finds the database locked by another connection has changed
-nothing. A host waits 50 ms for the lock and then makes the write again, for
-up to five seconds: an entry, an input, a label change, a turn's end, a task
-record. A write still refused then fails the action it was for: the turn ends
+nothing. It waits for the lock inside SQLite, on the thread that makes the
+write, for up to five seconds: an entry, an input, a label change, a turn's
+end, a task record, a task's end. A write still refused then fails the action
+it was for: the turn ends
 with an error, and the session goes on. A turn's end is the exception: when
 it is still refused, the session ends. Any other failed write of an entry
 ends the session too. A session that ended must be opened again. A failed
 write that would have created the session ends nothing: it fails its action,
 and the session is still there to prompt.
 
-The end of a task is tried four times over seven seconds. A task whose end is
-still not saved is left to the next open.
+A task whose end is not saved is left to the next open.
 
-Between tries nothing is held: not the session's connection and, where the
-caller can wait without one, not a thread. A task's record and its ID are
-written where the host cannot wait that way, so those hold their thread for up
-to the five seconds.
-
-An import and what an open settles wait up to five seconds in place and then
+An import and what an open settles wait the same five seconds and then
 fail with nothing changed.
 
 ## Task output

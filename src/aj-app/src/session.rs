@@ -316,11 +316,7 @@ struct SubAgentRun {
     usage: aj_models::types::Usage,
 }
 
-/// Records a session's background tasks through its journal, which is
-/// what waits out a busy database (see [`Journal::start_task`]). A task's
-/// end is tried once there: its driver makes that write again itself,
-/// without holding a thread (see
-/// [`aj_agent::tool::TaskEventSink::save_end`]).
+/// Records a session's background tasks through its journal.
 struct SessionTaskStore(Journal);
 
 impl TaskStore for SessionTaskStore {

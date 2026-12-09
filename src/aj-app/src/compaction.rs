@@ -753,7 +753,7 @@ mod tests {
         // Whoever drives a turn stores its end. A second log would
         // otherwise store it, and fence this one out.
         let ended = journal.set_turn(AgentId::Main, aj_session::TurnState::Idle);
-        ended.await.unwrap();
+        ended.unwrap();
         let resumed = aj_session::SessionLog::resume(&store, &session_id).unwrap();
         let branch = resumed
             .all()
@@ -1031,7 +1031,6 @@ mod tests {
                             )?;
                             Ok(entry.seq)
                         })
-                        .await
                         .expect("the racing append")
                 });
                 *slot.lock().expect("racer slot poisoned") = Some(racing);

@@ -617,7 +617,7 @@ impl Driver {
         if resumes_work {
             self.waiting_for_input = false;
             self.goal_resume_pending = self.is_busy(AgentId::Main);
-            self.stop_waiting_for_user().await?;
+            self.stop_waiting_for_user()?;
         }
         Ok(self.goal.current.clone())
     }
@@ -626,7 +626,7 @@ impl Driver {
     /// set its goal going: store its turn as idle, so that the goal's
     /// continuation may start a turn for it. That turn takes what waited.
     /// On an error the agent still waits, and asking again tries again.
-    async fn stop_waiting_for_user(&self) -> Result<(), GoalError> {
+    fn stop_waiting_for_user(&self) -> Result<(), GoalError> {
         let journal = &self.session.core.journal;
         if !self.goal.active()
             || self.is_busy(AgentId::Main)
@@ -634,7 +634,7 @@ impl Driver {
         {
             return Ok(());
         }
-        let released = journal.set_turn(AgentId::Main, TurnState::Idle).await;
+        let released = journal.set_turn(AgentId::Main, TurnState::Idle);
         released.map_err(|err| GoalError::Storage(err.to_string()))?;
         self.refresh_state();
         Ok(())
