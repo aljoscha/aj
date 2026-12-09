@@ -1124,7 +1124,8 @@ impl BranchPlan {
                     }
                 }
             }
-            let mut clock = WorkClock::starting_at(Some(*record));
+            let mut clock = WorkClock::default();
+            clock.entry("goal_change", *record);
             store.walk(&spans, false, None, |row| {
                 match (clock.entry(row.kind, row.seq), worked.last_mut()) {
                     (Some((from, to)), Some((_, last))) if *last == from => *last = to,
@@ -6662,8 +6663,9 @@ mod tests {
     /// A goal's usage is summed from what is stored while its last record
     /// said active (see [`GoalUsage`]): the responses and compactions of
     /// the branch and its sub-agent's run, failed ones included, and the
-    /// time each of them took since the entry before it. An earlier goal,
-    /// a paused stretch and what follows the completion are outside it.
+    /// time between the entries, but for the time an agent waited for the
+    /// user. An earlier goal, a paused stretch and what follows the
+    /// completion are outside it.
     #[test]
     fn goal_usage_sums_what_is_stored_while_the_goal_is_active() {
         use aj_models::types::{StopReason, Usage};
@@ -6718,8 +6720,8 @@ mod tests {
         log.append_subagent_spawn(1, first, "task", "agent", None, false, &spawn_settings())
             .expect("spawn");
         at(22);
-        // 8 tokens of the sub-agent, and 8 seconds since its spawn. The 2
-        // seconds before the spawn produced no response.
+        // 8 tokens of the sub-agent, 8 seconds after its spawn, which the
+        // main agent's call took 2 seconds to store.
         said(&mut log, AgentId::Sub(1), 8);
         at(30);
         // The agents waited for this message. The context a host stores
@@ -6732,12 +6734,26 @@ mod tests {
         at(1000);
         said(&mut log, AgentId::Main, 2);
         at(1010);
+        // A script ran for a second, stored what it wrote and returned.
         let mut view = AgentLog::main(&mut log);
+        let writes = [("key".to_string(), serde_json::json!(1))].into();
+        view.add_code_mode_store(writes).expect("writes");
+        at(1011);
         let result = aj_models::types::ToolResultMessage::text("c", "bash", "ok", false);
         view.add_message(AgentMessage::wire(Message::ToolResult(result)))
             .expect("tool result");
         at(1012);
         // A background task ran until its notification woke the agent.
+        // The user changed the model meanwhile, which says nothing about
+        // whether agents worked.
+        let model = LogEntryKind::ModelChange {
+            provider: "anthropic".into(),
+            model_id: "claude-y".into(),
+            context_window: 0,
+        };
+        log.append(AgentId::Main, model).expect("model change");
+        at(2000);
+        let mut view = AgentLog::main(&mut log);
         view.add_message(AgentMessage::internal_context("goal state".into()))
             .expect("context");
         at(3000);
@@ -6755,7 +6771,8 @@ mod tests {
         at(3000);
         said(&mut log, AgentId::Main, 3);
         at(3001);
-        // A record that repeats active is no entry to count from.
+        // The user changed the goal, as an edit does. A record is the
+        // user's doing, so the second before it is not counted.
         record(&mut log, "g", GoalStatus::Active);
         at(3002);
         let spent = Usage {
@@ -6816,7 +6833,7 @@ mod tests {
         let log = SessionLog::resume(&imported, &id).expect("resume");
         let used = log.goal_usage().expect("usage");
         assert_eq!(used.tokens, 5 + 8 + 2 + 3 + 4 + 3);
-        let worked = 10 + 8 + 10 + 2 + (3000 - 1012) + 1 + (3004 - 3001) + 4;
+        let worked = 10 + (2 + 8) + 10 + (1 + 1) + (3000 - 1012) + 1 + (3004 - 3002) + 4;
         assert_eq!(used.time, std::time::Duration::from_secs(worked));
     }
 

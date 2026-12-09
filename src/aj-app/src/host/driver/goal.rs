@@ -184,13 +184,7 @@ impl GoalRun {
                 };
             }
             let active = |goal: &Goal| goal.status == GoalStatus::Active;
-            let was_active = self.counted.active;
             self.counted.active = goal.as_ref().is_some_and(active);
-            // A record that repeats active is not an entry to count from.
-            if !(was_active && self.counted.active) {
-                self.counted.clock = WorkClock::starting_at(entry.timestamp);
-            }
-            return;
         }
         if !self.counted.active {
             return;

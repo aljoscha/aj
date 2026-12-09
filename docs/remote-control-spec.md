@@ -763,12 +763,15 @@ Usage is not stored with the goal. It is a sum over the entries stored while
 the goal's last record said `active`, on the branch and its sub-agents' runs,
 which the host computes when it opens the session and keeps current as
 entries are committed. `tokens_used` is what each response and compaction
-stored then spent. `time_used_seconds` is what it took to produce each
-response, tool result, compaction and task notification stored then: the
-time since the entry before it. A notification's time is what its background
-task ran for while no agent did anything else. The time before any other
-entry is not counted: an agent waited then, for the user or for a host to
-come back. A goal record carries zero for both.
+stored then spent. `time_used_seconds` is the time between the entries stored
+then: each adds the time since the entry before it. That counts whatever an
+agent or its tools stored, and the wait for a background task, which ends in
+the task's notification. The time before a message of the user's or a goal
+record is not counted: an agent waited for the user then. A settings change
+and the goal context a host stores at the start of a turn count nothing and
+are no entry to count from. A host that was gone adds no time, because an
+open pauses the goal before it stores anything else. A goal record carries
+zero for both.
 `state` frames carry the usage as of the last response stored. Reopening a session or
 switching heads does not automatically pursue a restored goal. Explicit
 resume is required. Cancelling Main pauses pursuit. Reconnecting to a still
