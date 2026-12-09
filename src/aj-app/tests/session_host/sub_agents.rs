@@ -1603,8 +1603,11 @@ async fn continue_recovers_a_spawn_before_its_first_prompt() {
     revived.host.shutdown().await;
 }
 
+/// A host from before a final response committed with its run's end left
+/// a run that succeeded without an end record, and reported it itself.
+/// Opening such a session stores nothing and reports nothing again.
 #[tokio::test]
-async fn recovery_delivers_the_saved_report_even_after_context_compaction() {
+async fn an_open_does_not_report_a_finished_run_without_an_end_record() {
     let (harness, session, _running) = background_run().await;
     harness.host.shutdown().await;
     {
@@ -1618,55 +1621,15 @@ async fn recovery_delivers_the_saved_report_even_after_context_compaction() {
             },
         )
         .unwrap();
-        let kept = log
-            .append(
-                AgentId::Sub(1),
-                aj_session::LogEntryKind::ThinkingChange {
-                    level: "off".into(),
-                },
-            )
+        log.set_turn(AgentId::Sub(1), aj_session::TurnState::Idle)
             .unwrap();
-        log.append_compaction(
-            AgentId::Sub(1),
-            "summary without the report".into(),
-            kept.id,
-            vec![],
-            1,
-            None,
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let run = log
-            .branch(AgentId::Sub(1))
-            .unwrap()
-            .agent_branch(AgentId::Sub(1))
-            .unwrap();
-        assert!(
-            !serde_json::to_string(&run.agent_messages())
-                .unwrap()
-                .contains("the original report"),
-            "the report is outside model context"
-        );
     }
+    let before = harness.persistence.stored_rows(&session);
     let (revived, mut requests) = held_over(&harness);
-    let mut client = Client::attach(&revived.host, &session).await;
+    let _client = Client::attach(&revived.host, &session).await;
     assert!(requests.try_recv().is_err());
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 1);
-    command(&revived, &session, Command::Continue).await;
-    let parent = next(&mut requests).await;
-    assert_ne!(
-        parent.cache_key,
-        Some(format!("{session}:sub:1")),
-        "the child must not run again"
-    );
-    assert!(
-        said(&parent)
-            .iter()
-            .any(|text| text.contains("the original report"))
-    );
-    parent.answer(finalized_text_message("report received"));
-    client.pump_until_idle().await;
+    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
+    assert_eq!(revived.persistence.stored_rows(&session), before);
     revived.host.shutdown().await;
 }
 

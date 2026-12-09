@@ -295,9 +295,9 @@ An unfinished child run is preserved without a terminal parent notification.
 Session Continue resumes its interrupted turn, whether it began in the
 foreground or background. Finished and explicitly stopped children are not
 auto-resumed. Preserved background runs do not block parent inference.
-If a completed child response lacks only its end record, recovery finalizes
-the run and queues its report without rerunning the child. Repeated recovery
-does not duplicate either the end record or the notification
+A child whose last message is a completed response has reported, with or
+without an end record, and recovery stores nothing for it. Repeated recovery
+does not duplicate an end record or a notification
 ([sub-agent steering](subagent-steering-spec.md), section 4).
 
 Nothing is stored for a Code Mode cell that yielded and was open when the

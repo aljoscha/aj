@@ -98,11 +98,13 @@ pub(crate) struct PendingRun {
 }
 
 pub(crate) fn pending_run(branch: &aj_session::BranchView) -> Option<PendingRun> {
-    if branch
+    let ended = branch
         .entries()
         .iter()
-        .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }))
-    {
+        .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }));
+    // A final response is committed with its run's end. Hosts before that
+    // stored no end for a run that succeeded, and reported it themselves.
+    if ended || reported(branch) {
         return None;
     }
     branch
@@ -498,48 +500,33 @@ fn last_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
         })
 }
 
-fn completed_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
-    last_run_message(run).filter(|message| {
+/// Whether the run's last message is a response that ended its turn.
+fn reported(run: &aj_session::BranchView) -> bool {
+    last_run_message(run).is_some_and(|message| {
         matches!(message.as_stored_wire(), Some(Message::Assistant(response)) if response.ends_turn())
     })
 }
 
-/// Finish a restored run and queue its report in the same commit. The end
-/// record is the durable once-only guard, including a reopen before delivery.
-/// Returns whether the run is terminal, including one already ended. A wake
-/// that ran no inference must not manufacture a terminal report.
-pub(crate) fn finish_restored_run(
+/// Fail a restored run and queue its report in the same commit. The end
+/// record is the durable once-only guard, including a reopen before
+/// delivery: a run that has ended is left as it is.
+pub(crate) fn fail_restored_run(
     log: &mut SessionLog,
     n: usize,
-    failure: Option<&str>,
-) -> Result<bool, SessionError> {
+    failure: &str,
+) -> Result<(), SessionError> {
     let read = log.branch(AgentId::Sub(n))?;
-    let Some(run) = read.agent_branch(AgentId::Sub(n)) else {
-        return Ok(false);
-    };
-    if pending_run(&run).is_none() {
-        return Ok(true);
+    let pending = read
+        .agent_branch(AgentId::Sub(n))
+        .is_some_and(|run| pending_run(&run).is_some());
+    if pending {
+        let notice = aj_agent::run_report_notice(n, SubAgentConclusion::Failed, failure);
+        log.append_subagent_end(n, SubAgentConclusion::Failed, failure, Some(&notice))?;
     }
-    if failure.is_none() && completed_run_message(&run).is_none() {
-        return Ok(false);
-    }
-    let (conclusion, report) = match failure {
-        Some(error) => (SubAgentConclusion::Failed, error.to_owned()),
-        None => match last_run_message(&run)
-            .ok_or_else(|| aj_agent::BoxError::from("sub-agent produced no report"))
-            .and_then(|message| aj_agent::sub_agent_outcome(std::slice::from_ref(message)))
-        {
-            Ok(outcome) => (outcome.conclusion, outcome.text),
-            Err(error) => (SubAgentConclusion::Failed, error.to_string()),
-        },
-    };
-    let notice = aj_agent::run_report_notice(n, conclusion, &report);
-    log.append_subagent_end(n, conclusion, &report, Some(&notice))?;
-    Ok(true)
+    Ok(())
 }
 
-/// Pick up an abandoned turn without ending its assignment. A completed
-/// response whose report was not committed needs delivery, not more inference.
+/// Pick up an abandoned turn without ending its assignment.
 pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState, SessionError> {
     if !log.owns_sub_agent(n) {
         return Ok(TurnState::Idle);
@@ -552,14 +539,9 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
     let mut turn = log.pick_up_turn(n)?;
     if let Some(pending) = pending {
         let messages = run.agent_messages();
-        let completed = completed_run_message(&run).is_some();
         if pending.background && turn == TurnState::Stopped {
-            finish_restored_run(log, n, Some("sub-agent cancelled by user"))?;
+            fail_restored_run(log, n, "sub-agent cancelled by user")?;
             return Ok(TurnState::Stopped);
-        }
-        if completed && turn != TurnState::Stopped {
-            finish_restored_run(log, n, None)?;
-            return Ok(log.turn(AgentId::Sub(n)));
         }
         // A failed turn can save its idle mark before its caller/host saves
         // the run's end. Deliver a recorded terminal error without rerunning
@@ -574,7 +556,7 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
                     .as_ref()
                     .map(|error| error.message.as_str())
                     .unwrap_or("sub-agent turn failed before reporting");
-                finish_restored_run(log, n, Some(error))?;
+                fail_restored_run(log, n, error)?;
                 return Ok(TurnState::Stopped);
             }
             turn = TurnState::Interrupted;
@@ -666,47 +648,6 @@ mod tests {
     use aj_session::{Journal, ProjectSessions, lock_database};
 
     use super::*;
-
-    #[test]
-    fn an_empty_wake_cannot_complete_an_unanswered_or_cancelled_assignment() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let sessions = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = SessionLog::create(&sessions).unwrap();
-        let at = log
-            .append(
-                AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(Message::User(UserMessage::text("delegate it"))),
-                },
-            )
-            .unwrap()
-            .id;
-        let settings = AgentSettings {
-            context_window: 0,
-            provider: "p".into(),
-            model_id: "m".into(),
-            thinking: "off".into(),
-            thinking_display: String::new(),
-            speed: "default".into(),
-            verbosity: "default".into(),
-        };
-        log.append_subagent_spawn(1, at, "look", "agent", None, false, &settings)
-            .unwrap();
-        assert!(!finish_restored_run(&mut log, 1, None).unwrap());
-        let mut response = aj_models::types::AssistantMessage::empty();
-        response.stop_reason = StopReason::Aborted;
-        log.append(
-            AgentId::Sub(1),
-            LogEntryKind::Message {
-                message: AgentMessage::wire(Message::Assistant(response)),
-            },
-        )
-        .unwrap();
-        assert!(!finish_restored_run(&mut log, 1, None).unwrap());
-        assert!(log.waiting(AgentId::Main).is_empty());
-        assert!(sub_agent_end(&log, 1).is_none());
-        assert_eq!(log.turn(AgentId::Sub(1)), TurnState::Stopped);
-    }
 
     /// Closing a run waits out a database another writer holds, as every
     /// write of a live session does, and closes the run once.

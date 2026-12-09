@@ -1637,9 +1637,9 @@ the last host left without a result: with the sub-agent's report when its
 run ended, and otherwise with a non-error placeholder saying the assignment
 is outstanding, must not be delegated again, and will report by task
 notification. Restart queues no separate outstanding-assignment reminder and
-sends no premature terminal parent notice. If a child saved its completed
-response but not its end record, recovery finalizes the run and queues its
-report atomically without rerunning it. Repeated recovery
+sends no premature terminal parent notice. A child whose last message is
+a completed response has reported, with or without an end record, and
+recovery stores nothing for it. Repeated recovery
 does not duplicate results, end records or notifications.
 A call whose spawn entry names no `call_id` gets the generic interrupted
 result.
@@ -1802,8 +1802,9 @@ text. Recovery comparisons exclude those, but keep every row an entry backs.
   kept.
 - `list` frames are cumulative over the whole store (about 60 KB at 400
   sessions). Debouncing bounds the rate, not the size.
-- Older hosts may leave a successful sub-agent response without its run end.
-  Recovery finalizes that saved response without inference. Current hosts
+- Older hosts left a successful sub-agent response without its run end,
+  and reported it themselves. An open reads such a run as ended and stores
+  nothing for it. Current hosts
   commit the successful response, idle turn, run end, and any parent
   notification together. A late cancellation does not rewrite that outcome.
   The parent's outer tool result is separate, because a Code Mode script

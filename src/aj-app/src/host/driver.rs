@@ -544,8 +544,7 @@ impl Driver {
             // and its stored run is ended as an open ends one.
             None => {
                 let report = aj_agent::failure_report(reason);
-                let failed =
-                    |log: &mut _| crate::recovery::finish_restored_run(log, n, Some(&report));
+                let failed = |log: &mut _| crate::recovery::fail_restored_run(log, n, &report);
                 journal.record(failed).await?;
                 if self.may_start_unasked(AgentId::Main) {
                     self.wake(AgentId::Main);
