@@ -17,12 +17,29 @@ enum Part {
     Header {
         id: GroupId,
         label: String,
-        running: Vec<String>,
+        running: Vec<RunningLabel>,
         failed: bool,
         selected: bool,
     },
     Body,
     Assistant(Range<usize>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RunningLabel {
+    name: String,
+    description: Option<String>,
+}
+
+impl RunningLabel {
+    fn new(name: &str, label: &str) -> Self {
+        let name = short(name);
+        let description = short(label);
+        Self {
+            description: (!description.is_empty() && description != name).then_some(description),
+            name,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,7 +57,7 @@ struct Group {
     index: usize,
     open: bool,
     counts: Vec<(String, usize)>,
-    running: Vec<String>,
+    running: Vec<RunningLabel>,
     scripts: HashSet<RunningActivity>,
     failures: usize,
     task_failures: usize,
@@ -50,7 +67,9 @@ struct Group {
 impl Group {
     fn activity(&mut self, activity: RunningActivity) {
         match activity {
-            RunningActivity::Operation(label) => self.running.push(short(&label)),
+            RunningActivity::Operation { name, label } => {
+                self.running.push(RunningLabel::new(&name, &label));
+            }
             script @ RunningActivity::Script(_) => {
                 self.scripts.insert(script);
             }
@@ -134,7 +153,7 @@ fn clipped(text: &str, width: usize, ctx: &DrawContext) -> String {
 
 /// Reserve the count and navigation hint before shortening the running label.
 /// Width is measured at draw time so resizing cannot make a header wrap.
-fn header(label: &str, running: &[String], selected: bool, ctx: &DrawContext) -> String {
+fn header(label: &str, running: &[RunningLabel], selected: bool, ctx: &DrawContext) -> String {
     let width = ctx
         .max
         .width
@@ -148,8 +167,16 @@ fn header(label: &str, running: &[String], selected: bool, ctx: &DrawContext) ->
     } else {
         String::new()
     };
-    let body = format!("{label} · running: {first}");
-    let suffix = format!("{more}{hint}");
+    let prefix = format!("{label} · running: {}", first.name);
+    let mut body = prefix.clone();
+    let mut suffix = format!("{more}{hint}");
+    if let Some(description) = &first.description
+        // Omit detail when there is no room for even a balanced `(…)`.
+        && ctx.string_width(&prefix) + ctx.string_width(&suffix) + 4 <= width
+    {
+        body = format!("{prefix} ({description}");
+        suffix.insert(0, ')');
+    }
     let remaining = width.saturating_sub(ctx.string_width(&suffix));
     clipped(
         &format!("{}{suffix}", clipped(&body, remaining, ctx)),
@@ -184,7 +211,7 @@ impl FocusedTranscript {
                                 let g = self.activity(&mut group, chat, entry.id, index, block);
                                 g.count("thinking");
                                 if !a.finalized && block + 1 == a.message.content.len() {
-                                    g.running.push("thinking".into());
+                                    g.running.push(RunningLabel::new("thinking", ""));
                                 }
                                 if g.open {
                                     self.push(entry.id, Part::Assistant(block..block + 1));
@@ -312,7 +339,8 @@ impl FocusedTranscript {
         // Nested calls explain the work. The evaluator is only useful as a
         // fallback when a script is running without visible child activity.
         if g.running.is_empty() {
-            g.running.resize(g.scripts.len(), "script".into());
+            g.running
+                .resize(g.scripts.len(), RunningLabel::new("script", ""));
         }
         let label = g.label();
         if let Some(parts) = self.parts.get_mut(&g.id.0) {

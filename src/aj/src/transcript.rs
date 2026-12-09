@@ -7627,7 +7627,7 @@ mod tests {
         let text = transcript_text(&mut view, 120);
         assert_eq!(
             header(&text),
-            "▾ bash ×4 · 1 failed · running: cargo test",
+            "▾ bash ×4 · 1 failed · running: bash (cargo test)",
             "{text}"
         );
         assert!(
@@ -7708,7 +7708,9 @@ mod tests {
         apply(&chat, &mut host, Sent::calls(AgentId::Main, &calls));
         let text = transcript_text(&mut view, 100);
         assert!(
-            text.contains("▸ exec ×1 · wait ×1 · bash ×3 · running: Check the build +2 more"),
+            text.contains(
+                "▸ exec ×1 · wait ×1 · bash ×3 · running: bash (Check the build) +2 more"
+            ),
             "{text}"
         );
         assert!(
@@ -7767,60 +7769,64 @@ mod tests {
                 .collect();
             assert_eq!(lines.len(), 1, "width {width}: {text}");
             if width == 40 {
-                assert_eq!(lines[0].trim(), "▸ bash ×2 · running: cargo te… +1 more");
+                assert_eq!(lines[0].trim(), "▸ bash ×2 · running: bash (c…) +1 more");
             } else {
-                assert!(lines[0].contains("running: cargo test"), "{text}");
+                assert!(lines[0].contains("running: bash (cargo test"), "{text}");
             }
-            assert!(lines[0].ends_with("… +1 more"), "{text}");
+            assert!(lines[0].ends_with("…) +1 more"), "{text}");
         }
+        let text = transcript_text(&mut view, 36);
+        assert_eq!(text.trim(), "▸ bash ×2 · running: bash +1 more");
         view.activity.borrow_mut().navigate(0, true);
         let text = transcript_text(&mut view, 100);
-        assert!(text.contains("… +1 more · Enter to toggle"), "{text}");
+        assert!(text.contains("…) +1 more · Enter to toggle"), "{text}");
     }
 
     #[test]
     fn focused_subagent_summary_uses_call_description_not_assignment() {
-        let chat = empty_chat();
-        let mut host = Watcher::default();
-        apply(
-            &chat,
-            &mut host,
-            Sent::calls(
-                AgentId::Main,
-                &[(
+        for tool in ["agent", "oracle"] {
+            let chat = empty_chat();
+            let mut host = Watcher::default();
+            apply(
+                &chat,
+                &mut host,
+                Sent::calls(
+                    AgentId::Main,
+                    &[(
+                        "delegate",
+                        tool,
+                        serde_json::json!({"task": "Full assignment kept in the expanded box", "description": "Review the changes"}),
+                    )],
+                ),
+            );
+            apply(
+                &chat,
+                &mut host,
+                Sent::spawn(
+                    AgentId::Sub(0),
                     "delegate",
-                    "agent",
-                    serde_json::json!({"task": "Full assignment kept in the expanded box", "description": "Review the changes"}),
-                )],
-            ),
-        );
-        apply(
-            &chat,
-            &mut host,
-            Sent::spawn(
-                AgentId::Sub(0),
-                "delegate",
-                SpawnOf {
-                    task: "Full assignment kept in the expanded box".into(),
-                    tool_name: "agent".into(),
-                    background: false,
-                    settings: cache_settings(),
-                },
-            ),
-        );
-        let mut view = focused_view(&chat);
-        let text = transcript_text(&mut view, 100);
-        assert!(
-            text.contains("agent ×1 · running: Review the changes"),
-            "{text}"
-        );
-        assert!(!text.contains("Full assignment"), "{text}");
-        click_activity(&mut view, &draw_ctx(100, 60), "agent ×1");
-        let text = transcript_text(&mut view, 100);
-        assert!(
-            text.contains("Full assignment kept in the expanded box"),
-            "{text}"
-        );
+                    SpawnOf {
+                        task: "Full assignment kept in the expanded box".into(),
+                        tool_name: tool.into(),
+                        background: false,
+                        settings: cache_settings(),
+                    },
+                ),
+            );
+            let mut view = focused_view(&chat);
+            let text = transcript_text(&mut view, 100);
+            assert!(
+                text.contains(&format!("{tool} ×1 · running: {tool} (Review the changes)")),
+                "{text}"
+            );
+            assert!(!text.contains("Full assignment"), "{text}");
+            click_activity(&mut view, &draw_ctx(100, 60), &format!("{tool} ×1"));
+            let text = transcript_text(&mut view, 100);
+            assert!(
+                text.contains("Full assignment kept in the expanded box"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

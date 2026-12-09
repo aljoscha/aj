@@ -11,7 +11,7 @@ use super::{SubAgentEntry, SubAgentStatus, TaskInfo, ToolEntry, ToolStatus};
 /// work. Views may omit script wrappers while showing those operations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RunningActivity {
-    Operation(String),
+    Operation { name: String, label: String },
     Script(code_mode::ActivityId),
 }
 
@@ -42,23 +42,29 @@ impl ToolEntry {
         {
             return Some(RunningActivity::Script(id));
         }
-        Some(RunningActivity::Operation(
-            aj_tools::call_label(&self.tool, &self.args, task.map(|t| t.label.as_str())).to_owned(),
-        ))
+        Some(RunningActivity::Operation {
+            name: self.tool.clone(),
+            label: aj_tools::call_label(&self.tool, &self.args, task.map(|t| t.label.as_str()))
+                .to_owned(),
+        })
     }
 }
 
 impl SubAgentEntry {
     /// The short assignment description, falling back to the full task.
     pub fn running_activity(&self) -> Option<RunningActivity> {
-        (self.status == SubAgentStatus::Running).then(|| {
-            RunningActivity::Operation(
-                self.description
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or(&self.task)
-                    .to_owned(),
-            )
+        (self.status == SubAgentStatus::Running).then(|| RunningActivity::Operation {
+            name: if self.tool_name.is_empty() {
+                "agent".into()
+            } else {
+                self.tool_name.clone()
+            },
+            label: self
+                .description
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(&self.task)
+                .to_owned(),
         })
     }
 }
