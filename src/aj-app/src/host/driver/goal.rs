@@ -10,7 +10,7 @@
 //! and does not continue the goal meanwhile.
 //!
 //! Usage is not stored with the goal. It is a sum over the entries stored
-//! while the goal was active ([`aj_agent::goal::GoalUsage`]): the log
+//! while the goal was active ([`aj_session::GoalUsage`]): the log
 //! computes it when a session is opened, and the driver keeps it current
 //! from the entries the journal's stream delivers ([`GoalRun::count`]),
 //! which is the same rule applied one entry at a time.
@@ -19,11 +19,9 @@ use std::time::Duration;
 
 use aj_agent::TurnError;
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_agent::goal::{
-    Goal, GoalAction, GoalError, GoalRequest, GoalStatus, counts_time, passes_time, tokens_spent,
-};
+use aj_agent::goal::{Goal, GoalAction, GoalError, GoalRequest, GoalStatus};
 use aj_models::types::{AssistantContent, ErrorCategory, Message};
-use aj_session::{LogEntryKind, ThreadKind, TurnState};
+use aj_session::{LogEntryKind, ThreadKind, TurnState, WorkClock, tokens_spent};
 use chrono::{DateTime, Utc};
 
 use super::{Driver, HostError, TurnStart};
@@ -57,7 +55,7 @@ pub(super) struct GoalRun {
     last_error: Option<ErrorCategory>,
 }
 
-/// A running [`aj_agent::goal::GoalUsage`]: a cache of what the log sums
+/// A running [`aj_session::GoalUsage`]: a cache of what the log sums
 /// from the store, advanced by each entry in the order it was committed.
 #[derive(Default)]
 struct Counted {
@@ -67,8 +65,7 @@ struct Counted {
     active: bool,
     tokens: u64,
     time: Duration,
-    /// When the entry was stored that time counts from.
-    last: Option<DateTime<Utc>>,
+    clock: WorkClock<DateTime<Utc>>,
 }
 
 impl GoalRun {
@@ -80,7 +77,7 @@ impl GoalRun {
             active: goal.status == GoalStatus::Active,
             tokens: goal.tokens_used,
             time: Duration::from_secs(goal.time_used_seconds),
-            last: None,
+            clock: WorkClock::default(),
         });
         Self {
             current,
@@ -171,7 +168,7 @@ impl GoalRun {
         }
     }
 
-    /// Count one committed entry (see [`aj_agent::goal::GoalUsage`] for the
+    /// Count one committed entry (see [`aj_session::GoalUsage`] for the
     /// rule). The entries arrive in the order they were committed, a goal's
     /// records among them, so what is counted here is what the log sums
     /// from the store.
@@ -191,7 +188,7 @@ impl GoalRun {
             self.counted.active = goal.as_ref().is_some_and(active);
             // A record that repeats active is not an entry to count from.
             if !(was_active && self.counted.active) {
-                self.counted.last = entry.timestamp;
+                self.counted.clock = WorkClock::starting_at(entry.timestamp);
             }
             return;
         }
@@ -209,19 +206,10 @@ impl GoalRun {
             _ => 0,
         };
         self.counted.tokens = self.counted.tokens.saturating_add(tokens);
-        if let Some(at) = entry.timestamp {
-            let entry_type = match &entry.entry {
-                LogEntryKind::Compaction { .. } => Some("compaction"),
-                entry => entry.message_type(),
-            };
-            if let Some(last) = self.counted.last
-                && entry_type.is_some_and(counts_time)
-            {
-                self.counted.time += (at - last).to_std().unwrap_or_default();
-            }
-            if !entry_type.is_some_and(passes_time) {
-                self.counted.last = Some(at);
-            }
+        if let Some(at) = entry.timestamp
+            && let Some((from, to)) = self.counted.clock.entry(entry.entry.row_type(), at)
+        {
+            self.counted.time += (to - from).to_std().unwrap_or_default();
         }
         let Some(goal) = &mut self.current else {
             return;

@@ -86,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, path::PathBuf, sync::Arc};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::goal::{Goal, GoalStatus, GoalUsage, counts_time, passes_time, tokens_spent};
+use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
 use chrono::{DateTime, Utc};
@@ -94,8 +94,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use aj_session_format::{
-    ContextFileRecord, ContextSkillRecord, Entries, EntryId, LogEntry, LogEntryKind, Page,
-    PlacedEntry, SessionContext, ThreadInfo, ThreadKind, ViewStart,
+    ContextFileRecord, ContextSkillRecord, Entries, EntryId, GoalUsage, LogEntry, LogEntryKind,
+    Page, PlacedEntry, SessionContext, ThreadInfo, ThreadKind, ViewStart, WorkClock, tokens_spent,
 };
 
 use crate::jsonl::TailRepair;
@@ -1077,28 +1077,23 @@ impl BranchPlan {
             .iter()
             .filter_map(|(seq, (_, entry))| match &entry.entry {
                 LogEntryKind::GoalChange { goal } if entry.thread == ThreadKind::Main => {
-                    Some((*seq, entry.timestamp, goal.as_ref()))
+                    Some((*seq, goal.as_ref()))
                 }
                 _ => None,
             });
         let records: Vec<_> = records.collect();
         let mut used = GoalUsage::default();
-        let Some(&(_, _, Some(current))) = records.last() else {
+        let Some(&(_, Some(current))) = records.last() else {
             return Ok(used);
         };
-        // The stretches of work, each from the entry before its first to
-        // its last. A goal record's time is in hand, any other is read.
-        #[derive(Clone, Copy)]
-        enum At {
-            Record(Option<DateTime<Utc>>),
-            Entry(u64),
-        }
+        // The stretches of time worked, each as the positions of the
+        // entries it lies between.
         let active = |index: usize| {
-            let goal: Option<&Goal> = records[index].2;
+            let goal: Option<&Goal> = records[index].1;
             goal.is_some_and(|goal| goal.id == current.id && goal.status == GoalStatus::Active)
         };
-        let mut worked = Vec::new();
-        for (index, (record, at, _)) in records.iter().enumerate() {
+        let mut worked: Vec<(u64, u64)> = Vec::new();
+        for (index, (record, _)) in records.iter().enumerate() {
             // A record that repeats active starts no stretch.
             if !active(index) || (index > 0 && active(index - 1)) {
                 continue;
@@ -1129,32 +1124,21 @@ impl BranchPlan {
                     }
                 }
             }
-            let (mut before, mut stretch) = (At::Record(*at), None);
+            let mut clock = WorkClock::starting_at(Some(*record));
             store.walk(&spans, false, None, |row| {
-                // The only records in a stretch are ones that repeat
-                // active.
-                if passes_time(row.kind) {
-                    return true;
+                match (clock.entry(row.kind, row.seq), worked.last_mut()) {
+                    (Some((from, to)), Some((_, last))) if *last == from => *last = to,
+                    (Some(stretch), _) => worked.push(stretch),
+                    (None, _) => {}
                 }
-                if counts_time(row.kind) {
-                    let (from, _) = stretch.unwrap_or((before, row.seq));
-                    stretch = Some((from, row.seq));
-                } else {
-                    worked.extend(stretch.take());
-                }
-                before = At::Entry(row.seq);
                 true
             })?;
-            worked.extend(stretch);
         }
-        for (from, last) in worked {
-            let from = match from {
-                At::Record(at) => at,
-                At::Entry(seq) => store.timestamp(&self.session_id, seq)?,
-            };
-            let last = store.timestamp(&self.session_id, last)?;
-            if let (Some(from), Some(last)) = (from, last) {
-                used.time += (last - from).to_std().unwrap_or_default();
+        for (from, to) in worked {
+            let from = store.timestamp(&self.session_id, from)?;
+            let to = store.timestamp(&self.session_id, to)?;
+            if let (Some(from), Some(to)) = (from, to) {
+                used.time += (to - from).to_std().unwrap_or_default();
             }
         }
         Ok(used)

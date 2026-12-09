@@ -35,7 +35,7 @@ impl GoalStatus {
 /// A goal on the user branch with what it has used so far. Usage belongs
 /// to this line of work, not to the session-wide spending ledger. It is not
 /// stored with the goal: it is a sum over the entries stored while the goal
-/// was active (see [`GoalUsage`]), which a host fills in here for whoever it
+/// was active, which a host fills in here for whoever it
 /// shows the goal to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
@@ -52,53 +52,6 @@ impl Goal {
         self.token_budget
             .map(|budget| budget.saturating_sub(self.tokens_used))
     }
-}
-
-/// What a goal has used, as a sum over the entries stored while its last
-/// record said active.
-///
-/// - `tokens`: what each response and compaction stored then spent (see
-///   [`tokens_spent`]). One stored after the record that ended the stretch
-///   does not count, even when its turn began before it.
-/// - `time`: what it took to produce each response, tool result,
-///   compaction and task notification stored then, of every agent: the
-///   time since the entry stored before it (see [`counts_time`]). A
-///   notification's time is what its background task ran for while no
-///   agent did anything else. The time before any other entry is left out:
-///   an agent was waiting then, for the user's message or for a host to
-///   come back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GoalUsage {
-    pub tokens: u64,
-    pub time: std::time::Duration,
-}
-
-/// Whether the time before an entry of this type, as the store files it,
-/// was spent working on a goal (see [`GoalUsage`]).
-pub fn counts_time(entry_type: &str) -> bool {
-    matches!(
-        entry_type,
-        "assistant" | "tool_result" | "tool_activity" | "compaction" | "task_notification"
-    )
-}
-
-/// Whether an entry of this type is no point in time to count from, so
-/// that the entry after it counts from the one before it. A host stores
-/// the goal's context ahead of whatever starts a turn, at the moment the
-/// turn starts: what started it says whether the time before it counts. A
-/// record that repeats active is one older hosts wrote whenever usage
-/// changed.
-pub fn passes_time(entry_type: &str) -> bool {
-    matches!(entry_type, "internal_context" | "goal_change")
-}
-
-/// What a response or a compaction spent of a goal's budget. Cache writes
-/// are new input, cache reads are reused context.
-pub fn tokens_spent(usage: &aj_models::types::Usage) -> u64 {
-    usage
-        .input
-        .saturating_add(usage.cache_write)
-        .saturating_add(usage.output)
 }
 
 /// User-facing operations. Model tools expose only Get, Create, Complete,

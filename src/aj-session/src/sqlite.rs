@@ -2114,23 +2114,14 @@ fn parse_entry(text: &str) -> Result<LogEntry, SqliteError> {
     Ok(LogEntry::from_json(text)?)
 }
 
-/// The row type of an entry: what kind of message it is, or the entry's own
-/// type for a state entry.
+/// The row type of an entry ([`crate::log::LogEntryKind::row_type`]).
 ///
 /// A state entry of a type [`threads::STATE_TYPES`] does not name is
 /// refused. A reader finds the state entries before its window by that
 /// list, so a row outside it would be stored and then not read.
-fn row_type<'a>(entry: &LogEntry, text: &'a str) -> Result<&'a str, SqliteError> {
-    #[derive(serde::Deserialize)]
-    struct Head<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-    }
-    if let Some(message) = entry.entry.message_type() {
-        return Ok(message);
-    }
-    let kind = serde_json::from_str::<Head<'a>>(text)?.kind;
-    if !threads::STATE_TYPES.contains(&kind) {
+fn row_type(entry: &LogEntry) -> Result<&'static str, SqliteError> {
+    let kind = entry.entry.row_type();
+    if !entry.entry.is_message() && !threads::STATE_TYPES.contains(&kind) {
         return Err(SqliteError::Invalid(format!(
             "entry {:?} has type {kind:?}, which the store does not file",
             entry.id
@@ -2318,14 +2309,7 @@ impl Write<'_> {
             }
             // Delivering a pending row is appending the entry that carries its id.
             retire_pending.execute(params![*session, entry.id])?;
-            let row = params![
-                *session,
-                at,
-                thread,
-                entry.id,
-                row_type(entry, &text)?,
-                text
-            ];
+            let row = params![*session, at, thread, entry.id, row_type(entry)?, text];
             insert(&mut insert_entry, row, metadata, entry)?;
             metadata.last_seq = seq;
             landed.push(Landed { seq, turn });
@@ -2563,7 +2547,7 @@ fn import_entries(
                 connection.last_insert_rowid()
             }
         };
-        let row = params![session, at, thread, entry.id, row_type(entry, text)?, text];
+        let row = params![session, at, thread, entry.id, row_type(entry)?, text];
         insert(&mut insert_entry, row, &metadata, entry)?;
         metadata.last_seq = seq;
     }

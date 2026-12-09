@@ -287,6 +287,32 @@ impl LogEntryKind {
         })
     }
 
+    /// The type the store files this entry under: what kind of message it
+    /// is, or the entry's own type for a state entry.
+    pub fn row_type(&self) -> &'static str {
+        match self {
+            Self::Message { .. } => self.message_type().expect("a message"),
+            Self::SystemPrompt { .. } => "system_prompt",
+            Self::ModelChange { .. } => "model_change",
+            Self::OracleModelChange { .. } => "oracle_model_change",
+            Self::OracleThinkingChange { .. } => "oracle_thinking_change",
+            Self::OracleSpeedChange { .. } => "oracle_speed_change",
+            Self::OracleVerbosityChange { .. } => "oracle_verbosity_change",
+            Self::AccountChange { .. } => "account_change",
+            Self::ThinkingChange { .. } => "thinking_change",
+            Self::SpeedChange { .. } => "speed_change",
+            Self::VerbosityChange { .. } => "verbosity_change",
+            Self::EnvChange { .. } => "env_change",
+            Self::GoalChange { .. } => "goal_change",
+            Self::CodeModeStore { .. } => "code_mode_store",
+            Self::Context { .. } => "context",
+            Self::SubAgentSpawn { .. } => "sub_agent_spawn",
+            Self::SubAgentEnd { .. } => "sub_agent_end",
+            Self::CompactionFailed { .. } => "compaction_failed",
+            Self::Compaction { .. } => "compaction",
+        }
+    }
+
     pub fn is_message(&self) -> bool {
         matches!(self, Self::Message { .. })
     }

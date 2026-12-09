@@ -39,9 +39,11 @@
 
 mod entry;
 mod envelope;
+mod goal;
 
 pub use entry::{
     CompactionDetails, ContextFileRecord, ContextSkillRecord, EntryId, LogEntry, LogEntryKind,
     SessionContext, ThreadKind,
 };
 pub use envelope::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
+pub use goal::{GoalUsage, WorkClock, tokens_spent};

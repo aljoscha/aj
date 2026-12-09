@@ -32,18 +32,19 @@ fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> SessionHos
 }
 
 /// The driver counts a goal's usage from the entries as they are
-/// committed, by the rule the log sums them by when a session is opened
-/// (`goal_usage_sums_what_is_stored_while_the_goal_is_active` in
-/// `aj-session` runs the log over a timeline like this one). An earlier
-/// goal, a paused stretch and what follows the completion are outside it,
-/// and so is the time an agent waited for a prompt. The time a background
-/// task ran until its notification is inside it.
+/// committed, and the log sums it from the store when a session is opened.
+/// Both come to the same tokens and the same time over one stored session,
+/// which holds every kind of entry the rule tells apart: an earlier goal,
+/// a paused stretch, a sub-agent's run, and what follows the completion.
 #[test]
-fn the_driver_counts_usage_as_the_log_sums_it() {
+fn the_driver_counts_what_the_log_sums() {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{ToolResultMessage, Usage, UserMessage};
-    use aj_session::LogEntry;
+    use aj_session::SessionLog;
 
+    let dir = tempfile::TempDir::new().unwrap();
+    let sessions = aj_session::ProjectSessions::new(dir.path().join("sessions"));
+    let mut log = SessionLog::create(&sessions).unwrap();
     let goal = |id: &str, status| Goal {
         id: id.into(),
         objective: "work".into(),
@@ -52,27 +53,15 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
         tokens_used: 0,
         time_used_seconds: 0,
     };
-    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
-    let at = |second: i64, sub: Option<usize>, entry| LogEntry {
-        id: second.to_string(),
-        parent_id: None,
-        timestamp: Some((start + chrono::Duration::seconds(second)).into()),
-        thread: if sub.is_some() {
-            ThreadKind::Sub
-        } else {
-            ThreadKind::Main
-        },
-        agent_id: sub,
-        entry,
-    };
     let record = |id: &str, status| LogEntryKind::GoalChange {
         goal: Some(goal(id, status)),
     };
     let message = |message| LogEntryKind::Message { message };
-    let response = |spent: u64| {
+    let response = |spent: u64, stop_reason| {
         let mut response = finalized_text_message("r");
+        response.stop_reason = stop_reason;
         response.usage = Usage {
-            input: spent - 2,
+            input: spent,
             cache_write: 1,
             output: 1,
             cache_read: 100,
@@ -80,6 +69,7 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
         };
         message(AgentMessage::wire(Message::Assistant(response)))
     };
+    let said = |spent| response(spent, StopReason::Stop);
     let prompt = || message(AgentMessage::wire(Message::User(UserMessage::text("p"))));
     let result = || {
         let result = ToolResultMessage::text("c", "bash", "ok", false);
@@ -99,43 +89,76 @@ fn the_driver_counts_usage_as_the_log_sums_it() {
         };
         message(notice.to_message())
     };
+    let stored_code = || LogEntryKind::CodeModeStore {
+        writes: [("key".to_string(), serde_json::json!(1))].into(),
+    };
+    let model = || LogEntryKind::ModelChange {
+        provider: "anthropic".into(),
+        model_id: "claude-x".into(),
+        context_window: 0,
+    };
+    let settings = aj_agent::events::AgentSettings {
+        context_window: 0,
+        provider: "anthropic".into(),
+        model_id: "claude-x".into(),
+        thinking: "high".into(),
+        thinking_display: String::new(),
+        speed: "fast".into(),
+        verbosity: "high".into(),
+    };
+    let (main, sub) = (AgentId::Main, AgentId::Sub(1));
 
-    let mut run = GoalRun::new(Some(goal("g", GoalStatus::Active)));
-    for entry in [
-        at(1, None, record("earlier", GoalStatus::Active)),
-        at(5, None, response(1000)),
-        at(10, None, record("g", GoalStatus::Active)),
-        // 5 tokens, and 10 seconds since the record.
-        at(20, None, response(5)),
-        // The sub-agent's prompt, then its 8 tokens in 8 seconds.
-        at(22, Some(1), prompt()),
-        at(30, Some(1), response(8)),
-        // The agents waited for this prompt. The context a host stores
-        // ahead of it does not hide that.
-        at(1000, None, context()),
-        at(1000, None, prompt()),
-        at(1010, None, response(2)),
-        at(1012, None, result()),
-        // A background task ran until its notification woke the agent.
-        at(3000, None, context()),
-        at(3000, None, notification()),
-        at(3001, None, response(3)),
-        // A record that repeats active is no entry to count from.
-        at(3002, None, record("g", GoalStatus::Active)),
-        at(3004, None, response(4)),
-        at(5000, None, record("g", GoalStatus::Paused)),
-        at(5010, None, response(50)),
-        at(6000, None, record("g", GoalStatus::Active)),
-        at(6004, None, response(6)),
-        at(6005, None, record("g", GoalStatus::Complete)),
-        at(6010, None, response(70)),
-    ] {
-        run.count(&entry);
+    log.set_system_prompt("p".into()).unwrap();
+    let kept = log.append(main, prompt()).unwrap().id;
+    log.append(main, record("earlier", GoalStatus::Active))
+        .unwrap();
+    log.append(main, said(1000)).unwrap();
+    log.append(main, record("g", GoalStatus::Active)).unwrap();
+    let spawning = log.append(main, said(5)).unwrap().id;
+    log.append_subagent_spawn(1, spawning, "task", "agent", None, false, &settings)
+        .unwrap();
+    log.append(sub, prompt()).unwrap();
+    log.append(sub, said(8)).unwrap();
+    log.append(main, result()).unwrap();
+    log.append(main, context()).unwrap();
+    log.append(main, prompt()).unwrap();
+    log.append(main, said(2)).unwrap();
+    log.append(main, stored_code()).unwrap();
+    log.append(main, result()).unwrap();
+    log.append(main, model()).unwrap();
+    log.append(main, context()).unwrap();
+    log.append(main, notification()).unwrap();
+    log.append(main, said(3)).unwrap();
+    log.append(main, record("g", GoalStatus::Active)).unwrap();
+    let spent = Usage {
+        input: 4,
+        ..Usage::default()
+    };
+    log.append_compaction(main, "s".into(), kept, vec![], 9, None, None, spent)
+        .unwrap();
+    log.append(main, record("g", GoalStatus::Paused)).unwrap();
+    log.append(main, said(50)).unwrap();
+    log.append(main, record("g", GoalStatus::Active)).unwrap();
+    log.append(main, response(6, StopReason::Error)).unwrap();
+    log.append(main, record("g", GoalStatus::Complete)).unwrap();
+    log.append(main, said(70)).unwrap();
+
+    let summed = log.goal_usage().unwrap();
+    assert_eq!(summed.tokens, (5 + 8 + 2 + 3 + 6) + 2 * 5 + 4);
+    assert!(
+        summed.time > Duration::ZERO,
+        "the entries are stamped apart, so the times compared are not both nothing"
+    );
+
+    let mut run = GoalRun::new(None);
+    for entry in log.all().entries_in_order() {
+        run.count(entry);
     }
-    let counted = run.current.expect("the goal in effect");
-    assert_eq!(counted.tokens_used, 5 + 8 + 2 + 3 + 4 + 6);
-    let worked = 10 + 8 + 10 + 2 + (3000 - 1012) + 1 + (3004 - 3001) + 4;
-    assert_eq!(counted.time_used_seconds, worked);
+    assert_eq!(run.counted.goal.as_deref(), Some("g"));
+    assert_eq!(
+        (run.counted.tokens, run.counted.time),
+        (summed.tokens, summed.time)
+    );
 }
 
 #[tokio::test]
