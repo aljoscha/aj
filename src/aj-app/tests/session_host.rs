@@ -4849,23 +4849,22 @@ async fn a_release_never_drops_a_session_out_of_the_directory() {
     harness.host.shutdown().await;
 }
 
-/// A release hands the session's row to the directory from the driver's own
-/// state, and the next enumeration preserves that answer while the file stays
-/// unchanged.
+/// A released session keeps its label and archived bit in the directory,
+/// and its stamp does not go backwards: the release reads the store after
+/// the driver's last write, and the row comes from that read.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 200ms idle-retention windows"
 )]
-async fn a_release_hands_its_row_to_the_directory() {
+async fn a_released_session_keeps_its_stamp_label_and_archived_bit() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
     client.pump_until_idle().await;
-    // A settings entry after the last message, so the fingerprint the
-    // release records has to include it to match what the next enumeration
-    // reads.
+    // A settings entry after the last message, which the stamp has to
+    // cover, and a label and an archive set while the session is live.
     harness
         .host
         .command(
@@ -4878,14 +4877,18 @@ async fn a_release_hands_its_row_to_the_directory() {
         )
         .await
         .expect("thinking change");
+    let tag = Some("fix-auth".to_string());
+    for change in [Command::Tag { tag }, Command::Archive { archived: true }] {
+        let changed = harness.host.command(&session, change).await;
+        changed.expect("the change is accepted");
+    }
     let live = summary(&harness.host, &session)
         .await
         .expect("listed")
         .last_activity;
 
     // A second session carries the stream the release is watched on. A listing
-    // would be an enumeration point and obscure whether the release itself
-    // published the row.
+    // would be an enumeration point of its own.
     let watching = harness.create().await;
     let mut stream = harness
         .host
@@ -4918,14 +4921,8 @@ async fn a_release_hands_its_row_to_the_directory() {
          {} is older than {live}",
         released.last_activity,
     );
-
-    let still = summary(&harness.host, &session)
-        .await
-        .expect("the session is still listed");
-    assert_eq!(
-        still.last_activity, released.last_activity,
-        "the row came from what the release recorded, not from the log",
-    );
+    assert_eq!(released.tag.as_deref(), Some("fix-auth"));
+    assert!(released.archived, "the row lost the bit: {released:?}");
     drop(stream);
     harness.host.shutdown().await;
 }
@@ -9829,14 +9826,15 @@ async fn a_stream_without_list_frames_does_not_enumerate_the_store() {
     harness.host.shutdown().await;
 }
 
-/// The host's own structural changes reach the directory without an
-/// enumeration: it knows what it just did, and the answer is already in memory.
+/// A session the host creates reaches the directory without a read of the
+/// store: it is live, and the host answers for it. Its release reads the
+/// store once, for the row the directory serves from then on.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 200ms idle-retention windows"
 )]
-async fn the_hosts_own_changes_need_no_enumeration() {
+async fn a_create_reads_no_listing_and_a_release_reads_one() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
     let first = harness.create().await;
     let mut stream = harness
@@ -9859,6 +9857,7 @@ async fn the_hosts_own_changes_need_no_enumeration() {
             if sessions.iter().any(|entry| entry.id == created && entry.live))
     })
     .await;
+    assert_eq!(harness.host.store_listings(), before);
 
     // And the same session going the other way. Watched on the stream rather
     // than by polling the host, since a listing is an enumeration point and
@@ -9878,8 +9877,8 @@ async fn the_hosts_own_changes_need_no_enumeration() {
     assert_eq!(released.last_seq, None, "a cold row carries no position",);
     assert_eq!(
         harness.host.store_listings(),
-        before,
-        "a create and a release read the directory",
+        before + 1,
+        "a release reads the store once",
     );
     drop(stream);
     harness.host.shutdown().await;
@@ -10487,89 +10486,6 @@ async fn a_session_can_be_created_already_tagged() {
     harness.host.shutdown().await;
 }
 
-/// A release carries the label and the archived bit into the cold row, so the
-/// liveness flip does not blank them. The row is published without an
-/// enumeration, so the driver's own answer is the only one available at that
-/// moment, and it is also the only current one: either may have been set since
-/// the last scan.
-///
-/// Read off the `list` frames rather than off a fresh listing, because a
-/// listing is an enumeration point: it would read stored metadata and
-/// repair a handover that never happened.
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: 200ms idle-retention windows"
-)]
-async fn a_released_session_keeps_its_label_and_archived_bit_without_an_enumeration() {
-    let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
-    // Attached throughout, so this one is never released and the stream stays
-    // open to watch the other one go.
-    let watching = harness.create().await;
-    let mut stream = harness
-        .host
-        .attach(&[AttachRequest {
-            session: watching.clone(),
-            cursor: None,
-        }])
-        .await
-        .expect("attach");
-    frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
-
-    let session = harness.host.create().await.expect("create");
-    // Punctuated, so the log has a file for the release to hand back.
-    harness.prompt(&session, "hi").await;
-    harness
-        .host
-        .command(
-            &session,
-            Command::Tag {
-                tag: Some("fix-auth".to_string()),
-            },
-        )
-        .await
-        .expect("the tag is accepted");
-    harness
-        .host
-        .command(&session, Command::Archive { archived: true })
-        .await
-        .expect("the archive is accepted");
-    let listings = harness.host.store_listings();
-
-    let frames = frames_until(&mut stream, "the release to be published", |frame| {
-        matches!(frame, Frame::List { sessions, .. }
-            if sessions.iter().any(|entry| entry.id == session && !entry.live))
-    })
-    .await;
-    let released = directories(&frames)
-        .pop()
-        .expect("the frame that reported the release")
-        .into_iter()
-        .find(|entry| entry.id == session)
-        .expect("the released session's row");
-    assert_eq!(
-        released.tag.as_deref(),
-        Some("fix-auth"),
-        "the cold row kept the label the driver held",
-    );
-    assert!(
-        released.archived,
-        "the row the release recorded lost the bit its driver held: {released:?}",
-    );
-    assert_eq!(
-        harness.host.store_listings(),
-        listings,
-        "release publication does not read the store's listing, which is \
-         where an enumeration gets its labels and bits",
-    );
-
-    drop(stream);
-    harness.host.shutdown().await;
-}
-
 /// A label and an archived bit outlive the host that set them: they are in
 /// the store, so a host that starts over the same directory finds them at its
 /// startup enumeration and keeps them when it materializes the session.
@@ -10597,10 +10513,6 @@ async fn a_tag_and_an_archived_bit_survive_a_release_and_a_restart() {
         .command(&session, Command::Archive { archived: true })
         .await
         .expect("the archive is accepted");
-    // Every poll here is an enumeration point, so what this asserts is that a
-    // cold row carries the bit at all. The release's own handover is
-    // `a_released_session_keeps_its_label_and_archived_bit_without_an_enumeration`,
-    // which reads the frames instead for exactly that reason.
     let released = until_released(&harness.host, &session).await;
     assert!(released.archived, "the cold row carries the bit");
     harness.host.shutdown().await;

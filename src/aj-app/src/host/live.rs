@@ -16,7 +16,6 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::Instant;
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_session::SessionMetadata;
 use aj_wire::Frame;
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::UnboundedSender;
@@ -65,30 +64,9 @@ pub(crate) enum Request {
 pub(crate) enum ReleaseOutcome {
     /// The session was releasable. The driver has wound down and is returning,
     /// which is what releases the session's advisory lock.
-    Released { row: ReleasedRow },
+    Released,
     /// The session was not releasable. It stays live and keeps its lock.
     Declined,
-}
-
-/// What a released session leaves for the host's directory to report.
-///
-/// Read while the driver still holds the session's lock, so it describes
-/// the stored state the release leaves and no rival writer can have moved
-/// it in between. A release writes nothing. A release the driver
-/// cannot produce one for does not happen at all: the host would have no row
-/// to serve the session with (see [`ReleaseOutcome`]).
-pub(crate) struct ReleasedRow {
-    /// The stored session as the release leaves it: its last position and
-    /// when it was last written. The directory serves the session's cold
-    /// row from it.
-    pub(crate) file: SessionMetadata,
-    /// The session's label as the driver held it, so the cold row keeps it
-    /// without waiting for an enumeration. A tag set while the session was
-    /// live is newer than anything the directory cache read.
-    pub(crate) tag: Option<String>,
-    /// The session's archived bit as the driver held it, for the same reason
-    /// and on the same terms as [`Self::tag`].
-    pub(crate) archived: bool,
 }
 
 /// The per-session state the host publishes, readable without awaiting.

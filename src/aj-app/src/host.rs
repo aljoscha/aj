@@ -39,7 +39,7 @@ mod head;
 mod live;
 mod store;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -745,7 +745,7 @@ impl SessionHost {
         // Synchronous, because this constructor is: one query, a `readdir`
         // of the sessions and lock directories, and a `stat` per lock file
         // and per session file that was never imported. No entry is read.
-        if let Err(err) = inner.cold.enumerate(|_| false) {
+        if let Err(err) = inner.cold.enumerate() {
             tracing::warn!("could not read the session store at startup: {err}");
         }
         spawn_list_publisher(&inner);
@@ -1207,8 +1207,8 @@ impl SessionHost {
     /// every published frame.
     async fn directory(&self) -> SessionList {
         // Both halves are read under the session map, which is what makes them
-        // one observation. A release records its cold row and drops the session
-        // from the map under that same lock, so a session read here is either
+        // one observation. A release reads the store for the session's row and
+        // drops it from the map under that same lock, so a session read here is either
         // live or has a row, never neither. Taking the rows outside the hold
         // would let a release land in between and drop the session out of the
         // directory for a frame, which is not something a release may do (a
@@ -1245,8 +1245,8 @@ impl SessionHost {
                 )
             })
             .collect();
-        // A live session always wins the id: the cold cache can still hold the
-        // row a session had before it was materialized, and of those two
+        // A live session always wins the id: the cold cache holds the row
+        // the store had for it at the last enumeration, and of those two
         // answers only the host's own is current.
         for session in &live {
             let id = session.id();
@@ -1320,14 +1320,10 @@ impl SessionHost {
 
     /// Re-read the store into the cold cache. The enumeration point.
     async fn enumerate(&self) -> Result<(), HostError> {
-        // The live set keeps the read from replacing a live session's row,
-        // and its own locks from reading as a rival's.
-        let live: HashSet<String> = self.inner.sessions.lock().await.keys().cloned().collect();
         // The read blocks on the database and the filesystem, so it runs off
-        // the runtime's threads, with the session map's lock released.
+        // the runtime's threads.
         let cold = Arc::clone(&self.inner.cold);
-        let scanned =
-            tokio::task::spawn_blocking(move || cold.enumerate(|id| live.contains(id))).await;
+        let scanned = tokio::task::spawn_blocking(move || cold.enumerate()).await;
         // Marked whatever the scan found, and whether or not it succeeded. What
         // it discovered has to reach the next published frame, and an
         // enumeration point is also where a subscriber that has seen no
@@ -1861,10 +1857,13 @@ impl SessionHost {
             // map makes every later command fail on a dead channel.
             tracing::warn!(session, "reaping a session whose driver is gone");
         }
-        // Recorded under the same map hold that drops the session, so no
-        // directory read can observe the session as neither live nor rowed.
-        if let Some(ReleaseOutcome::Released { row }) = &answer {
-            self.inner.cold.note_released(row);
+        // The directory serves the session from the store from here on, so
+        // the store is read: after the driver's last write, and under the map
+        // hold that drops the session, so no directory read can observe it
+        // as neither live nor rowed. The read also marks the directory
+        // dirty, and the liveness flag a client watches flips with it.
+        if let Err(err) = self.enumerate().await {
+            tracing::warn!(session, "could not re-read the store for a release: {err}");
         }
         let entry = sessions
             .remove(session)
@@ -1872,23 +1871,6 @@ impl SessionHost {
         // The driver returns right after answering. The outer owner then
         // waits for the task drivers before dropping the lock.
         let _ = entry.driver.await;
-        drop(sessions);
-        if reaped {
-            // A reaped session left no row, so what the host knows about its
-            // log is whatever it knew before the session was materialized, which
-            // can be nothing at all. Going back to the store is the only way to
-            // give it a row, and the alternative is a session that is on disk
-            // and in no directory. The scan marks the directory dirty itself,
-            // and only once it has a row to publish.
-            if let Err(err) = self.enumerate().await {
-                tracing::warn!(session, "could not re-read the store after a reap: {err}");
-            }
-        } else {
-            // The session's liveness flag is the only trace a release leaves on
-            // the wire, so a client watching the directory has
-            // to be told.
-            self.inner.shared.fanout.mark_list_dirty();
-        }
         true
     }
 
@@ -2179,8 +2161,7 @@ impl SessionHost {
                 // session goes live with what the host last knew rather than
                 // with "untagged". Recording the failure as untagged would
                 // outlive the blip: the row answers from memory for the whole
-                // live period, and the release then writes that answer back
-                // over the cached label.
+                // live period.
                 self.inner.cold.label(&session_id)
             }
         };

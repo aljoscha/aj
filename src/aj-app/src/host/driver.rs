@@ -39,7 +39,7 @@ use aj_wire::Frame;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
-use crate::host::live::{self, LiveSession, ReleaseOutcome, ReleasedRow, Request, settings_of};
+use crate::host::live::{self, LiveSession, ReleaseOutcome, Request, settings_of};
 use crate::host::{
     Command, CommandOutcome, HeadTarget, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp,
     SettingsAxis, SettingsChange, mint_epoch, persistence_failure_message,
@@ -245,17 +245,14 @@ impl Driver {
                         // or an event that arrived before this request has
                         // already moved the state this reads.
                         Some(Request::Release { reply }) => {
-                            let row = if live::releasable(&self.session, &self.shared.fanout) {
-                                self.row_for_release()
-                            } else {
-                                None
-                            };
-                            let Some(row) = row else {
+                            if !live::releasable(&self.session, &self.shared.fanout)
+                                || !self.is_stored()
+                            {
                                 let _ = reply.send(ReleaseOutcome::Declined);
                                 continue;
-                            };
+                            }
                             self.wind_down().await;
-                            let _ = reply.send(ReleaseOutcome::Released { row });
+                            let _ = reply.send(ReleaseOutcome::Released);
                             return;
                         }
                         Some(Request::Shutdown) | None => unreachable!("handled above"),
@@ -2093,45 +2090,18 @@ impl Driver {
         }
     }
 
-    /// The row a release has to hand the store, or `None` when the session may
-    /// not go after all.
+    /// Whether the store holds the session, which [`live::releasable`]
+    /// cannot see. Releasing a session that is not stored yet would not hand
+    /// it back to the store, which does not know its id. It would drop it.
     ///
-    /// Read under the log lock, which this task holds along with the session's
-    /// advisory lock, so the row and the stored state it describes cannot
-    /// disagree and no rival writer can be between them. Nothing can append
-    /// between here and the teardown either: a releasable session has no turn,
-    /// no live task and nothing queued, and this task is its only appender.
-    ///
-    /// Every `None` here is a session that stays live, which is the safe
-    /// direction. A release the host cannot record a row for would leave the
-    /// session out of the directory, or leave a row that predates the
-    /// materialization, and both are worse than holding the lock for another
-    /// grace.
-    fn row_for_release(&self) -> Option<ReleasedRow> {
-        // `try_lock`, because the host holds its session map while it waits for
-        // this answer: the log can be held for the length of an export render,
-        // and a release that queued behind one would stall every other
-        // session's materialization for as long. Declining costs one grace.
-        let log = self.session.core.log.try_lock().ok()?;
-        // A session not stored yet is the one condition `releasable` cannot see.
-        // Releasing such a session would not hand it back to the store, which
-        // does not know its id, it would drop it.
-        if !log.is_durable() {
-            return None;
-        }
-        let file = log.storage_metadata().ok()??;
-        // The status lock nests under the log lock here. That is the order the
-        // driver always takes them in, and nothing takes the log lock while
-        // holding the status.
-        let (tag, archived) = {
-            let status = self.session.status();
-            (status.tag.clone(), status.archived)
-        };
-        Some(ReleasedRow {
-            file,
-            tag,
-            archived,
-        })
+    /// `try_lock`, because the host holds its session map while it waits for
+    /// the answer to a release: the log can be held for the length of an
+    /// export render, and a release that queued behind one would stall every
+    /// other session's materialization for as long. A log that is held reads
+    /// as not stored, which costs one grace.
+    fn is_stored(&self) -> bool {
+        let log = self.session.core.log.try_lock();
+        log.is_ok_and(|log| log.is_durable())
     }
 }
 
