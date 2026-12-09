@@ -199,6 +199,8 @@ pub struct SubAgentEntry {
     pub child: usize,
     /// Task description supplied by the parent.
     pub task: String,
+    /// Optional short description from the originating tool call.
+    pub description: Option<String>,
     /// Originating tool name for display identity. Empty is unspecified.
     pub tool_name: String,
     pub status: SubAgentStatus,

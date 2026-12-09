@@ -4,7 +4,7 @@
 // what is in flight on its [`bus::EventBus`]. A host owns the session
 // store and sends its clients both.
 pub mod bus;
-mod code_mode;
+pub mod code_mode;
 pub mod error;
 pub mod events;
 mod execution;
@@ -2131,14 +2131,14 @@ impl Agent {
         self.check_code_mode_store()?;
         let runner = self.tool_runner();
         if let Some(mode) = &self.code_mode {
-            if matches!(tool_name.as_str(), "exec" | "wait") {
+            if let Some(tool) = code_mode::Tool::from_name(&tool_name) {
                 let result = runner
                     .run_with(
                         call_id.clone(),
                         tool_name.clone(),
                         tool_input,
                         cancel,
-                        |input| mode.call(&tool_name, &call_id, input),
+                        |input| mode.call(tool, &call_id, input),
                     )
                     .await;
                 self.check_code_mode_store()?;

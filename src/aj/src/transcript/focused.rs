@@ -3,9 +3,11 @@
 //! Hidden activity has zero height. Assistant blocks are projected separately
 //! because one message can contain both thinking and user-facing prose.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::*;
+use aj_app::chat::RunningActivity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct GroupId(EntryId, usize);
@@ -15,6 +17,7 @@ enum Part {
     Header {
         id: GroupId,
         label: String,
+        running: Vec<String>,
         failed: bool,
         selected: bool,
     },
@@ -38,12 +41,22 @@ struct Group {
     open: bool,
     counts: Vec<(String, usize)>,
     running: Vec<String>,
+    scripts: HashSet<RunningActivity>,
     failures: usize,
     task_failures: usize,
     stopped_tasks: usize,
 }
 
 impl Group {
+    fn activity(&mut self, activity: RunningActivity) {
+        match activity {
+            RunningActivity::Operation(label) => self.running.push(short(&label)),
+            script @ RunningActivity::Script(_) => {
+                self.scripts.insert(script);
+            }
+        }
+    }
+
     fn count(&mut self, name: &str) {
         if let Some((_, count)) = self.counts.iter_mut().find(|(n, _)| n == name) {
             *count += 1;
@@ -75,11 +88,6 @@ impl Group {
                 fields.push(format!("{tasks} task{plural} {outcome}"));
             }
         }
-        // Last, because it is the field that changes most while the group
-        // is live, and the stable fields should not shift around it.
-        if !self.running.is_empty() {
-            fields.push(format!("running: {}", self.running.join(", ")));
-        }
         format!(
             "{} {}",
             if self.open { "▾" } else { "▸" },
@@ -88,20 +96,66 @@ impl Group {
     }
 }
 
-/// Keep status labels to a short, terminal-safe line, without parsing or
-/// generating a semantic summary of the tool's output.
+/// A label never introduces terminal controls or extra lines into the header.
 fn short(text: &str) -> String {
-    let clean = sanitize_terminal_output(text);
-    let line = clean
+    sanitize_terminal_output(text)
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let mut chars = line.chars();
-    let mut result: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        result.push('…');
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .replace('\t', " ")
+}
+
+fn clipped(text: &str, width: usize, ctx: &DrawContext) -> String {
+    let mut used = 0;
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        used += ctx.string_width(grapheme);
+        if used > width {
+            let mut prefix = String::new();
+            let mut remaining = width.saturating_sub(ctx.string_width("…"));
+            for grapheme in text[..end].graphemes(true) {
+                let cells = ctx.string_width(grapheme);
+                if cells > remaining {
+                    break;
+                }
+                prefix.push_str(grapheme);
+                remaining -= cells;
+            }
+            if width > 0 {
+                prefix.push('…');
+            }
+            return prefix;
+        }
+        end = index + grapheme.len();
     }
-    result
+    text.to_owned()
+}
+
+/// Reserve the count and navigation hint before shortening the running label.
+/// Width is measured at draw time so resizing cannot make a header wrap.
+fn header(label: &str, running: &[String], selected: bool, ctx: &DrawContext) -> String {
+    let width = ctx
+        .max
+        .width
+        .map_or(usize::MAX, |w| usize::from(w.saturating_sub(PADDING_X)));
+    let hint = if selected { " · Enter to toggle" } else { "" };
+    let Some(first) = running.first() else {
+        return clipped(&format!("{label}{hint}"), width, ctx);
+    };
+    let more = if running.len() > 1 {
+        format!(" +{} more", running.len() - 1)
+    } else {
+        String::new()
+    };
+    let body = format!("{label} · running: {first}");
+    let suffix = format!("{more}{hint}");
+    let remaining = width.saturating_sub(ctx.string_width(&suffix));
+    clipped(
+        &format!("{}{suffix}", clipped(&body, remaining, ctx)),
+        width,
+        ctx,
+    )
 }
 
 impl FocusedTranscript {
@@ -147,17 +201,8 @@ impl FocusedTranscript {
                 EntryKind::Tool(tool) => {
                     let g = self.activity(&mut group, chat, entry.id, index, 0);
                     g.count(&tool.tool);
-                    let task_id = crate::tool_cell::badge_task_id(tool);
-                    let task = task_id.and_then(|id| chat.tasks().get(&id));
-                    let running = task.map_or(tool.status == ToolStatus::Running, |t| {
-                        t.status == TaskStatus::Running
-                    });
-                    if running {
-                        let label = task
-                            .map(|t| t.label.as_str())
-                            .or_else(|| tool.args.get("command").and_then(Value::as_str))
-                            .unwrap_or(&tool.tool);
-                        g.running.push(short(label));
+                    if let Some(activity) = tool.running_activity(chat.tasks()) {
+                        g.activity(activity);
                     }
                     if crate::tool_cell::derive_status(tool, chat.tasks())
                         == crate::tool_cell::VisualStatus::Failed
@@ -177,8 +222,8 @@ impl FocusedTranscript {
                     } else {
                         &sub.tool_name
                     });
-                    if sub.status == SubAgentStatus::Running {
-                        g.running.push(short(&sub.task));
+                    if let Some(activity) = sub.running_activity() {
+                        g.activity(activity);
                     } else if matches!(
                         sub.status,
                         SubAgentStatus::Failed | SubAgentStatus::Truncated
@@ -243,6 +288,7 @@ impl FocusedTranscript {
                 Part::Header {
                     id,
                     label: String::new(),
+                    running: Vec::new(),
                     failed: false,
                     selected: false,
                 },
@@ -253,6 +299,7 @@ impl FocusedTranscript {
                 open,
                 counts: Vec::new(),
                 running: Vec::new(),
+                scripts: HashSet::new(),
                 failures: 0,
                 task_failures: 0,
                 stopped_tasks: 0,
@@ -261,19 +308,26 @@ impl FocusedTranscript {
     }
 
     fn finish(&mut self, group: &mut Option<Group>) {
-        let Some(g) = group.take() else { return };
+        let Some(mut g) = group.take() else { return };
+        // Nested calls explain the work. The evaluator is only useful as a
+        // fallback when a script is running without visible child activity.
+        if g.running.is_empty() {
+            g.running.resize(g.scripts.len(), "script".into());
+        }
         let label = g.label();
         if let Some(parts) = self.parts.get_mut(&g.id.0) {
             for part in parts {
                 if let Part::Header {
                     id,
                     label: text,
+                    running,
                     failed,
                     selected,
                 } = part
                     && *id == g.id
                 {
                     *text = label;
+                    *running = g.running;
                     *failed = g.failures + g.task_failures + g.stopped_tasks > 0;
                     *selected = self.selected == Some(g.id);
                     break;
@@ -370,6 +424,7 @@ impl FocusedTranscript {
             let mut widget: Box<dyn Widget> = match part {
                 Part::Header {
                     label,
+                    running,
                     failed,
                     selected,
                     ..
@@ -381,11 +436,7 @@ impl FocusedTranscript {
                     } else {
                         styles.dim
                     };
-                    let text = if *selected {
-                        format!("{label} · Enter to toggle\n\n")
-                    } else {
-                        format!("{label}\n\n")
-                    };
+                    let text = format!("{}\n\n", header(label, running, *selected, ctx));
                     Box::new(indent_entry(RichText::new(vec![TextSpan {
                         text,
                         style,

@@ -915,14 +915,7 @@ fn tool_fingerprint(t: &ToolEntry, chat: &ChatState, hasher: &mut DefaultHasher)
             details_fingerprint(details, hasher);
         }
     }
-    // Mirror `tool_cell::badge_task_id`: the persisted Bash `task_id` wins,
-    // else the live `entry.task`. The badge and tint follow that task's status.
-    let badge_id = match &t.details {
-        Some(ToolDetails::Bash {
-            task_id: Some(id), ..
-        }) => Some(*id),
-        _ => t.task,
-    };
+    let badge_id = t.task_id();
     badge_id.hash(hasher);
     if let Some(id) = badge_id {
         let status = chat.tasks().get(&id).map(|info| info.status);
@@ -7654,6 +7647,180 @@ mod tests {
         );
         let text = transcript_text(&mut view, 120);
         assert_eq!(header(&text), "▾ bash ×4 · 1 failed", "{text}");
+    }
+
+    #[test]
+    fn focused_running_summary_hides_script_wrappers_and_keeps_details_on_expand() {
+        let chat = empty_chat();
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "script", "exec"));
+        apply(
+            &chat,
+            &mut host,
+            tool_start(AgentId::Main, "script", "exec"),
+        );
+        apply(
+            &chat,
+            &mut host,
+            AgentEvent::TaskStart {
+                agent_id: AgentId::Main,
+                task_id: 7,
+                call_id: "script".into(),
+                kind: aj_agent::tool::TaskKind::CodeMode {
+                    cell_id: "long-cell-identifier".into(),
+                },
+                label: "Code Mode cell long-cell-identifier (open until collected)".into(),
+            },
+        );
+        let mut view = focused_view(&chat);
+        let text = transcript_text(&mut view, 100);
+        assert!(text.contains("exec ×1 · running: script"), "{text}");
+        assert!(!text.contains("long-cell-identifier"), "{text}");
+        apply(
+            &chat,
+            &mut host,
+            Sent::calls(
+                AgentId::Main,
+                &[(
+                    "collect",
+                    "wait",
+                    serde_json::json!({"cell_id": "long-cell-identifier"}),
+                )],
+            ),
+        );
+        let text = transcript_text(&mut view, 100);
+        assert!(
+            text.contains("exec ×1 · wait ×1 · running: script"),
+            "{text}"
+        );
+        assert!(!text.contains("+1 more"), "{text}");
+        let command = "echo full-command-details-not-for-the-summary";
+        let calls: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    "bash",
+                    serde_json::json!({"command": command, "description": "Check the build"}),
+                )
+            })
+            .collect();
+        apply(&chat, &mut host, Sent::calls(AgentId::Main, &calls));
+        let text = transcript_text(&mut view, 100);
+        assert!(
+            text.contains("▸ exec ×1 · wait ×1 · bash ×3 · running: Check the build +2 more"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(command) && !text.contains("running: script"),
+            "{text}"
+        );
+        click_activity(&mut view, &draw_ctx(100, 60), "exec ×1");
+        let text = transcript_text(&mut view, 100);
+        assert!(text.contains(command), "{text}");
+        for id in ["a", "b", "c"] {
+            apply(
+                &chat,
+                &mut host,
+                tool_end(
+                    AgentId::Main,
+                    id,
+                    "bash",
+                    bash(command, "done", Some(0), None),
+                ),
+            );
+        }
+        let text = transcript_text(&mut view, 100);
+        assert!(text.contains("running: script"), "{text}");
+    }
+
+    #[test]
+    fn focused_running_summary_fits_resizes_and_falls_back_from_empty_descriptions() {
+        let chat = empty_chat();
+        let mut host = Watcher::default();
+        let command = format!("cargo test {}", "界e\u{301}👩‍💻".repeat(60));
+        apply(
+            &chat,
+            &mut host,
+            Sent::calls(
+                AgentId::Main,
+                &[
+                    (
+                        "a",
+                        "bash",
+                        serde_json::json!({"command": command, "description": " \n "}),
+                    ),
+                    (
+                        "b",
+                        "bash",
+                        serde_json::json!({"command": "second command"}),
+                    ),
+                ],
+            ),
+        );
+        let mut view = focused_view(&chat);
+        for width in [100, 60, 40, 100] {
+            let text = transcript_text(&mut view, width);
+            let lines: Vec<_> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            assert_eq!(lines.len(), 1, "width {width}: {text}");
+            if width == 40 {
+                assert_eq!(lines[0].trim(), "▸ bash ×2 · running: cargo te… +1 more");
+            } else {
+                assert!(lines[0].contains("running: cargo test"), "{text}");
+            }
+            assert!(lines[0].ends_with("… +1 more"), "{text}");
+        }
+        view.activity.borrow_mut().navigate(0, true);
+        let text = transcript_text(&mut view, 100);
+        assert!(text.contains("… +1 more · Enter to toggle"), "{text}");
+    }
+
+    #[test]
+    fn focused_subagent_summary_uses_call_description_not_assignment() {
+        let chat = empty_chat();
+        let mut host = Watcher::default();
+        apply(
+            &chat,
+            &mut host,
+            Sent::calls(
+                AgentId::Main,
+                &[(
+                    "delegate",
+                    "agent",
+                    serde_json::json!({"task": "Full assignment kept in the expanded box", "description": "Review the changes"}),
+                )],
+            ),
+        );
+        apply(
+            &chat,
+            &mut host,
+            Sent::spawn(
+                AgentId::Sub(0),
+                "delegate",
+                SpawnOf {
+                    task: "Full assignment kept in the expanded box".into(),
+                    tool_name: "agent".into(),
+                    background: false,
+                    settings: cache_settings(),
+                },
+            ),
+        );
+        let mut view = focused_view(&chat);
+        let text = transcript_text(&mut view, 100);
+        assert!(
+            text.contains("agent ×1 · running: Review the changes"),
+            "{text}"
+        );
+        assert!(!text.contains("Full assignment"), "{text}");
+        click_activity(&mut view, &draw_ctx(100, 60), "agent ×1");
+        let text = transcript_text(&mut view, 100);
+        assert!(
+            text.contains("Full assignment kept in the expanded box"),
+            "{text}"
+        );
     }
 
     #[test]

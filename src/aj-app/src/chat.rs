@@ -25,10 +25,12 @@
 //! [`AgentEvent`]: aj_agent::events::AgentEvent
 //! [`AgentLifecycle`]: crate::session::AgentLifecycle
 
+mod activity;
 mod entries;
 mod model;
 mod reducer;
 
+pub use activity::RunningActivity;
 pub use entries::{ClientView, UnknownRun};
 pub use model::{
     AgentEntry, AssistantEntry, ChatState, CompactionEntry, Entry, EntryId, EntryKind, NoticeEntry,

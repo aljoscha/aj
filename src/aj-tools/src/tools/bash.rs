@@ -157,6 +157,12 @@ pub struct BashTool {
 }
 
 impl BashTool {
+    pub(crate) const NAME: &str = "bash";
+
+    pub(crate) fn call_label(args: &serde_json::Value) -> Option<&str> {
+        args.get("command").and_then(serde_json::Value::as_str)
+    }
+
     /// Construct with the given rtk passthrough setting and spill directory.
     pub fn new(rtk: bool, spill_dir: Option<PathBuf>) -> Self {
         Self {
@@ -271,7 +277,7 @@ impl ToolDefinition for BashTool {
     type Input = BashInput;
 
     fn name(&self) -> &'static str {
-        "bash"
+        Self::NAME
     }
 
     fn description(&self) -> &'static str {

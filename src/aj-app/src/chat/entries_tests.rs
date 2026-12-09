@@ -2211,9 +2211,11 @@ fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
     let user_head = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(user_msg("hi")).expect("u");
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "delegating".into(),
-            text_signature: None,
+        view.add_message(assistant_msg(vec![AssistantContent::ToolCall(ToolCall {
+            id: "delegate".into(),
+            is_raw: false,
+            name: "agent".into(),
+            arguments: json!({"task": "subtask", "description": "Review the changes"}),
         })]))
         .expect("a");
         view.head().expect("head present")
@@ -2228,8 +2230,16 @@ fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
         speed: "fast".into(),
         verbosity: "high".into(),
     };
-    log.append_subagent_spawn(1, user_head, "subtask", "agent", None, true, &settings)
-        .expect("spawn entry");
+    log.append_subagent_spawn(
+        1,
+        user_head,
+        "subtask",
+        "agent",
+        Some("delegate"),
+        true,
+        &settings,
+    )
+    .expect("spawn entry");
     {
         let sub_head = log.latest_leaf(AgentId::Sub(1)).expect("sub leaf");
         let mut view = AgentLog::sub(&mut log, sub_head, 1);
@@ -2251,6 +2261,7 @@ fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
     }
     let sub = shown.sub_box(1);
     assert_eq!(sub.task, "subtask");
+    assert_eq!(sub.description.as_deref(), Some("Review the changes"));
     assert!(sub.background, "the spawn entry's background mode shows");
     assert_eq!(shown.sub_settings(1), settings);
     assert_eq!(sub.report.as_deref(), Some("reply"));

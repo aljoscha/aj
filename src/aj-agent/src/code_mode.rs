@@ -23,6 +23,59 @@ use crate::tool::{
 };
 use crate::{AgentEvent, BoxError, ErasedToolDefinition};
 
+/// The tools owned by the Code Mode evaluator, not the ordinary tool catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tool {
+    Exec,
+    Wait,
+}
+
+impl Tool {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "exec" => Some(Self::Exec),
+            "wait" => Some(Self::Wait),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Wait => "wait",
+        }
+    }
+}
+
+/// The execution a Code Mode call represents. A launch has only its call id
+/// until it yields a cell. Collection calls refer to that same cell.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ActivityId {
+    Call(String),
+    Cell(String),
+}
+
+/// Identify an evaluator call from its stored arguments and live task, if any.
+/// Ordinary input-wait calls have no cell id and are not evaluator activity.
+/// This does not validate or execute the call.
+pub fn activity_id(
+    name: &str,
+    call_id: &str,
+    input: &Value,
+    task: Option<&TaskKind>,
+) -> Option<ActivityId> {
+    match Tool::from_name(name)? {
+        Tool::Exec => Some(match task {
+            Some(TaskKind::CodeMode { cell_id }) => ActivityId::Cell(cell_id.clone()),
+            _ => ActivityId::Call(call_id.to_owned()),
+        }),
+        Tool::Wait => input
+            .get("cell_id")
+            .and_then(Value::as_str)
+            .map(|id| ActivityId::Cell(id.to_owned())),
+    }
+}
+
 /// What `wait` answers for a cell of an earlier host. Cells are not stored,
 /// so this is where their owner learns of the loss.
 const LOST_CELL: &str = "cell not found in this live agent session. A cell that was open when \
@@ -124,7 +177,7 @@ SOURCE: /[\s\S]+/
 "#;
     let mut result = vec![
         aj_models::types::ToolDefinition {
-            name: "exec".into(),
+            name: Tool::Exec.name().into(),
             description,
             parameters: Value::Null,
             input_format: Some(ToolInputFormat::Grammar {
@@ -133,7 +186,7 @@ SOURCE: /[\s\S]+/
             }),
         },
         aj_models::types::ToolDefinition {
-            name: "wait".into(),
+            name: Tool::Wait.name().into(),
             description: protocol::build_wait_tool_description().into(),
             parameters: crate::tool::derive_schema::<WaitInput>(),
             input_format: None,
@@ -308,93 +361,96 @@ impl CodeMode {
 
     pub(crate) async fn call(
         &self,
-        name: &str,
+        tool: Tool,
         call_id: &str,
         input: Value,
     ) -> Result<ToolOutcome, BoxError> {
         self.shared.check_store()?;
-        let response = if name == "exec" {
-            let parsed = protocol::parse_exec_source(
-                input.as_str().ok_or("exec expects raw JavaScript source")?,
-            )?;
-            let runner = self
-                .shared
-                .runner
-                .read()
-                .expect("code mode runner lock poisoned")
-                .clone();
-            if runner.context.task_registry.root_cancel.is_cancelled() {
-                return Err("Code Mode session is shutting down".into());
-            }
-            // The exec formatter adds declarations itself. Runtime discovery
-            // needs them in each ALL_TOOLS description instead.
-            let tools = nested_tools(&runner.tools)
-                .into_iter()
-                .map(protocol::augment_tool_definition)
-                .collect();
-            let closed = CancellationToken::new();
-            let started = self
-                .runtime
-                .execute(
-                    protocol::ExecuteRequest {
-                        tool_call_id: call_id.into(),
-                        enabled_tools: tools,
-                        source: parsed.code,
-                        yield_time_ms: parsed.yield_time_ms,
-                        max_output_tokens: parsed.max_output_tokens,
-                    },
-                    Arc::new(Delegate {
-                        shared: Arc::clone(&self.shared),
-                        closed: closed.clone(),
-                        _cleanup: runner.context.task_registry.track_cleanup(),
-                    }),
-                    None,
-                )
-                .await?;
-            self.shared
-                .cells
-                .lock()
-                .expect("code mode cells lock poisoned")
-                .insert(
-                    started.cell_id.clone(),
-                    Cell {
-                        call_id: call_id.into(),
-                        closed,
-                        task: None,
-                        output: Arc::new(CellOutput::default()),
-                    },
-                );
-            started.initial_response().await?
-        } else {
-            let args: WaitInput = serde_json::from_value(input)?;
-            let cell_id = protocol::CellId::new(
-                args.cell_id
-                    .strip_prefix(&self.shared.prefix)
-                    .ok_or(LOST_CELL)?
-                    .to_owned(),
-            );
-            let response = if args.terminate {
-                self.runtime
-                    .terminate(protocol::TerminateRequest {
-                        cell_id,
-                        max_output_tokens: args.max_tokens,
-                    })
-                    .await?
-            } else {
-                self.runtime
-                    .wait(
-                        protocol::WaitRequest {
-                            cell_id,
-                            max_output_tokens: args.max_tokens,
-                            yield_time_ms: args
-                                .yield_time_ms
-                                .unwrap_or(protocol::DEFAULT_WAIT_YIELD_TIME_MS),
+        let response = match tool {
+            Tool::Exec => {
+                let parsed = protocol::parse_exec_source(
+                    input.as_str().ok_or("exec expects raw JavaScript source")?,
+                )?;
+                let runner = self
+                    .shared
+                    .runner
+                    .read()
+                    .expect("code mode runner lock poisoned")
+                    .clone();
+                if runner.context.task_registry.root_cancel.is_cancelled() {
+                    return Err("Code Mode session is shutting down".into());
+                }
+                // The exec formatter adds declarations itself. Runtime discovery
+                // needs them in each ALL_TOOLS description instead.
+                let tools = nested_tools(&runner.tools)
+                    .into_iter()
+                    .map(protocol::augment_tool_definition)
+                    .collect();
+                let closed = CancellationToken::new();
+                let started = self
+                    .runtime
+                    .execute(
+                        protocol::ExecuteRequest {
+                            tool_call_id: call_id.into(),
+                            enabled_tools: tools,
+                            source: parsed.code,
+                            yield_time_ms: parsed.yield_time_ms,
+                            max_output_tokens: parsed.max_output_tokens,
                         },
+                        Arc::new(Delegate {
+                            shared: Arc::clone(&self.shared),
+                            closed: closed.clone(),
+                            _cleanup: runner.context.task_registry.track_cleanup(),
+                        }),
                         None,
                     )
-                    .await?
-            };
-            response.into()
+                    .await?;
+                self.shared
+                    .cells
+                    .lock()
+                    .expect("code mode cells lock poisoned")
+                    .insert(
+                        started.cell_id.clone(),
+                        Cell {
+                            call_id: call_id.into(),
+                            closed,
+                            task: None,
+                            output: Arc::new(CellOutput::default()),
+                        },
+                    );
+                started.initial_response().await?
+            }
+            Tool::Wait => {
+                let args: WaitInput = serde_json::from_value(input)?;
+                let cell_id = protocol::CellId::new(
+                    args.cell_id
+                        .strip_prefix(&self.shared.prefix)
+                        .ok_or(LOST_CELL)?
+                        .to_owned(),
+                );
+                let response = if args.terminate {
+                    self.runtime
+                        .terminate(protocol::TerminateRequest {
+                            cell_id,
+                            max_output_tokens: args.max_tokens,
+                        })
+                        .await?
+                } else {
+                    self.runtime
+                        .wait(
+                            protocol::WaitRequest {
+                                cell_id,
+                                max_output_tokens: args.max_tokens,
+                                yield_time_ms: args
+                                    .yield_time_ms
+                                    .unwrap_or(protocol::DEFAULT_WAIT_YIELD_TIME_MS),
+                            },
+                            None,
+                        )
+                        .await?
+                };
+                response.into()
+            }
         };
         let cell_id = response_id(&response).clone();
         let status = terminal_status(&response);
@@ -893,5 +949,36 @@ fn render(response: protocol::RuntimeResponse) -> ToolOutcome {
         },
         content,
         is_error: error.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn execution_and_collection_identify_the_same_cell() {
+        let source = json!("text('hello')");
+        let launched = activity_id("exec", "call", &source, None).unwrap();
+        assert_eq!(launched, ActivityId::Call("call".into()));
+        let task = TaskKind::CodeMode {
+            cell_id: "cell".into(),
+        };
+        let yielded = activity_id("exec", "call", &source, Some(&task)).unwrap();
+        let collecting =
+            activity_id("wait", "other-call", &json!({"cell_id": "cell"}), None).unwrap();
+        assert_eq!(yielded, ActivityId::Cell("cell".into()));
+        assert_eq!(yielded, collecting);
+        assert_ne!(ActivityId::Call("cell".into()), yielded);
+    }
+
+    #[test]
+    fn ordinary_wait_and_other_tools_are_not_evaluator_activity() {
+        assert_eq!(activity_id("wait", "call", &json!({}), None), None);
+        assert_eq!(
+            activity_id("bash", "call", &json!({"cell_id": "cell"}), None),
+            None
+        );
     }
 }

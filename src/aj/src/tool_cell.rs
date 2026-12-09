@@ -113,7 +113,7 @@ pub(crate) fn derive_status(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo
             _ => VisualStatus::Succeeded,
         },
     };
-    let Some(id) = badge_task_id(entry) else {
+    let Some(id) = entry.task_id() else {
         return base;
     };
     let Some(task) = tasks.get(&id) else {
@@ -136,23 +136,6 @@ pub(crate) fn derive_status(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo
     }
 }
 
-/// The task id that badges this cell as a background launch, if any.
-///
-/// Sourced from the persisted `ToolDetails::Bash.task_id` so a
-/// resumed transcript (where task events never fired and
-/// `entry.task` is unset) still shows the badge. The live
-/// `entry.task` covers the window between `TaskStart` and the launch
-/// call's own result landing on the entry.
-pub(crate) fn badge_task_id(entry: &ToolEntry) -> Option<TaskId> {
-    if let Some(ToolDetails::Bash {
-        task_id: Some(id), ..
-    }) = &entry.details
-    {
-        return Some(*id);
-    }
-    entry.task
-}
-
 /// The header's background-task badge: `[task #N]` while the task
 /// runs (or when its status is untracked, e.g. on a resumed cell),
 /// `[task #N · exited 0]` etc. once the task reached a terminal
@@ -163,7 +146,7 @@ pub(crate) fn badge_task_id(entry: &ToolEntry) -> Option<TaskId> {
 /// carries that status instead. The cell tint still follows the task
 /// outcome for every kind, so only the badge is gated here.
 fn task_badge(entry: &ToolEntry, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<String> {
-    let id = badge_task_id(entry)?;
+    let id = entry.task_id()?;
     let bash_details = matches!(
         &entry.details,
         Some(ToolDetails::Bash {

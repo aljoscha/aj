@@ -1,0 +1,64 @@
+//! Meaning of running activity, independent of transcript layout.
+
+use std::collections::BTreeMap;
+
+use aj_agent::code_mode;
+use aj_agent::tool::{TaskId, TaskStatus, ToolDetails};
+
+use super::{SubAgentEntry, SubAgentStatus, TaskInfo, ToolEntry, ToolStatus};
+
+/// A running operation, or the evaluator whose child operations explain its
+/// work. Views may omit script wrappers while showing those operations.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RunningActivity {
+    Operation(String),
+    Script(code_mode::ActivityId),
+}
+
+impl ToolEntry {
+    /// The task associated with this cell. A stored bash result supplies its
+    /// id after replay, when the live task-start announcement was not seen.
+    pub fn task_id(&self) -> Option<TaskId> {
+        match &self.details {
+            Some(ToolDetails::Bash {
+                task_id: Some(id), ..
+            }) => Some(*id),
+            _ => self.task,
+        }
+    }
+
+    /// Current activity, including a task that outlives its launching call.
+    /// A known task's status takes precedence over the call's status.
+    pub fn running_activity(&self, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<RunningActivity> {
+        let task = self.task_id().and_then(|id| tasks.get(&id));
+        let running = task.map_or(self.status == ToolStatus::Running, |t| {
+            t.status == TaskStatus::Running
+        });
+        if !running {
+            return None;
+        }
+        if let Some(id) =
+            code_mode::activity_id(&self.tool, &self.call_id, &self.args, task.map(|t| &t.kind))
+        {
+            return Some(RunningActivity::Script(id));
+        }
+        Some(RunningActivity::Operation(
+            aj_tools::call_label(&self.tool, &self.args, task.map(|t| t.label.as_str())).to_owned(),
+        ))
+    }
+}
+
+impl SubAgentEntry {
+    /// The short assignment description, falling back to the full task.
+    pub fn running_activity(&self) -> Option<RunningActivity> {
+        (self.status == SubAgentStatus::Running).then(|| {
+            RunningActivity::Operation(
+                self.description
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(&self.task)
+                    .to_owned(),
+            )
+        })
+    }
+}

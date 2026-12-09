@@ -40,6 +40,34 @@ pub use tools::task::TaskStopTool;
 pub use tools::wait::WaitTool;
 pub use tools::write_file::WriteFileTool;
 
+/// Optional user-facing description supplied with a tool call. Tools that
+/// accept this field use it for the same purpose, independent of execution.
+/// Whitespace-only descriptions are absent.
+pub fn call_description(args: &serde_json::Value) -> Option<&str> {
+    args.get("description")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !sanitize_terminal_output(text).trim().is_empty())
+}
+
+/// Describe a call without executing it or requiring its tool to be enabled.
+/// Prefer its description, then its task label, then a builtin-specific
+/// fallback. Unknown tools use their name. Layout and sanitization belong to
+/// the consumer, so the returned label can contain multiple lines.
+pub fn call_label<'a>(
+    name: &'a str,
+    args: &'a serde_json::Value,
+    task_label: Option<&'a str>,
+) -> &'a str {
+    call_description(args)
+        .or_else(|| task_label.filter(|text| !sanitize_terminal_output(text).trim().is_empty()))
+        .or_else(|| match name {
+            BashTool::NAME => BashTool::call_label(args)
+                .filter(|text| !sanitize_terminal_output(text).trim().is_empty()),
+            _ => None,
+        })
+        .unwrap_or(name)
+}
+
 /// Present stored notifications for model input, independently of which tools
 /// the agent may execute. The stored body remains the display text.
 pub fn present_notification(
@@ -152,6 +180,26 @@ fn filter_disabled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_labels_use_descriptions_tasks_and_owned_fallbacks() {
+        let args = serde_json::json!({"description": "Check the build", "command": "cargo test"});
+        assert_eq!(
+            call_label("bash", &args, Some("background command")),
+            "Check the build"
+        );
+        let args =
+            serde_json::json!({"description": " \u{1b}[31m\u{1b}[0m\n", "command": "cargo test"});
+        assert_eq!(call_description(&args), None);
+        assert_eq!(
+            call_label("bash", &args, Some("background command")),
+            "background command"
+        );
+        assert_eq!(call_label("bash", &args, None), "cargo test");
+        // A field with the same spelling in an unrelated tool is not a bash command.
+        assert_eq!(call_label("other", &args, None), "other");
+        assert_eq!(call_label("bash", &serde_json::json!({}), None), "bash");
+    }
 
     #[test]
     fn builtin_tools_drop_disabled_names() {

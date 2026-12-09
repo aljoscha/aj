@@ -252,6 +252,7 @@ impl Out<'_> {
 #[derive(Clone, Debug)]
 struct SubStart {
     task: String,
+    description: Option<String>,
     /// Originating tool name, for display identity only. Empty is
     /// unspecified.
     tool_name: String,
@@ -433,6 +434,11 @@ impl Fold {
                 settings,
             } => Some(SubStart {
                 task: task.clone(),
+                description: call_id
+                    .as_ref()
+                    .and_then(|id| self.tool_calls.get(id))
+                    .and_then(|(_, args)| aj_tools::call_description(args))
+                    .map(str::to_owned),
                 tool_name: tool_name.clone(),
                 call_id: call_id.clone(),
                 background: *background,
@@ -468,6 +474,7 @@ impl Fold {
         let start = spawn.or_else(|| self.spawned.get(&n).cloned());
         let start = start.unwrap_or_else(|| SubStart {
             task: subagent_task(entry),
+            description: None,
             tool_name: String::new(),
             call_id: None,
             background: false,
@@ -990,6 +997,7 @@ fn start_sub(state: &mut ChatState, n: usize, start: SubStart) {
         let kind = EntryKind::SubAgent(SubAgentEntry {
             child: n,
             task: start.task,
+            description: start.description,
             tool_name: start.tool_name,
             status: SubAgentStatus::Running,
             report: None,
