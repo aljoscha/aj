@@ -9,18 +9,22 @@
 //! from events ([`GoalRun::want`]) stays wanted, and the driver tries again
 //! and does not continue the goal meanwhile.
 //!
-//! Usage is a running total and is not committed as it accrues. It rides
-//! on the next entry, and one is forced at a Main turn's end. A session
-//! that ends mid-turn loses at most that turn's accounting.
+//! Usage is not stored with the goal. It is a sum over the entries stored
+//! while the goal was active ([`aj_agent::goal::GoalUsage`]): the log
+//! computes it when a session is opened, and the driver keeps it current
+//! from the entries the journal's stream delivers ([`GoalRun::count`]),
+//! which is the same rule applied one entry at a time.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::time::Duration;
 
 use aj_agent::TurnError;
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_agent::goal::{Goal, GoalAction, GoalError, GoalRequest, GoalStatus};
+use aj_agent::goal::{
+    Goal, GoalAction, GoalError, GoalRequest, GoalStatus, counts_time, tokens_spent,
+};
 use aj_models::types::{AssistantContent, ErrorCategory, Message};
-use aj_session::{LogEntryKind, TurnState};
+use aj_session::{LogEntryKind, ThreadKind, TurnState};
+use chrono::{DateTime, Utc};
 
 use super::{Driver, HostError, TurnStart};
 
@@ -29,8 +33,11 @@ mod tests;
 
 pub(super) struct GoalRun {
     /// The goal in effect. Its definition and status are as committed. Its
-    /// usage is as accrued and may be ahead of the last entry.
+    /// usage is what `counted` holds for it.
     pub(super) current: Option<Goal>,
+    /// The usage of the goal whose record the journal's stream last
+    /// delivered, summed over the entries it delivered since.
+    counted: Counted,
     /// A status the driver decided on from what a turn did, not yet
     /// committed and so not in effect. While it waits, pursuit of the goal
     /// is held (see [`Self::pursuing`]).
@@ -38,24 +45,9 @@ pub(super) struct GoalRun {
     /// The failure to commit `wanted` was reported, so a retry that fails
     /// again says nothing more.
     refusal_reported: bool,
-    /// A boundary asked for usage to be saved. With `wanted`, the only
-    /// reason [`Driver::checkpoint_goal`] appends an entry.
-    usage_due: bool,
-    /// Tokens or time accrued since the last entry. Usage alone never appends:
-    /// it rides on the next entry, and [`Self::save_usage`] forces one at a
-    /// Main turn's end. A session that ends mid-turn, by a crash or a
-    /// shutdown, therefore loses at most that turn's accounting.
-    unsaved_usage: bool,
-    /// Tokens were charged since clients last saw the goal. Published from
+    /// Tokens were counted since clients last saw the goal. Published from
     /// memory, since clients run their own clock for elapsed time.
     unpublished: bool,
-    /// Descendants retain the goal that admitted their work. Main can adopt a
-    /// new goal mid-turn, but only inference started afterward belongs to it.
-    owners: HashMap<AgentId, String>,
-    /// Assistant messages and compaction are serial within each agent. Capture
-    /// their owner at start rather than attributing a late result at receipt.
-    inferences: HashMap<AgentId, String>,
-    clock: Option<Instant>,
     automatic: bool,
     activity: bool,
     empty_turns: u8,
@@ -65,18 +57,37 @@ pub(super) struct GoalRun {
     last_error: Option<ErrorCategory>,
 }
 
+/// A running [`aj_agent::goal::GoalUsage`]: a cache of what the log sums
+/// from the store, advanced by each entry in the order it was committed.
+#[derive(Default)]
+struct Counted {
+    /// The goal the last record named.
+    goal: Option<String>,
+    /// Whether that record said active, so the entries after it count.
+    active: bool,
+    tokens: u64,
+    time: Duration,
+    /// When the entry was stored that time counts from.
+    last: Option<DateTime<Utc>>,
+}
+
 impl GoalRun {
+    /// `current` is the goal as an open read it, with the usage the log
+    /// summed for it.
     pub(super) fn new(current: Option<Goal>) -> Self {
+        let counted = current.as_ref().map(|goal| Counted {
+            goal: Some(goal.id.clone()),
+            active: goal.status == GoalStatus::Active,
+            tokens: goal.tokens_used,
+            time: Duration::from_secs(goal.time_used_seconds),
+            last: None,
+        });
         Self {
             current,
+            counted: counted.unwrap_or_default(),
             wanted: None,
             refusal_reported: false,
-            usage_due: false,
-            unsaved_usage: false,
             unpublished: false,
-            owners: HashMap::new(),
-            inferences: HashMap::new(),
-            clock: None,
             automatic: false,
             activity: false,
             empty_turns: 0,
@@ -118,22 +129,6 @@ impl GoalRun {
         }
     }
 
-    fn elapsed(&mut self) {
-        if let (Some(clock), Some(goal)) = (&mut self.clock, &mut self.current) {
-            let seconds = clock.elapsed().as_secs();
-            if seconds > 0 {
-                goal.time_used_seconds = goal.time_used_seconds.saturating_add(seconds);
-                *clock += std::time::Duration::from_secs(seconds);
-                self.unsaved_usage = true;
-            }
-        }
-    }
-
-    fn save_usage(&mut self) {
-        self.elapsed();
-        self.usage_due |= self.unsaved_usage;
-    }
-
     /// Decide that the goal's status becomes `status`. Nothing changes
     /// until [`Driver::checkpoint_goal`] has committed it.
     fn want(&mut self, status: GoalStatus) {
@@ -144,33 +139,17 @@ impl GoalRun {
         self.refusal_reported = false;
     }
 
-    /// Put `next`, which is committed, in effect, and bring the clock and
-    /// the accounting in line with its status.
+    /// Put `next`, which is committed, in effect.
     fn install(&mut self, next: Option<Goal>) {
-        let replaced = self.current.as_ref().map(|goal| &goal.id) != next.as_ref().map(|g| &g.id);
         self.current = next;
         self.wanted = None;
         self.refusal_reported = false;
-        self.usage_due = false;
-        self.unsaved_usage = false;
         self.unpublished = false;
-        match self.current.as_ref().map(|goal| goal.status) {
-            Some(GoalStatus::Active) => {
-                if replaced {
-                    self.clock = Some(Instant::now());
-                }
-                self.clock.get_or_insert_with(Instant::now);
-            }
-            Some(GoalStatus::BudgetLimited) => {}
-            _ => self.stop_accounting(),
+        let stopped =
+            |goal: &Goal| !matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited);
+        if self.current.as_ref().is_none_or(stopped) {
+            self.reset_execution_audit();
         }
-    }
-
-    fn stop_accounting(&mut self) {
-        self.clock = None;
-        self.owners.clear();
-        self.inferences.clear();
-        self.reset_execution_audit();
     }
 
     fn reset_execution_audit(&mut self) {
@@ -181,12 +160,6 @@ impl GoalRun {
 
     fn begin(&mut self, agent: AgentId, automatic: bool) {
         if agent == AgentId::Main {
-            self.owners.remove(&agent);
-            if self.pursuing() {
-                let goal = self.current.as_ref().expect("active goal");
-                self.owners.insert(agent, goal.id.clone());
-                self.clock.get_or_insert_with(Instant::now);
-            }
             self.automatic = automatic;
             self.activity = false;
             self.execution_failed = false;
@@ -198,32 +171,64 @@ impl GoalRun {
         }
     }
 
-    fn begin_inference(&mut self, agent: AgentId) {
-        // A busy Main adopts a changed goal at inference, not at the control
-        // edit. Tools from the earlier response, including newly spawned
-        // descendants, still belong to the goal that produced them.
-        if agent == AgentId::Main && self.pursuing() {
-            self.owners.insert(
-                agent,
-                self.current.as_ref().expect("active goal").id.clone(),
-            );
+    /// Count one committed entry (see [`aj_agent::goal::GoalUsage`] for the
+    /// rule). The entries arrive in the order they were committed, a goal's
+    /// records among them, so what is counted here is what the log sums
+    /// from the store.
+    fn count(&mut self, entry: &aj_session::LogEntry) {
+        if let LogEntryKind::GoalChange { goal } = &entry.entry
+            && entry.thread == ThreadKind::Main
+        {
+            let id = goal.as_ref().map(|goal| goal.id.clone());
+            if id != self.counted.goal {
+                self.counted = Counted {
+                    goal: id,
+                    ..Counted::default()
+                };
+            }
+            let active = |goal: &Goal| goal.status == GoalStatus::Active;
+            let was_active = self.counted.active;
+            self.counted.active = goal.as_ref().is_some_and(active);
+            // A record that repeats active is not an entry to count from.
+            if !(was_active && self.counted.active) {
+                self.counted.last = entry.timestamp;
+            }
+            return;
         }
-        self.inferences.remove(&agent);
-        if let Some(owner) = self.owners.get(&agent) {
-            self.inferences.insert(agent, owner.clone());
+        if !self.counted.active {
+            return;
         }
-    }
-
-    fn charge(&mut self, agent: AgentId, tokens: u64) {
-        let owner = self.inferences.remove(&agent);
+        let tokens = match &entry.entry {
+            LogEntryKind::Compaction { usage, .. } => tokens_spent(usage),
+            // Every stored response counts: success, failed attempts and
+            // cancelled partials.
+            LogEntryKind::Message { message } => match message.as_stored_wire() {
+                Some(Message::Assistant(message)) => tokens_spent(&message.usage),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        self.counted.tokens = self.counted.tokens.saturating_add(tokens);
+        if let Some(at) = entry.timestamp {
+            let entry_type = match &entry.entry {
+                LogEntryKind::Compaction { .. } => Some("compaction"),
+                entry => entry.message_type(),
+            };
+            if let Some(last) = self.counted.last
+                && entry_type.is_some_and(counts_time)
+            {
+                self.counted.time += (at - last).to_std().unwrap_or_default();
+            }
+            self.counted.last = Some(at);
+        }
         let Some(goal) = &mut self.current else {
             return;
         };
-        if owner.as_ref() != Some(&goal.id) {
+        if self.counted.goal.as_ref() != Some(&goal.id) {
             return;
         }
-        goal.tokens_used = goal.tokens_used.saturating_add(tokens);
-        self.unsaved_usage |= tokens > 0;
+        goal.tokens_used = self.counted.tokens;
+        goal.time_used_seconds = self.counted.time.as_secs();
         self.unpublished |= tokens > 0;
         if goal.status == GoalStatus::Active
             && self.wanted.is_none()
@@ -239,7 +244,6 @@ impl GoalRun {
         &mut self,
         outcome: &Result<Result<(), TurnError>, tokio::task::JoinError>,
     ) {
-        self.save_usage();
         if self.pursuing() {
             match outcome {
                 Ok(Ok(())) => {
@@ -269,83 +273,37 @@ impl GoalRun {
                 }),
             }
         }
-        if !self.active() {
-            self.clock = None;
-        }
     }
 }
 
 impl Driver {
     pub(super) fn admit_goal_inference(&mut self) -> u64 {
-        // The request loop folds preceding usage and spawns before admission.
-        // Its normal checkpoint owns persistence failures, including cancellation
-        // and reporting. Admission only fixes ownership and the context revision.
+        // The request loop's normal checkpoint owns persistence failures,
+        // including cancellation and reporting. Admission only fixes the
+        // context revision.
         self.goal_resume_pending = false;
-        self.goal.begin_inference(AgentId::Main);
         self.goal_revision
     }
 
-    /// Account one committed entry to the goal its agent works for: what
-    /// a response or a compaction spent, and whose goal a sub-agent's run
-    /// belongs to.
+    /// Count one committed entry towards the goal's usage, and note what
+    /// a response of the main agent says about the turn.
     pub(super) fn observe_goal_entry(&mut self, entry: &aj_session::LogEntry) {
-        let agent_id = match entry.agent_id {
-            Some(n) => AgentId::Sub(n),
-            None => AgentId::Main,
-        };
-        match &entry.entry {
-            // A descendant's owner is fixed at spawn, regardless of receipt
-            // time. A sub-agent is spawned by the main agent.
-            LogEntryKind::SubAgentSpawn { .. } => {
-                if let Some(goal) = self.goal.owners.get(&AgentId::Main).cloned() {
-                    self.goal.owners.insert(agent_id, goal);
-                }
-            }
-            LogEntryKind::Compaction { usage, .. } => {
-                self.goal.charge(
-                    agent_id,
-                    usage
-                        .input
-                        .saturating_add(usage.cache_write)
-                        .saturating_add(usage.output),
-                );
-            }
-            LogEntryKind::Message { message } => {
-                if let Some(Message::Assistant(message)) = message.as_stored_wire() {
-                    // Every stored response counts: success, failed attempts
-                    // and cancelled partials. Cache writes are new input,
-                    // cache reads are reused context.
-                    self.goal.charge(
-                        agent_id,
-                        message
-                            .usage
-                            .input
-                            .saturating_add(message.usage.cache_write)
-                            .saturating_add(message.usage.output),
-                    );
-                    if agent_id == AgentId::Main {
-                        self.goal.activity |= message.content.iter().any(|content| match content {
-                            AssistantContent::Text(text) => !text.text.trim().is_empty(),
-                            AssistantContent::Thinking(thinking) => {
-                                !thinking.thinking.trim().is_empty()
-                            }
-                            AssistantContent::ToolCall(_) => true,
-                        });
-                        self.goal.last_error = message.error.as_ref().map(|error| error.category);
-                    }
-                }
-            }
-            _ => {}
+        self.goal.count(entry);
+        if entry.agent_id.is_none()
+            && let LogEntryKind::Message { message } = &entry.entry
+            && let Some(Message::Assistant(message)) = message.as_stored_wire()
+        {
+            self.goal.activity |= message.content.iter().any(|content| match content {
+                AssistantContent::Text(text) => !text.text.trim().is_empty(),
+                AssistantContent::Thinking(thinking) => !thinking.thinking.trim().is_empty(),
+                AssistantContent::ToolCall(_) => true,
+            });
+            self.goal.last_error = message.error.as_ref().map(|error| error.category);
         }
     }
 
     pub(super) fn observe_goal_event(&mut self, event: &AgentEvent) {
         match event {
-            // Main is admitted through the request path before provider work.
-            // A descendant's owner is fixed at spawn, regardless of receipt time.
-            AgentEvent::MessageStart { agent_id } if *agent_id != AgentId::Main => {
-                self.goal.begin_inference(*agent_id);
-            }
             AgentEvent::ToolExecutionEnd {
                 agent_id: AgentId::Main,
                 tool,
@@ -353,10 +311,7 @@ impl Driver {
                 ..
             } => {
                 self.goal.activity = true;
-                if self.goal.pursuing()
-                    && self.goal.owners.get(&AgentId::Main)
-                        == self.goal.current.as_ref().map(|goal| &goal.id)
-                {
+                if self.goal.pursuing() {
                     if !is_error {
                         self.goal.tool_succeeded = true;
                         self.goal.failed_execution_turns = 0;
@@ -435,15 +390,13 @@ impl Driver {
         self.checkpoint_goal().await
     }
 
-    /// Commit what the driver decided about the goal since the last
-    /// record: a wanted status, and usage a boundary asked to have saved.
-    /// Usage that only accrued is published to clients from memory.
+    /// Commit the status the driver decided on for the goal, if any.
+    /// Usage is not stored, and is published to clients from memory.
     ///
     /// On an error nothing changed. The wanted status stays wanted, and
     /// the next call tries again.
     pub(super) async fn checkpoint_goal(&mut self) -> Result<(), GoalError> {
-        self.goal.elapsed();
-        if self.goal.wanted.is_none() && !self.goal.usage_due {
+        if self.goal.wanted.is_none() {
             if std::mem::take(&mut self.goal.unpublished) {
                 let current = self.goal.current.clone();
                 self.session.publish_state(&self.shared.fanout, |status| {
@@ -465,7 +418,13 @@ impl Driver {
     /// it to clients. On an error nothing was appended and the goal in
     /// effect is the one it was.
     async fn commit_goal(&mut self, next: Option<Goal>) -> Result<(), GoalError> {
-        let recorded = next.clone();
+        // A record holds the goal's definition and status. Usage is a sum
+        // over what is stored and is not stored again.
+        let recorded = next.clone().map(|goal| Goal {
+            tokens_used: 0,
+            time_used_seconds: 0,
+            ..goal
+        });
         self.session
             .core
             .journal
@@ -565,9 +524,8 @@ impl Driver {
         let replacing = matches!(action, GoalAction::Replace { .. });
         let clearing = matches!(action, GoalAction::Clear);
         let current = self.goal.current.clone();
-        // What installing the next goal does beyond its status: start the
-        // audit of failed turns afresh, or close the accounting.
-        let (mut fresh_audit, mut close_accounting) = (false, false);
+        // Whether the audit of failed turns starts afresh.
+        let mut fresh_audit = false;
         // An edit and a budget change are recorded even when they repeat
         // what is stored.
         let mut always_record = false;
@@ -600,10 +558,7 @@ impl Driver {
                     time_used_seconds: 0,
                 })
             }
-            GoalAction::Clear => {
-                close_accounting = true;
-                None
-            }
+            GoalAction::Clear => None,
             GoalAction::SetBudget { token_budget } => {
                 if token_budget == Some(0) {
                     return Err(GoalError::Invalid("token budget must be positive".into()));
@@ -663,10 +618,6 @@ impl Driver {
                     _ if goal.status == GoalStatus::BudgetLimited => GoalStatus::BudgetLimited,
                     _ => GoalStatus::Blocked,
                 };
-                // An explicit stop closes the subtotal returned to the caller.
-                // Reporting and late descendant results are outside that goal,
-                // even when budget-limited remains the displayed stop reason.
-                close_accounting = true;
                 Some(goal)
             }
         };
@@ -678,9 +629,6 @@ impl Driver {
         }
         if fresh_audit || clearing {
             self.goal.empty_turns = 0;
-        }
-        if close_accounting {
-            self.goal.stop_accounting();
         }
         self.steer_goal_state();
         if user_mutation {

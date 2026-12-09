@@ -155,6 +155,50 @@ async fn a_second_recovery_equals_the_first() {
     revived.host.shutdown().await;
 }
 
+/// An open pauses a goal its last host was pursuing before it answers the
+/// calls that host left open. The answers are stamped at the open, however
+/// long the host was gone, and a goal's time is counted up to the record
+/// that ends its active stretch: stored after it, they add none.
+#[tokio::test]
+async fn an_open_pauses_the_goal_before_it_answers_interrupted_calls() {
+    use aj_agent::goal::GoalAction;
+    let scratch = TempDir::new().unwrap();
+    let never = scratch.path().join("never");
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let create = GoalAction::Create {
+        objective: "keep working".into(),
+        token_budget: None,
+    };
+    command(&harness, &session, Command::Goal(create.into())).await;
+    next(&mut requests).await.answer(calling(
+        "waiting",
+        "call-fg",
+        "bash",
+        serde_json::json!({"command": gated(&never), "timeout": 300, "description": "wait"}),
+    ));
+    eventually("the foreground call to be stored", || {
+        harness.stored(&session).to_string().contains("call-fg")
+    })
+    .await;
+    let (revived, _requests, _store) = crashed(harness, &session).await;
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    drop(handles);
+
+    let stored = revived.stored(&session);
+    let entries = stored.as_array().expect("entries");
+    let position = |what: &str, wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let found = entries.iter().position(wanted);
+        found.unwrap_or_else(|| panic!("no {what} in {stored}"))
+    };
+    let paused = position("pause", &|entry| entry["goal"]["status"] == "paused");
+    let answered = position("answer", &|entry| {
+        entry["message"]["tool_call_id"] == "call-fg"
+    });
+    assert!(paused < answered, "{stored}");
+    revived.host.shutdown().await;
+}
+
 /// A Code Mode cell that was open when its host died is gone. Nothing is
 /// stored for an open cell, so the next host restores no task and holds no
 /// notice, and the agent that started the cell is told when it asks for it.

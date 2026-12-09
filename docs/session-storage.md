@@ -229,19 +229,20 @@ while that prompt waits.
 Every exit of a host looks the same to the store, so there is one way back
 in. An open writes what settles the session, in this order:
 
-1. Unanswered tools receive interrupted error results in their own agents.
+1. A goal that was being pursued is paused. It is the first write, so
+   nothing the open stores counts towards the goal's usage.
+2. Unanswered tools receive interrupted error results in their own agents.
    Recorded background bash launches retain their task results. A lost
    foreground agent call for an unfinished run instead gets a non-error
    outstanding-assignment placeholder, not a terminal report.
-2. Unfinished child runs and foreground assignments are preserved. No child
+3. Unfinished child runs and foreground assignments are preserved. No child
    is failed merely because its host ended. A completed response without
    its run's end record is finalized without rerunning the child. Its
    `SubAgentEnd` and parent task notification commit atomically
    ([sub-agent steering](subagent-steering-spec.md), section 4).
-3. A recorded task whose command ended unwatched has its task notification
+4. A recorded task whose command ended unwatched has its task notification
    saved and its record removed
    ([background tasks](background-tasks-spec.md), section 7).
-4. A goal that was being pursued is paused.
 
 Each write is safe to repeat and to stop after, so a host that dies during
 an open leaves a session the next open settles to the same result. An open

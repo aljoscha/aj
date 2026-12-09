@@ -134,6 +134,60 @@ fn used(mut message: AssistantMessage, input: u64) -> AssistantMessage {
     message
 }
 
+/// What a goal's record holds: its definition and status. Usage is summed
+/// from the entries stored while it was active and is in no record.
+fn definition(goal: &Goal) -> (&str, &str, GoalStatus, Option<u64>) {
+    let Goal {
+        id,
+        objective,
+        status,
+        token_budget,
+        ..
+    } = goal;
+    (id, objective, *status, *token_budget)
+}
+
+/// The goal at the head of the session's log, as its last record holds it.
+async fn recorded_goal(h: &Harness, session: &str) -> Goal {
+    let handles = h.host.local_handles(session).await.unwrap();
+    let log = handles.log.lock().await;
+    let head = log.head().expect("a stored session");
+    log.all().goal_at(head).expect("a goal record")
+}
+
+/// Store `goal` as a host that pursued it would have left it: a record that
+/// says active, a response that spent `spent` tokens while it did and, for
+/// a goal that is not active, the record of the status it stopped in. A
+/// number in a record seeds no usage. Returns the last entry stored. The
+/// host does not hold the goal: it reads it when that entry is selected as
+/// the head, or when the session is opened anew.
+async fn seed_goal(h: &Harness, session: &str, goal: &Goal, spent: u64) -> aj_session::EntryId {
+    assert_eq!((goal.tokens_used, goal.time_used_seconds), (0, 0));
+    let record = |status| aj_session::LogEntryKind::GoalChange {
+        goal: Some(Goal {
+            status,
+            ..goal.clone()
+        }),
+    };
+    let response = used(finalized_text_message("seeded goal work"), spent);
+    let response = aj_session::LogEntryKind::Message {
+        message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::Assistant(
+            response,
+        )),
+    };
+    let mut entries = vec![record(GoalStatus::Active), response];
+    if goal.status != GoalStatus::Active {
+        entries.push(record(goal.status));
+    }
+    let handles = h.host.local_handles(session).await.unwrap();
+    let mut last = None;
+    for entry in entries {
+        let stored = |log: &mut SessionLog| log.append(AgentId::Main, entry.clone());
+        last = Some(handles.journal.record(stored).await.unwrap().id);
+    }
+    last.expect("a goal record")
+}
+
 async fn action(host: &SessionHost, session: &str, action: impl Into<GoalRequest>) -> Option<Goal> {
     match bounded(
         "goal command",
@@ -181,7 +235,7 @@ fn create() -> GoalAction {
 }
 
 #[tokio::test]
-async fn goal_create_resume_and_replace_adopt_busy_work_without_charging_earlier_inference() {
+async fn goal_create_resume_and_replace_adopt_busy_work_and_count_what_is_stored_after_them() {
     for operation in ["create", "resume", "replace"] {
         let (h, provider) = recorded(vec![
             used(
@@ -210,7 +264,9 @@ async fn goal_create_resume_and_replace_adopt_busy_work_without_charging_earlier
         };
         let (stream, cancel) = bounded("held inference", ready).await.unwrap();
         // The first request is already in flight before pursuit changes. Its
-        // eventual usage must not migrate to a replacement or resumed goal.
+        // response is stored after the record that says active, so it counts
+        // for the goal of that record, whichever goal its inference began
+        // under.
         frames_until(&mut events, "inference started", |frame| {
             matches!(frame,
                 Frame::Event { event, .. } if matches!(event.known(),
@@ -258,8 +314,9 @@ async fn goal_create_resume_and_replace_adopt_busy_work_without_charging_earlier
         let completed = wait_goal(&h, &session, GoalStatus::Complete).await;
         assert_eq!(completed.id, adopted.id);
         assert_eq!(
-            completed.tokens_used, 7,
-            "{operation}: only newly admitted work counts"
+            completed.tokens_used, 57,
+            "{operation}: the 50 and the 7 stored while the goal was active count, \
+             the 3 of the closing message stored after it completed do not"
         );
         let contexts = provider.contexts.lock().unwrap().clone();
         assert_eq!(contexts.len(), 3);
@@ -284,11 +341,24 @@ async fn goal_create_resume_and_replace_adopt_busy_work_without_charging_earlier
     }
 }
 
+/// Usage belongs to the goal whose record says active when a response is
+/// stored. Nothing remembers which goal an inference began under: what the
+/// old goal's inference and the sub-agent it asked for store after a
+/// replacement counts for the replacement.
 #[tokio::test]
-async fn goal_replacement_does_not_adopt_a_descendant_requested_by_the_old_inference() {
+async fn a_response_stored_after_a_replacement_counts_for_the_replacement() {
     let (h, provider) = recorded(vec![
         used(finalized_text_message("old descendant finished"), 13),
-        used(finalized_text_message("new goal work"), 7),
+        used(
+            calling(
+                "new objective verified",
+                "complete",
+                "update_goal",
+                json!({"status":"complete"}),
+            ),
+            7,
+        ),
+        used(finalized_text_message("finished"), 3),
     ]);
     let session = h.create().await;
     let held = hold_first(&h, &session, Arc::clone(&provider)).await;
@@ -301,12 +371,13 @@ async fn goal_replacement_does_not_adopt_a_descendant_requested_by_the_old_infer
             &original.id,
             GoalAction::Replace {
                 objective: "new objective".into(),
-                token_budget: Some(1),
+                token_budget: None,
             },
         ),
     )
     .await
     .unwrap();
+    assert_eq!(replacement.tokens_used, 0);
     release(
         stream,
         used(
@@ -319,14 +390,15 @@ async fn goal_replacement_does_not_adopt_a_descendant_requested_by_the_old_infer
             50,
         ),
     );
-    let finished = wait_goal(&h, &session, GoalStatus::BudgetLimited).await;
+    let finished = wait_goal(&h, &session, GoalStatus::Complete).await;
     assert_eq!(finished.id, replacement.id);
     assert_eq!(
-        finished.tokens_used, 7,
-        "the old inference and its delegated work stay outside the replacement"
+        finished.tokens_used, 70,
+        "50 of the old inference, 13 of its sub-agent and 7 of the new work, \
+         all stored while the replacement was active"
     );
     let contexts = provider.contexts.lock().unwrap().clone();
-    assert_eq!(contexts.len(), 3, "old Main, old descendant, then new Main");
+    assert_eq!(contexts.len(), 4, "old Main, its sub-agent, then new Main");
     assert!(latest_goal_context(&contexts[2]).contains("new objective"));
     h.host.shutdown().await;
 }
@@ -348,7 +420,10 @@ async fn goal_model_stops_return_a_final_subtotal_before_reporting() {
         let session = h.create().await;
         action(&h.host, &session, create()).await;
         let stopped = wait_goal(&h, &session, expected).await;
-        assert_eq!(stopped.tokens_used, 7);
+        assert_eq!(
+            stopped.tokens_used, 7,
+            "the 11 of the report are stored after the stop and do not count"
+        );
         let contexts = provider.contexts.lock().unwrap().clone();
         assert_eq!(contexts.len(), 2, "no continuation after explicit stop");
         let reported = contexts[1]
@@ -368,10 +443,11 @@ async fn goal_model_stops_return_a_final_subtotal_before_reporting() {
             })
             .expect("goal tool snapshot");
         assert_eq!(reported["goal"]["tokens_used"], stopped.tokens_used);
-        let handles = h.host.local_handles(&session).await.unwrap();
-        let log = handles.log.lock().await;
-        assert_eq!(log.all().goal_at(log.head().unwrap()), Some(stopped));
-        drop(log);
+        assert_eq!(
+            definition(&recorded_goal(&h, &session).await),
+            definition(&stopped),
+            "the stop is stored as the host reports it"
+        );
         h.host.shutdown().await;
     }
 }
@@ -433,8 +509,9 @@ async fn goal_budget_changes_preserve_usage_and_steer_a_running_turn_at_the_new_
     let finished = wait_goal(&h, &session, GoalStatus::BudgetLimited).await;
     assert_eq!(finished.id, initial.id);
     assert_eq!(
-        finished.tokens_used, 20,
-        "the soft limit still accounts its wrap-up"
+        finished.tokens_used, 10,
+        "the 7 and the 3 are stored after the record of the lowered budget, \
+         which ended the active stretch their turn began in"
     );
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
@@ -904,26 +981,15 @@ async fn goal_edit_preserves_stopped_states_and_reactivates_completed_work_with_
             objective: "old".into(),
             status: initial,
             token_budget: Some(100),
-            tokens_used: spent,
-            time_used_seconds: 7,
+            tokens_used: 0,
+            time_used_seconds: 0,
         };
-        let handles = h.host.local_handles(&session).await.unwrap();
-        let seed = handles
-            .log
-            .lock()
-            .await
-            .append(
-                aj_agent::events::AgentId::Main,
-                aj_session::LogEntryKind::GoalChange {
-                    goal: Some(original.clone()),
-                },
-            )
-            .unwrap();
+        let seed = seed_goal(&h, &session, &original, spent).await;
         h.host
             .command(
                 &session,
                 Command::Head {
-                    target: HeadTarget::Entry(seed.id),
+                    target: HeadTarget::Entry(seed),
                     changes: Default::default(),
                 },
             )
@@ -941,8 +1007,10 @@ async fn goal_edit_preserves_stopped_states_and_reactivates_completed_work_with_
         assert_eq!(edited.status, expected);
         assert_eq!(edited.id, original.id);
         assert_eq!(edited.token_budget, original.token_budget);
-        assert_eq!(edited.tokens_used, spent);
-        assert_eq!(edited.time_used_seconds, 7);
+        assert_eq!(
+            edited.tokens_used, spent,
+            "an edit keeps what was stored while the goal was active"
+        );
         if expected == GoalStatus::Active {
             assert_eq!(
                 wait_goal(&h, &session, GoalStatus::Complete)
@@ -1214,25 +1282,31 @@ async fn goal_tools_continue_across_turns_and_account_only_the_goal_work() {
     let result = wait_goal(&h, &session, GoalStatus::Complete).await;
     assert_eq!(
         result.tokens_used, 18,
-        "creation inference and post-completion reporting are outside the goal"
+        "the 100 that created the goal are stored before its record, and \
+         the 3 of the report after the one that completed it"
     );
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 4);
     let continuation = serde_json::to_string(&contexts[2]).unwrap();
     assert!(continuation.contains("Continue working toward the active goal"));
     assert!(continuation.contains("Verify the entire requested change"));
-    let handles = h.host.local_handles(&session).await.unwrap();
-    let log = handles.log.lock().await;
-    assert_eq!(log.all().goal_at(log.head().unwrap()), Some(result));
-    drop(log);
+    assert_eq!(
+        definition(&recorded_goal(&h, &session).await),
+        definition(&result),
+        "the completion is stored as the host reports it"
+    );
     h.host.shutdown().await;
 }
 
+/// A goal record is stored when the goal's definition or status changes,
+/// and for nothing else: usage is a sum over the entries between the
+/// records, so no record is written to hold it, at a turn's end or anywhere.
+/// Clients are shown the running sum in `state` frames meanwhile.
 #[tokio::test]
-async fn goal_usage_is_recorded_at_turn_boundaries_and_published_between_them() {
+async fn goal_usage_is_published_between_records_and_stored_in_none() {
     let gate = tempfile::TempDir::new().unwrap();
     let gate = gate.path().join("open");
-    let (h, _) = recorded(vec![
+    let (h, provider) = recorded(vec![
         used(
             calling(
                 "working",
@@ -1265,8 +1339,8 @@ async fn goal_usage_is_recorded_at_turn_boundaries_and_published_between_them() 
     .await;
     action(&h.host, &session, create()).await;
 
-    // The tool holds the turn open after its inference was charged. Clients
-    // see that subtotal, but it has no log record behind it yet.
+    // The tool holds the turn open after its inference was counted. Clients
+    // see that subtotal, which no record holds.
     frames_until(
         &mut stream,
         "the mid-turn subtotal",
@@ -1280,22 +1354,79 @@ async fn goal_usage_is_recorded_at_turn_boundaries_and_published_between_them() 
             .entries_in_order()
             .iter()
             .filter_map(|entry| match &entry.entry {
-                aj_session::LogEntryKind::GoalChange { goal: Some(goal) } => Some(goal.tokens_used),
+                aj_session::LogEntryKind::GoalChange { goal: Some(goal) } => {
+                    Some((goal.status, goal.tokens_used, goal.time_used_seconds))
+                }
                 _ => None,
             })
-            .collect::<Vec<u64>>()
+            .collect::<Vec<_>>()
     };
-    assert_eq!(recorded().await, [0]);
+    assert_eq!(recorded().await, [(GoalStatus::Active, 0, 0)]);
 
     std::fs::write(&gate, "").unwrap();
     let result = wait_goal(&h, &session, GoalStatus::Complete).await;
     assert_eq!(result.tokens_used, 22);
     assert_eq!(
+        provider.contexts.lock().unwrap().len(),
+        4,
+        "the goal ran two turns: one that ended with it active, one that completed it"
+    );
+    assert_eq!(
         recorded().await,
-        [0, 15, 22],
-        "one record each for creation, the first turn's end and completion"
+        [(GoalStatus::Active, 0, 0), (GoalStatus::Complete, 0, 0)],
+        "one record each for creation and completion, none for the first turn's end"
     );
     h.host.shutdown().await;
+}
+
+/// Opening a session sums the goal's usage from the store, and a host that
+/// watched the entries being stored counted the same: over the responses of
+/// the main agent and of its sub-agent, across a pause and a resume.
+#[tokio::test]
+async fn a_reopened_goal_has_used_what_the_host_that_ran_it_reported() {
+    let (h, provider) = recorded(vec![
+        used(
+            calling(
+                "delegate",
+                "child",
+                "agent",
+                json!({"task":"verify one requirement"}),
+            ),
+            2,
+        ),
+        used(finalized_text_message("requirement verified"), 8),
+        used(
+            calling("stop", "pause", "update_goal", json!({"status":"paused"})),
+            3,
+        ),
+        used(finalized_text_message("paused"), 5),
+        used(
+            calling(
+                "verified everything",
+                "done",
+                "update_goal",
+                json!({"status":"complete"}),
+            ),
+            7,
+        ),
+        used(finalized_text_message("all done"), 11),
+    ]);
+    let session = h.create().await;
+    action(&h.host, &session, create()).await;
+    wait_goal(&h, &session, GoalStatus::Paused).await;
+    action(&h.host, &session, GoalAction::Resume).await;
+    let live = wait_goal(&h, &session, GoalStatus::Complete).await;
+    assert_eq!(provider.contexts.lock().unwrap().len(), 6);
+    assert_eq!(
+        live.tokens_used, 20,
+        "2 + 8 + 3 before the pause and 7 after the resume, not the 5 and \
+         the 11 stored while the goal was stopped"
+    );
+    h.host.shutdown().await;
+
+    let revived = h.revive(Vec::new());
+    assert_eq!(goal(&revived.host, &session).await, live);
+    revived.host.shutdown().await;
 }
 
 #[tokio::test]
@@ -1332,8 +1463,9 @@ async fn goal_budget_includes_descendants_excludes_cache_reads_and_steers_wrapup
     .await;
     let result = wait_goal(&h, &session, GoalStatus::BudgetLimited).await;
     assert_eq!(
-        result.tokens_used, 17,
-        "5 main + 8 child + 4 wrap-up, not the 100 cached reads"
+        result.tokens_used, 13,
+        "5 main + 8 child, not the 100 cached reads, and not the 4 of the \
+         wrap-up, stored after the goal became budget limited"
     );
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
@@ -1578,32 +1710,17 @@ async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
 async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a_prompt() {
     let h = Harness::new(Vec::new());
     let session = h.create().await;
-    let handles = h.host.local_handles(&session).await.unwrap();
     let seed = Goal {
         id: "saved-goal".into(),
         objective: "Saved objective".into(),
         status: GoalStatus::Active,
         token_budget: Some(1000),
-        tokens_used: 12,
-        time_used_seconds: 3,
+        tokens_used: 0,
+        time_used_seconds: 0,
     };
-    let branch_point = {
-        let mut log = handles.log.lock().await;
-        let entry = log
-            .append(
-                aj_agent::events::AgentId::Main,
-                aj_session::LogEntryKind::GoalChange {
-                    goal: Some(seed.clone()),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            log.all().goal_at(&entry.id).unwrap().status,
-            GoalStatus::Active
-        );
-        entry.id
-    };
-    drop(handles);
+    // The last host was pursuing the goal and had spent 12 on it.
+    let branch_point = seed_goal(&h, &session, &seed, 12).await;
+    assert_eq!(recorded_goal(&h, &session).await.status, GoalStatus::Active);
     h.host.shutdown().await;
     let revived = h.revive(vec![
         used(
@@ -1635,7 +1752,11 @@ async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a
         .prompt(&session, "Explain where we left off, don't resume")
         .await;
     until_idle(&mut stream).await;
-    assert_eq!(goal(&revived.host, &session).await.tokens_used, 12);
+    assert_eq!(
+        goal(&revived.host, &session).await.tokens_used,
+        12,
+        "the 50 of the explanation are stored while the goal is paused"
+    );
     assert_eq!(
         goal(&revived.host, &session).await.status,
         GoalStatus::Paused

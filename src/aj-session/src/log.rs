@@ -86,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, path::PathBuf, sync::Arc};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::goal::Goal;
+use aj_agent::goal::{Goal, GoalStatus, GoalUsage, counts_time, tokens_spent};
 use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
 use chrono::{DateTime, Utc};
@@ -1057,6 +1057,110 @@ impl BranchPlan {
     }
 }
 
+impl BranchPlan {
+    /// What the goal at the branch's head has used (see [`GoalUsage`] for
+    /// the rule). Zero when the branch has no goal there.
+    ///
+    /// Read are the branch's state entries, and of each stretch in which
+    /// the goal was active: the usage index of its responses, its state
+    /// entries, the row types of its entries one row at a time, and the
+    /// timestamps of the entries where the agents began and ended a
+    /// stretch of work. No message is read. The cost grows with the time
+    /// the goal was active, which an open and a head switch pay.
+    fn goal_usage(&self, store: &crate::sqlite::SqliteStore) -> Result<GoalUsage, SqliteError> {
+        let threads = &self.threads;
+        let head = (self.head.1, self.head.2);
+        let path = threads.path(Some(head));
+        let ancestry = threads.ancestry(Some(head));
+        let state = branch_state(store, threads, &ancestry, self.count)?;
+        let records = state
+            .iter()
+            .filter_map(|(seq, (_, entry))| match &entry.entry {
+                LogEntryKind::GoalChange { goal } if entry.thread == ThreadKind::Main => {
+                    Some((*seq, entry.timestamp, goal.as_ref()))
+                }
+                _ => None,
+            });
+        let records: Vec<_> = records.collect();
+        let mut used = GoalUsage::default();
+        let Some(&(_, _, Some(current))) = records.last() else {
+            return Ok(used);
+        };
+        // The stretches of work, each from the entry before its first to
+        // its last. A goal record's time is in hand, any other is read.
+        #[derive(Clone, Copy)]
+        enum At {
+            Record(Option<DateTime<Utc>>),
+            Entry(u64),
+        }
+        let active = |index: usize| {
+            let goal: Option<&Goal> = records[index].2;
+            goal.is_some_and(|goal| goal.id == current.id && goal.status == GoalStatus::Active)
+        };
+        let mut worked = Vec::new();
+        for (index, (record, at, _)) in records.iter().enumerate() {
+            // A record that repeats active starts no stretch.
+            if !active(index) || (index > 0 && active(index - 1)) {
+                continue;
+            }
+            let end = (index + 1..records.len()).find(|next| !active(*next));
+            let upto = end.map_or(self.count, |end| records[end].0 - 1);
+            let within = |thread: usize, tip: u64| {
+                let mut span = span(threads, thread, tip.min(upto))?;
+                span.after = span.after.max(*record);
+                (span.after < span.upto).then_some(span)
+            };
+            let branch = ancestry
+                .iter()
+                .filter_map(|(thread, tip)| within(*thread, *tip));
+            let runs = runs_reaching(threads, &path, record + 1..upto + 1);
+            let runs = runs.into_iter().filter_map(|index| {
+                let run = threads.get(index).expect("a thread of the plan");
+                within(index, run.tip)
+            });
+            let spans: Vec<_> = branch.chain(runs).collect();
+            for span in &spans {
+                store.usage(*span, true, |_, reported| {
+                    used.tokens = used.tokens.saturating_add(tokens_spent(&reported));
+                })?;
+                for (_, entry) in store.entries(*span, true)? {
+                    if let LogEntryKind::Compaction { usage, .. } = &entry.entry {
+                        used.tokens = used.tokens.saturating_add(tokens_spent(usage));
+                    }
+                }
+            }
+            let (mut before, mut stretch) = (At::Record(*at), None);
+            store.walk(&spans, false, None, |row| {
+                // A record that repeats active is not an entry to count
+                // from: older hosts wrote one whenever usage changed.
+                if row.kind == "goal_change" {
+                    return true;
+                }
+                if counts_time(row.kind) {
+                    let (from, _) = stretch.unwrap_or((before, row.seq));
+                    stretch = Some((from, row.seq));
+                } else {
+                    worked.extend(stretch.take());
+                }
+                before = At::Entry(row.seq);
+                true
+            })?;
+            worked.extend(stretch);
+        }
+        for (from, last) in worked {
+            let from = match from {
+                At::Record(at) => at,
+                At::Entry(seq) => store.timestamp(&self.session_id, seq)?,
+            };
+            let last = store.timestamp(&self.session_id, last)?;
+            if let (Some(from), Some(last)) = (from, last) {
+                used.time += (last - from).to_std().unwrap_or_default();
+            }
+        }
+        Ok(used)
+    }
+}
+
 /// `entries`, each at its position, with the threads they are filed in.
 fn entries_of(
     threads: &crate::threads::Threads,
@@ -1578,7 +1682,7 @@ fn usage_before(
 ) -> Result<aj_models::types::Usage, SqliteError> {
     let mut usage = aj_models::types::Usage::default();
     for span in spans_before(threads, ancestry, from) {
-        store.usage(span, |_, reported| usage.accumulate(&reported))?;
+        store.usage(span, false, |_, reported| usage.accumulate(&reported))?;
     }
     Ok(usage)
 }
@@ -3519,6 +3623,19 @@ impl SessionLog {
     /// read is of the branch's state entries, which are few.
     pub fn state(&self) -> Result<LogSnapshot, SessionError> {
         self.read(self.branch_read(AgentId::Main).state_only())
+    }
+
+    /// What the goal at the head of the selected branch has used so far,
+    /// summed over what is stored (see [`GoalUsage`]). Zero for a branch
+    /// without a goal and for a session that is not stored. Blocking
+    /// database I/O, as [`Self::read`] is.
+    pub fn goal_usage(&self) -> Result<GoalUsage, SessionError> {
+        let writer = self.store.lock().expect("SQLite mutex poisoned");
+        let store = writer.store.as_ref().filter(|_| writer.stored);
+        match (self.head_plan(), store) {
+            (Some(plan), Some(store)) => Ok(plan.goal_usage(store)?),
+            _ => Ok(GoalUsage::default()),
+        }
     }
 
     /// The whole session, read on a connection of its own. Blocking
@@ -6556,6 +6673,150 @@ mod tests {
             "only summary and retained message"
         );
         assert_eq!(resumed.all().goal_at(&compacted.id), Some(goal));
+    }
+
+    /// A goal's usage is summed from what is stored while its last record
+    /// said active (see [`GoalUsage`]): the responses and compactions of
+    /// the branch and its sub-agent's run, failed ones included, and the
+    /// time each of them took since the entry before it. An earlier goal,
+    /// a paused stretch and what follows the completion are outside it.
+    #[test]
+    fn goal_usage_sums_what_is_stored_while_the_goal_is_active() {
+        use aj_models::types::{StopReason, Usage};
+        let dir = fresh_sessions_dir();
+        let live = ProjectSessions::new(dir.path().join("live"));
+        let mut log = SessionLog::create(&live).expect("create");
+        let record = |log: &mut SessionLog, id: &str, status| {
+            let goal = Some(Goal {
+                id: id.into(),
+                status,
+                ..test_goal()
+            });
+            log.append(AgentId::Main, LogEntryKind::GoalChange { goal })
+                .expect("goal record");
+        };
+        let response = |spent: u64, stop_reason| {
+            AgentMessage::wire(Message::Assistant(AssistantMessage {
+                usage: Usage {
+                    input: spent - 2,
+                    cache_write: 1,
+                    output: 1,
+                    cache_read: 100,
+                    ..Usage::default()
+                },
+                stop_reason,
+                ..AssistantMessage::empty()
+            }))
+        };
+        let said = |log: &mut SessionLog, agent, spent| {
+            let mut view = AgentLog::of(log, agent).expect("the agent's thread");
+            view.add_message(response(spent, StopReason::Stop))
+                .expect("response")
+                .id
+        };
+        // Each entry with the second it is stored at.
+        let mut seconds = Vec::new();
+        let mut at = |second: i64| seconds.push(second);
+
+        log.set_system_prompt("p".into()).expect("root");
+        at(0);
+        say(&mut log, "start").expect("prompt");
+        at(0);
+        record(&mut log, "earlier", GoalStatus::Active);
+        at(1);
+        said(&mut log, AgentId::Main, 1000);
+        at(5);
+        record(&mut log, "g", GoalStatus::Active);
+        at(10);
+        // 5 tokens, and 10 seconds since the record.
+        let first = said(&mut log, AgentId::Main, 5);
+        at(20);
+        log.append_subagent_spawn(1, first, "task", "agent", None, false, &spawn_settings())
+            .expect("spawn");
+        at(22);
+        // 8 tokens of the sub-agent, and 8 seconds since its spawn. The 2
+        // seconds before the spawn produced no response.
+        said(&mut log, AgentId::Sub(1), 8);
+        at(30);
+        // The agents waited for this message.
+        let kept = say(&mut log, "more").expect("prompt").id;
+        at(1000);
+        said(&mut log, AgentId::Main, 2);
+        at(1010);
+        let mut view = AgentLog::main(&mut log);
+        let result = aj_models::types::ToolResultMessage::text("c", "bash", "ok", false);
+        view.add_message(AgentMessage::wire(Message::ToolResult(result)))
+            .expect("tool result");
+        at(1012);
+        // And for whatever woke the turn this context starts.
+        view.add_message(AgentMessage::internal_context("goal state".into()))
+            .expect("context");
+        at(3000);
+        said(&mut log, AgentId::Main, 3);
+        at(3001);
+        // A record that repeats active is no entry to count from.
+        record(&mut log, "g", GoalStatus::Active);
+        at(3002);
+        let spent = Usage {
+            input: 4,
+            ..Usage::default()
+        };
+        log.append_compaction(
+            AgentId::Main,
+            "s".into(),
+            kept,
+            vec![],
+            9,
+            None,
+            None,
+            spent,
+        )
+        .expect("compaction");
+        at(3004);
+        // A host came back and paused the goal.
+        record(&mut log, "g", GoalStatus::Paused);
+        at(5000);
+        said(&mut log, AgentId::Main, 50);
+        at(5010);
+        record(&mut log, "g", GoalStatus::Active);
+        at(6000);
+        let mut view = AgentLog::main(&mut log);
+        view.add_message(response(3, StopReason::Error))
+            .expect("failed response");
+        at(6004);
+        record(&mut log, "g", GoalStatus::Complete);
+        at(6005);
+        said(&mut log, AgentId::Main, 70);
+        at(6010);
+        let id = log.session_id().to_owned();
+        drop(log);
+
+        // The times are set in an export, which another store imports.
+        let exported = live
+            .export_jsonl(&id, &dir.path().join("exported"))
+            .expect("export");
+        let lines = std::fs::read_to_string(&exported).expect("read the export");
+        assert_eq!(lines.lines().count(), seconds.len());
+        let start = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let timed: String = lines
+            .lines()
+            .zip(&seconds)
+            .map(|(line, second)| {
+                let mut entry: serde_json::Value = serde_json::from_str(line).expect("an entry");
+                let at = start + chrono::Duration::seconds(*second);
+                entry["timestamp"] = at.to_rfc3339().into();
+                entry.to_string() + "\n"
+            })
+            .collect();
+        std::fs::write(&exported, timed).expect("write the export");
+        let imported = ProjectSessions::new(dir.path().join("imported"));
+        imported.import_jsonl(&exported).expect("import");
+
+        let log = SessionLog::resume(&imported, &id).expect("resume");
+        let used = log.goal_usage().expect("usage");
+        assert_eq!(used.tokens, 5 + 8 + 2 + 3 + 4 + 3);
+        let worked = 10 + 8 + 10 + 2 + 1 + (3004 - 3001) + 4;
+        assert_eq!(used.time, std::time::Duration::from_secs(worked));
     }
 
     #[test]

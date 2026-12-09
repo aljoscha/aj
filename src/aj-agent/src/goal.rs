@@ -32,8 +32,11 @@ impl GoalStatus {
     }
 }
 
-/// A snapshot on the user branch. Usage belongs to this line of work, not
-/// to the session-wide spending ledger.
+/// A goal on the user branch with what it has used so far. Usage belongs
+/// to this line of work, not to the session-wide spending ledger. It is not
+/// stored with the goal: it is a sum over the entries stored while the goal
+/// was active (see [`GoalUsage`]), which a host fills in here for whoever it
+/// shows the goal to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
     pub id: String,
@@ -49,6 +52,41 @@ impl Goal {
         self.token_budget
             .map(|budget| budget.saturating_sub(self.tokens_used))
     }
+}
+
+/// What a goal has used, as a sum over the entries stored while its last
+/// record said active.
+///
+/// - `tokens`: what each response and compaction stored then spent (see
+///   [`tokens_spent`]). One stored after the record that ended the stretch
+///   does not count, even when its turn began before it.
+/// - `time`: what it took to produce each response, tool result and
+///   compaction stored then, of every agent: the time since the entry
+///   stored before it (see [`counts_time`]). The time before any other
+///   entry is left out. An agent was waiting then: for the user's message,
+///   for a background task's notification, or for a host to come back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GoalUsage {
+    pub tokens: u64,
+    pub time: std::time::Duration,
+}
+
+/// Whether the time before an entry of this type, as the store files it,
+/// was spent working on a goal (see [`GoalUsage`]).
+pub fn counts_time(entry_type: &str) -> bool {
+    matches!(
+        entry_type,
+        "assistant" | "tool_result" | "tool_activity" | "compaction"
+    )
+}
+
+/// What a response or a compaction spent of a goal's budget. Cache writes
+/// are new input, cache reads are reused context.
+pub fn tokens_spent(usage: &aj_models::types::Usage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_write)
+        .saturating_add(usage.output)
 }
 
 /// User-facing operations. Model tools expose only Get, Create, Complete,
@@ -125,8 +163,8 @@ pub type GoalFuture = Pin<Box<dyn Future<Output = Result<Option<Goal>, GoalError
 pub type GoalControl =
     Arc<dyn Fn(GoalAction, tokio_util::sync::CancellationToken, u64) -> GoalFuture + Send + Sync>;
 
-/// Admit Main inference before provider work. The host settles preceding usage,
-/// records its goal owner, and returns the revision of queued goal context.
+/// Admit Main inference before provider work. The host returns the revision
+/// of queued goal context.
 /// Admission and user goal mutations must share the same serialization boundary.
 pub type GoalAdmission = Arc<
     dyn Fn(

@@ -691,16 +691,20 @@ impl ChatState {
         self.history_starts.insert(agent, start);
     }
 
-    pub(crate) fn note_goal(&mut self, goal: Option<Goal>) {
+    /// Take the goal as the host reports it. `working` says whether an
+    /// agent of the session has a turn in flight.
+    pub(crate) fn note_goal(&mut self, goal: Option<Goal>, working: bool) {
         self.goal_clock = goal
             .as_ref()
-            .is_some_and(|goal| goal.status == GoalStatus::Active)
+            .is_some_and(|goal| working && goal.status == GoalStatus::Active)
             .then(Instant::now);
         self.goal = goal;
     }
 
-    /// Display runtime at `now`, advancing while the goal is active, including
-    /// waits. Each host snapshot rebases the clock onto its reported subtotal.
+    /// Display runtime at `now`, advancing while the goal is active and an
+    /// agent works. The host counts no time an agent spent waiting for the
+    /// user, so the display does not either. Each host snapshot rebases the
+    /// clock onto its reported subtotal.
     pub fn goal_runtime_seconds(&self, now: Instant) -> u64 {
         self.goal.as_ref().map_or(0, |goal| {
             goal.time_used_seconds.saturating_add(

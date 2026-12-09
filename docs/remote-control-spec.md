@@ -750,17 +750,25 @@ cleared. An absent field decodes as no goal for compatibility. A snapshot has
 `time_used_seconds`. Status is `active`, `paused`, `blocked`,
 `budget_limited`, `usage_limited`, or `complete`.
 
-Goal state and usage are stored on the main agent's branch. A change of the goal's
+Goal state is stored on the main agent's branch. A change of the goal's
 objective, budget or status is committed before it takes effect: before a
 `state` frame shows it, before the model is told and before pursuit follows
 it. A goal command whose commit is refused is refused, and the goal stays
 as it was. A status the host itself decides on, after a turn that failed or
 a spent budget for example, is committed the same way. If that commit is
 refused, clients get one error, the goal stays as it was except that the
-host starts no further goal turn, and the host tries again. The host
-records usage with each of these records and when a Main turn ends, so a
-crash or a shutdown mid-turn loses at most that turn's accounting. `state`
-frames carry current usage between those records. Reopening a session or
+host starts no further goal turn, and the host tries again.
+
+Usage is not stored with the goal. It is a sum over the entries stored while
+the goal's last record said `active`, on the branch and its sub-agents' runs,
+which the host computes when it opens the session and keeps current as
+entries are committed. `tokens_used` is what each response and compaction
+stored then spent. `time_used_seconds` is what it took to produce each
+response, tool result and compaction stored then: the time since the entry
+before it. The time before any other entry is not counted: an agent waited
+then, for the user, for a background task or for a host to come back. A goal
+record carries zero for both.
+`state` frames carry the usage as of the last response stored. Reopening a session or
 switching heads does not automatically pursue a restored goal. Explicit
 resume is required. Cancelling Main pauses pursuit. Reconnecting to a still
 live session does not pause it. Goal commands do not cancel a turn or its tools.
@@ -779,12 +787,13 @@ yield, retain their ordinary wake paths. A new turn clears the wait. Explicit us
 goal creation, replacement, objective editing or resume also releases it.
 Running background processes alone do not suppress goal continuation. The wait
 is not stored, and the tool is unavailable to sub-agents.
-Explicit pause, block and completion close goal accounting, whether requested
-by the user or the model. Later reporting and descendant results are outside
-that subtotal. Clearing a goal also stops its accounting and continuations.
-Creation, replacement and resume are accepted during work. They admit subsequent
-Main inference into the goal without charging inference already in flight.
-Descendants belong to the goal that admitted their work, not a replacement.
+A record that ends an active stretch closes the goal's accounting, whoever
+asked for it: a pause, block, completion, spent budget or clear. What is
+stored after it is outside that subtotal, the turn's closing response and
+late descendant results included. Clearing a goal also stops its continuations.
+Creation, replacement and resume are accepted during work. What is stored
+after their record counts for the goal it names, whichever inference
+produced it.
 `edit` steers a changed active objective into the current turn at its next
 inference opportunity. Editing preserves identity,
 budget and usage. Active, paused, blocked and usage-limited states are preserved.

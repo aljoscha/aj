@@ -381,6 +381,7 @@ impl SessionClient {
                     .note_settings(AgentId::Main, settings.clone());
                 chat.note_task_notifications(task_notifications);
                 self.lifecycle.set_running(working, &sub_agents.running);
+                let goal_working = working || !sub_agents.running.is_empty();
                 let aj_wire::LiveSubAgents { running, assigned } = sub_agents;
                 self.live_subs = running.into_iter().chain(assigned).collect();
                 // A block's entries show with its `caught_up`, and are
@@ -396,7 +397,7 @@ impl SessionClient {
                 }
                 self.settings = Some(settings);
                 self.oracle_settings = oracle_settings;
-                chat.note_goal(goal);
+                chat.note_goal(goal, goal_working);
                 if opens_block {
                     self.awaiting_turn_outcome = false;
                     self.turn_outcome = None;
@@ -1205,10 +1206,9 @@ mod tests {
         assert!(!client.working());
         let now = Instant::now();
         assert_eq!(
-            chat.goal_runtime_seconds(now + Duration::from_secs(10))
-                - chat.goal_runtime_seconds(now),
-            10,
-            "waiting while active counts toward goal elapsed time"
+            chat.goal_runtime_seconds(now + Duration::from_secs(10)),
+            100,
+            "no time counts while no agent works, though the goal is active"
         );
         assert_eq!(chat.goal.as_ref().unwrap().time_used_seconds, 100);
 

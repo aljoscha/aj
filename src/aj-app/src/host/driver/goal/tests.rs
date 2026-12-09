@@ -31,138 +31,94 @@ fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> SessionHos
     .unwrap()
 }
 
-#[tokio::test]
-async fn goal_replacement_after_admission_cannot_adopt_delayed_start_or_descendants() {
-    use aj_models::types::Usage;
+/// The driver counts a goal's usage from the entries as they are
+/// committed, by the rule the log sums them by when a session is opened
+/// (`goal_usage_sums_what_is_stored_while_the_goal_is_active` in
+/// `aj-session` runs the log over a timeline like this one). An earlier
+/// goal, a paused stretch and what follows the completion are outside it,
+/// and so is the time before a prompt, a context entry or a record.
+#[test]
+fn the_driver_counts_usage_as_the_log_sums_it() {
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{ToolResultMessage, Usage, UserMessage};
+    use aj_session::LogEntry;
 
-    let dir = tempfile::TempDir::new().unwrap();
-    let mut old = finalized_text_message("delegate old work");
-    old.usage = Usage {
-        input: 50,
-        ..Default::default()
+    let goal = |id: &str, status| Goal {
+        id: id.into(),
+        objective: "work".into(),
+        status,
+        token_budget: None,
+        tokens_used: 0,
+        time_used_seconds: 0,
     };
-    old.stop_reason = StopReason::ToolUse;
-    old.content.push(AssistantContent::ToolCall(ToolCall {
-        is_raw: false,
-        id: "old-child".into(),
-        name: "agent".into(),
-        arguments: serde_json::json!({"task":"finish old work"}),
-    }));
-    let mut child = finalized_text_message("old child finished");
-    child.usage = Usage {
-        input: 13,
-        ..Default::default()
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let at = |second: i64, sub: Option<usize>, entry| LogEntry {
+        id: second.to_string(),
+        parent_id: None,
+        timestamp: Some((start + chrono::Duration::seconds(second)).into()),
+        thread: if sub.is_some() {
+            ThreadKind::Sub
+        } else {
+            ThreadKind::Main
+        },
+        agent_id: sub,
+        entry,
     };
-    let mut new = finalized_text_message("new goal work");
-    new.usage = Usage {
-        input: 7,
-        ..Default::default()
+    let record = |id: &str, status| LogEntryKind::GoalChange {
+        goal: Some(goal(id, status)),
     };
-    let host = host(&dir, vec![old, child, new]);
-    let id = host.create().await.unwrap();
-    let session = Arc::clone(&host.inner.sessions.lock().await.get(&id).unwrap().session);
-    let tool_session = Arc::downgrade(&session);
-    let inference_session = std::sync::Weak::clone(&tool_session);
-    let (admitted, ready) = oneshot::channel();
-    let (release, proceed) = oneshot::channel();
-    let barrier = Arc::new(Mutex::new(Some((admitted, proceed))));
-    session.core.agent.lock().await.set_goal_control(
-        Arc::new(move |action, cancel, revision| {
-            let session = tool_session.upgrade().unwrap();
-            Box::pin(async move {
-                let (reply, result) = oneshot::channel();
-                assert!(session.send(Request::GoalTool {
-                    action,
-                    cancel,
-                    revision,
-                    reply
-                }));
-                result.await.unwrap_or(Err(GoalError::Unsupported))
-            })
-        }),
-        Arc::new(move |cancel| {
-            let session = inference_session.upgrade().unwrap();
-            let barrier = barrier.lock().unwrap().take();
-            Box::pin(async move {
-                let (reply, result) = oneshot::channel();
-                assert!(session.send(Request::GoalInference { cancel, reply }));
-                let revision = result.await.unwrap()?;
-                if let Some((admitted, proceed)) = barrier {
-                    admitted.send(()).unwrap();
-                    proceed.await.unwrap();
-                }
-                Ok(revision)
-            })
-        }),
-    );
-    let CommandOutcome::Goal(Some(original)) = host
-        .command(
-            &id,
-            Command::Goal(
-                GoalAction::Create {
-                    objective: "original work".into(),
-                    token_budget: None,
-                }
-                .into(),
-            ),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("created goal")
+    let message = |message| LogEntryKind::Message { message };
+    let response = |spent: u64| {
+        let mut response = finalized_text_message("r");
+        response.usage = Usage {
+            input: spent - 2,
+            cache_write: 1,
+            output: 1,
+            cache_read: 100,
+            ..Usage::default()
+        };
+        message(AgentMessage::wire(Message::Assistant(response)))
     };
-    tokio::time::timeout(Duration::from_secs(10), ready)
-        .await
-        .unwrap()
-        .unwrap();
-    // The inference already has an owner, but neither its MessageStart nor its
-    // descendant's spawn can reach the driver until after replacement.
-    let CommandOutcome::Goal(Some(replacement)) = host
-        .command(
-            &id,
-            Command::Goal(GoalRequest::for_goal(
-                original.id,
-                GoalAction::Replace {
-                    objective: "replacement work".into(),
-                    token_budget: Some(1),
-                },
-            )),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("replaced goal")
+    let prompt = || message(AgentMessage::wire(Message::User(UserMessage::text("p"))));
+    let result = || {
+        let result = ToolResultMessage::text("c", "bash", "ok", false);
+        message(AgentMessage::wire(Message::ToolResult(result)))
     };
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let CommandOutcome::Goal(Some(goal)) = host
-                .command(&id, Command::Goal(GoalAction::Get.into()))
-                .await
-                .unwrap()
-            else {
-                panic!("goal exists")
-            };
-            if !session.status().working && goal.status != GoalStatus::Active {
-                assert_eq!(goal.id, replacement.id);
-                assert_eq!(goal.status, GoalStatus::BudgetLimited);
-                assert_eq!(
-                    goal.tokens_used, 7,
-                    "neither old inference nor its descendant belongs to the replacement"
-                );
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        session.core.log.lock().await.sub_agent_ids().len(),
-        1,
-        "the old response must actually delegate work"
-    );
-    host.shutdown().await;
+    let context = || message(AgentMessage::internal_context("goal state".into()));
+
+    let mut run = GoalRun::new(Some(goal("g", GoalStatus::Active)));
+    for entry in [
+        at(1, None, record("earlier", GoalStatus::Active)),
+        at(5, None, response(1000)),
+        at(10, None, record("g", GoalStatus::Active)),
+        // 5 tokens, and 10 seconds since the record.
+        at(20, None, response(5)),
+        // The sub-agent's prompt, then its 8 tokens in 8 seconds.
+        at(22, Some(1), prompt()),
+        at(30, Some(1), response(8)),
+        // The agents waited for this prompt.
+        at(1000, None, prompt()),
+        at(1010, None, response(2)),
+        at(1012, None, result()),
+        // And for whatever woke the turn this context starts.
+        at(3000, None, context()),
+        at(3001, None, response(3)),
+        // A record that repeats active is no entry to count from.
+        at(3002, None, record("g", GoalStatus::Active)),
+        at(3004, None, response(4)),
+        at(5000, None, record("g", GoalStatus::Paused)),
+        at(5010, None, response(50)),
+        at(6000, None, record("g", GoalStatus::Active)),
+        at(6004, None, response(6)),
+        at(6005, None, record("g", GoalStatus::Complete)),
+        at(6010, None, response(70)),
+    ] {
+        run.count(&entry);
+    }
+    let counted = run.current.expect("the goal in effect");
+    assert_eq!(counted.tokens_used, 5 + 8 + 2 + 3 + 4 + 6);
+    let worked = 10 + 8 + 10 + 2 + 1 + (3004 - 3001) + 4;
+    assert_eq!(counted.time_used_seconds, worked);
 }
 
 #[tokio::test]

@@ -996,13 +996,15 @@ impl SqliteStore {
 
     /// Visit the usage each completed model response of `span` reported,
     /// with the response's position, in append order. A response
-    /// that failed or was cancelled reports nothing.
+    /// that failed or was cancelled reports nothing, unless `all` asks
+    /// for what those spent too.
     ///
     /// The usage and the stop reason are read off `entries_usage`, which
     /// holds those two fields of every response. No entry is read.
     pub(crate) fn usage(
         &self,
         span: Span,
+        all: bool,
         mut visit: impl FnMut(u64, aj_models::types::Usage),
     ) -> Result<(), SqliteError> {
         let mut stmt = self.connection.prepare_cached(USAGE_SQL)?;
@@ -1021,11 +1023,32 @@ impl SqliteStore {
             let stop: serde::de::value::StrDeserializer<'_, serde_json::Error> =
                 serde::de::IntoDeserializer::into_deserializer(stop);
             let stop: aj_models::types::StopReason = serde::Deserialize::deserialize(stop)?;
-            if stop.completed() {
+            if all || stop.completed() {
                 visit(unsigned_column(row, 0)?, serde_json::from_str(usage)?);
             }
         }
         Ok(())
+    }
+
+    /// When the entry at `seq` was stored, `None` for an entry that does
+    /// not say. Only that field of the entry is returned.
+    pub(crate) fn timestamp(
+        &self,
+        session_id: &str,
+        seq: u64,
+    ) -> Result<Option<DateTime<Utc>>, SqliteError> {
+        let Some(session) = self.session(session_id)? else {
+            return Ok(None);
+        };
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT json_extract(entry, '$.timestamp') FROM entries
+             WHERE session = ?1 AND seq = ?2",
+        )?;
+        let text: Option<Option<String>> = stmt
+            .query_row(params![session, signed(seq)?], |row| row.get(0))
+            .optional()?;
+        let parsed = text.flatten().and_then(|text| text.parse().ok());
+        Ok(parsed)
     }
 
     /// Where the entry with entry id `id` sits, `None` when the session
@@ -3395,7 +3418,7 @@ mod tests {
                 upto: u64::MAX,
             };
             let reported = |seq, usage: aj_models::types::Usage| indexed.push((seq, usage.input));
-            store.usage(span, reported).unwrap();
+            store.usage(span, false, reported).unwrap();
         }
         indexed.sort();
         // The usage a completed model response reported. An attempt that

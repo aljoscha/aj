@@ -120,13 +120,20 @@ async fn standalone_wait_holds_goal_pursuit_until_input_or_resume() {
     h.host.shutdown().await;
 }
 
+/// A goal's time is the time its agents worked. The time an agent waits for
+/// the user is in the gap before the user's message and is left out, by the
+/// host and by the clock a client shows between the host's reports.
 #[cfg_attr(
     not(feature = "slow-tests"),
-    ignore = "slow: elapsed goal time across idle wait"
+    ignore = "slow: a second of wall-clock wait between stored entries"
 )]
 #[tokio::test]
-async fn waiting_counts_toward_goal_time_without_running_work() {
-    let (h, provider) = recorded(vec![waiting()]);
+async fn waiting_for_the_user_counts_no_goal_time() {
+    let (h, provider) = recorded(vec![
+        waiting(),
+        finalized_text_message("user input received"),
+        calling("waiting again", "wait-again", "wait", json!({})),
+    ]);
     let session = h.create().await;
     let mut client = Client::attach(&h.host, &session).await;
     action(&h.host, &session, create()).await;
@@ -139,16 +146,23 @@ async fn waiting_counts_toward_goal_time_without_running_work() {
     assert_eq!(
         client
             .chat
-            .goal_runtime_seconds(now + Duration::from_secs(10))
-            - client.chat.goal_runtime_seconds(now),
-        10,
-        "the idle client's elapsed-time display keeps advancing"
+            .goal_runtime_seconds(now + Duration::from_secs(10)),
+        client.chat.goal_runtime_seconds(now),
+        "the client's clock stands still while the goal is active and no agent works"
     );
+    // Entries are stamped from the wall clock, so only a real wait puts a
+    // gap between the agent's last entry and the user's message.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let after = goal(&h.host, &session).await;
-    assert_eq!(after.status, GoalStatus::Active);
-    assert!(after.time_used_seconds > before.time_used_seconds);
-    assert_eq!(provider.contexts.lock().unwrap().len(), 1);
+    assert_eq!(goal(&h.host, &session).await, before);
+    h.prompt(&session, "new user input").await;
+    yielded(&mut client).await;
+    assert_eq!(provider.contexts.lock().unwrap().len(), 3);
+    assert_eq!(
+        goal(&h.host, &session).await,
+        before,
+        "the second waited for the user is not the goal's, and the work \
+         around it took far less than another"
+    );
     h.host.shutdown().await;
 }
 

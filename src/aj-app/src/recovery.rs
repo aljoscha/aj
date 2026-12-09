@@ -125,22 +125,23 @@ pub(crate) fn pending_run(branch: &aj_session::BranchView) -> Option<PendingRun>
 ///
 /// The steps, in order. Each is safe to repeat and to stop after:
 ///
-/// 1. The main agent's tool calls without a result are answered
+/// 1. A goal that was being pursued is paused.
+/// 2. The main agent's tool calls without a result are answered
 ///    (`docs/principles.md`, "Only the user restarts work").
-/// 2. Unfinished sub-agent runs are preserved and their open calls answered.
+/// 3. Unfinished sub-agent runs are preserved and their open calls answered.
 ///    A saved final response awaiting its report is finalized without inference.
-/// 3. Each task record that ended unwatched has its notification saved and
+/// 4. Each task record that ended unwatched has its notification saved and
 ///    its record removed, in one transaction.
-/// 4. A goal that was being pursued is paused.
 /// 5. Everything is read back: transcripts and the commands still
 ///    running.
 ///
-/// The main agent's branch is read from the store once: its model
-/// context and the state entries before it. A step that appends an answer
+/// The goal is read from the branch's state entries. The main agent's
+/// branch is then read from the store once: its model context and the
+/// state entries before it. A step that appends an answer
 /// reads it again, which only a session its host abandoned mid-turn needs.
 /// A sub-agent's run is read only when the last host left work for it.
 ///
-/// Step 1 comes before step 2 so a spawning call is repaired before the
+/// Step 2 comes before step 3 so a spawning call is repaired before the
 /// child's recovered report is queued. A lost call cannot receive a later
 /// return, so its outstanding assignment reports by notification instead.
 ///
@@ -152,6 +153,10 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     let mut recovered = Recovered::default();
     let main = AgentId::Main;
 
+    // The pause is the first write: what the steps below store, an answer
+    // to an interrupted call for example, is stored after the goal's
+    // active stretch and is none of its usage.
+    recovered.goal = pause_goal(log, goal_of(&log.state()?))?;
     let branch = settle_interrupted_calls(log, main)?;
 
     let mut skipped = Vec::new();
@@ -170,7 +175,6 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
 
     settle_tasks(log, main, &mut recovered.main);
     recovered.goal_history = has_goal_history(&branch);
-    recovered.goal = pause_goal(log, goal_of(&branch))?;
     recovered.session_env = branch.session_env().cloned();
 
     read_agent(&branch, main, &mut recovered.main);
@@ -314,16 +318,20 @@ pub(crate) fn saved_bash_task(task: &TaskRecord) -> SavedBashTask {
     }
 }
 
-/// `goal`, the goal of the selected branch, paused when the last host
-/// was pursuing it: opening a session is not authorization to go on with
-/// its goal. Terminal and blocked states keep their explanation.
+/// `goal`, the goal of the selected branch as its last record holds it,
+/// paused when the last host was pursuing it: opening a session is not
+/// authorization to go on with its goal. Terminal and blocked states keep
+/// their explanation. Its usage is what the log sums for it
+/// ([`SessionLog::goal_usage`]), which no record holds.
 pub(crate) fn pause_goal(
     log: &mut SessionLog,
-    mut goal: Option<Goal>,
+    goal: Option<Goal>,
 ) -> Result<Option<Goal>, SessionError> {
-    if let Some(goal) = &mut goal
-        && goal.status == GoalStatus::Active
-    {
+    let Some(mut goal) = goal else {
+        return Ok(None);
+    };
+    (goal.tokens_used, goal.time_used_seconds) = (0, 0);
+    if goal.status == GoalStatus::Active {
         goal.status = GoalStatus::Paused;
         log.append(
             AgentId::Main,
@@ -332,7 +340,10 @@ pub(crate) fn pause_goal(
             },
         )?;
     }
-    Ok(goal)
+    let used = log.goal_usage()?;
+    goal.tokens_used = used.tokens;
+    goal.time_used_seconds = used.time.as_secs();
+    Ok(Some(goal))
 }
 
 /// Whether the branch `read` holds ever recorded a goal. Even a cleared
