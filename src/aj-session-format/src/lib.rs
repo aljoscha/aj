@@ -16,7 +16,9 @@
 //! [`LogEntry`] is the entry: its id, the agent it belongs to, when it was
 //! appended and its payload, a [`LogEntryKind`]. The JSON form is a
 //! contract. Stored sessions and exported files hold it, so a field is
-//! added with a default and never renamed or removed. An entry is never
+//! added with a default and never renamed. A field is removed only when
+//! nothing reads it any more: older entries still hold it, and are read
+//! without it. An entry is never
 //! changed once it is committed.
 //!
 //! # The envelope
@@ -46,4 +48,4 @@ pub use entry::{
     SessionContext, ThreadKind,
 };
 pub use envelope::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
-pub use goal::{GoalUsage, WorkClock, tokens_spent};
+pub use goal::{GoalRecord, GoalUsage, WorkClock, tokens_spent};

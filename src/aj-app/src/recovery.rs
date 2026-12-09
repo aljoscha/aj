@@ -262,7 +262,7 @@ fn read_agent(read: &LogSnapshot, agent: AgentId, into: &mut RecoveredAgent) {
 }
 
 /// The goal at the head of `branch`.
-pub(crate) fn goal_of(branch: &LogSnapshot) -> Option<Goal> {
+pub(crate) fn goal_of(branch: &LogSnapshot) -> Option<aj_session::GoalRecord> {
     branch.head().and_then(|head| branch.goal_at(head))
 }
 
@@ -325,12 +325,11 @@ pub(crate) fn saved_bash_task(task: &TaskRecord) -> SavedBashTask {
 /// ([`SessionLog::goal_usage`]), which no record holds.
 pub(crate) fn pause_goal(
     log: &mut SessionLog,
-    goal: Option<Goal>,
+    goal: Option<aj_session::GoalRecord>,
 ) -> Result<Option<Goal>, SessionError> {
     let Some(mut goal) = goal else {
         return Ok(None);
     };
-    (goal.tokens_used, goal.time_used_seconds) = (0, 0);
     if goal.status == GoalStatus::Active {
         goal.status = GoalStatus::Paused;
         log.append(
@@ -340,10 +339,7 @@ pub(crate) fn pause_goal(
             },
         )?;
     }
-    let used = log.goal_usage()?;
-    goal.tokens_used = used.tokens;
-    goal.time_used_seconds = used.time.as_secs();
-    Ok(Some(goal))
+    Ok(Some(goal.with_usage(log.goal_usage()?)))
 }
 
 /// Whether the branch `read` holds ever recorded a goal. Even a cleared

@@ -4347,23 +4347,20 @@ fn new_goals_show_their_objective() {
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
     let mut log = SessionLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("root");
-    let mut goal = aj_agent::goal::Goal {
+    let mut goal = aj_session::GoalRecord {
         id: "goal-1".into(),
         objective: "ship it\nwith tests".into(),
         status: aj_agent::goal::GoalStatus::Active,
         token_budget: None,
-        tokens_used: 0,
-        time_used_seconds: 0,
     };
-    for (id, status, tokens) in [
-        ("goal-1", aj_agent::goal::GoalStatus::Active, 0),
-        ("goal-1", aj_agent::goal::GoalStatus::Active, 100),
-        ("goal-1", aj_agent::goal::GoalStatus::Complete, 100),
-        ("goal-2", aj_agent::goal::GoalStatus::Active, 0),
+    for (id, status) in [
+        ("goal-1", aj_agent::goal::GoalStatus::Active),
+        ("goal-1", aj_agent::goal::GoalStatus::Active),
+        ("goal-1", aj_agent::goal::GoalStatus::Complete),
+        ("goal-2", aj_agent::goal::GoalStatus::Active),
     ] {
         goal.id = id.into();
         goal.status = status;
-        goal.tokens_used = tokens;
         log.append(
             AgentId::Main,
             LogEntryKind::GoalChange {

@@ -68,7 +68,7 @@ pub use lock::{LockHolder, SessionLock};
 pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{
     BranchRead, BranchView, ClientBlock, ContextFileRecord, ContextSkillRecord, DISPLAY_TAIL,
-    Entries, EntryId, EntryRef, Found, GoalUsage, LeftSubAgent, LogEntry, LogEntryKind,
+    Entries, EntryId, EntryRef, Found, GoalRecord, GoalUsage, LeftSubAgent, LogEntry, LogEntryKind,
     LogSnapshot, Page, PersistenceFailure, PersistenceFailureSender, PlacedEntry, SessionContext,
     SessionEnvError, SessionError, SessionLog, SessionSettings, ThreadInfo, ThreadKind,
     UnknownThread, ViewStart, WorkClock, tokens_spent, validate_session_env,

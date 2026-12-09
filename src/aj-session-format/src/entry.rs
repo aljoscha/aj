@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use aj_agent::events::{AgentId, AgentSettings, CompactionReason};
-use aj_agent::goal::Goal;
 use aj_agent::message::{AgentMessage, AgentMessageKind};
 use aj_models::types::Message;
 use chrono::{DateTime, Utc};
@@ -168,8 +167,8 @@ pub enum LogEntryKind {
     /// Meta entries provide a session baseline. Values remain on disk for
     /// restore but are never included in the notice a client shows.
     EnvChange { env: BTreeMap<String, String> },
-    /// A complete goal snapshot on the user branch. `None` explicitly clears it.
-    GoalChange { goal: Option<Goal> },
+    /// The goal of the user branch from here on. `None` explicitly clears it.
+    GoalChange { goal: Option<crate::GoalRecord> },
     /// Committed code-mode writes on this agent's thread. Keys overwrite earlier
     /// values on the selected ancestry, independently of transcript compaction.
     CodeModeStore {

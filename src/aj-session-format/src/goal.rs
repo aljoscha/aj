@@ -7,6 +7,47 @@
 
 use std::time::Duration;
 
+use aj_agent::goal::{Goal, GoalStatus};
+use serde::{Deserialize, Serialize};
+
+/// A goal as an entry holds it: what it is and where it stands. What it
+/// has used is in no record, because the entries stored while it was
+/// active say that already (see [`GoalUsage`]).
+///
+/// A record older hosts wrote also holds `tokens_used` and
+/// `time_used_seconds`, a counter they kept. It reads as one without.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRecord {
+    pub id: String,
+    pub objective: String,
+    pub status: GoalStatus,
+    pub token_budget: Option<u64>,
+}
+
+impl GoalRecord {
+    /// What a record holds of `goal`.
+    pub fn of(goal: &Goal) -> Self {
+        Self {
+            id: goal.id.clone(),
+            objective: goal.objective.clone(),
+            status: goal.status,
+            token_budget: goal.token_budget,
+        }
+    }
+
+    /// The goal with what it has `used`, as a host shows it.
+    pub fn with_usage(self, used: GoalUsage) -> Goal {
+        Goal {
+            id: self.id,
+            objective: self.objective,
+            status: self.status,
+            token_budget: self.token_budget,
+            tokens_used: used.tokens,
+            time_used_seconds: used.time.as_secs(),
+        }
+    }
+}
+
 /// What a goal has used, as a sum over the entries stored while its last
 /// record said active.
 ///
@@ -108,5 +149,33 @@ impl<P: Copy> WorkClock<P> {
         }
         let from = self.from.replace(at)?;
         matches!(gap, Gap::Worked).then_some((from, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LogEntry, LogEntryKind};
+
+    /// A stored record keeps reading after its counter left the format.
+    #[test]
+    fn a_record_with_the_counter_older_hosts_kept_reads_without_it() {
+        let line = r#"{"id":"00000002","parent_id":"00000001","timestamp":"2026-07-01T00:00:00Z","thread":"user","type":"goal_change","goal":{"id":"g","objective":"ship it","status":"active","token_budget":500,"tokens_used":123,"time_used_seconds":45}}"#;
+        let entry = LogEntry::from_json(line).expect("an entry");
+        let LogEntryKind::GoalChange { goal: Some(goal) } = &entry.entry else {
+            panic!("a goal record, not {entry:?}");
+        };
+        let record = GoalRecord {
+            id: "g".into(),
+            objective: "ship it".into(),
+            status: GoalStatus::Active,
+            token_budget: Some(500),
+        };
+        assert_eq!(goal, &record);
+        let stored = serde_json::to_value(&entry).expect("JSON");
+        assert_eq!(
+            stored["goal"],
+            serde_json::json!({"id":"g","objective":"ship it","status":"active","token_budget":500})
+        );
     }
 }

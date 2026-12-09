@@ -4,6 +4,7 @@ use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::streaming::AssistantMessageEventStream;
 use aj_models::types::{Context, SimpleStreamOptions, StreamOptions, Usage};
+use aj_session::GoalRecord;
 use serde_json::json;
 
 #[path = "goals/wait.rs"]
@@ -134,21 +135,8 @@ fn used(mut message: AssistantMessage, input: u64) -> AssistantMessage {
     message
 }
 
-/// What a goal's record holds: its definition and status. Usage is summed
-/// from the entries stored while it was active and is in no record.
-fn definition(goal: &Goal) -> (&str, &str, GoalStatus, Option<u64>) {
-    let Goal {
-        id,
-        objective,
-        status,
-        token_budget,
-        ..
-    } = goal;
-    (id, objective, *status, *token_budget)
-}
-
 /// The goal at the head of the session's log, as its last record holds it.
-async fn recorded_goal(h: &Harness, session: &str) -> Goal {
+async fn recorded_goal(h: &Harness, session: &str) -> GoalRecord {
     let handles = h.host.local_handles(session).await.unwrap();
     let log = handles.log.lock().await;
     let head = log.head().expect("a stored session");
@@ -157,14 +145,18 @@ async fn recorded_goal(h: &Harness, session: &str) -> Goal {
 
 /// Store `goal` as a host that pursued it would have left it: a record that
 /// says active, a response that spent `spent` tokens while it did and, for
-/// a goal that is not active, the record of the status it stopped in. A
-/// number in a record seeds no usage. Returns the last entry stored. The
-/// host does not hold the goal: it reads it when that entry is selected as
-/// the head, or when the session is opened anew.
-async fn seed_goal(h: &Harness, session: &str, goal: &Goal, spent: u64) -> aj_session::EntryId {
-    assert_eq!((goal.tokens_used, goal.time_used_seconds), (0, 0));
+/// a goal that is not active, the record of the status it stopped in.
+/// Returns the last entry stored. The host does not hold the goal: it reads
+/// it when that entry is selected as the head, or when the session is
+/// opened anew.
+async fn seed_goal(
+    h: &Harness,
+    session: &str,
+    goal: &GoalRecord,
+    spent: u64,
+) -> aj_session::EntryId {
     let record = |status| aj_session::LogEntryKind::GoalChange {
-        goal: Some(Goal {
+        goal: Some(GoalRecord {
             status,
             ..goal.clone()
         }),
@@ -444,8 +436,8 @@ async fn goal_model_stops_return_a_final_subtotal_before_reporting() {
             .expect("goal tool snapshot");
         assert_eq!(reported["goal"]["tokens_used"], stopped.tokens_used);
         assert_eq!(
-            definition(&recorded_goal(&h, &session).await),
-            definition(&stopped),
+            recorded_goal(&h, &session).await,
+            GoalRecord::of(&stopped),
             "the stop is stored as the host reports it"
         );
         h.host.shutdown().await;
@@ -976,13 +968,11 @@ async fn goal_edit_preserves_stopped_states_and_reactivates_completed_work_with_
             used(finalized_text_message("complete"), 2),
         ]);
         let session = h.create().await;
-        let original = Goal {
+        let original = GoalRecord {
             id: "existing".into(),
             objective: "old".into(),
             status: initial,
             token_budget: Some(100),
-            tokens_used: 0,
-            time_used_seconds: 0,
         };
         let seed = seed_goal(&h, &session, &original, spent).await;
         h.host
@@ -1291,8 +1281,8 @@ async fn goal_tools_continue_across_turns_and_account_only_the_goal_work() {
     assert!(continuation.contains("Continue working toward the active goal"));
     assert!(continuation.contains("Verify the entire requested change"));
     assert_eq!(
-        definition(&recorded_goal(&h, &session).await),
-        definition(&result),
+        recorded_goal(&h, &session).await,
+        GoalRecord::of(&result),
         "the completion is stored as the host reports it"
     );
     h.host.shutdown().await;
@@ -1354,14 +1344,12 @@ async fn goal_usage_is_published_between_records_and_stored_in_none() {
             .entries_in_order()
             .iter()
             .filter_map(|entry| match &entry.entry {
-                aj_session::LogEntryKind::GoalChange { goal: Some(goal) } => {
-                    Some((goal.status, goal.tokens_used, goal.time_used_seconds))
-                }
+                aj_session::LogEntryKind::GoalChange { goal: Some(goal) } => Some(goal.status),
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(recorded().await, [(GoalStatus::Active, 0, 0)]);
+    assert_eq!(recorded().await, [GoalStatus::Active]);
 
     std::fs::write(&gate, "").unwrap();
     let result = wait_goal(&h, &session, GoalStatus::Complete).await;
@@ -1373,7 +1361,7 @@ async fn goal_usage_is_published_between_records_and_stored_in_none() {
     );
     assert_eq!(
         recorded().await,
-        [(GoalStatus::Active, 0, 0), (GoalStatus::Complete, 0, 0)],
+        [GoalStatus::Active, GoalStatus::Complete],
         "one record each for creation and completion, none for the first turn's end"
     );
     h.host.shutdown().await;
@@ -1710,13 +1698,11 @@ async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
 async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a_prompt() {
     let h = Harness::new(Vec::new());
     let session = h.create().await;
-    let seed = Goal {
+    let seed = GoalRecord {
         id: "saved-goal".into(),
         objective: "Saved objective".into(),
         status: GoalStatus::Active,
         token_budget: Some(1000),
-        tokens_used: 0,
-        time_used_seconds: 0,
     };
     // The last host was pursuing the goal and had spent 12 on it.
     let branch_point = seed_goal(&h, &session, &seed, 12).await;

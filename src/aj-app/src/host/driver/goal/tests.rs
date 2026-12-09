@@ -45,13 +45,11 @@ fn the_driver_counts_what_the_log_sums() {
     let dir = tempfile::TempDir::new().unwrap();
     let sessions = aj_session::ProjectSessions::new(dir.path().join("sessions"));
     let mut log = SessionLog::create(&sessions).unwrap();
-    let goal = |id: &str, status| Goal {
+    let goal = |id: &str, status| GoalRecord {
         id: id.into(),
         objective: "work".into(),
         status,
         token_budget: None,
-        tokens_used: 0,
-        time_used_seconds: 0,
     };
     let record = |id: &str, status| LogEntryKind::GoalChange {
         goal: Some(goal(id, status)),

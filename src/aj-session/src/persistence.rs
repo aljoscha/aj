@@ -926,9 +926,10 @@ fn first_user_text(content: &[UserContent]) -> Option<String> {
 mod tests {
     use std::fs::File;
 
+    use crate::GoalRecord;
     use crate::jsonl::ARCHIVED_SIDECAR;
     use aj_agent::events::AgentId;
-    use aj_agent::goal::{Goal, GoalStatus};
+    use aj_agent::goal::GoalStatus;
     use aj_agent::message::AgentMessage;
     use aj_models::types::{
         AssistantContent, AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage,
@@ -1376,14 +1377,12 @@ mod tests {
         }))
     }
 
-    fn goal(objective: &str) -> Goal {
-        Goal {
+    fn goal(objective: &str) -> GoalRecord {
+        GoalRecord {
             id: "goal-1".into(),
             objective: objective.into(),
             status: GoalStatus::Active,
             token_budget: None,
-            tokens_used: 0,
-            time_used_seconds: 0,
         }
     }
 

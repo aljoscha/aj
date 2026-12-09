@@ -1214,7 +1214,8 @@ fn the_model_context_read_back_is_what_the_transcript_says() {
 /// branch reads the same once the draft is stored, and after a reopen.
 #[test]
 fn a_draft_reads_as_the_stored_branch_then_its_entries() {
-    use aj_agent::goal::{Goal, GoalStatus};
+    use aj_agent::goal::GoalStatus;
+    use aj_session::GoalRecord;
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
@@ -1222,13 +1223,11 @@ fn a_draft_reads_as_the_stored_branch_then_its_entries() {
     log.set_system_prompt("system".into()).unwrap();
     let env =
         |value: &str| std::collections::BTreeMap::from([("KEY".to_owned(), value.to_owned())]);
-    let goal = |objective: &str| Goal {
+    let goal = |objective: &str| GoalRecord {
         id: "goal".into(),
         objective: objective.into(),
         status: GoalStatus::Paused,
         token_budget: None,
-        tokens_used: 0,
-        time_used_seconds: 0,
     };
     // What the session's own draft reads as, before anything is stored.
     log.append(AgentId::Main, LogEntryKind::EnvChange { env: env("first") })

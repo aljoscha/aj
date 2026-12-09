@@ -86,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, path::PathBuf, sync::Arc};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::goal::{Goal, GoalStatus};
+use aj_agent::goal::GoalStatus;
 use aj_agent::message::{AgentMessage, NotificationPresenter};
 use aj_models::types::Message;
 use chrono::{DateTime, Utc};
@@ -94,8 +94,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use aj_session_format::{
-    ContextFileRecord, ContextSkillRecord, Entries, EntryId, GoalUsage, LogEntry, LogEntryKind,
-    Page, PlacedEntry, SessionContext, ThreadInfo, ThreadKind, ViewStart, WorkClock, tokens_spent,
+    ContextFileRecord, ContextSkillRecord, Entries, EntryId, GoalRecord, GoalUsage, LogEntry,
+    LogEntryKind, Page, PlacedEntry, SessionContext, ThreadInfo, ThreadKind, ViewStart, WorkClock,
+    tokens_spent,
 };
 
 use crate::jsonl::TailRepair;
@@ -1089,7 +1090,7 @@ impl BranchPlan {
         // The stretches of time worked, each as the positions of the
         // entries it lies between.
         let active = |index: usize| {
-            let goal: Option<&Goal> = records[index].1;
+            let goal: Option<&GoalRecord> = records[index].1;
             goal.is_some_and(|goal| goal.id == current.id && goal.status == GoalStatus::Active)
         };
         let mut worked: Vec<(u64, u64)> = Vec::new();
@@ -2263,12 +2264,12 @@ impl LogSnapshot {
     ///
     /// A snapshot answers for an entry its read covers: the head of a
     /// [`BranchRead`] and the entries after its window's start.
-    pub fn goal_at(&self, head: &EntryId) -> Option<Goal> {
+    pub fn goal_at(&self, head: &EntryId) -> Option<GoalRecord> {
         self.goal_from(self.where_is(head)?)
     }
 
     /// [`Self::goal_at`] for the entry at `at`, held or not.
-    fn goal_from(&self, at: (usize, u64)) -> Option<Goal> {
+    fn goal_from(&self, at: (usize, u64)) -> Option<GoalRecord> {
         let mut branch = self.branch_at(Some(at));
         branch.find_map(|entry| match &entry.entry {
             LogEntryKind::GoalChange { goal } if entry.thread == ThreadKind::Main => {
@@ -6546,14 +6547,12 @@ mod tests {
         }
     }
 
-    fn test_goal() -> Goal {
-        Goal {
+    fn test_goal() -> GoalRecord {
+        GoalRecord {
             id: "goal-1".into(),
             objective: "Implement the requested feature".into(),
             status: aj_agent::goal::GoalStatus::Active,
             token_budget: Some(10_000),
-            tokens_used: 123,
-            time_used_seconds: 45,
         }
     }
 
@@ -6582,9 +6581,8 @@ mod tests {
         let saved = SessionLog::resume(&persistence, log.session_id()).expect("saved goal");
         assert_eq!(saved.all().goal_at(&seed.id), Some(original.clone()));
         let common = say(&mut log, "common").expect("publish");
-        let edited_goal = Goal {
+        let edited_goal = GoalRecord {
             status: aj_agent::goal::GoalStatus::Paused,
-            tokens_used: 456,
             token_budget: None,
             ..original.clone()
         };
@@ -6673,7 +6671,7 @@ mod tests {
         let live = ProjectSessions::new(dir.path().join("live"));
         let mut log = SessionLog::create(&live).expect("create");
         let record = |log: &mut SessionLog, id: &str, status| {
-            let goal = Some(Goal {
+            let goal = Some(GoalRecord {
                 id: id.into(),
                 status,
                 ..test_goal()

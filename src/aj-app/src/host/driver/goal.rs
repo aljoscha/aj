@@ -21,7 +21,7 @@ use aj_agent::TurnError;
 use aj_agent::events::{AgentEvent, AgentId};
 use aj_agent::goal::{Goal, GoalAction, GoalError, GoalRequest, GoalStatus};
 use aj_models::types::{AssistantContent, ErrorCategory, Message};
-use aj_session::{LogEntryKind, ThreadKind, TurnState, WorkClock, tokens_spent};
+use aj_session::{GoalRecord, LogEntryKind, ThreadKind, TurnState, WorkClock, tokens_spent};
 use chrono::{DateTime, Utc};
 
 use super::{Driver, HostError, TurnStart};
@@ -183,7 +183,7 @@ impl GoalRun {
                     ..Counted::default()
                 };
             }
-            let active = |goal: &Goal| goal.status == GoalStatus::Active;
+            let active = |goal: &GoalRecord| goal.status == GoalStatus::Active;
             self.counted.active = goal.as_ref().is_some_and(active);
         }
         if !self.counted.active {
@@ -402,13 +402,7 @@ impl Driver {
     /// it to clients. On an error nothing was appended and the goal in
     /// effect is the one it was.
     async fn commit_goal(&mut self, next: Option<Goal>) -> Result<(), GoalError> {
-        // A record holds the goal's definition and status. Usage is a sum
-        // over what is stored and is not stored again.
-        let recorded = next.clone().map(|goal| Goal {
-            tokens_used: 0,
-            time_used_seconds: 0,
-            ..goal
-        });
+        let recorded = next.as_ref().map(GoalRecord::of);
         self.session
             .core
             .journal
