@@ -1,72 +1,19 @@
 use super::*;
 use aj_agent::goal::{Goal, GoalAction, GoalRequest, GoalStatus};
-use aj_models::provider::Provider;
-use aj_models::registry::ModelInfo;
+use aj_app::test_support::{HeldStream, HoldFirst, Recording};
 use aj_models::streaming::AssistantMessageEventStream;
-use aj_models::types::{Context, SimpleStreamOptions, StreamOptions, Usage};
+use aj_models::types::{Context, Usage};
 use aj_session::GoalRecord;
 use serde_json::json;
 
 #[path = "goals/wait.rs"]
 mod wait;
 
-pub(super) struct Recorded {
-    script: Arc<ScriptedProvider>,
-    pub(super) contexts: StdMutex<Vec<Context>>,
-}
-
-type HeldInference = (
-    AssistantMessageEventStream,
-    tokio_util::sync::CancellationToken,
-);
-
-struct HoldFirst {
-    provider: Arc<Recorded>,
-    ready: StdMutex<Option<tokio::sync::oneshot::Sender<HeldInference>>>,
-    task: Option<&'static str>,
-}
-
-impl Provider for HoldFirst {
-    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
-        panic!("the agent supplies simple stream options");
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        let matches_task = self.task.is_none_or(|task| context.messages.iter().any(|message| {
-            matches!(message, aj_models::types::Message::User(user)
-                if user.content.iter().any(|content| matches!(content, UserContent::Text(text) if text.text == task)))
-        }));
-        let ready = matches_task
-            .then(|| self.ready.lock().unwrap().take())
-            .flatten();
-        if let Some(ready) = ready {
-            self.provider.contexts.lock().unwrap().push(context.clone());
-            let stream = AssistantMessageEventStream::new();
-            assert!(
-                ready
-                    .send((
-                        stream.clone(),
-                        options.base.cancel.clone().expect("turn cancellation")
-                    ))
-                    .is_ok()
-            );
-            stream
-        } else {
-            self.provider.stream_simple(model, context, options)
-        }
-    }
-}
-
 async fn hold_first(
     h: &Harness,
     session: &str,
-    provider: Arc<Recorded>,
-) -> tokio::sync::oneshot::Receiver<HeldInference> {
+    provider: Arc<Recording>,
+) -> tokio::sync::oneshot::Receiver<HeldStream> {
     let (ready, receiver) = tokio::sync::oneshot::channel();
     h.host
         .local_handles(session)
@@ -91,36 +38,11 @@ fn release(stream: AssistantMessageEventStream, message: AssistantMessage) {
     stream.end();
 }
 
-impl Provider for Recorded {
-    fn stream(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &StreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.contexts.lock().unwrap().push(context.clone());
-        self.script.stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.contexts.lock().unwrap().push(context.clone());
-        self.script.stream_simple(model, context, options)
-    }
-}
-
-pub(super) fn recorded(messages: Vec<AssistantMessage>) -> (Harness, Arc<Recorded>) {
+pub(super) fn recorded(messages: Vec<AssistantMessage>) -> (Harness, Arc<Recording>) {
     let script = scripted(messages, 0, Duration::ZERO);
-    let provider = Arc::new(Recorded {
-        script: Arc::clone(&script),
-        contexts: StdMutex::new(Vec::new()),
-    });
+    let provider = Recording::new(Arc::<ScriptedProvider>::clone(&script));
     let mut run = snapshot(script);
-    run.main.provider = Arc::<Recorded>::clone(&provider);
+    run.main.provider = Arc::<Recording>::clone(&provider);
     (
         Harness::with_run_config(run, Vec::new(), None, None),
         provider,
@@ -1116,15 +1038,12 @@ async fn goal_clear_supersedes_historical_instructions_live_and_after_reopen() {
 
     let revived = h.revive(Vec::new());
     let handles = revived.host.local_handles(&session).await.unwrap();
-    let recorder = Arc::new(Recorded {
-        script: scripted(
-            vec![finalized_text_message("ordinary answer after reopen")],
-            0,
-            Duration::ZERO,
-        ),
-        contexts: StdMutex::new(Vec::new()),
-    });
-    handles.run_config.lock().unwrap().main.provider = Arc::<Recorded>::clone(&recorder);
+    let recorder = Recording::new(scripted(
+        vec![finalized_text_message("ordinary answer after reopen")],
+        0,
+        Duration::ZERO,
+    ));
+    handles.run_config.lock().unwrap().main.provider = Arc::<Recording>::clone(&recorder);
     let mut stream = revived
         .host
         .attach(&[attach_request(&session)])

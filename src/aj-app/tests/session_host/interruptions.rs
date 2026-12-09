@@ -1,90 +1,10 @@
 use super::*;
 use aj_app::chat::SubAgentStatus;
-use aj_models::provider::Provider;
-use aj_models::registry::ModelInfo;
-use aj_models::streaming::AssistantMessageEventStream;
-use aj_models::types::{Context, Message, SimpleStreamOptions, StreamOptions};
+use aj_app::test_support::HeldProvider;
+pub(super) use aj_app::test_support::Inference;
+use aj_models::types::Message;
 use serde_json::json;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-
-pub(super) struct Inference {
-    pub(super) context: Context,
-    /// The prompt-cache key the request carries.
-    pub(super) cache_key: Option<String>,
-    stream: AssistantMessageEventStream,
-    cancel: CancellationToken,
-}
-
-impl Inference {
-    /// Complete a bus-silent request as a provider that observed cancellation
-    /// does. Ordinary agent inference also has its own cancellation select.
-    pub(super) fn finish_cancelled(&self) {
-        assert!(self.cancel.is_cancelled());
-        let mut message = AssistantMessage::empty();
-        message.stop_reason = StopReason::Aborted;
-        for step in aj_models::scripted::script_from_message(message, 0, Duration::ZERO).steps {
-            self.stream.push(step.event);
-        }
-        self.stream.end();
-    }
-
-    pub(super) fn answer(&self, message: AssistantMessage) {
-        assert!(
-            !self.cancel.is_cancelled(),
-            "answering a cancelled inference"
-        );
-        for step in aj_models::scripted::script_from_message(message, 0, Duration::ZERO).steps {
-            self.stream.push(step.event);
-        }
-        self.stream.end();
-    }
-}
-
-// Every inference stays open until the test answers it or the host cancels it.
-// Receiving a request proves cancellation is aimed at an actual running turn.
-struct HeldProvider {
-    requests: mpsc::UnboundedSender<Inference>,
-    panic_next: Arc<std::sync::atomic::AtomicBool>,
-    /// Whether the provider takes raw tool calls, which Code Mode needs.
-    freeform: bool,
-}
-
-impl Provider for HeldProvider {
-    fn supports_freeform_tools(&self) -> bool {
-        self.freeform
-    }
-
-    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
-        panic!("the agent supplies simple stream options");
-    }
-
-    fn stream_simple(
-        &self,
-        _: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        assert!(
-            !self
-                .panic_next
-                .swap(false, std::sync::atomic::Ordering::SeqCst),
-            "injected provider panic"
-        );
-        let stream = AssistantMessageEventStream::new();
-        assert!(
-            self.requests
-                .send(Inference {
-                    context: context.clone(),
-                    cache_key: options.base.session_id.clone(),
-                    stream: stream.clone(),
-                    cancel: options.base.cancel.clone().expect("turn cancellation"),
-                })
-                .is_ok()
-        );
-        stream
-    }
-}
 
 pub(super) fn held() -> (Harness, mpsc::UnboundedReceiver<Inference>) {
     let (h, requests, _) = held_with_panic();
@@ -128,14 +48,15 @@ fn held_run_config(
     mpsc::UnboundedReceiver<Inference>,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let panic_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (provider, receiver) = HeldProvider::new();
+    let provider = if freeform {
+        provider.freeform()
+    } else {
+        provider
+    };
+    let panic_next = provider.panic_next();
     let mut run = snapshot(scripted(Vec::new(), 0, Duration::ZERO));
-    run.main.provider = Arc::new(HeldProvider {
-        requests: sender,
-        panic_next: Arc::clone(&panic_next),
-        freeform,
-    });
+    run.main.provider = Arc::new(provider);
     (run, receiver, panic_next)
 }
 

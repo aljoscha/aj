@@ -22,13 +22,14 @@ use aj_app::host::{
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{
-    CanonicalState, RecordedTasks, assert_canonical_eq, assert_no_dangling, finalized_text_message,
-    finalized_text_message_with_usage, queue_follow_up, queued_counts, queued_kind,
-    queued_messages, queued_text, scripted_model_info, stored_messages, waiting_notices,
+    CanonicalState, HeldProvider, RecordedTasks, assert_canonical_eq, assert_no_dangling, calling,
+    finalized_text_message, finalized_text_message_with_usage, harness_config, main_tools,
+    queue_follow_up, queued_counts, queued_kind, queued_messages, queued_text, scripted,
+    scripted_model_info, stored_messages, sub_agent_turn, waiting_notices,
 };
 use aj_conf::{Config, ConfigLayer, ConfigThinkingDisplay};
 use aj_models::auth::AuthStorage;
-use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
+use aj_models::scripted::ScriptedProvider;
 use aj_models::types::{
     AssistantContent, AssistantError, AssistantMessage, ErrorCategory, StopReason, ToolCall,
     UserContent,
@@ -165,18 +166,6 @@ fn process_running(pid: u32) -> bool {
     !stat
         .rsplit_once(')')
         .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-}
-
-/// The config every harness session reads, with bash's spill files aimed
-/// inside `dir`.
-///
-/// A background task's spill is persisted by contract, so left at the ambient
-/// temp directory it would outlive the test that started the task.
-fn harness_config(dir: &TempDir) -> Config {
-    Config {
-        spill_dir: Some(dir.path().join("spill").to_string_lossy().into_owned()),
-        ..Config::default()
-    }
 }
 
 /// How many task notifications the store of `session` holds waiting for
@@ -701,36 +690,10 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
         });
 }
 
-fn scripted(
-    messages: Vec<AssistantMessage>,
-    chunk_size: usize,
-    chunk_delay: Duration,
-) -> Arc<ScriptedProvider> {
-    Arc::new(
-        ScriptedProvider::from_messages(messages, chunk_size, chunk_delay)
-            .on_exhausted(ExhaustedBehavior::Panic),
-    )
-}
-
+/// [`aj_app::test_support::snapshot`] over a scripted provider, typed so a
+/// call site can hand it `Arc::clone` of one.
 fn snapshot(provider: Arc<ScriptedProvider>) -> RunConfigSnapshot {
-    {
-        let main = aj_app::session_setup::ModelConfig {
-            provider,
-            model_info: Arc::new(scripted_model_info()),
-            stream_options: aj_models::types::StreamOptions::default(),
-            thinking: None,
-            thinking_display: None,
-            speed: None,
-            model_key: ("scripted".to_string(), "scripted".to_string()),
-        };
-        RunConfigSnapshot {
-            oracle: main.clone(),
-            main,
-            accounts: Default::default(),
-            session_id: None,
-            tasks_dir: None,
-        }
-    }
+    aj_app::test_support::snapshot(provider)
 }
 
 struct FixedTaskOutput;
@@ -752,19 +715,6 @@ fn prompt(text: &str) -> Command {
     }
 }
 
-/// A message that calls `tool` and stops for its result.
-fn calling(text: &str, call_id: &str, tool: &str, args: serde_json::Value) -> AssistantMessage {
-    let mut message = finalized_text_message(text);
-    message.content.push(AssistantContent::ToolCall(ToolCall {
-        is_raw: false,
-        id: call_id.to_string(),
-        name: tool.to_string(),
-        arguments: args,
-    }));
-    message.stop_reason = StopReason::ToolUse;
-    message
-}
-
 fn env_bash_turn(call_id: &str) -> Vec<AssistantMessage> {
     vec![
         calling(
@@ -777,21 +727,6 @@ fn env_bash_turn(call_id: &str) -> Vec<AssistantMessage> {
             }),
         ),
         finalized_text_message("identity checked"),
-    ]
-}
-
-/// A turn that spawns a blocking sub-agent, then concludes. The parent and
-/// the child share the provider, so the scripts are consumed in run order.
-fn sub_agent_turn() -> Vec<AssistantMessage> {
-    vec![
-        calling(
-            "delegating that",
-            "call-sub",
-            "agent",
-            serde_json::json!({"task": "look into it"}),
-        ),
-        finalized_text_message("the sub found nothing"),
-        finalized_text_message("nothing to report"),
     ]
 }
 
@@ -1190,20 +1125,6 @@ fn sub_box(state: &CanonicalState, child: usize) -> (aj_app::chat::SubAgentStatu
             _ => None,
         })
         .unwrap_or_else(|| panic!("no box for sub-agent {child}"))
-}
-
-/// The tools the main transcript's cells name, in order.
-fn main_tools(state: &CanonicalState) -> Vec<String> {
-    state
-        .agent(AgentId::Main)
-        .expect("main transcript")
-        .entries
-        .iter()
-        .filter_map(|entry| match entry {
-            aj_app::test_support::CanonicalEntry::Tool { tool, .. } => Some(tool.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn main_tool_content(state: &CanonicalState, call_id: &str) -> serde_json::Value {
@@ -8814,65 +8735,6 @@ async fn attaching_as_a_sub_agent_spawns_never_concludes_it() {
 /// and settings that entry gave it.
 #[tokio::test]
 async fn attaching_with_a_cursor_inside_a_live_sub_run_keeps_its_box_open() {
-    use aj_models::provider::Provider;
-    use aj_models::streaming::AssistantMessageEventStream;
-
-    struct HeldInference {
-        source: AssistantMessageEventStream,
-        output: AssistantMessageEventStream,
-    }
-    impl Drop for HeldInference {
-        fn drop(&mut self) {
-            // A failed assertion must not strand the inference consumer.
-            self.output.end();
-        }
-    }
-    struct HeldChild {
-        parent: Arc<ScriptedProvider>,
-        child: Arc<ScriptedProvider>,
-        held: StdMutex<Option<tokio::sync::oneshot::Sender<HeldInference>>>,
-    }
-    impl Provider for HeldChild {
-        fn stream(
-            &self,
-            model: &aj_models::registry::ModelInfo,
-            context: &aj_models::types::Context,
-            options: &aj_models::types::StreamOptions,
-        ) -> AssistantMessageEventStream {
-            let child = matches!(context.messages.first(),
-                Some(aj_models::types::Message::User(user))
-                    if user.content.iter().any(|content| matches!(content,
-                        UserContent::Text(text) if text.text == "look into it")));
-            if !child {
-                return self.parent.stream(model, context, options);
-            }
-            let output = AssistantMessageEventStream::new();
-            let held = HeldInference {
-                source: self.child.stream(model, context, options),
-                output: output.clone(),
-            };
-            assert!(
-                self.held
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("one child inference")
-                    .send(held)
-                    .is_ok(),
-                "the test owns the child's release"
-            );
-            output
-        }
-        fn stream_simple(
-            &self,
-            model: &aj_models::registry::ModelInfo,
-            context: &aj_models::types::Context,
-            options: &aj_models::types::SimpleStreamOptions,
-        ) -> AssistantMessageEventStream {
-            self.stream(model, context, &options.base)
-        }
-    }
-
     // Separate scripts make the answers independent of parent/child scheduling.
     // Hold the generated child stream until the reattach has been inspected.
     let parent = scripted(
@@ -8891,19 +8753,21 @@ async fn attaching_with_a_cursor_inside_a_live_sub_run_keeps_its_box_open() {
         1,
         Duration::ZERO,
     );
-    let (held, received) = tokio::sync::oneshot::channel();
+    let is_child = |_: usize, context: &aj_models::types::Context| {
+        matches!(context.messages.first(),
+            Some(aj_models::types::Message::User(user))
+                if user.content.iter().any(|content| matches!(content,
+                    UserContent::Text(text) if text.text == "look into it")))
+    };
+    let (held, mut received) = HeldProvider::new();
     let mut run = snapshot(Arc::clone(&parent));
-    run.main.provider = Arc::new(HeldChild {
-        parent,
-        child: scripted(
-            vec![finalized_text_message(
-                "and the background sub-agent reporting back at similar length",
-            )],
-            1,
-            Duration::ZERO,
-        ),
-        held: StdMutex::new(Some(held)),
-    });
+    run.main.provider = Arc::new(held.holding(is_child, parent).sourced(scripted(
+        vec![finalized_text_message(
+            "and the background sub-agent reporting back at similar length",
+        )],
+        1,
+        Duration::ZERO,
+    )));
     let harness = Harness::with_run_config(run, Vec::new(), None, None);
     let session = harness.create().await;
     let mut all_along = Client::attach(&harness.host, &session).await;
@@ -8924,7 +8788,7 @@ async fn attaching_with_a_cursor_inside_a_live_sub_run_keeps_its_box_open() {
             let _ = client.client.apply(&mut client.chat, frame.clone());
         }
     }
-    let mut child = bounded("the held child inference", received)
+    let mut child = bounded("the held child inference", received.recv())
         .await
         .expect("child reached its gate");
     let spawn_root = spawn_root.expect("both clients saw the spawn");
@@ -8965,10 +8829,10 @@ async fn attaching_with_a_cursor_inside_a_live_sub_run_keeps_its_box_open() {
 
     // Terminal generation precedes the drain, so every generated event is
     // forwarded, including the final report. No provider pacing is needed.
-    let report = bounded("the generated child report", child.source.result()).await;
+    let report = bounded("the generated child report", child.source().result()).await;
     assert_eq!(report.stop_reason, aj_models::types::StopReason::Stop);
-    for event in child.source.drain_ready() {
-        child.output.push(event);
+    for event in child.source().drain_ready() {
+        child.stream.push(event);
     }
     drop(child);
 

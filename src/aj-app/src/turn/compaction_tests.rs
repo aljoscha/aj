@@ -3,13 +3,10 @@ use std::sync::{Arc, Mutex};
 use aj_agent::bus::listener_from_sync;
 use aj_agent::events::{AgentEvent, AgentId, CompactionPhase};
 use aj_agent::queue::{PendingKind, QueueEdit};
-use aj_models::provider::Provider;
-use aj_models::registry::ModelInfo;
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
-use aj_models::streaming::AssistantMessageEventStream;
 use aj_models::types::{
     AssistantContent, AssistantError, AssistantMessage, Context, ErrorCategory, Message,
-    SimpleStreamOptions, StopReason, StreamOptions, ToolCall,
+    StopReason, ToolCall,
 };
 use aj_session::{LogEntryKind, ProjectSessions};
 use tempfile::TempDir;
@@ -19,8 +16,8 @@ use super::{TurnPolicy, TurnStart, drive_turn, turn_policy};
 use crate::session::{SessionCore, SessionEntry, SessionSpec};
 use crate::session_setup::RunConfigSnapshot;
 use crate::test_support::{
-    build_test_agent, finalized_text_message, queue_follow_up, queue_input, queue_prompt,
-    queued_kind, queued_text, scripted_run_config_with_window,
+    Recording, build_test_agent, finalized_text_message, queue_follow_up, queue_input,
+    queue_prompt, queued_kind, queued_text, scripted_run_config_with_window,
 };
 
 const OLD_WORK: &str = "OLD_WORK_TO_SUMMARIZE ";
@@ -28,49 +25,17 @@ const SUMMARY: &str = "CHECKPOINT_SUMMARY";
 
 type RecordedRequests = Arc<Mutex<Vec<Context>>>;
 
-struct RecordingProvider {
-    inner: Arc<dyn Provider>,
-    requests: RecordedRequests,
-}
-
-impl Provider for RecordingProvider {
-    fn stream(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &StreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.requests.lock().unwrap().push(context.clone());
-        self.inner.stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.requests.lock().unwrap().push(context.clone());
-        self.inner.stream_simple(model, context, options)
-    }
-}
-
 fn recording_config(
     replies: Vec<AssistantMessage>,
 ) -> (Arc<Mutex<RunConfigSnapshot>>, RecordedRequests) {
     let config = scripted_run_config_with_window(Vec::new(), 10_000);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    {
-        let mut config = config.lock().unwrap();
-        config.main.provider = Arc::new(RecordingProvider {
-            // ScriptedProvider observes cancellation at delayed steps.
-            inner: Arc::new(
-                ScriptedProvider::from_messages(replies, 0, std::time::Duration::from_millis(1))
-                    .on_exhausted(ExhaustedBehavior::Panic),
-            ),
-            requests: Arc::clone(&requests),
-        });
-    }
+    // ScriptedProvider observes cancellation at delayed steps.
+    let recording = Recording::new(Arc::new(
+        ScriptedProvider::from_messages(replies, 0, std::time::Duration::from_millis(1))
+            .on_exhausted(ExhaustedBehavior::Panic),
+    ));
+    let requests = Arc::clone(&recording.contexts);
+    config.lock().unwrap().main.provider = recording;
     (config, requests)
 }
 

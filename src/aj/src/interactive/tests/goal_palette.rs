@@ -1,42 +1,8 @@
 use super::*;
 use aj_agent::goal::{Goal, GoalAction, GoalStatus};
-use aj_models::provider::Provider;
+use aj_app::test_support::{HeldProvider, HoldFirst, Inference, Recording};
 use aj_models::streaming::AssistantMessageEventStream;
-use aj_models::types::{
-    AssistantContent, Context, SimpleStreamOptions, StopReason, StreamOptions, ToolCall,
-};
-
-type HeldInference = (AssistantMessageEventStream, CancellationToken);
-
-struct HoldFirst {
-    ready: StdMutex<Option<tokio::sync::oneshot::Sender<HeldInference>>>,
-    next: Arc<aj_models::scripted::ScriptedProvider>,
-}
-
-impl Provider for HoldFirst {
-    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
-        panic!("agent uses simple options")
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        if let Some(ready) = self.ready.lock().unwrap().take() {
-            let stream = AssistantMessageEventStream::new();
-            assert!(
-                ready
-                    .send((stream.clone(), options.base.cancel.clone().unwrap()))
-                    .is_ok()
-            );
-            stream
-        } else {
-            self.next.stream_simple(model, context, options)
-        }
-    }
-}
+use aj_models::types::{AssistantContent, StopReason, ToolCall};
 
 fn choose(writer: &mut PipeWriter, query: &str) {
     writer.write_all(b"\x01\x0b").unwrap();
@@ -108,12 +74,13 @@ async fn goal_palette_manages_goals_through_real_keys_locally_and_remotely() {
         }));
         finish.stop_reason = StopReason::ToolUse;
         let provider = Arc::new(HoldFirst {
-            ready: StdMutex::new(Some(ready)),
-            next: crate::remote::tests::scripted(
+            provider: Recording::new(crate::remote::tests::scripted(
                 vec![finish, aj_app::test_support::finalized_text_message("done")],
                 0,
                 Duration::ZERO,
-            ),
+            )),
+            ready: StdMutex::new(Some(ready)),
+            task: None,
         });
         let (mut world, shell, config, remote) = if connected {
             let handles = crate::remote::tests::HostHandles::new(&host_dir);
@@ -379,27 +346,6 @@ async fn goal_palette_shows_unsupported_host_and_remains_cancellable() {
     remote.shutdown().await;
 }
 
-struct HoldAll(tokio::sync::mpsc::UnboundedSender<HeldInference>);
-
-impl Provider for HoldAll {
-    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
-        panic!("agent uses simple options")
-    }
-
-    fn stream_simple(
-        &self,
-        _: &ModelInfo,
-        _: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        let stream = AssistantMessageEventStream::new();
-        self.0
-            .send((stream.clone(), options.base.cancel.clone().unwrap()))
-            .unwrap();
-        stream
-    }
-}
-
 fn finish_inference(stream: AssistantMessageEventStream) {
     for step in aj_models::scripted::script_from_message(
         aj_app::test_support::finalized_text_message_with_usage("progress", 40),
@@ -429,11 +375,10 @@ async fn goal_matching(chat: &Rc<RefCell<ChatState>>, predicate: impl Fn(&Goal) 
 async fn goal_palette_budget_replacement_and_completed_edit_through_remote_adapter() {
     let host_dir = TempDir::new().unwrap();
     let client_dir = TempDir::new().unwrap();
-    let (ready, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (provider, mut held) = HeldProvider::new();
     let handles = crate::remote::tests::HostHandles::new(&host_dir);
     let config = Arc::clone(&handles.config);
-    let host =
-        crate::remote::tests::scripted_host(&host_dir, Arc::new(HoldAll(ready)), handles, None);
+    let host = crate::remote::tests::scripted_host(&host_dir, Arc::new(provider), handles, None);
     let server = crate::remote::RemoteServer::bind(
         host.clone(),
         "127.0.0.1:0".parse().unwrap(),
@@ -455,9 +400,13 @@ async fn goal_palette_budget_replacement_and_completed_edit_through_remote_adapt
         writer.write_all(b"original objective\r").unwrap();
         depth(&observed, 2).await;
         choose(&mut writer, "start goal");
-        let (stream, _) = held.recv().await.unwrap();
+        let Inference { stream, .. } = held.recv().await.unwrap();
         finish_inference(stream);
-        let (_stream, cancel) = held.recv().await.unwrap();
+        let Inference {
+            stream: _stream,
+            cancel,
+            ..
+        } = held.recv().await.unwrap();
         let original = goal_matching(&chat, |goal| goal.tokens_used > 0).await;
         assert_eq!(original.status, GoalStatus::Active);
         wait_for_save(&observed).await;
@@ -760,10 +709,10 @@ async fn goal_palette_prompts_on_entry_not_live_updates_or_reconnect() {
     for connected in [false, true] {
         let host_dir = TempDir::new().unwrap();
         let client_dir = TempDir::new().unwrap();
-        let (ready, mut held) = tokio::sync::mpsc::unbounded_channel();
+        let (provider, mut held) = HeldProvider::new();
         let host = crate::remote::tests::scripted_host(
             &host_dir,
-            Arc::new(HoldAll(ready)),
+            Arc::new(provider),
             crate::remote::tests::HostHandles::new(&host_dir),
             None,
         );
@@ -794,7 +743,7 @@ async fn goal_palette_prompts_on_entry_not_live_updates_or_reconnect() {
             )
             .await
             .unwrap();
-        let (stream, _) = held.recv().await.unwrap();
+        let Inference { stream, .. } = held.recv().await.unwrap();
         control
             .command(&saved, Command::Goal(GoalAction::Pause.into()))
             .await
@@ -910,7 +859,7 @@ async fn goal_palette_prompts_on_entry_not_live_updates_or_reconnect() {
             choose(&mut writer, "resume");
             depth(&observed, 0).await;
             goal_matching(&chat, |goal| goal.status == GoalStatus::Active).await;
-            let (stream, _) = held.recv().await.unwrap();
+            let Inference { stream, .. } = held.recv().await.unwrap();
             control
                 .command(&saved, Command::Goal(GoalAction::Pause.into()))
                 .await

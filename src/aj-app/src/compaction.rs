@@ -427,33 +427,6 @@ mod tests {
     use super::*;
     use aj_models::types::{AssistantMessage, ToolCall, UserMessage};
 
-    struct RecordingProvider {
-        inner: Arc<dyn aj_models::provider::Provider>,
-        requests: Arc<std::sync::Mutex<Vec<aj_models::types::Context>>>,
-    }
-
-    impl aj_models::provider::Provider for RecordingProvider {
-        fn stream(
-            &self,
-            model: &aj_models::registry::ModelInfo,
-            context: &aj_models::types::Context,
-            options: &aj_models::types::StreamOptions,
-        ) -> aj_models::streaming::AssistantMessageEventStream {
-            self.requests.lock().unwrap().push(context.clone());
-            self.inner.stream(model, context, options)
-        }
-
-        fn stream_simple(
-            &self,
-            model: &aj_models::registry::ModelInfo,
-            context: &aj_models::types::Context,
-            options: &aj_models::types::SimpleStreamOptions,
-        ) -> aj_models::streaming::AssistantMessageEventStream {
-            self.requests.lock().unwrap().push(context.clone());
-            self.inner.stream_simple(model, context, options)
-        }
-    }
-
     #[tokio::test]
     async fn compaction_keeps_original_requests_across_repeated_compaction_and_session_resume() {
         use crate::session::{SessionCore, SessionEntry, SessionSpec};
@@ -488,14 +461,7 @@ mod tests {
             finalized_text_message("CHECKPOINT_TWO"),
             finalized_text_message("resumed reply"),
         ]);
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        {
-            let mut config = run_config.lock().unwrap();
-            config.main.provider = Arc::new(RecordingProvider {
-                inner: Arc::clone(&config.main.provider),
-                requests: Arc::clone(&requests),
-            });
-        }
+        let requests = crate::test_support::record_main_requests(&run_config);
         let store = ProjectSessions::new(dir.path().join("sessions"));
         let (mut agent, log, journal) = build_test_agent(&store, &run_config);
         // The user steers while the tool batch runs.
@@ -712,14 +678,7 @@ mod tests {
             finalized_text_message("CHECKPOINT"),
             finalized_text_message("continued"),
         ]);
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        {
-            let mut config = run_config.lock().unwrap();
-            config.main.provider = Arc::new(RecordingProvider {
-                inner: Arc::clone(&config.main.provider),
-                requests: Arc::clone(&requests),
-            });
-        }
+        let requests = crate::test_support::record_main_requests(&run_config);
         let store = ProjectSessions::new(dir.path().join("sessions"));
         let (mut agent, log, journal) = build_test_agent(&store, &run_config);
         agent

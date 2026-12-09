@@ -9,6 +9,7 @@
 //! `SessionWorld` builder) stay in the consuming binary.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -19,10 +20,13 @@ use aj_agent::queue::{PendingKind, QueueEdit};
 use aj_agent::store::SessionStore;
 use aj_agent::tool::{TaskId, TaskKind, TaskStatus};
 use aj_conf::Config;
+use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::scripted::{ExhaustedBehavior, ScriptedProvider};
+use aj_models::streaming::{AssistantMessageEvent, AssistantMessageEventStream};
 use aj_models::types::{
-    AssistantContent, AssistantMessage, StopReason, StreamOptions, TextContent, UserContent,
+    AssistantContent, AssistantMessage, Context, Message, SimpleStreamOptions, StopReason,
+    StreamOptions, TextContent, ToolCall, UserContent,
 };
 use aj_session::{Committed, EntryRef, Journal, LogEntryKind, ProjectSessions, SessionLog};
 use aj_wire::QueueState;
@@ -30,6 +34,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::chat::{ChatState, Entry, EntryId, EntryKind, NoticeLevel, SubAgentStatus, ToolStatus};
 use crate::client::SessionClient;
@@ -97,25 +103,11 @@ pub fn finalized_text_message_with_usage(text: &str, input_tokens: u64) -> Assis
 /// `messages`. `ExhaustedBehavior::Panic` makes any unscripted
 /// extra inference fail loudly.
 pub fn scripted_run_config(messages: Vec<AssistantMessage>) -> Arc<StdMutex<RunConfigSnapshot>> {
-    let main = crate::session_setup::ModelConfig {
-        provider: Arc::new(
-            ScriptedProvider::from_messages(messages, 0, Duration::ZERO)
-                .on_exhausted(ExhaustedBehavior::Panic),
-        ),
-        model_info: Arc::new(scripted_model_info()),
-        stream_options: StreamOptions::default(),
-        thinking: None,
-        thinking_display: None,
-        speed: None,
-        model_key: ("scripted".to_string(), "scripted".to_string()),
-    };
-    Arc::new(StdMutex::new(RunConfigSnapshot {
-        oracle: main.clone(),
-        main,
-        accounts: Default::default(),
-        session_id: None,
-        tasks_dir: None,
-    }))
+    Arc::new(StdMutex::new(snapshot(scripted(
+        messages,
+        0,
+        Duration::ZERO,
+    ))))
 }
 
 /// Like [`scripted_run_config`] but with a non-zero `context_window`,
@@ -125,27 +117,376 @@ pub fn scripted_run_config_with_window(
     messages: Vec<AssistantMessage>,
     context_window: u64,
 ) -> Arc<StdMutex<RunConfigSnapshot>> {
-    let mut model_info = scripted_model_info();
-    model_info.context_window = context_window;
+    let mut run = snapshot(scripted(messages, 0, Duration::ZERO));
+    Arc::make_mut(&mut run.main.model_info).context_window = context_window;
+    run.oracle = run.main.clone();
+    Arc::new(StdMutex::new(run))
+}
+
+/// A provider over a [`ScriptedProvider`] replaying `messages`, which panics
+/// on an inference past the end of the script.
+pub fn scripted(
+    messages: Vec<AssistantMessage>,
+    chunk_size: usize,
+    chunk_delay: Duration,
+) -> Arc<ScriptedProvider> {
+    Arc::new(
+        ScriptedProvider::from_messages(messages, chunk_size, chunk_delay)
+            .on_exhausted(ExhaustedBehavior::Panic),
+    )
+}
+
+/// A run config whose main agent and oracle both ask `provider`, as the
+/// scripted model.
+pub fn snapshot(provider: Arc<dyn Provider>) -> RunConfigSnapshot {
     let main = crate::session_setup::ModelConfig {
-        provider: Arc::new(
-            ScriptedProvider::from_messages(messages, 0, Duration::ZERO)
-                .on_exhausted(ExhaustedBehavior::Panic),
-        ),
-        model_info: Arc::new(model_info),
+        provider,
+        model_info: Arc::new(scripted_model_info()),
         stream_options: StreamOptions::default(),
         thinking: None,
         thinking_display: None,
         speed: None,
         model_key: ("scripted".to_string(), "scripted".to_string()),
     };
-    Arc::new(StdMutex::new(RunConfigSnapshot {
+    RunConfigSnapshot {
         oracle: main.clone(),
         main,
         accounts: Default::default(),
         session_id: None,
         tasks_dir: None,
-    }))
+    }
+}
+
+/// The config a test host reads, with bash's spill files aimed inside `dir`.
+///
+/// A background task's spill is persisted by contract, so left at the ambient
+/// temp directory it would outlive the test that started the task.
+pub fn harness_config(dir: impl AsRef<std::path::Path>) -> Config {
+    Config {
+        spill_dir: Some(dir.as_ref().join("spill").to_string_lossy().into_owned()),
+        ..Config::default()
+    }
+}
+
+/// A message that calls `tool` and stops for its result.
+pub fn calling(text: &str, call_id: &str, tool: &str, args: Value) -> AssistantMessage {
+    let mut message = finalized_text_message(text);
+    message.content.push(AssistantContent::ToolCall(ToolCall {
+        is_raw: false,
+        id: call_id.to_string(),
+        name: tool.to_string(),
+        arguments: args,
+    }));
+    message.stop_reason = StopReason::ToolUse;
+    message
+}
+
+/// A turn that delegates to a blocking sub-agent, then answers. Parent and
+/// child share the provider, so the scripts are consumed in run order.
+pub fn sub_agent_turn() -> Vec<AssistantMessage> {
+    vec![
+        calling(
+            "delegating that",
+            "call-sub",
+            "agent",
+            serde_json::json!({"task": "look into it"}),
+        ),
+        finalized_text_message("the sub found nothing"),
+        finalized_text_message("nothing to report"),
+    ]
+}
+
+/// A request a [`HeldProvider`] handed to its test instead of answering it.
+pub struct Inference {
+    pub context: Context,
+    /// The prompt-cache key the request carries.
+    pub cache_key: Option<String>,
+    /// What the agent that asked reads. It carries only what the test pushes.
+    pub stream: AssistantMessageEventStream,
+    /// The cancellation of the turn that asked.
+    pub cancel: CancellationToken,
+    source: Option<AssistantMessageEventStream>,
+    _end: Option<EndsOnDrop>,
+}
+
+/// Ends a held stream when the test lets go of it, so a failed assertion
+/// does not leave the stream's consumer waiting.
+struct EndsOnDrop(AssistantMessageEventStream);
+
+impl Drop for EndsOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+impl Inference {
+    /// Complete a bus-silent request as a provider that observed cancellation
+    /// does. Ordinary agent inference also has its own cancellation select.
+    pub fn finish_cancelled(&self) {
+        assert!(self.cancel.is_cancelled());
+        let mut message = AssistantMessage::empty();
+        message.stop_reason = StopReason::Aborted;
+        for step in aj_models::scripted::script_from_message(message, 0, Duration::ZERO).steps {
+            self.stream.push(step.event);
+        }
+        self.stream.end();
+    }
+
+    pub fn answer(&self, message: AssistantMessage) {
+        assert!(
+            !self.cancel.is_cancelled(),
+            "answering a cancelled inference"
+        );
+        for step in aj_models::scripted::script_from_message(message, 0, Duration::ZERO).steps {
+            self.stream.push(step.event);
+        }
+        self.stream.end();
+    }
+
+    /// The script's answer to this request, which the test forwards to
+    /// [`Self::stream`] event by event or all at once.
+    ///
+    /// Panics unless the provider was built with [`HeldProvider::sourced`].
+    pub fn source(&mut self) -> &mut AssistantMessageEventStream {
+        self.source
+            .as_mut()
+            .expect("the provider gives its held inferences a script")
+    }
+}
+
+type Holds = Box<dyn Fn(usize, &Context) -> bool + Send + Sync>;
+
+/// A provider whose inferences stay open until the test answers them or the
+/// host cancels them. Receiving a request proves cancellation is aimed at an
+/// actual running turn.
+///
+/// Every inference is held unless [`Self::holding`] says which are. The agent
+/// supplies simple stream options, so [`Provider::stream`] panics.
+pub struct HeldProvider {
+    requests: mpsc::UnboundedSender<Inference>,
+    calls: AtomicUsize,
+    panic_next: Arc<AtomicBool>,
+    /// Whether the provider takes raw tool calls, which Code Mode needs.
+    freeform: bool,
+    started: bool,
+    rest: Option<(Holds, Arc<ScriptedProvider>)>,
+    source: Option<Arc<ScriptedProvider>>,
+}
+
+impl HeldProvider {
+    /// A provider that holds every inference, and the channel each one
+    /// arrives on.
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<Inference>) {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        let provider = Self {
+            requests,
+            calls: AtomicUsize::new(0),
+            panic_next: Arc::default(),
+            freeform: false,
+            started: false,
+            rest: None,
+            source: None,
+        };
+        (provider, receiver)
+    }
+
+    /// Take raw tool calls, which Code Mode needs.
+    pub fn freeform(mut self) -> Self {
+        self.freeform = true;
+        self
+    }
+
+    /// Push the stream's `Start` event before handing an inference to the
+    /// test, so the agent has a message under way while it is held.
+    pub fn started(mut self) -> Self {
+        self.started = true;
+        self
+    }
+
+    /// Hold only the inferences `holds` picks, by the provider's call index
+    /// from zero and the request's context. `rest` answers the others.
+    pub fn holding(
+        mut self,
+        holds: impl Fn(usize, &Context) -> bool + Send + Sync + 'static,
+        rest: Arc<ScriptedProvider>,
+    ) -> Self {
+        self.rest = Some((Box::new(holds), rest));
+        self
+    }
+
+    /// Give each held inference `script`'s answer to it as
+    /// [`Inference::source`], taken from the script when the request arrives.
+    /// Such an inference ends its stream when the test drops it, so a failed
+    /// assertion does not leave the stream's consumer waiting.
+    pub fn sourced(mut self, script: Arc<ScriptedProvider>) -> Self {
+        self.source = Some(script);
+        self
+    }
+
+    /// A switch that makes the next inference panic in the provider. The
+    /// panic clears it.
+    pub fn panic_next(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.panic_next)
+    }
+}
+
+impl Provider for HeldProvider {
+    fn supports_freeform_tools(&self) -> bool {
+        self.freeform
+    }
+
+    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
+        panic!("the agent supplies simple stream options");
+    }
+
+    fn stream_simple(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &SimpleStreamOptions,
+    ) -> AssistantMessageEventStream {
+        assert!(
+            !self.panic_next.swap(false, Ordering::SeqCst),
+            "injected provider panic"
+        );
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((holds, rest)) = &self.rest
+            && !holds(call, context)
+        {
+            return rest.stream_simple(model, context, options);
+        }
+        let stream = AssistantMessageEventStream::new();
+        if self.started {
+            stream.push(AssistantMessageEvent::Start {
+                partial: finalized_text_message(""),
+            });
+        }
+        let source = self
+            .source
+            .as_ref()
+            .map(|script| script.stream_simple(model, context, options));
+        assert!(
+            self.requests
+                .send(Inference {
+                    context: context.clone(),
+                    cache_key: options.base.session_id.clone(),
+                    stream: stream.clone(),
+                    cancel: options.base.cancel.clone().expect("turn cancellation"),
+                    _end: source.is_some().then(|| EndsOnDrop(stream.clone())),
+                    source,
+                })
+                .is_ok()
+        );
+        stream
+    }
+}
+
+/// A provider that keeps the context of every request it passes on to the
+/// one it wraps, in the order they were asked.
+///
+/// It reports the default tool capabilities, not the wrapped provider's.
+pub struct Recording {
+    inner: Arc<dyn Provider>,
+    pub contexts: Arc<StdMutex<Vec<Context>>>,
+}
+
+impl Recording {
+    pub fn new(inner: Arc<dyn Provider>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            contexts: Arc::default(),
+        })
+    }
+}
+
+impl Provider for Recording {
+    fn stream(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.contexts.lock().unwrap().push(context.clone());
+        self.inner.stream(model, context, options)
+    }
+
+    fn stream_simple(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &SimpleStreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.contexts.lock().unwrap().push(context.clone());
+        self.inner.stream_simple(model, context, options)
+    }
+}
+
+/// Wrap the main agent's provider in `run` in a [`Recording`] and return
+/// the contexts it keeps.
+pub fn record_main_requests(run: &StdMutex<RunConfigSnapshot>) -> Arc<StdMutex<Vec<Context>>> {
+    let mut run = run.lock().unwrap();
+    let recording = Recording::new(Arc::clone(&run.main.provider));
+    let contexts = Arc::clone(&recording.contexts);
+    run.main.provider = recording;
+    contexts
+}
+
+/// The open stream of an inference [`HoldFirst`] held, and the cancellation
+/// of the turn that asked.
+pub type HeldStream = (AssistantMessageEventStream, CancellationToken);
+
+/// Hands the first inference to the test, which answers it with a message of
+/// its own, and passes every other one to `provider`. The held request's
+/// context is recorded with the rest, and it takes nothing from the script
+/// behind `provider`.
+///
+/// With a `task`, the inference held is the first whose context has a user
+/// message with exactly that text, which picks out the sub-agent given it.
+/// The agent supplies simple stream options, so [`Provider::stream`] panics.
+pub struct HoldFirst {
+    pub provider: Arc<Recording>,
+    pub ready: StdMutex<Option<oneshot::Sender<HeldStream>>>,
+    pub task: Option<&'static str>,
+}
+
+impl Provider for HoldFirst {
+    fn stream(&self, _: &ModelInfo, _: &Context, _: &StreamOptions) -> AssistantMessageEventStream {
+        panic!("the agent supplies simple stream options");
+    }
+
+    fn stream_simple(
+        &self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &SimpleStreamOptions,
+    ) -> AssistantMessageEventStream {
+        let matches_task = self.task.is_none_or(|task| {
+            context.messages.iter().any(|message| {
+                matches!(message, Message::User(user)
+                if user.content.iter().any(|content| {
+                    matches!(content, UserContent::Text(text) if text.text == task)
+                }))
+            })
+        });
+        let ready = matches_task
+            .then(|| self.ready.lock().unwrap().take())
+            .flatten();
+        if let Some(ready) = ready {
+            self.provider.contexts.lock().unwrap().push(context.clone());
+            let stream = AssistantMessageEventStream::new();
+            assert!(
+                ready
+                    .send((
+                        stream.clone(),
+                        options.base.cancel.clone().expect("turn cancellation")
+                    ))
+                    .is_ok()
+            );
+            stream
+        } else {
+            self.provider.stream_simple(model, context, options)
+        }
+    }
 }
 
 /// Give the main agent a prompt the way a host gives one to a busy agent:
@@ -1437,6 +1778,20 @@ fn renumber(masked: Option<&Vec<usize>>, index: Option<usize>) -> Option<usize> 
         return None;
     }
     Some(index - masked.iter().filter(|&&position| position < index).count())
+}
+
+/// The tools the main transcript's cells name, in order.
+pub fn main_tools(state: &CanonicalState) -> Vec<String> {
+    state
+        .agent(AgentId::Main)
+        .expect("a main transcript")
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CanonicalEntry::Tool { tool, .. } => Some(tool.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Assert two canonical states are equal, reporting a mismatch as two

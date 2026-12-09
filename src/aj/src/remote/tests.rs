@@ -35,10 +35,11 @@ use aj_app::host::{AttachRequest, Attachment, Command, CommandOutcome, HostSetup
 use aj_app::session_setup::RunConfigSnapshot;
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{
-    CanonicalAgent, CanonicalEntry, CanonicalState, ConvergentState, assert_canonical_eq,
-    assert_convergent_eq, assert_no_dangling, finalized_text_message, queue_follow_up, queued_kind,
-    scripted_model_info,
+    CanonicalAgent, CanonicalEntry, CanonicalState, ConvergentState, HeldProvider, Inference,
+    assert_canonical_eq, assert_convergent_eq, assert_no_dangling, calling, finalized_text_message,
+    harness_config, main_tools, queue_follow_up, queued_kind, scripted_model_info, sub_agent_turn,
 };
+pub(crate) use aj_app::test_support::{scripted, snapshot};
 use aj_conf::{Config, ConfigLayer};
 use aj_models::auth::AuthStorage;
 use aj_models::provider::Provider;
@@ -445,17 +446,6 @@ fn settings() -> AgentSettings {
     }
 }
 
-pub(crate) fn scripted(
-    messages: Vec<AssistantMessage>,
-    chunk_size: usize,
-    chunk_delay: Duration,
-) -> Arc<ScriptedProvider> {
-    Arc::new(
-        ScriptedProvider::from_messages(messages, chunk_size, chunk_delay)
-            .on_exhausted(ExhaustedBehavior::Panic),
-    )
-}
-
 /// In-process account of every provider call made by an observed fixture.
 ///
 /// The count advances before delegation so an exhausted scripted provider is
@@ -542,17 +532,6 @@ fn observed_scripted(
     (provider, observation)
 }
 
-/// The config a test host reads, with bash's spill files aimed inside `dir`.
-///
-/// A background task's spill is persisted by contract, so left at the ambient
-/// temp directory it would outlive the test that started the task.
-fn harness_config(dir: &TempDir) -> Config {
-    Config {
-        spill_dir: Some(dir.path().join("spill").to_string_lossy().into_owned()),
-        ..Config::default()
-    }
-}
-
 /// The process-wide handles a test host is built over: the config its sessions
 /// read, and the layers a persisting settings change would write.
 ///
@@ -628,27 +607,6 @@ pub(crate) fn host_setup(
     }
 }
 
-pub(crate) fn snapshot(provider: Arc<dyn Provider>) -> RunConfigSnapshot {
-    {
-        let main = aj_app::session_setup::ModelConfig {
-            provider,
-            model_info: Arc::new(scripted_model_info()),
-            stream_options: aj_models::types::StreamOptions::default(),
-            thinking: None,
-            thinking_display: None,
-            speed: None,
-            model_key: ("scripted".to_string(), "scripted".to_string()),
-        };
-        RunConfigSnapshot {
-            oracle: main.clone(),
-            main,
-            accounts: Default::default(),
-            session_id: None,
-            tasks_dir: None,
-        }
-    }
-}
-
 /// The one row in the host's catalog: a real API, so a model change resolves
 /// a provider, with credentials that resolve lazily and are never needed
 /// because no turn runs after a switch to it.
@@ -668,19 +626,6 @@ fn catalog_model() -> ModelInfo {
     }
 }
 
-/// A message that calls `tool` and stops for its result.
-fn calling(text: &str, call_id: &str, tool: &str, args: serde_json::Value) -> AssistantMessage {
-    let mut message = finalized_text_message(text);
-    message.content.push(AssistantContent::ToolCall(ToolCall {
-        is_raw: false,
-        id: call_id.to_string(),
-        name: tool.to_string(),
-        arguments: args,
-    }));
-    message.stop_reason = StopReason::ToolUse;
-    message
-}
-
 /// A turn that reads the goal, then answers.
 fn tool_turn() -> Vec<AssistantMessage> {
     vec![
@@ -691,21 +636,6 @@ fn tool_turn() -> Vec<AssistantMessage> {
             serde_json::json!({}),
         ),
         finalized_text_message("nothing on it"),
-    ]
-}
-
-/// A turn that delegates to a blocking sub-agent, then answers. Parent and
-/// child share the provider, so the scripts are consumed in run order.
-fn sub_agent_turn() -> Vec<AssistantMessage> {
-    vec![
-        calling(
-            "delegating that",
-            "call-sub",
-            "agent",
-            serde_json::json!({"task": "look into it"}),
-        ),
-        finalized_text_message("the sub found nothing"),
-        finalized_text_message("nothing to report"),
     ]
 }
 
@@ -1132,80 +1062,22 @@ impl BashGate {
     }
 }
 
-// The parent cannot infer again until Bash is released, so the second
-// call belongs to the child. The test owns its generated stream so it can
-// hold or finish the report independently of scheduler timing.
-struct HeldChildProvider {
-    inner: Arc<ScriptedProvider>,
-    calls: AtomicUsize,
-    child: StdMutex<Option<tokio::sync::oneshot::Sender<HeldInference>>>,
-}
-
-struct HeldInference {
-    source: AssistantMessageEventStream,
-    output: AssistantMessageEventStream,
-}
-
-impl Drop for HeldInference {
-    fn drop(&mut self) {
-        // A failed assertion must not leave the child's consumer waiting.
-        self.output.end();
-    }
-}
-
-impl HeldChildProvider {
-    fn new(
-        script: Vec<AssistantMessage>,
-    ) -> (Arc<Self>, tokio::sync::oneshot::Receiver<HeldInference>) {
-        let (child, received) = tokio::sync::oneshot::channel();
-        (
-            Arc::new(Self {
-                inner: scripted(script, 1, Duration::ZERO),
-                calls: AtomicUsize::new(0),
-                child: StdMutex::new(Some(child)),
-            }),
-            received,
-        )
-    }
-}
-
-impl Provider for HeldChildProvider {
-    fn stream(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &StreamOptions,
-    ) -> AssistantMessageEventStream {
-        let source = self.inner.stream(model, context, options);
-        if self.calls.fetch_add(1, Ordering::SeqCst) != 1 {
-            return source;
-        }
-        let output = AssistantMessageEventStream::new();
-        let held = HeldInference {
-            source,
-            output: output.clone(),
-        };
-        assert!(
-            self.child
-                .lock()
-                .expect("child sender mutex")
-                .take()
-                .expect("one child inference")
-                .send(held)
-                .is_ok(),
-            "the test is waiting for the child inference",
-        );
-        output
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.stream(model, context, &options.base)
-    }
+/// A provider over `script` that holds its second inference. The parent
+/// cannot infer again until Bash is released, so the second call belongs to
+/// the child. The test owns its generated stream so it can hold or finish
+/// the report independently of scheduler timing.
+fn held_child(
+    script: Vec<AssistantMessage>,
+) -> (
+    Arc<HeldProvider>,
+    tokio::sync::mpsc::UnboundedReceiver<Inference>,
+) {
+    let script = scripted(script, 1, Duration::ZERO);
+    let (provider, received) = HeldProvider::new();
+    let provider = provider
+        .holding(|call, _| call == 1, Arc::clone(&script))
+        .sourced(script);
+    (Arc::new(provider), received)
 }
 
 /// A turn that spawns a background sub-agent alongside a gated foreground
@@ -1741,20 +1613,6 @@ fn assert_converged_across_a_cut(remote: &Attached, oracle: &Attached, context: 
     assert_convergent_eq(&remote.convergent(), &oracle.convergent(), context);
     assert_no_dangling(&remote.chat);
     assert_no_dangling(&oracle.chat);
-}
-
-/// The tools the main transcript's cells name, in order.
-fn main_tools(state: &CanonicalState) -> Vec<String> {
-    state
-        .agent(AgentId::Main)
-        .expect("a main transcript")
-        .entries
-        .iter()
-        .filter_map(|entry| match entry {
-            CanonicalEntry::Tool { tool, .. } => Some(tool.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The text of every finalized assistant row in the main transcript, in
@@ -5641,7 +5499,7 @@ async fn a_cut_with_a_tool_and_a_sub_agent_running_converges() {
 
     let mut bash = BashGate::new().await;
     let command = bash.command();
-    let (provider, received) = HeldChildProvider::new(running_tool_and_sub_turn(
+    let (provider, mut received) = held_child(running_tool_and_sub_turn(
         "the sub reporting back",
         &command,
     ));
@@ -5652,15 +5510,15 @@ async fn a_cut_with_a_tool_and_a_sub_agent_running_converges() {
     fixture.prompt(&session, "do both").await;
 
     bash.wait_until_blocked().await;
-    let mut child = bounded("the child inference", received)
+    let mut child = bounded("the child inference", received.recv())
         .await
         .expect("the child requested its report");
     loop {
-        let event = bounded("the child's first text delta", child.source.next())
+        let event = bounded("the child's first text delta", child.source().next())
             .await
             .expect("the child's report contains text");
         let started = matches!(event, AssistantMessageEvent::TextDelta { .. });
-        child.output.push(event);
+        child.stream.push(event);
         if started {
             break;
         }
@@ -5696,8 +5554,8 @@ async fn a_cut_with_a_tool_and_a_sub_agent_running_converges() {
         "the sub-agent's bracket is still open and its clock still running",
     );
 
-    while let Some(event) = bounded("the rest of the child's report", child.source.next()).await {
-        child.output.push(event);
+    while let Some(event) = bounded("the rest of the child's report", child.source().next()).await {
+        child.stream.push(event);
     }
     oracle
         .pump_until("the sub-agent to conclude", |frame| {
@@ -5794,43 +5652,6 @@ async fn a_task_that_ended_while_away_reads_as_ended_from_caught_up() {
     fixture.shutdown().await;
 }
 
-/// Answers the first inference from its script and leaves every later one
-/// open, so the turn that asked stays in it until it is cancelled. Each
-/// open one is handed to the test.
-struct HoldsAfterFirst {
-    first: Arc<ScriptedProvider>,
-    calls: AtomicUsize,
-    held: tokio::sync::mpsc::UnboundedSender<AssistantMessageEventStream>,
-}
-
-impl Provider for HoldsAfterFirst {
-    fn stream(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &StreamOptions,
-    ) -> AssistantMessageEventStream {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return self.first.stream(model, context, options);
-        }
-        let stream = AssistantMessageEventStream::new();
-        stream.push(aj_models::streaming::AssistantMessageEvent::Start {
-            partial: finalized_text_message(""),
-        });
-        let _ = self.held.send(stream.clone());
-        stream
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.stream(model, context, &options.base)
-    }
-}
-
 /// The footer row a client with this chat model draws.
 fn footer_row(chat: &mut ChatState) -> String {
     use std::cell::RefCell;
@@ -5890,12 +5711,14 @@ async fn the_footer_counts_waiting_task_notifications_locally_and_remotely() {
         }
     };
 
-    let (held, mut inferences) = tokio::sync::mpsc::unbounded_channel();
-    let provider = Arc::new(HoldsAfterFirst {
-        first: scripted(vec![background_task_turn().remove(0)], 0, Duration::ZERO),
-        calls: AtomicUsize::new(0),
-        held,
-    });
+    // The first inference is answered from the script and every later one
+    // is left open, so the turn that asked stays in it until it is
+    // cancelled. Each open one is handed to the test.
+    let (provider, mut inferences) = HeldProvider::new();
+    let provider = Arc::new(provider.started().holding(
+        |call, _| call > 0,
+        scripted(vec![background_task_turn().remove(0)], 0, Duration::ZERO),
+    ));
     let fixture = Fixture::build(provider, IdentityGate::local(), Duration::from_secs(30)).await;
     let session = fixture.create().await;
     let local = || Transport::Local(fixture.host.clone());
@@ -6010,8 +5833,7 @@ async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
 
     let mut bash = BashGate::new().await;
     let command = bash.command();
-    let (provider, received) =
-        HeldChildProvider::new(running_tool_and_sub_turn("done looking", &command));
+    let (provider, mut received) = held_child(running_tool_and_sub_turn("done looking", &command));
     let fixture = Fixture::build(provider, IdentityGate::local(), Duration::from_secs(30)).await;
     let session = fixture.create().await;
     let mut oracle = fixture.oracle(&session).await;
@@ -6020,7 +5842,7 @@ async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
     bash.wait_until_blocked().await;
     // The tool-start event must precede the child's last durable entry, so
     // the cut retains the running cell and its arguments without a backfill.
-    let mut child = bounded("the child inference", received)
+    let mut child = bounded("the child inference", received.recv())
         .await
         .expect("the child requested its report");
     // Disconnect before releasing the held response. Its response and run
@@ -6044,8 +5866,8 @@ async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
     );
 
     // The sub concludes while this client is away.
-    while let Some(event) = bounded("the child's report", child.source.next()).await {
-        child.output.push(event);
+    while let Some(event) = bounded("the child's report", child.source().next()).await {
+        child.stream.push(event);
     }
     oracle
         .pump_until("the sub-agent to conclude", |frame| {
@@ -6164,37 +5986,6 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
     use aj_models::streaming::{AssistantMessageEvent, DoneReason};
     use aj_models::types::UserContent;
 
-    // Each inference is held until the test supplies its result. Capturing the
-    // context proves what the resumed child and waiting parent actually see.
-    struct HeldProvider {
-        calls: tokio::sync::mpsc::UnboundedSender<(Context, AssistantMessageEventStream)>,
-    }
-
-    impl Provider for HeldProvider {
-        fn stream(
-            &self,
-            _model: &ModelInfo,
-            context: &Context,
-            _options: &StreamOptions,
-        ) -> AssistantMessageEventStream {
-            let stream = AssistantMessageEventStream::new();
-            stream.push(AssistantMessageEvent::Start {
-                partial: finalized_text_message(""),
-            });
-            self.calls.send((context.clone(), stream.clone())).unwrap();
-            stream
-        }
-
-        fn stream_simple(
-            &self,
-            model: &ModelInfo,
-            context: &Context,
-            _options: &SimpleStreamOptions,
-        ) -> AssistantMessageEventStream {
-            self.stream(model, context, &StreamOptions::default())
-        }
-    }
-
     fn finish(stream: &AssistantMessageEventStream, message: AssistantMessage) {
         let reason = if message.stop_reason == StopReason::ToolUse {
             DoneReason::ToolUse
@@ -6238,9 +6029,11 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
     for kill in [false, true] {
         let mut outcomes = Vec::new();
         for remote in [false, true] {
-            let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
+            // Each inference is held until the test supplies its result. Its
+            // context proves what the resumed child and waiting parent actually see.
+            let (provider, mut received) = HeldProvider::new();
             let fixture = Fixture::build(
-                Arc::new(HeldProvider { calls }),
+                Arc::new(provider.started()),
                 IdentityGate::local(),
                 Duration::from_secs(30),
             )
@@ -6262,7 +6055,8 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
                 )
                 .await
                 .unwrap();
-            let (_, parent) = bounded("parent inference", received.recv()).await.unwrap();
+            let Inference { stream: parent, .. } =
+                bounded("parent inference", received.recv()).await.unwrap();
             finish(
                 &parent,
                 calling(
@@ -6272,8 +6066,11 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
                     serde_json::json!({"task": "original assignment"}),
                 ),
             );
-            let (child_context, _held_child) =
-                bounded("child inference", received.recv()).await.unwrap();
+            let Inference {
+                context: child_context,
+                stream: _held_child,
+                ..
+            } = bounded("child inference", received.recv()).await.unwrap();
             assert!(has_user_text(&child_context, "original assignment"));
             let AgentEvent::AgentStart {
                 agent_id: child, ..
@@ -6340,7 +6137,11 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
                     )
                     .await
                     .unwrap();
-                let (context, resumed) = bounded("resumed child inference", received.recv())
+                let Inference {
+                    context,
+                    stream: resumed,
+                    ..
+                } = bounded("resumed child inference", received.recv())
                     .await
                     .unwrap();
                 assert!(has_user_text(&context, "original assignment"));
@@ -6353,7 +6154,11 @@ async fn foreground_interruption_resume_and_kill_are_equal_through_both_control_
                     finalized_text_message("completed original report"),
                 );
             }
-            let (context, parent) = bounded("parent receives assignment outcome", received.recv())
+            let Inference {
+                context,
+                stream: parent,
+                ..
+            } = bounded("parent receives assignment outcome", received.recv())
                 .await
                 .unwrap();
             let results: Vec<_> = context

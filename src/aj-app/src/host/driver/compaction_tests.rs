@@ -5,13 +5,7 @@ use aj_agent::events::{AgentEvent, AgentId};
 use aj_agent::goal::GoalAction;
 use aj_agent::queue::PendingKind;
 use aj_agent::tool::TaskStatus;
-use aj_models::provider::Provider;
-use aj_models::registry::ModelInfo;
-use aj_models::streaming::AssistantMessageEventStream;
-use aj_models::types::{
-    AssistantContent, Context, SimpleStreamOptions, StopReason, StreamOptions, ToolCall,
-    UserContent,
-};
+use aj_models::types::{AssistantContent, StopReason, ToolCall, UserContent};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -19,35 +13,9 @@ use crate::host::{Command, HostSetup, SessionHost};
 use crate::session_setup::RunConfigDefaults;
 use crate::settings::ConfigLayers;
 use crate::test_support::{
-    finalized_text_message, queued_kind, queued_text, scripted_run_config_with_window,
+    finalized_text_message, queued_kind, queued_text, record_main_requests,
+    scripted_run_config_with_window,
 };
-
-struct RecordingProvider {
-    inner: Arc<dyn Provider>,
-    requests: Arc<Mutex<Vec<Context>>>,
-}
-
-impl Provider for RecordingProvider {
-    fn stream(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &StreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.requests.lock().unwrap().push(context.clone());
-        self.inner.stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &ModelInfo,
-        context: &Context,
-        options: &SimpleStreamOptions,
-    ) -> AssistantMessageEventStream {
-        self.requests.lock().unwrap().push(context.clone());
-        self.inner.stream_simple(model, context, options)
-    }
-}
 
 // A panic can leave host teardown writing after the test future is dropped.
 // Both guards outlive those tasks, under the scratch runner's owned root.
@@ -146,14 +114,7 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             }
             replies.push(finalized_text_message("finished"));
             let run = scripted_run_config_with_window(replies, 1000);
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            {
-                let mut run = run.lock().unwrap();
-                run.main.provider = Arc::new(RecordingProvider {
-                    inner: Arc::clone(&run.main.provider),
-                    requests: Arc::clone(&requests),
-                });
-            }
+            let requests = record_main_requests(&run);
             let mut config = aj_conf::Config {
                 auto_compact: true,
                 auto_compact_during_turn: true,
@@ -291,14 +252,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
             ],
             1000,
         );
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        {
-            let mut run = run.lock().unwrap();
-            run.main.provider = Arc::new(RecordingProvider {
-                inner: Arc::clone(&run.main.provider),
-                requests: Arc::clone(&requests),
-            });
-        }
+        let requests = record_main_requests(&run);
         let config = aj_conf::Config {
             auto_compact: true,
             auto_compact_during_turn: true,
