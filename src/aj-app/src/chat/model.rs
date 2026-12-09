@@ -705,8 +705,11 @@ impl ChatState {
 
     /// Display runtime at `now`, advancing while the goal is active and an
     /// agent works. The host counts no time an agent spent waiting for the
-    /// user, so the display does not either. Each host snapshot rebases the
-    /// clock onto its reported subtotal.
+    /// user, so the display does not either. The host does count the time
+    /// a background task ran while no agent worked, which the display
+    /// only shows once the task's notification is stored and the host
+    /// reports the larger subtotal. Each host snapshot rebases the clock
+    /// onto its reported subtotal.
     pub fn goal_runtime_seconds(&self, now: Instant) -> u64 {
         self.goal.as_ref().map_or(0, |goal| {
             goal.time_used_seconds.saturating_add(
