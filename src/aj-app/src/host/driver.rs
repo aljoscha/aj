@@ -562,6 +562,7 @@ impl Driver {
     }
 
     async fn pending_run(&self, n: usize) -> anyhow::Result<Option<crate::recovery::PendingRun>> {
+        let turn = self.session.core.journal.turn(AgentId::Sub(n));
         let read = self
             .session
             .core
@@ -572,7 +573,7 @@ impl Driver {
         let read = tokio::task::spawn_blocking(move || read.read()).await??;
         Ok(read
             .agent_branch(AgentId::Sub(n))
-            .and_then(|branch| crate::recovery::pending_run(&branch)))
+            .and_then(|branch| crate::recovery::pending_run(&branch, turn)))
     }
 
     async fn kill_restored(&mut self, n: usize) -> Result<(), HostError> {

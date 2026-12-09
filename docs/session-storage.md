@@ -100,8 +100,10 @@ cancelled turn, the record of a failed compaction, the end of a sub-agent's
 run. A successful sub-agent's final response, idle turn, run-end record, and
 parent notification (when used) commit together. Later turns on that child
 store their responses without ending or reporting the run again. A late kill
-cannot replace a committed successful outcome. Older sessions hold successful runs
-with a final response and no run end. Such a run reads as ended. A turn that
+cannot replace a committed successful outcome. A run that fails ends in one
+commit too: its end record, the stopped turn and the parent notification. So
+an idle sub-agent has no open run. Older sessions hold runs without an end
+record on idle threads, and those are over. A turn that
 ends without such an entry, one cancelled while a tool ran for example,
 has its end stored by its agent in a commit of its own.
 
@@ -231,9 +233,9 @@ in. An open writes what settles the session, in this order:
    foreground agent call for an unfinished run instead gets a non-error
    outstanding-assignment placeholder, not a terminal report.
 3. Unfinished child runs and foreground assignments are preserved. No child
-   is failed merely because its host ended. A run whose last message is
-   a final response has reported, with or without an end record, and the
-   open stores nothing for it
+   is failed merely because its host ended. A run is unfinished when it
+   has no end record and its agent's turn is working or stopped. The open
+   stores nothing for an idle agent's run
    ([sub-agent steering](subagent-steering-spec.md), section 4).
 4. A recorded task whose command ended unwatched has its task notification
    saved and its record removed

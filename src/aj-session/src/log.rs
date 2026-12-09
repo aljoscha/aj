@@ -3813,7 +3813,7 @@ impl SessionLog {
 
     /// The sub-agents owned by the selected Main thread whose thread
     /// holds something an earlier process left: a task record, saved
-    /// pending work, an unfinished run, or a turn stored as working. In ascending order.
+    /// pending work, or a turn that is not stored as idle. In ascending order.
     pub fn sub_agents_with_work(&self) -> Result<Vec<LeftSubAgent>, SessionError> {
         let runs = self.runs();
         let writer = self.store.lock().expect("SQLite mutex poisoned");

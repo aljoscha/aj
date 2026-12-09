@@ -1210,6 +1210,20 @@ impl Agent {
             }
         }
 
+        // A turn that failed may end its run with it. The run's end is
+        // stored first: its commit ends the turn too, so no crash leaves a
+        // run open on a turn that is stored as over. It is also stored
+        // before `AgentEnd` says whether the parent still waits. A store
+        // that refuses it leaves the run open, and whoever joins this turn
+        // tries again and fails over the refusal.
+        if let Some(run) = &self.run
+            && let Err(refused) = run
+                .turn_ended(&*self.store, outcome.as_ref().map(drop))
+                .await
+        {
+            tracing::warn!("could not end the sub-agent's run: {refused:#}");
+        }
+
         // The turn's end is stored before it is announced, so whoever
         // hears of the end finds the agent as it left it. A turn that is
         // dropped or panics never gets here, and whoever joins its task
@@ -1223,18 +1237,6 @@ impl Agent {
             && outcome.is_ok()
         {
             outcome = Err(TurnError::Fatal(error));
-        }
-
-        // A turn that failed may end its run with it. The end is stored
-        // before `AgentEnd` says whether the parent still waits. A store
-        // that refuses it leaves the run open, and whoever joins this turn
-        // tries again and fails over the refusal.
-        if let Some(run) = &self.run
-            && let Err(refused) = run
-                .turn_ended(&*self.store, outcome.as_ref().map(drop))
-                .await
-        {
-            tracing::warn!("could not end the sub-agent's run: {refused:#}");
         }
 
         let waiting = outcome.is_ok() && self.session_state.lock().wait_requested;

@@ -612,7 +612,8 @@ impl SessionCore {
         config: &Config,
         restore: Option<&RestoreContext>,
     ) -> Option<SharedAgent> {
-        let sub = crate::recovery::read_sub_agent_run(runs, n)?;
+        let turn = self.journal.turn(AgentId::Sub(n));
+        let sub = crate::recovery::read_sub_agent_run(runs, n, turn)?;
         let run = SubAgentRun {
             pending_run: sub.pending_run,
             spawned_by_oracle: sub.spawned_by_oracle,

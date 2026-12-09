@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use aj_agent::events::{AgentId, SubAgentConclusion};
 use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::AgentMessage;
-use aj_models::types::{Message, StopReason, ToolResultMessage, UserMessage};
+use aj_models::types::{Message, ToolResultMessage, UserMessage};
 use aj_session::{
     LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
     answer_tool_call, repair_interrupted_tool_uses, unanswered_spawns, unanswered_tool_calls,
@@ -97,14 +97,18 @@ pub(crate) struct PendingRun {
     pub task: String,
 }
 
-pub(crate) fn pending_run(branch: &aj_session::BranchView) -> Option<PendingRun> {
+/// The run `branch` leaves open, for a sub-agent whose turn is `turn`: one
+/// without an end record whose agent is not idle.
+///
+/// A run ends in the commit that ends its last turn, so an idle agent has
+/// no open run. Hosts before that rule left runs without an end record,
+/// all of them idle, and those are over.
+pub(crate) fn pending_run(branch: &aj_session::BranchView, turn: TurnState) -> Option<PendingRun> {
     let ended = branch
         .entries()
         .iter()
         .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }));
-    // A final response is committed with its run's end. Hosts before that
-    // stored no end for a run that succeeded, and reported it themselves.
-    if ended || reported(branch) {
+    if ended || turn == TurnState::Idle {
         return None;
     }
     branch
@@ -131,7 +135,6 @@ pub(crate) fn pending_run(branch: &aj_session::BranchView) -> Option<PendingRun>
 /// 2. The main agent's tool calls without a result are answered
 ///    (`docs/principles.md`, "Only the user restarts work").
 /// 3. Unfinished sub-agent runs are preserved and their open calls answered.
-///    A saved final response awaiting its report is finalized without inference.
 /// 4. Each task record that ended unwatched has its notification saved and
 ///    its record removed, in one transaction.
 /// 5. Everything is read back: transcripts and the commands still
@@ -167,7 +170,7 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
         let n = sub.agent_id;
         let settled = restore_sub_agent(log, n);
         match settled {
-            Ok(turn) => left.push((n, turn == TurnState::Interrupted)),
+            Ok(turn) => left.push((n, turn)),
             Err(error) => {
                 skip_or_fail(n, error.into())?;
                 skipped.push(n);
@@ -183,11 +186,12 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     if log.turn(main) == TurnState::Interrupted {
         recovered.interrupted.push(main);
     }
-    for (n, interrupted) in left {
+    for (n, turn) in left {
+        let interrupted = turn == TurnState::Interrupted;
         let mut agent = RecoveredAgent::default();
         settle_tasks(log, AgentId::Sub(n), &mut agent);
         let runs = log.branch(AgentId::Sub(n)).map_err(anyhow::Error::from);
-        match runs.map(|runs| read_sub_agent(&runs, n, agent)) {
+        match runs.map(|runs| read_sub_agent(&runs, n, turn, agent)) {
             Ok(Some(sub))
                 if interrupted
                     || sub.pending_run.is_some()
@@ -227,13 +231,18 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
 /// an agent from it, from `runs`, a read of its runs there (see
 /// [`SessionLog::branch_read`]). `None` when the branch shows no run of
 /// it.
-pub fn read_sub_agent_run(runs: &LogSnapshot, n: usize) -> Option<RecoveredSubAgent> {
-    read_sub_agent(runs, n, RecoveredAgent::default())
+pub fn read_sub_agent_run(
+    runs: &LogSnapshot,
+    n: usize,
+    turn: TurnState,
+) -> Option<RecoveredSubAgent> {
+    read_sub_agent(runs, n, turn, RecoveredAgent::default())
 }
 
 fn read_sub_agent(
     runs: &LogSnapshot,
     n: usize,
+    turn: TurnState,
     mut agent: RecoveredAgent,
 ) -> Option<RecoveredSubAgent> {
     let run = runs.agent_branch(AgentId::Sub(n))?;
@@ -248,7 +257,7 @@ fn read_sub_agent(
     Some(RecoveredSubAgent {
         agent,
         spawned_by_oracle,
-        pending_run: pending_run(&run),
+        pending_run: pending_run(&run, turn),
     })
 }
 
@@ -488,25 +497,6 @@ pub(crate) fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
     Ok(())
 }
 
-// A report belongs to the durable run, not its compacted model context.
-// Ignore audit-only messages, but not input delivered after a final response.
-fn last_run_message(run: &aj_session::BranchView) -> Option<&AgentMessage> {
-    run.entries()
-        .iter()
-        .rev()
-        .find_map(|entry| match &entry.entry {
-            LogEntryKind::Message { message } if message.is_model_input() => Some(message),
-            _ => None,
-        })
-}
-
-/// Whether the run's last message is a response that ended its turn.
-fn reported(run: &aj_session::BranchView) -> bool {
-    last_run_message(run).is_some_and(|message| {
-        matches!(message.as_stored_wire(), Some(Message::Assistant(response)) if response.ends_turn())
-    })
-}
-
 /// Fail a restored run and queue its report in the same commit. The end
 /// record is the durable once-only guard, including a reopen before
 /// delivery: a run that has ended is left as it is.
@@ -515,10 +505,11 @@ pub(crate) fn fail_restored_run(
     n: usize,
     failure: &str,
 ) -> Result<(), SessionError> {
+    let turn = log.turn(AgentId::Sub(n));
     let read = log.branch(AgentId::Sub(n))?;
     let pending = read
         .agent_branch(AgentId::Sub(n))
-        .is_some_and(|run| pending_run(&run).is_some());
+        .is_some_and(|run| pending_run(&run, turn).is_some());
     if pending {
         let notice = aj_agent::run_report_notice(n, SubAgentConclusion::Failed, failure);
         log.append_subagent_end(n, SubAgentConclusion::Failed, failure, Some(&notice))?;
@@ -535,32 +526,12 @@ pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnSt
     let Some(run) = read.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
-    let pending = pending_run(&run);
-    let mut turn = log.pick_up_turn(n)?;
-    if let Some(pending) = pending {
+    let turn = log.pick_up_turn(n)?;
+    if let Some(pending) = pending_run(&run, turn) {
         let messages = run.agent_messages();
         if pending.background && turn == TurnState::Stopped {
             fail_restored_run(log, n, "sub-agent cancelled by user")?;
             return Ok(TurnState::Stopped);
-        }
-        // A failed turn can save its idle mark before its caller/host saves
-        // the run's end. Deliver a recorded terminal error without rerunning
-        // it. With no terminal response, idle still leaves an unfinished run.
-        if turn == TurnState::Idle {
-            if let Some(Message::Assistant(response)) =
-                last_run_message(&run).and_then(AgentMessage::as_stored_wire)
-                && response.stop_reason == StopReason::Error
-            {
-                let error = response
-                    .error
-                    .as_ref()
-                    .map(|error| error.message.as_str())
-                    .unwrap_or("sub-agent turn failed before reporting");
-                fail_restored_run(log, n, error)?;
-                return Ok(TurnState::Stopped);
-            }
-            turn = TurnState::Interrupted;
-            log.set_turn(AgentId::Sub(n), turn)?;
         }
         // A spawn is durable before the initial prompt. Restore the original
         // assignment, not a context-free Continue, if the host ended in between.

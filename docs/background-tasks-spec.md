@@ -295,8 +295,8 @@ An unfinished child run is preserved without a terminal parent notification.
 Session Continue resumes its interrupted turn, whether it began in the
 foreground or background. Finished and explicitly stopped children are not
 auto-resumed. Preserved background runs do not block parent inference.
-A child whose last message is a completed response has reported, with or
-without an end record, and recovery stores nothing for it. Repeated recovery
+A run is unfinished when it has no end record and its agent's turn is
+working or stopped. Recovery stores nothing for an idle child. Repeated recovery
 does not duplicate an end record or a notification
 ([sub-agent steering](subagent-steering-spec.md), section 4).
 

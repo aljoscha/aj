@@ -92,9 +92,9 @@ impl TurnState {
 /// and leaves it stopped: what waits for the agent would be taken into
 /// the context that could not be compacted.
 ///
-/// A sub-agent can be idle while its run still owes a report. Recovery
-/// finds that obligation by the missing run-end record, not by turn state.
-/// A run that ends failed leaves the agent stopped.
+/// A run ends in the commit that ends its last turn: its report leaves
+/// the agent idle, and a run that ends failed leaves it stopped. So an idle
+/// sub-agent has no open run.
 ///
 /// A turn that ends any other way, a failure or a cancel while tools ran
 /// for example, has its end stored by its agent (see

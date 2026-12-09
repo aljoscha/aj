@@ -113,9 +113,7 @@ const USAGE_SQL: &str = "SELECT seq, json_extract(entry, '$.message.usage'),
 const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM threads th
              INDEXED BY threads_session
              WHERE th.session = ?1 AND th.kind = 'sub' AND (
-                 th.turn = 'working'
-                 OR NOT EXISTS (SELECT 1 FROM entries e
-                                WHERE e.thread = th.id AND e.type = 'sub_agent_end')
+                 th.turn <> 'idle'
                  OR EXISTS (SELECT 1 FROM tasks t
                             WHERE t.session = th.session AND t.thread = th.id)
                  OR EXISTS (SELECT 1 FROM pending p
@@ -3344,7 +3342,7 @@ mod tests {
             (USAGE_SQL.to_owned(), "INDEX entries_usage"),
             (
                 SUB_THREADS_WITH_WORK_SQL.to_owned(),
-                "INDEX entries_run_end",
+                "INDEX threads_session",
             ),
         ] {
             let plan = plan(&store, &sql);

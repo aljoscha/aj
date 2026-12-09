@@ -2612,25 +2612,17 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
         (Interrupted, vec![])
     );
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
-    // A completed turn stays idle across reopen, but its missing run-end
-    // record still makes it a recovery candidate.
+    // A completed turn stays idle across reopen, and an idle agent has
+    // nothing left for a later process, with or without a run-end record.
     log.append(AgentId::Sub(2), answer()).unwrap();
     drop(log);
     drop(journal);
     let mut log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.pick_up_turn(2).unwrap(), Idle);
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "idle"]);
-    assert_eq!(
-        log.sub_agents_with_work().unwrap(),
-        [aj_session::LeftSubAgent {
-            agent_id: 2,
-            working: false,
-        }],
-        "an idle turn still owes its run's completion"
-    );
+    assert!(log.sub_agents_with_work().unwrap().is_empty());
     log.append_subagent_end(2, completed, "report", None)
         .unwrap();
-    assert!(log.sub_agents_with_work().unwrap().is_empty());
     log.set_turn(Sub(2), Working).unwrap();
     drop(log);
 

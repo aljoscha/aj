@@ -1603,34 +1603,48 @@ async fn continue_recovers_a_spawn_before_its_first_prompt() {
     revived.host.shutdown().await;
 }
 
-/// A host from before a final response committed with its run's end left
-/// a run that succeeded without an end record, and reported it itself.
-/// Opening such a session stores nothing and reports nothing again.
+/// A run ends in the commit that ends its last turn, so an idle sub-agent
+/// has nothing to pick up. Hosts before that rule left runs without an end
+/// record on an idle thread, however the run went. Opening such a session
+/// stores nothing, reports nothing and offers nothing to continue.
 #[tokio::test]
-async fn an_open_does_not_report_a_finished_run_without_an_end_record() {
-    let (harness, session, _running) = background_run().await;
-    harness.host.shutdown().await;
-    {
-        let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
-        log.append(
-            AgentId::Sub(1),
-            aj_session::LogEntryKind::Message {
-                message: aj_agent::message::AgentMessage::wire(Message::Assistant(
-                    finalized_text_message("the original report"),
-                )),
-            },
-        )
-        .unwrap();
-        log.set_turn(AgentId::Sub(1), aj_session::TurnState::Idle)
-            .unwrap();
+async fn an_open_leaves_an_idle_run_without_an_end_record_alone() {
+    let mut failed = finalized_text_message("partial");
+    failed.stop_reason = StopReason::Error;
+    let calling = calling("checking", "unanswered", "bash", serde_json::json!({}));
+    // The last message of the run: its report, a failure, a call nothing
+    // answered, or the prompt it started with.
+    let endings = [
+        Some(finalized_text_message("the original report")),
+        Some(failed),
+        Some(calling),
+        None,
+    ];
+    for last in endings {
+        let (harness, session, _running) = background_run().await;
+        harness.host.shutdown().await;
+        {
+            let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
+            if let Some(last) = last {
+                let message = aj_agent::message::AgentMessage::wire(Message::Assistant(last));
+                log.append(
+                    AgentId::Sub(1),
+                    aj_session::LogEntryKind::Message { message },
+                )
+                .unwrap();
+            }
+            log.set_turn(AgentId::Sub(1), aj_session::TurnState::Idle)
+                .unwrap();
+        }
+        let before = harness.persistence.stored_rows(&session);
+        let (revived, mut requests) = held_over(&harness);
+        let _client = Client::attach(&revived.host, &session).await;
+        assert!(requests.try_recv().is_err());
+        assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
+        assert_eq!(revived.persistence.stored_rows(&session), before);
+        revived.host.shutdown().await;
+        assert!(left(&revived, &session).is_empty(), "a turn was reopened");
     }
-    let before = harness.persistence.stored_rows(&session);
-    let (revived, mut requests) = held_over(&harness);
-    let _client = Client::attach(&revived.host, &session).await;
-    assert!(requests.try_recv().is_err());
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
-    assert_eq!(revived.persistence.stored_rows(&session), before);
-    revived.host.shutdown().await;
 }
 
 #[tokio::test]
@@ -1778,8 +1792,12 @@ async fn a_head_switch_restores_assignments_before_any_parent_prompt() {
     revived.host.shutdown().await;
 }
 
+/// A failed turn ends its run in one commit, which ends the turn too. A
+/// host that dies before it leaves the turn working, and the next host
+/// reads it as interrupted like any other: never as a run left open on a
+/// turn that is stored as over, which nothing would pick up.
 #[tokio::test]
-async fn recovery_delivers_a_failed_turn_whose_run_end_was_not_saved() {
+async fn a_failed_turn_whose_run_end_was_not_saved_is_an_interrupted_turn() {
     let (harness, session) = interrupted_foreground().await;
     let (revived, mut requests) = held_over(&harness);
     let handles = revived.host.local_handles(&session).await.unwrap();
@@ -1799,27 +1817,15 @@ async fn recovery_delivers_a_failed_turn_whose_run_end_was_not_saved() {
     })
     .await;
     revived.persistence.allow_sqlite_pending_writes();
-    assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
     revived.host.shutdown().await;
+
     let (again, mut requests) = held_over(&revived);
-    let mut client = Client::attach(&again.host, &session).await;
+    let _client = Client::attach(&again.host, &session).await;
     assert!(requests.try_recv().is_err());
-    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
+    assert_eq!(stored_count(&again, &session, "sub_agent_end"), 0);
     command(&again, &session, Command::Continue).await;
-    let parent = next(&mut requests).await;
-    assert_ne!(
-        parent.cache_key,
-        Some(format!("{session}:sub:1")),
-        "a recorded terminal failure is delivered, not rerun"
-    );
-    assert!(
-        said(&parent)
-            .iter()
-            .any(|text| text.contains("provider refused the request"))
-    );
-    parent.answer(finalized_text_message("failure received"));
-    client.pump_until_idle().await;
-    assert_eq!(main_notices(&again, &session).await.len(), 1);
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
     again.host.shutdown().await;
 }
 
