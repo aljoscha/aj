@@ -772,7 +772,10 @@ and the goal context a host stores at the start of a turn count nothing and
 are no entry to count from. A host that was gone adds no time, because an
 open pauses the goal before it stores anything else. A goal record holds
 neither number.
-`state` frames carry the usage as of the last response stored. Reopening a session or
+`state` frames carry the usage as of the last entry counted, and the host
+sends one when it changes. A client may show the time running on from there
+while an agent works. That is its approximation, which the host's next number
+replaces. Reopening a session or
 switching heads does not automatically pursue a restored goal. Explicit
 resume is required. Cancelling Main pauses pursuit. Reconnecting to a still
 live session does not pause it. Goal commands do not cancel a turn or its tools.

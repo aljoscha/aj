@@ -43,8 +43,8 @@ pub(super) struct GoalRun {
     /// The failure to commit `wanted` was reported, so a retry that fails
     /// again says nothing more.
     refusal_reported: bool,
-    /// Tokens were counted since clients last saw the goal. Published from
-    /// memory, since clients run their own clock for elapsed time.
+    /// The goal's usage changed since clients last saw it. Published from
+    /// memory. A client's own clock only approximates the time until then.
     unpublished: bool,
     automatic: bool,
     activity: bool,
@@ -211,9 +211,9 @@ impl GoalRun {
         if self.counted.goal.as_ref() != Some(&goal.id) {
             return;
         }
-        goal.tokens_used = self.counted.tokens;
-        goal.time_used_seconds = self.counted.time.as_secs();
-        self.unpublished |= tokens > 0;
+        let used = (self.counted.tokens, self.counted.time.as_secs());
+        self.unpublished |= used != (goal.tokens_used, goal.time_used_seconds);
+        (goal.tokens_used, goal.time_used_seconds) = used;
         if goal.status == GoalStatus::Active
             && self.wanted.is_none()
             && goal

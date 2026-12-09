@@ -397,7 +397,7 @@ impl SessionClient {
                 }
                 self.settings = Some(settings);
                 self.oracle_settings = oracle_settings;
-                chat.note_goal(goal, goal_working);
+                chat.note_goal(goal, goal_working, std::time::Instant::now());
                 if opens_block {
                     self.awaiting_turn_outcome = false;
                     self.turn_outcome = None;
@@ -1241,6 +1241,38 @@ mod tests {
             chat.goal_runtime_seconds(now + Duration::from_secs(3600)),
             0
         );
+    }
+
+    /// The host's subtotal is as of the last entry it counted. A report
+    /// that repeats it leaves the clock running, so the display does not
+    /// step back in the middle of a tool call. One that changes it
+    /// replaces what the clock had added.
+    #[test]
+    fn a_repeated_goal_report_keeps_the_clock_and_a_changed_one_restarts_it() {
+        use aj_agent::goal::{Goal, GoalStatus};
+        use std::time::{Duration, Instant};
+        let mut chat = chat();
+        let reported = |seconds| {
+            Some(Goal {
+                id: "g".into(),
+                objective: "finish".into(),
+                status: GoalStatus::Active,
+                token_budget: None,
+                tokens_used: 20,
+                time_used_seconds: seconds,
+            })
+        };
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        chat.note_goal(reported(90), true, start);
+        chat.note_goal(reported(90), true, after(60));
+        assert_eq!(chat.goal_runtime_seconds(after(70)), 90 + 70);
+        chat.note_goal(reported(150), true, after(70));
+        assert_eq!(chat.goal_runtime_seconds(after(80)), 150 + 10);
+        // An agent that went idle and works again starts the clock anew.
+        chat.note_goal(reported(150), false, after(80));
+        chat.note_goal(reported(150), true, after(200));
+        assert_eq!(chat.goal_runtime_seconds(after(205)), 150 + 5);
     }
 
     #[test]

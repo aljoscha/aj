@@ -693,23 +693,31 @@ impl ChatState {
         self.history_starts.insert(agent, start);
     }
 
-    /// Take the goal as the host reports it. `working` says whether an
-    /// agent of the session has a turn in flight.
-    pub(crate) fn note_goal(&mut self, goal: Option<Goal>, working: bool) {
-        self.goal_clock = goal
-            .as_ref()
-            .is_some_and(|goal| working && goal.status == GoalStatus::Active)
-            .then(Instant::now);
+    /// Take the goal as the host reports it at `now`. `working` says
+    /// whether an agent of the session has a turn in flight.
+    ///
+    /// The clock restarts only when the report changed. The host's
+    /// subtotal is as of the last entry it counted, so a report that
+    /// repeats it says nothing new, and restarting on it would take back
+    /// the time shown since.
+    pub(crate) fn note_goal(&mut self, goal: Option<Goal>, working: bool, now: Instant) {
+        let active = |goal: &Goal| goal.status == GoalStatus::Active;
+        if !(working && goal.as_ref().is_some_and(active)) {
+            self.goal_clock = None;
+        } else if self.goal != goal || self.goal_clock.is_none() {
+            self.goal_clock = Some(now);
+        }
         self.goal = goal;
     }
 
-    /// Display runtime at `now`, advancing while the goal is active and an
-    /// agent works. The host counts no time an agent spent waiting for the
-    /// user, so the display does not either. The host does count the time
-    /// a background task ran while no agent worked, which the display
-    /// only shows once the task's notification is stored and the host
-    /// reports the larger subtotal. Each host snapshot rebases the clock
-    /// onto its reported subtotal.
+    /// Display runtime at `now`: the host's subtotal, plus the time since
+    /// it was reported while the goal is active and an agent works. That
+    /// addition is an approximation of what the host will count, and the
+    /// host's next subtotal replaces it. The host counts no time an agent
+    /// spent waiting for the user, so the display does not either. The
+    /// host does count the time a background task ran while no agent
+    /// worked, which the display shows only once the task's notification
+    /// is stored and the host reports the larger subtotal.
     pub fn goal_runtime_seconds(&self, now: Instant) -> u64 {
         self.goal.as_ref().map_or(0, |goal| {
             goal.time_used_seconds.saturating_add(
