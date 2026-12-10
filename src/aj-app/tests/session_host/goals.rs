@@ -96,8 +96,14 @@ async fn seed_goal(
     let handles = h.host.local_handles(session).await.unwrap();
     let mut last = None;
     for entry in entries {
-        let stored = |log: &mut SessionLog| log.append(AgentId::Main, entry.clone());
-        last = Some(handles.journal.record(stored).await.unwrap().id);
+        last = Some(
+            handles
+                .journal
+                .record(|log| log.append(AgentId::Main, entry.clone()))
+                .await
+                .unwrap()
+                .id,
+        );
     }
     last.expect("a goal record")
 }
@@ -719,6 +725,15 @@ async fn goal_pause_and_clear_leave_the_current_inference_running() {
     for clear in [false, true] {
         let (h, provider) = recorded(Vec::new());
         let session = h.create().await;
+        h.host
+            .command(
+                &session,
+                Command::Tag {
+                    tag: Some("goal cancellation fixture".into()),
+                },
+            )
+            .await
+            .unwrap();
         let held = hold_first(&h, &session, Arc::clone(&provider)).await;
         let mut events = h.host.attach(&[attach_request(&session)]).await.unwrap();
         frames_until(&mut events, "attach", |frame| {
@@ -888,17 +903,18 @@ async fn goal_edit_preserves_stopped_states_and_reactivates_completed_work_with_
             status: initial,
             token_budget: Some(100),
         };
-        let seed = seed_goal(&h, &session, &original, spent).await;
-        h.host
-            .command(
-                &session,
-                Command::Head {
-                    target: HeadTarget::Entry(seed),
-                    changes: Default::default(),
-                },
-            )
+        seed_goal(&h, &session, &original, spent).await;
+        let run = h
+            .host
+            .local_handles(&session)
             .await
-            .unwrap();
+            .unwrap()
+            .run_config
+            .lock()
+            .unwrap()
+            .clone();
+        h.host.shutdown().await;
+        let h = h.revive_with_run_config(run, None, LIST_WINDOW);
         let edited = action(
             &h.host,
             &session,
@@ -1607,7 +1623,7 @@ async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
 }
 
 #[tokio::test]
-async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a_prompt() {
+async fn goal_reopen_and_fork_pause_without_implicitly_resuming_on_a_prompt() {
     let h = Harness::new(Vec::new());
     let session = h.create().await;
     let seed = GoalRecord {
@@ -1662,18 +1678,23 @@ async fn goal_reopen_and_branch_selection_pause_without_implicitly_resuming_on_a
     action(&revived.host, &session, GoalAction::Resume).await;
     let completed = wait_goal(&revived, &session, GoalStatus::Complete).await;
     assert_eq!(completed.tokens_used, 17);
-    revived
+    let source = branch_address(&revived.host, &session).await;
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Entry(branch_point),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let CommandOutcome::Goal(Some(restored)) = revived
         .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(branch_point),
-                changes: Default::default(),
-            },
-        )
+        .thread_command(&fork, Command::Goal(GoalAction::Get.into()))
         .await
-        .unwrap();
-    let restored = goal(&revived.host, &session).await;
+        .unwrap()
+    else {
+        panic!("fork goal");
+    };
     assert_eq!(restored.status, GoalStatus::Paused);
     assert_eq!(restored.tokens_used, 12);
     assert_eq!(restored.id, seed.id);

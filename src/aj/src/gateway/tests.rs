@@ -637,6 +637,7 @@ impl Fixture {
 /// One session to attach, with no cursor.
 fn attach(session: &str) -> AttachRequest {
     AttachRequest {
+        thread: None,
         session: session.to_string(),
         cursor: None,
     }
@@ -645,6 +646,7 @@ fn attach(session: &str) -> AttachRequest {
 /// One session to attach, offering `cursor`.
 fn attach_at(session: &str, cursor: Cursor) -> AttachRequest {
     AttachRequest {
+        thread: None,
         session: session.to_string(),
         cursor: Some(cursor),
     }
@@ -730,7 +732,7 @@ async fn carried_until(
             match frame.unwrap_or_else(|err| panic!("a good frame: {err}")) {
                 Frame::Event { session, .. } => *carried.events.entry(session).or_default() += 1,
                 Frame::CaughtUp { session, .. } => carried.caught_up.push(session),
-                Frame::Reset { session } => carried.resets.push(session),
+                Frame::Reset { session, .. } => carried.resets.push(session),
                 _ => {}
             }
         }
@@ -744,7 +746,7 @@ fn resets(frames: &[Frame]) -> Vec<String> {
     frames
         .iter()
         .filter_map(|frame| match frame {
-            Frame::Reset { session } => Some(session.clone()),
+            Frame::Reset { session, .. } => Some(session.clone()),
             _ => None,
         })
         .collect()
@@ -1940,7 +1942,7 @@ async fn a_read_reaches_the_host_that_owns_the_session() {
 
     fixture
         .client
-        .tree(&left.namespaced(&session))
+        .session_info(&left.namespaced(&session))
         .await
         .expect("the owning host answers the read");
 
@@ -1948,7 +1950,7 @@ async fn a_read_reaches_the_host_that_owns_the_session() {
     // such session, so its own 404 comes back rather than the owner's answer.
     let err = fixture
         .client
-        .tree(&right.namespaced(&session))
+        .session_info(&right.namespaced(&session))
         .await
         .expect_err("the other host does not hold that session");
     assert_eq!(err.status(), Some(StatusCode::NOT_FOUND), "got {err:?}");
@@ -2049,7 +2051,7 @@ async fn an_id_no_namespace_can_hold_is_a_404() {
     ] {
         let err = fixture
             .client
-            .tree(id)
+            .session_info(id)
             .await
             .expect_err("no session on this gateway");
         assert_eq!(
@@ -2339,7 +2341,11 @@ async fn a_command_to_a_downed_host_answers_503() {
         Some("host_unreachable"),
         "the one status a gateway has that a host does not",
     );
-    let err = fixture.client.tree(&id).await.expect_err("nor can a read");
+    let err = fixture
+        .client
+        .session_info(&id)
+        .await
+        .expect_err("nor can a read");
     assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
 
     fixture.shutdown().await;
@@ -2656,14 +2662,14 @@ async fn gateway_enrollment_refuses_unknown_fields_before_recording() {
     host.stop().await;
 }
 
-/// Protocol-1 dynamic enrollment fails before persistence. Configuration and
+/// Previous-protocol dynamic enrollment fails before persistence. Configuration and
 /// remembered state have different ownership: they remain durable, but a failed
 /// hello cannot settle identity, publish reachability, or earn any routed
 /// request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn protocol_one_hosts_never_become_reachable_or_receive_requests() {
+async fn previous_protocol_hosts_never_become_reachable_or_receive_requests() {
     let (dynamic_url, dynamic_requests, dynamic_server) =
-        counted_protocol_peer(1, "old-dynamic").await;
+        counted_protocol_peer(PROTOCOL_VERSION - 1, "old-dynamic").await;
     let dynamic = Fixture::new(&[]).await;
 
     let response = dynamic.enroll(&dynamic_url).await;
@@ -2671,7 +2677,8 @@ async fn protocol_one_hosts_never_become_reachable_or_receive_requests() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
     assert_eq!(code, "host_unreachable");
     assert!(
-        message.contains("protocol 1") && message.contains(&format!("speaks {PROTOCOL_VERSION}"))
+        message.contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
+            && message.contains(&format!("speaks {PROTOCOL_VERSION}"))
     );
     assert!(
         dynamic.hosts().await.hosts.is_empty(),
@@ -2688,7 +2695,7 @@ async fn protocol_one_hosts_never_become_reachable_or_receive_requests() {
     dynamic_server.abort();
 
     let (configured_url, configured_requests, configured_server) =
-        counted_protocol_peer(1, "old-configured").await;
+        counted_protocol_peer(PROTOCOL_VERSION - 1, "old-configured").await;
     let configured_address = HostAddress::parse(&configured_url).expect("a host address");
     let configured_state = TempDir::new().expect("state");
     std::fs::write(
@@ -2720,8 +2727,10 @@ async fn protocol_one_hosts_never_become_reachable_or_receive_requests() {
         configured_summary
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("protocol 1")
-                && error.contains(&format!("speaks {PROTOCOL_VERSION}"))),
+            .is_some_and(
+                |error| error.contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
+                    && error.contains(&format!("speaks {PROTOCOL_VERSION}"))
+            ),
         "unexpected mismatch: {configured_summary:?}",
     );
     let configured_directory = configured
@@ -2774,7 +2783,7 @@ async fn protocol_one_hosts_never_become_reachable_or_receive_requests() {
     configured_server.abort();
 
     let (remembered_url, remembered_requests, remembered_server) =
-        counted_protocol_peer(1, "old-remembered").await;
+        counted_protocol_peer(PROTOCOL_VERSION - 1, "old-remembered").await;
     let state = TempDir::new().expect("state");
     std::fs::write(
         state.path().join("hosts.json"),
@@ -3912,7 +3921,7 @@ async fn a_create_defaults_to_the_one_enrolled_host() {
     );
     fixture
         .client
-        .tree(&created.id)
+        .session_info(&created.id)
         .await
         .expect("the id a create answers with addresses the session");
 
@@ -5155,6 +5164,7 @@ async fn an_unknown_frame_kind_is_forwarded_with_its_session_rewritten() {
     // has its own reasons to emit one, and that is no reason to swallow this.
     script.push(
         serde_json::to_string(&Frame::Reset {
+            thread: None,
             session: "s-1".to_string(),
         })
         .expect("a reset frame"),
@@ -5226,7 +5236,7 @@ async fn an_unknown_frame_kind_is_forwarded_with_its_session_rewritten() {
         known
             .iter()
             .filter_map(|frame| match frame {
-                Frame::Reset { session } => Some(session.as_str()),
+                Frame::Reset { session, .. } => Some(session.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>(),
@@ -5263,6 +5273,18 @@ async fn a_lost_host_resets_its_own_sessions_and_leaves_the_others_alone() {
     let mut right = Upstream::start().await;
     let doomed = left.create().await;
     let alive = right.create().await;
+    // Host-loss isolation is measured after the healthy thread has its
+    // permanent address, not during its unrelated draft-creation reset.
+    right
+        .host
+        .command(
+            &alive,
+            Command::Tag {
+                tag: Some("healthy".into()),
+            },
+        )
+        .await
+        .unwrap();
     let fixture = Fixture::new(&[&left, &right]).await;
     let (doomed, alive) = (left.namespaced(&doomed), right.namespaced(&alive));
     fixture.row(&doomed).await;
@@ -5586,6 +5608,7 @@ async fn a_client_resumes_incrementally_after_its_host_was_unreachable() {
     let attach_with = |client: &mut SessionClient| {
         client.attach_requested();
         AttachRequest {
+            thread: None,
             session: id.clone(),
             cursor: client.cursor(),
         }
@@ -7060,6 +7083,7 @@ fn fake_settings() -> AgentSettings {
 /// One directory row, as a fake host writes it about its own session.
 fn fake_row(id: &str) -> SessionSummary {
     SessionSummary {
+        threads: Vec::new(),
         id: id.to_string(),
         live: true,
         working: false,
@@ -7102,6 +7126,7 @@ fn deep_block(session: &str, epoch: &str, backfilled: u64) -> Vec<String> {
 /// The `state` frame an attach block opens with.
 fn state_frame(session: &str, epoch: &str) -> String {
     serde_json::to_string(&Frame::State {
+        thread: None,
         turn_interrupted: false,
         session: session.to_string(),
         epoch: epoch.to_string(),
@@ -7122,6 +7147,7 @@ fn state_frame(session: &str, epoch: &str) -> String {
 /// The `caught_up` frame an attach block ends with.
 fn caught_up_frame(session: &str, epoch: &str, last_seq: u64) -> String {
     serde_json::to_string(&Frame::CaughtUp {
+        thread: None,
         session: session.to_string(),
         epoch: epoch.to_string(),
         last_seq,
@@ -7135,6 +7161,7 @@ fn caught_up_frame(session: &str, epoch: &str, last_seq: u64) -> String {
 /// is measured against: it may be neither coalesced nor dropped.
 fn warning_frame(session: &str, epoch: &str, text: &str) -> String {
     serde_json::to_string(&Frame::Event {
+        thread: None,
         session: session.to_string(),
         epoch: epoch.to_string(),
         event: AgentEvent::Warning {
@@ -7149,6 +7176,7 @@ fn warning_frame(session: &str, epoch: &str, text: &str) -> String {
 /// The refusal a host writes instead of a session's attach block.
 fn error_frame(session: &str, code: &str, message: &str) -> String {
     serde_json::to_string(&Frame::Error {
+        thread: None,
         session: session.to_string(),
         code: code.to_string(),
         message: message.to_string(),
@@ -7853,7 +7881,7 @@ async fn a_host_that_answers_nothing_becomes_a_503() {
     let started = std::time::Instant::now();
     let err = fixture
         .client
-        .tree("wedged:2026-01-01-00-00-00-000")
+        .session_info("wedged:2026-01-01-00-00-00-000")
         .await
         .expect_err("the host never answers");
 
@@ -7920,7 +7948,7 @@ async fn a_proxy_deadline_does_not_end_shared_transport_streams() {
     let started = std::time::Instant::now();
     let err = fixture
         .client
-        .tree("wedged:2026-01-01-00-00-00-000")
+        .session_info("wedged:2026-01-01-00-00-00-000")
         .await
         .unwrap_err();
     assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
@@ -8380,6 +8408,164 @@ async fn environment_reads_and_edits_cross_the_gateway() {
             .collect();
         assert_eq!(control.environment(&id).await.unwrap(), expected);
         assert_eq!(host.host.environment(&session).await.unwrap(), expected);
+    }
+    fixture.shutdown().await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_thread_routes_keep_siblings_and_qualify_fork_addresses() {
+    let mut host = Upstream::start().await;
+    let fixture = Fixture::new(&[&host]).await;
+    fixture.until_connected(&host.host_id()).await;
+    let session = host.create().await;
+    host.prompt(&session, "shared base").await;
+    let local_client = RemoteClient::new(&host.address()).unwrap();
+    let mut original_stream = local_client
+        .events(&[AttachRequest {
+            session: session.clone(),
+            thread: None,
+            cursor: None,
+        }])
+        .await
+        .unwrap();
+    let original_thread = bounded("source thread settled", async {
+        let mut caught = false;
+        let mut idle = false;
+        let mut selected = None;
+        loop {
+            match original_stream.recv().await.unwrap().unwrap() {
+                Frame::State {
+                    thread, working, ..
+                } => {
+                    selected = thread;
+                    idle = !working;
+                }
+                Frame::CaughtUp { .. } => caught = true,
+                Frame::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+            if caught && idle {
+                break selected.unwrap();
+            }
+        }
+    })
+    .await;
+    let anchor = host
+        .host
+        .local_handles(&session)
+        .await
+        .unwrap()
+        .journal
+        .lock()
+        .await
+        .head()
+        .unwrap()
+        .clone();
+    let original = aj_wire::ThreadAddress {
+        session: host.namespaced(&session),
+        thread: original_thread,
+    };
+    let fork = fixture
+        .client
+        .fork(
+            &original,
+            &aj_wire::ForkRequest {
+                at: aj_wire::ForkPoint::Entry(anchor),
+                changes: Default::default(),
+                start: aj_wire::ForkStart::Prompt {
+                    input: PromptInput::Text {
+                        text: "sibling-only prompt".into(),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fork.incomplete.is_none());
+    assert_eq!(fork.address.session, original.session);
+    assert_ne!(fork.address.thread, original.thread);
+    let mut stream = fixture
+        .attach(
+            &[original.clone(), fork.address.clone()].map(|address| AttachRequest {
+                session: address.session,
+                thread: Some(address.thread),
+                cursor: None,
+            }),
+        )
+        .await;
+    bounded("both siblings settled through gateway", async {
+        let mut caught = std::collections::BTreeSet::new();
+        let mut idle = std::collections::BTreeSet::new();
+        while caught.len() != 2 || idle.len() != 2 {
+            let frame = stream.recv().await.unwrap().unwrap();
+            if let Some(session) = frame.session() {
+                assert_eq!(session, original.session);
+            }
+            match frame {
+                Frame::State {
+                    thread: Some(thread),
+                    working,
+                    ..
+                } => {
+                    assert!([original.thread, fork.address.thread].contains(&thread));
+                    if working {
+                        idle.remove(&thread);
+                    } else {
+                        idle.insert(thread);
+                    }
+                }
+                Frame::CaughtUp {
+                    thread: Some(thread),
+                    ..
+                } => {
+                    caught.insert(thread);
+                }
+                Frame::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    fixture
+        .client
+        .thread_command(
+            &fork.address,
+            &RemoteCommand::Env(aj_wire::EnvRequest {
+                key: "SIBLING".into(),
+                value: Some("fork".into()),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .thread_environment(&fork.address)
+            .await
+            .unwrap()["SIBLING"],
+        "fork"
+    );
+    assert!(
+        !fixture
+            .client
+            .thread_environment(&original)
+            .await
+            .unwrap()
+            .contains_key("SIBLING")
+    );
+    for (address, contains) in [(&original, false), (&fork.address, true)] {
+        let history = fixture
+            .client
+            .thread_history(address, AgentId::Main, u64::MAX, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&history)
+                .unwrap()
+                .contains("sibling-only prompt"),
+            contains
+        );
     }
     fixture.shutdown().await;
     host.stop().await;

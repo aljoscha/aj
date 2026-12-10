@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_app::host::{
-    AttachRequest, Command, HeadTarget, HostSetup, SessionHost, SettingsAxis, SettingsChange,
-};
+use aj_app::host::{AttachRequest, Command, HostSetup, SessionHost, SettingsAxis, SettingsChange};
 use aj_app::session_setup::{ModelConfig, RestoreContext, RunConfigDefaults};
 use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{finalized_text_message, scripted_model_info, scripted_run_config};
@@ -27,7 +25,9 @@ use aj_models::types::{
     ThinkingLevel, ToolCall, UserContent, Verbosity,
 };
 use aj_session::{ProjectSessions, SessionLog};
-use aj_wire::{BranchChanges, Frame, ModelSelection, SessionSettings};
+use aj_wire::{
+    ForkPoint, ForkRequest, Frame, ModelSelection, SessionSettings, ThreadAddress, ThreadChanges,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -208,6 +208,7 @@ impl Store {
         self.provider.0.lock().unwrap().clear();
         let mut attachment = host
             .attach(&[AttachRequest {
+                thread: None,
                 session: session.into(),
                 cursor: None,
             }])
@@ -340,6 +341,70 @@ async fn edit(host: &SessionHost, session: &str, axis: SettingsAxis, persist: Pe
     )
     .await
     .unwrap();
+}
+
+async fn initial_branch(host: &SessionHost, session: &str) -> ThreadAddress {
+    let handles = host.local_handles(session).await.unwrap();
+    ThreadAddress {
+        session: session.to_owned(),
+        thread: handles
+            .journal
+            .id()
+            .expect("fixture must have a durable Main thread"),
+    }
+}
+
+async fn settle_branch(host: &SessionHost, address: &ThreadAddress) {
+    let mut stream = host
+        .attach(&[AttachRequest {
+            session: address.session.clone(),
+            thread: Some(address.thread),
+            cursor: None,
+        }])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut working = true;
+        let mut caught = false;
+        loop {
+            match stream.recv().await.unwrap() {
+                Frame::State { working: state, .. } => working = state,
+                Frame::CaughtUp { .. } => caught = true,
+                _ => {}
+            }
+            if caught && !working {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn named_fork(
+    host: &SessionHost,
+    source: &ThreadAddress,
+    at: String,
+    changes: ThreadChanges,
+) -> ThreadAddress {
+    let created = host
+        .fork(
+            source,
+            ForkRequest {
+                at: ForkPoint::Entry(at),
+                changes,
+                start: aj_wire::ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text {
+                        text: "create alternative".into(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("fork accepted");
+    assert!(created.incomplete.is_none(), "{:?}", created.incomplete);
+    settle_branch(host, &created.address).await;
+    created.address
 }
 
 fn assert_bundle(bundle: &ModelConfig, id: &str, thinking: &str, speed: &str, verbosity: &str) {
@@ -503,9 +568,10 @@ async fn oracle_edits_update_only_the_current_session_and_persist_only_oracle_ke
 }
 
 #[tokio::test]
-async fn creation_and_head_changes_resolve_oracle_selections_from_the_catalog() {
+async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
     let store = Store::new();
-    let (host, _) = store.host("oracle-a");
+    let (host, config) = store.host("oracle-a");
+    let config_before = format!("{:?}", config.lock().unwrap());
     let defaulted = host
         .create_with(
             Some(SessionSettings {
@@ -554,7 +620,26 @@ async fn creation_and_head_changes_resolve_oracle_selections_from_the_catalog() 
         .create_with(Some(settings), None, None, None)
         .await
         .unwrap();
-    let handles = host.local_handles(&session).await.unwrap();
+    host.command(
+        &session,
+        Command::Tag {
+            tag: Some("Oracle choices".into()),
+        },
+    )
+    .await
+    .unwrap();
+    host.command(
+        &session,
+        Command::Prompt {
+            agent: AgentId::Main,
+            content: vec![UserContent::text("consult Oracle")],
+        },
+    )
+    .await
+    .unwrap();
+    let source = initial_branch(&host, &session).await;
+    settle_branch(&host, &source).await;
+    let handles = host.thread_local_handles(&source).await.unwrap();
     {
         let run = handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", "fast", "low");
@@ -564,30 +649,39 @@ async fn creation_and_head_changes_resolve_oracle_selections_from_the_catalog() 
             "http://127.0.0.1:1/explicit-oracle"
         );
     }
-    let original = handles.log.lock().await.head().unwrap().clone();
-    host.command(
-        &session,
-        Command::Head {
-            target: HeadTarget::Entry(original),
-            changes: BranchChanges {
-                settings: SessionSettings {
-                    oracle_model: Some(selection("oracle-a")),
-                    oracle_thinking: Some("high".into()),
-                    speed: Some("standard".into()),
-                    oracle_verbosity: Some("high".into()),
-                    ..SessionSettings::default()
-                },
-                ..BranchChanges::default()
+    let original = handles.journal.lock().await.head().unwrap().clone();
+    let fork = named_fork(
+        &host,
+        &source,
+        original.clone(),
+        ThreadChanges {
+            settings: SessionSettings {
+                oracle_model: Some(selection("oracle-a")),
+                oracle_thinking: Some("high".into()),
+                speed: Some("standard".into()),
+                oracle_verbosity: Some("high".into()),
+                ..SessionSettings::default()
             },
+            ..ThreadChanges::default()
         },
     )
-    .await
-    .unwrap();
+    .await;
+    let fork_handles = host.thread_local_handles(&fork).await.unwrap();
     {
-        let run = handles.run_config.lock().unwrap();
+        let run = fork_handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", "standard", "low");
         assert_bundle(&run.oracle, "oracle-a", "high", "standard", "high");
         assert_eq!(run.oracle.model_info.base_url, model("oracle-a").base_url);
+    }
+    assert_eq!(handles.journal.lock().await.head(), Some(&original));
+    {
+        let run = handles.run_config.lock().unwrap();
+        assert_bundle(&run.main, "main-a", "low", "fast", "low");
+        assert_bundle(&run.oracle, "oracle-b", "low", "fast", "medium");
+        assert_eq!(
+            run.oracle.model_info.base_url,
+            "http://127.0.0.1:1/explicit-oracle"
+        );
     }
     assert!(
         host.create_with(
@@ -602,37 +696,49 @@ async fn creation_and_head_changes_resolve_oracle_selections_from_the_catalog() 
         .await
         .is_err()
     );
-    let head = handles.log.lock().await.head().cloned();
+    let head = fork_handles.journal.lock().await.head().cloned();
+    let threads = host.threads(&session).await.unwrap().len();
     assert!(
-        host.command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(head.clone().unwrap()),
-                changes: BranchChanges {
+        host.fork(
+            &fork,
+            ForkRequest {
+                at: ForkPoint::Entry(head.clone().unwrap()),
+                changes: ThreadChanges {
                     settings: SessionSettings {
                         oracle_model: Some(selection("missing-model")),
                         ..SessionSettings::default()
                     },
-                    ..BranchChanges::default()
+                    ..ThreadChanges::default()
+                },
+                start: aj_wire::ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text {
+                        text: "create alternative".into()
+                    }
                 },
             }
         )
         .await
         .is_err()
     );
-    assert_eq!(handles.log.lock().await.head().cloned(), head);
+    assert_eq!(host.threads(&session).await.unwrap().len(), threads);
+    assert_eq!(fork_handles.journal.lock().await.head().cloned(), head);
     assert_bundle(
-        &handles.run_config.lock().unwrap().oracle,
+        &fork_handles.run_config.lock().unwrap().oracle,
         "oracle-a",
         "high",
         "standard",
         "high",
     );
+    assert_eq!(format!("{:?}", config.lock().unwrap()), config_before);
+    assert!(
+        !store.root.path().join("config.toml").exists(),
+        "fork choices do not write config"
+    );
     host.shutdown().await;
 }
 
 #[tokio::test]
-async fn captured_defaults_survive_resume_and_head_switch_restores_each_oracle_axis() {
+async fn captured_defaults_survive_resume_and_forks_restore_each_oracle_axis() {
     let store = Store::new();
     let (host, _) = store.host("oracle-a");
     let session = host.create().await.unwrap();
@@ -688,32 +794,46 @@ async fn captured_defaults_survive_resume_and_head_switch_restores_each_oracle_a
         select(&host, &session, axis).await;
     }
     let edited = handles.log.lock().await.head().unwrap().clone();
+    let source = initial_branch(&host, &session).await;
+    let mut alternatives = Vec::new();
     for (target, id, thinking, speed, verbosity) in [
         (original, "oracle-a", "high", "standard", "high"),
-        (edited, "oracle-b", "off", "fast", "default"),
+        (edited.clone(), "oracle-b", "off", "fast", "default"),
     ] {
-        host.command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(target),
-                changes: BranchChanges::default(),
-            },
-        )
-        .await
-        .unwrap();
-        let run = handles.run_config.lock().unwrap();
+        let fork = named_fork(&host, &source, target, ThreadChanges::default()).await;
+        let fork_handles = host.thread_local_handles(&fork).await.unwrap();
+        let run = fork_handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", speed, "low");
         assert_bundle(&run.oracle, id, thinking, speed, verbosity);
+        alternatives.push((fork, id, thinking, speed, verbosity));
     }
-    host.shutdown().await;
-    let (host, _) = store.host("oracle-a");
-    let handles = host.local_handles(&session).await.unwrap();
+    assert_eq!(handles.journal.lock().await.head(), Some(&edited));
     assert_bundle(
         &handles.run_config.lock().unwrap().oracle,
         "oracle-b",
         "off",
         "fast",
         "default",
+    );
+    host.shutdown().await;
+    let (host, _) = store.host("oracle-a");
+    let handles = host.thread_local_handles(&source).await.unwrap();
+    assert_bundle(
+        &handles.run_config.lock().unwrap().oracle,
+        "oracle-b",
+        "off",
+        "fast",
+        "default",
+    );
+    for (address, id, thinking, speed, verbosity) in alternatives {
+        let handles = host.thread_local_handles(&address).await.unwrap();
+        let run = handles.run_config.lock().unwrap();
+        assert_bundle(&run.main, "main-a", "low", speed, "low");
+        assert_bundle(&run.oracle, id, thinking, speed, verbosity);
+    }
+    assert!(
+        !store.root.path().join("config.toml").exists(),
+        "thread choices stay in the session store"
     );
     host.shutdown().await;
 }
@@ -969,7 +1089,8 @@ async fn branch_model_restore_preserves_unrecorded_verbosity() {
     let historical = log.head().unwrap().clone();
     let session = log.session_id().to_string();
     drop(log);
-    let (host, _) = store.host("oracle-a");
+    let (host, config) = store.host("oracle-a");
+    let config_before = format!("{:?}", config.lock().unwrap());
     for axis in [
         SettingsAxis::Model(model("main-a")),
         SettingsAxis::OracleModel(model("oracle-a")),
@@ -978,16 +1099,11 @@ async fn branch_model_restore_preserves_unrecorded_verbosity() {
     ] {
         select(&host, &session, axis).await;
     }
-    host.command(
-        &session,
-        Command::Head {
-            target: HeadTarget::Entry(historical),
-            changes: Default::default(),
-        },
-    )
-    .await
-    .unwrap();
-    let handles = host.local_handles(&session).await.unwrap();
+    let source = initial_branch(&host, &session).await;
+    let original = host.thread_local_handles(&source).await.unwrap();
+    let source_head = original.journal.lock().await.head().cloned();
+    let fork = named_fork(&host, &source, historical, ThreadChanges::default()).await;
+    let handles = host.thread_local_handles(&fork).await.unwrap();
     {
         let run = handles.run_config.lock().unwrap();
         assert_eq!(run.main.model_key.1, "main-b");
@@ -995,6 +1111,30 @@ async fn branch_model_restore_preserves_unrecorded_verbosity() {
         assert_eq!(run.main.stream_options.verbosity, Some(Verbosity::High));
         assert_eq!(run.oracle.stream_options.verbosity, Some(Verbosity::Medium));
     }
+    let recorded = handles
+        .journal
+        .lock()
+        .await
+        .state()
+        .unwrap()
+        .agent_branch(AgentId::Main)
+        .unwrap()
+        .settings();
+    assert_eq!(
+        recorded.verbosity, None,
+        "fallback is not fabricated history"
+    );
+    assert_eq!(recorded.oracle_verbosity, None);
+    assert_eq!(original.journal.lock().await.head().cloned(), source_head);
+    {
+        let run = original.run_config.lock().unwrap();
+        assert_eq!(run.main.model_key.1, "main-a");
+        assert_eq!(run.oracle.model_key.1, "oracle-a");
+        assert_eq!(run.main.stream_options.verbosity, Some(Verbosity::High));
+        assert_eq!(run.oracle.stream_options.verbosity, Some(Verbosity::Medium));
+    }
+    assert_eq!(format!("{:?}", config.lock().unwrap()), config_before);
+    assert!(!store.root.path().join("config.toml").exists());
     host.shutdown().await;
 }
 

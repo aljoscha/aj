@@ -175,8 +175,7 @@ impl AgentPicker {
         };
         let confirm = confirm_key_label();
         let close = close_key_label();
-        let mut hint =
-            format!("{confirm} to observe  \u{2022}  {scope} {scope_target}  \u{2022}  ");
+        let mut hint = format!("{confirm} to view  \u{2022}  {scope} {scope_target}  \u{2022}  ");
         if self.has_killable_work() {
             let kill = action_shortcut(ACTION_TASK_KILL).expect("aj.task.kill has a default chord");
             hint.push_str(&format!("{kill} kill  \u{2022}  "));

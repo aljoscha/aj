@@ -1,0 +1,101 @@
+//! Branch directory metadata, independent of loaded transcripts and runtimes.
+
+use chrono::{DateTime, Utc};
+
+/// The stored Main thread that owns a branch.
+pub type BranchId = i64;
+
+/// One durable Main thread, including a branch saved before its first message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchSummary {
+    pub id: BranchId,
+    /// The thread and position this branch continues from.
+    pub parent: Option<(BranchId, u64)>,
+    /// The tip entry, or the fork point before this branch has an entry.
+    /// A root without an entry has no head.
+    pub head: Option<String>,
+    pub tag: Option<String>,
+    pub archived: bool,
+    /// Latest position on this Main thread or a child it owns, zero for an empty root.
+    pub last_seq: u64,
+    /// Latest owned activity timestamp, falling back to the session's first entry.
+    /// An empty root uses its session creation time. Legacy history with no
+    /// timestamp uses the Unix epoch. Naming and archiving change none of these.
+    pub last_activity: DateTime<Utc>,
+}
+
+impl crate::ProjectSessions {
+    /// List stored branches without importing a legacy session or opening an
+    /// agent. An absent session has no branches. Existing database migrations
+    /// follow the same upgrade policy as other store reads.
+    pub fn branches(&self, session: &str) -> Result<Vec<BranchSummary>, crate::SessionError> {
+        if !crate::is_valid_session_id(session) {
+            return Err(crate::sqlite::SqliteError::InvalidSessionId(session.into()).into());
+        }
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.branches(session)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Read a branch's tag without loading its transcript. A missing session
+    /// or a thread that is not its Main thread is refused.
+    pub fn read_branch_tag(
+        &self,
+        session: &str,
+        branch: BranchId,
+    ) -> Result<Option<String>, crate::SessionError> {
+        Ok(self.branch_annotations(session, branch)?.tag)
+    }
+
+    /// Read a branch's archive marker with the same membership checks as its tag.
+    pub fn read_branch_archived(
+        &self,
+        session: &str,
+        branch: BranchId,
+    ) -> Result<bool, crate::SessionError> {
+        Ok(self.branch_annotations(session, branch)?.archived)
+    }
+
+    fn branch_annotations(
+        &self,
+        session: &str,
+        branch: BranchId,
+    ) -> Result<crate::sqlite::SessionAnnotations, crate::SessionError> {
+        let store = self
+            .sqlite_reader()?
+            .ok_or_else(|| crate::SessionError::NotStored(session.into()))?;
+        Ok(store.branch_annotations(session, branch)?)
+    }
+
+    /// Set a normalized branch tag. The caller holds the session's writer
+    /// lock. A missing session or a thread that is not its Main thread is
+    /// refused. This does not change the session's tag or activity time.
+    pub fn write_branch_tag(
+        &self,
+        session: &str,
+        branch: BranchId,
+        tag: Option<&str>,
+    ) -> Result<(), crate::SessionError> {
+        if !self.in_database(session)? {
+            return Err(crate::SessionError::NotStored(session.into()));
+        }
+        Ok(self.sqlite_writer()?.set_branch_tag(session, branch, tag)?)
+    }
+
+    /// Set a branch's archive marker under the session's writer lock.
+    /// Archiving changes no execution state or session metadata.
+    pub fn write_branch_archived(
+        &self,
+        session: &str,
+        branch: BranchId,
+        archived: bool,
+    ) -> Result<(), crate::SessionError> {
+        if !self.in_database(session)? {
+            return Err(crate::SessionError::NotStored(session.into()));
+        }
+        Ok(self
+            .sqlite_writer()?
+            .set_branch_archived(session, branch, archived)?)
+    }
+}

@@ -48,8 +48,8 @@ pub(crate) enum Connection {
     CatchingUp,
     /// The peer explicitly refused to serve the selected session.
     Refused,
-    /// A gateway cannot reach the selected session's host. The session resumes
-    /// on its own when the host returns.
+    /// A gateway cannot reach the selected thread's host. The view reconnects
+    /// when the host returns, without restarting execution.
     Unreachable,
     /// The selected session's attach block stopped before `caught_up`.
     Stalled,
@@ -169,14 +169,14 @@ impl StatusLine {
         let status = self.status.borrow();
         match status.connection {
             Connection::Reconnecting => return "Connecting…".to_string(),
-            Connection::CatchingUp => return "Loading session…".to_string(),
+            Connection::CatchingUp => return "Loading thread…".to_string(),
             Connection::Refused => {
-                return "Couldn't open this session. Select it again to retry.".to_string();
+                return "Couldn't open this thread. Select it again to retry.".to_string();
             }
             Connection::Unreachable => {
-                return "Host unreachable. This session resumes when it returns.".to_string();
+                return "Host unreachable. This view will reconnect when it returns.".to_string();
             }
-            Connection::Stalled => return "Couldn't load this session. Retrying…".to_string(),
+            Connection::Stalled => return "Couldn't load this thread. Retrying…".to_string(),
             Connection::Connected => {}
         }
         if status.compacting {
@@ -442,18 +442,18 @@ mod tests {
     fn connection_state_labels_the_loader() {
         for (connection, label) in [
             (Connection::Reconnecting, " ⠋ Connecting…"),
-            (Connection::CatchingUp, " ⠋ Loading session…"),
+            (Connection::CatchingUp, " ⠋ Loading thread…"),
             (
                 Connection::Refused,
-                " × Couldn't open this session. Select it again to retry.",
+                " × Couldn't open this thread. Select it again to retry.",
             ),
             (
                 Connection::Unreachable,
-                " × Host unreachable. This session resumes when it returns.",
+                " × Host unreachable. This view will reconnect when it returns.",
             ),
             (
                 Connection::Stalled,
-                " × Couldn't load this session. Retrying…",
+                " × Couldn't load this thread. Retrying…",
             ),
         ] {
             let (line, _) = loader(StatusState {

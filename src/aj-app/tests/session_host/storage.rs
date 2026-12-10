@@ -55,8 +55,8 @@ fn compacted_long_ago(persistence: &ProjectSessions) -> (String, Vec<String>) {
     (log.session_id().to_string(), prompts)
 }
 
-/// Every reader that goes past the model context of the selected branch reads the rest: a
-/// history page, a branch whose context reaches before the compaction, and
+/// Every reader that goes past the model context of the selected thread reads the rest: a
+/// history page, a thread whose context reaches before the compaction, and
 /// an export of the whole session.
 #[tokio::test]
 async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
@@ -83,17 +83,22 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
     let shown = main_tool_content(&client.canonical(), "call-5").to_string();
     assert!(shown.contains("output 5"), "{shown}");
 
-    // A branch off turn 20 has no compaction behind it, so its context is
+    let source = branch_address(&harness.host, &session).await;
+
+    // A thread off turn 20 has no compaction behind it, so its context is
     // every turn up to there, outputs included. It is named as a reader
     // does, by the prompt it replaces. The output before that prompt is
-    // before the selected branch's model context.
-    let head = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Before(prompts[21].clone()),
-    };
-    harness.host.command(&session, head).await.expect("switch");
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "next").await;
+    // before the selected thread's model context.
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Before(prompts[21].clone()),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    branch_prompt(&harness.host, &fork, "next").await;
     client.pump_until_idle().await;
     let contexts = provider.contexts.lock().unwrap().clone();
     let results: Vec<String> = contexts
@@ -109,7 +114,7 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
     assert_eq!(results.len(), 21, "turns 0 to 20");
     assert!(results[5].contains("output 5"), "{}", results[5]);
 
-    // A branch that starts between a tool call and its output: the call is
+    // A thread that starts between a tool call and its output: the call is
     // answered as interrupted, and the agent's context holds that answer
     // after everything the store holds before it.
     let output = {
@@ -125,13 +130,16 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
         });
         found.expect("the output of turn 30").id.clone()
     };
-    let head = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Before(output),
-    };
-    harness.host.command(&session, head).await.expect("switch");
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "again").await;
+    let interrupted = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Before(output),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let mut client = Client::attach_branch(&harness.host, &interrupted).await;
+    branch_prompt(&harness.host, &interrupted, "again").await;
     client.pump_until_idle().await;
     let contexts = provider.contexts.lock().unwrap().clone();
     let results: Vec<String> = contexts
@@ -152,7 +160,7 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
         results[30]
     );
 
-    // The export is the whole session, the other branch's old turns too.
+    // The export is the whole session, the other thread's old turns too.
     let html = harness.host.export_html(&session).await.unwrap().html;
     let (_, island) = html.split_once("id=\"session-data\">").unwrap();
     let (island, _) = island.split_once("</script>").unwrap();
@@ -166,7 +174,7 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
 }
 
 /// A compaction chooses the user's messages to keep among all of the
-/// branch's. Of a reopened session that includes the ones from before its
+/// thread's. Of a reopened session that includes the ones from before its
 /// model context, which the earlier compaction did not keep.
 #[tokio::test]
 async fn a_compaction_of_a_reopened_session_keeps_messages_from_before_its_context() {
@@ -207,7 +215,7 @@ async fn a_compaction_of_a_reopened_session_keeps_messages_from_before_its_conte
 
 /// The queue a restart restores is the queue as the session left it:
 /// steering is saved like a follow-up and a withdrawn message stays
-/// withdrawn. What was queued on a branch holds the head there until it is
+/// withdrawn. What was queued on a thread holds the head there until it is
 /// delivered or withdrawn. A restored message starts no turn, and the next
 /// prompt delivers it once.
 #[tokio::test]
@@ -244,51 +252,57 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
         (Some(aj_agent::queue::PendingKind::Steering), "steer me")
     );
 
-    // It belongs to its branch, so the branch cannot be left while it
-    // waits: a switch is refused and changes nothing, here and after a
-    // restart.
-    let (root, tip) = {
-        let handles = revived.host.local_handles(&session).await.unwrap();
-        let log = handles.log.lock().await;
-        let root = log.system_prompt_id().cloned().expect("a root");
-        (root, log.head().cloned().expect("a head"))
-    };
-    let head = |entry: &String| Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(entry.clone()),
-    };
-    let steering = Some(aj_agent::queue::PendingKind::Steering);
-    let refused = revived.host.command(&session, head(&root)).await;
-    let said = refused.expect_err("pending work waits").to_string();
-    assert!(
-        said.contains("a queued message is waiting") && said.contains("withdraw it"),
-        "{said}"
+    // Opening another thread never moves or consumes the original queue.
+    let source = branch_address(&revived.host, &session).await;
+    let handles = revived.host.thread_local_handles(&source).await.unwrap();
+    let root = handles
+        .log
+        .lock()
+        .await
+        .system_prompt_id()
+        .cloned()
+        .unwrap();
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let other = revived.host.thread_local_handles(&fork).await.unwrap();
+    assert!(other.journal.all_waiting().is_empty());
+    assert_eq!(
+        queued_kind(&handles.journal, AgentId::Main),
+        Some(aj_agent::queue::PendingKind::Steering)
     );
-    let (revived, kind, text) = queued(revived, session.clone()).await;
-    assert_eq!((kind, text.as_str()), (steering, "steer me"));
+    assert_eq!(queued_text(&handles.journal, AgentId::Main), "steer me");
     revived.host.shutdown().await;
     let again = revived.revive(vec![finalized_text_message("steered")]);
-    {
-        let handles = again.host.local_handles(&session).await.unwrap();
-        assert_eq!(handles.log.lock().await.head(), Some(&tip));
-    }
-    let (again, kind, text) = queued(again, session.clone()).await;
-    assert_eq!((kind, text.as_str()), (steering, "steer me"));
-    // Continue delivers it, and the branch can then be left.
-    let mut client = Client::attach(&again.host, &session).await;
+    let original = again.host.thread_local_handles(&source).await.unwrap();
+    assert_eq!(
+        queued_kind(&original.journal, AgentId::Main),
+        Some(aj_agent::queue::PendingKind::Steering)
+    );
+    assert_eq!(queued_text(&original.journal, AgentId::Main), "steer me");
+    assert!(
+        again
+            .host
+            .thread_local_handles(&fork)
+            .await
+            .unwrap()
+            .journal
+            .all_waiting()
+            .is_empty()
+    );
+    let mut client = Client::attach_branch(&again.host, &source).await;
     again
         .host
-        .command(&session, Command::Continue)
+        .thread_command(&source, Command::Continue)
         .await
-        .expect("continue");
+        .expect("continue owner");
     client.pump_until_idle().await;
-    let (again, kind, _) = queued(again, session.clone()).await;
-    assert_eq!(kind, None, "the message was delivered");
-    again
-        .host
-        .command(&session, head(&root))
-        .await
-        .expect("nothing waits on the branch");
+    assert_eq!(queued_kind(&original.journal, AgentId::Main), None);
     again.host.shutdown().await;
 
     // A follow-up queued behind a busy turn waits in the restored queue
@@ -419,9 +433,14 @@ async fn a_setting_that_cannot_be_recorded_is_not_applied() {
 /// Whether a fresh attach opens on an interrupted turn, and whether the
 /// client it is folded into shows the notice.
 async fn opens_interrupted(harness: &Harness, session: &str) -> (bool, bool) {
-    let mut client = Client::attach(&harness.host, session).await;
-    let handles = harness.host.local_handles(session).await.unwrap();
-    let turn = handles.log.lock().await.turn(AgentId::Main);
+    let address = branch_address(&harness.host, session).await;
+    opens_interrupted_branch(harness, &address).await
+}
+
+async fn opens_interrupted_branch(harness: &Harness, address: &ThreadAddress) -> (bool, bool) {
+    let mut client = Client::attach_branch(&harness.host, address).await;
+    let handles = harness.host.thread_local_handles(address).await.unwrap();
+    let turn = handles.journal.turn(AgentId::Main);
     let stored = turn == aj_session::TurnState::Interrupted;
     drop(handles);
     client.drain_into_fold();
@@ -481,7 +500,7 @@ async fn only_a_turn_its_process_abandoned_reopens_interrupted() {
     revived.host.shutdown().await;
 }
 
-/// An interrupted turn stays with its branch across a head switch.
+/// An interrupted turn stays with its owner when another thread is opened.
 #[tokio::test]
 async fn an_interrupted_turn_belongs_to_its_branch() {
     let answer = vec![finalized_text_message("slow enough to be cut short")];
@@ -498,13 +517,34 @@ async fn an_interrupted_turn_belongs_to_its_branch() {
         let root = log.system_prompt_id().cloned().expect("a root");
         (root, log.head().cloned().expect("a head"))
     };
-    let head = |entry: String| Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(entry),
-    };
-    revived.host.command(&session, head(root)).await.unwrap();
-    assert_eq!(opens_interrupted(&revived, &session).await, (false, false));
-    revived.host.command(&session, head(tip)).await.unwrap();
-    assert_eq!(opens_interrupted(&revived, &session).await, (true, true));
+    let source = branch_address(&revived.host, &session).await;
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    assert_eq!(
+        opens_interrupted_branch(&revived, &fork).await,
+        (false, false)
+    );
+    assert_eq!(
+        opens_interrupted_branch(&revived, &source).await,
+        (true, true)
+    );
+    assert_eq!(
+        revived
+            .host
+            .thread_local_handles(&source)
+            .await
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .head(),
+        Some(&tip)
+    );
     revived.host.shutdown().await;
 }

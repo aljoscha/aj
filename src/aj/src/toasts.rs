@@ -1,5 +1,5 @@
 //! The transient toast stack: small corner boxes that report
-//! short-lived facts (a select-to-copy landing, a busy refusal) bottom-right
+//! short-lived facts (a select-to-copy landing, a refused action) bottom-right
 //! and clear themselves when they expire or are right-clicked.
 //!
 //! All toasts share one stack, so several can be live at once: they render
@@ -14,7 +14,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use aj_app::keybindings::{ACTION_AGENT_PICKER, action_shortcut, fixed_keys};
 use vaxis::vxfw::{DrawContext, Event, EventContext, Size, Surface, Widget};
 use vaxis::{gwidth, mouse};
 
@@ -27,7 +26,7 @@ use crate::transcript::TranscriptStyles;
 const COPY_TOAST_DURATION: Duration = Duration::from_millis(2000);
 
 /// How long a notice toast stays up. Longer than the copy toast because a
-/// busy refusal carries a remedy row the user should get to read.
+/// notice can carry a remedy the user should get to read.
 const NOTICE_TOAST_DURATION: Duration = Duration::from_millis(4000);
 
 /// The column budget a message wraps to.
@@ -223,34 +222,6 @@ pub(crate) fn toast_texts(stack: &ToastStack) -> Vec<String> {
         .filter(|t| t.is_live())
         .map(Toast::text)
         .collect()
-}
-
-/// The refusal toast for a session-changing gesture while work is running.
-/// Two rows: the message (`"Can't <what> while work is running"`) and the
-/// remedy row, split so the box fits an 80-column terminal. One builder so
-/// the wording (and the remedy) can't drift across the refuse sites.
-pub(crate) fn busy_refusal(what: &str) -> ToastBody {
-    ToastBody {
-        rows: vec![
-            vec![ToastSpan::Dim(format!(
-                "Can't {what} while work is running"
-            ))],
-            vec![ToastSpan::Dim(remedy_row())],
-        ],
-    }
-}
-
-/// The remedy row shared by every busy refusal: how to cancel the running
-/// turn and where to stop background tasks. The cancel chord is a fixed
-/// terminal convention (no keybinding entry), so it reads from `fixed_keys`;
-/// the picker chord resolves through the keybinding data, falling back to the
-/// literal if the entry ever disappears.
-fn remedy_row() -> String {
-    let picker = action_shortcut(ACTION_AGENT_PICKER).unwrap_or_else(|| "Alt+A".to_string());
-    format!(
-        "{} cancels \u{00b7} {picker} stops tasks",
-        fixed_keys::CTRL_C
-    )
 }
 
 /// The toast-stack widget.
@@ -614,63 +585,6 @@ mod tests {
 
         show_toast(&stack, "different message");
         assert_eq!(stack.borrow().len(), 2, "different content stacks");
-    }
-
-    /// Every busy refusal shares the same two-row shape: the message row and
-    /// the remedy row, resolved from the keybinding data.
-    #[test]
-    fn busy_refusal_carries_the_remedy_row() {
-        let body = busy_refusal("switch sessions");
-        assert_eq!(
-            body.rows.iter().map(|r| row_text(r)).collect::<Vec<_>>(),
-            vec![
-                "Can't switch sessions while work is running".to_string(),
-                "Ctrl+C cancels \u{00b7} Alt+A stops tasks".to_string(),
-            ]
-        );
-        let picker = action_shortcut(ACTION_AGENT_PICKER).expect("picker chord bound");
-        for what in ["switch branches", "branch", "start a new session"] {
-            let body = busy_refusal(what);
-            assert_eq!(body.rows.len(), 2, "two rows for {what}");
-            assert_eq!(
-                row_text(&body.rows[0]),
-                format!("Can't {what} while work is running")
-            );
-            let remedy = row_text(&body.rows[1]);
-            assert!(remedy.contains(fixed_keys::CTRL_C), "{remedy}");
-            assert!(remedy.contains(&picker), "{remedy}");
-        }
-    }
-
-    /// Every busy refusal draws on a classic 80-column terminal: the two-row
-    /// split keeps each row narrow enough for the frame to fit.
-    #[test]
-    fn busy_refusals_fit_an_80_column_terminal() {
-        for what in [
-            "switch sessions",
-            "switch branches",
-            "branch",
-            "start a new session",
-        ] {
-            let stack = empty_stack();
-            show_toast(&stack, busy_refusal(what));
-            let toasts = widget_over(&stack);
-            let ctx = draw_ctx(80, Some(24));
-            let surfs = toasts.draw_stack(
-                &ctx,
-                Size {
-                    width: 80,
-                    height: 24,
-                },
-            );
-            assert_eq!(surfs.len(), 1, "the {what} refusal fits 80 columns");
-            let body = rows(&surfs[0]).join("\n");
-            assert!(
-                body.contains(&format!("Can't {what} while work is running")),
-                "{body:?}"
-            );
-            assert!(body.contains("stops tasks"), "{body:?}");
-        }
     }
 
     /// A message wider than the budget folds onto further rows at word

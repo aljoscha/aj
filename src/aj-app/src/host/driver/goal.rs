@@ -398,7 +398,7 @@ impl Driver {
         Ok(())
     }
 
-    /// Commit `next` as the branch's goal, then put it in effect and show
+    /// Commit `next` as the thread's goal, then put it in effect and show
     /// it to clients. On an error nothing was appended and the goal in
     /// effect is the one it was.
     async fn commit_goal(&mut self, next: Option<Goal>) -> Result<(), GoalError> {
@@ -663,10 +663,10 @@ impl Driver {
 }
 
 fn no_goal() -> GoalError {
-    GoalError::Conflict("No goal is set on this branch.".into())
+    GoalError::Conflict("No goal is set on this thread.".into())
 }
 
-fn validate_objective(objective: String) -> Result<String, GoalError> {
+pub(crate) fn validate_objective(objective: String) -> Result<String, GoalError> {
     let objective = objective.trim().to_string();
     if objective.is_empty() {
         return Err(GoalError::Invalid(
@@ -676,7 +676,7 @@ fn validate_objective(objective: String) -> Result<String, GoalError> {
     Ok(objective)
 }
 
-pub(super) fn host_error(error: GoalError) -> HostError {
+pub(crate) fn host_error(error: GoalError) -> HostError {
     match error {
         GoalError::Invalid(message) => HostError::Invalid(message),
         GoalError::Conflict(reason) => HostError::Conflict { reason },
@@ -687,7 +687,7 @@ pub(super) fn host_error(error: GoalError) -> HostError {
 
 pub(crate) fn context(goal: Option<&Goal>, pursue: bool) -> String {
     let Some(goal) = goal else {
-        return "There is no current goal on this branch. Do not continue any goal described earlier in the conversation. Respond to the user's actual request. Create a new goal only if explicitly requested.".into();
+        return "There is no current goal on this thread. Do not continue any goal described earlier in the conversation. Respond to the user's actual request. Create a new goal only if explicitly requested.".into();
     };
     let data = serde_json::to_string(goal).expect("goal is serializable");
     let instruction = match goal.status {

@@ -9,12 +9,12 @@ use aj_models::types::{
 use aj_wire::{
     AccountList, AccountRequest, AccountSelection, ArchiveRequest, CancelRequest, CompactRequest,
     CreateSessionRequest, Cursor, DecodedAgentEvent, DecodedFrame, DirectoryHost, EmptyRequest,
-    EnrollHostRequest, EnvRequest, ErrorResponse, Frame, HeadRequest, Hello, HostList,
+    EnrollHostRequest, EnvRequest, ErrorResponse, ForkRequest, Frame, Hello, HostList,
     HostNameError, HostSource, HostSummary, MAX_HOST_NAME_BYTES, MergedDirectory, ModelSelection,
     PROTOCOL_VERSION, PromptInput, PromptRequest, QueueOperation, QueueOutcome, QueueRequest,
     QueueState, RawObject, RequestBody, SessionCreated, SessionList, SessionSettings,
-    SessionSummary, SessionTree, SettingsRequest, SteerRequest, TagRequest, TaskTable,
-    decode_request, normalize_host_name,
+    SessionSummary, SettingsRequest, SteerRequest, TagRequest, TaskTable, decode_request,
+    normalize_host_name,
 };
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -51,8 +51,8 @@ const FRAME_KINDS: &[&str] = &[
 ];
 
 #[test]
-fn the_current_hello_is_protocol_generation_five() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+fn the_current_hello_is_protocol_generation_six() {
+    assert_eq!(PROTOCOL_VERSION, 6);
 }
 
 /// Frames in the shapes that make the session reader's and the rewrite's rules
@@ -146,20 +146,6 @@ fn command_request_shapes_are_pinned() {
         .unwrap(),
         json!({"instructions":"keep protocol notes"})
     );
-    assert_eq!(
-        serde_json::to_value(HeadRequest::entry("entry-7")).unwrap(),
-        json!({"entry":"entry-7"})
-    );
-    // The branch-from-a-message shape, which the host resolves to the
-    // entry's parent.
-    assert_eq!(
-        serde_json::to_value(HeadRequest::before("entry-7")).unwrap(),
-        json!({"before":"entry-7"})
-    );
-    assert_eq!(
-        decode_request::<HeadRequest>(br#"{"before":"entry-7"}"#).unwrap(),
-        HeadRequest::before("entry-7"),
-    );
 }
 
 fn assert_public_request_round_trip<T>(request: T)
@@ -240,8 +226,6 @@ fn every_public_command_serializer_is_accepted_by_the_closed_codec() {
         tag: "reviewed".into(),
     });
     assert_public_request_round_trip(ArchiveRequest { archived: true });
-    assert_public_request_round_trip(HeadRequest::entry("entry-1"));
-    assert_public_request_round_trip(HeadRequest::before("entry-2"));
     assert_public_request_round_trip(EmptyRequest {});
     assert_public_request_round_trip(EnrollHostRequest {
         address: "https://host.example:6161".into(),
@@ -321,7 +305,7 @@ fn request_context_rejects_unknown_fields_recursively() {
     assert!(decode_request::<CompactRequest>(br#"{"future":true}"#).is_err());
     assert!(decode_request::<TagRequest>(br#"{"tag":"keep","future":true}"#).is_err());
     assert!(decode_request::<ArchiveRequest>(br#"{"archived":true,"future":true}"#).is_err());
-    assert!(decode_request::<HeadRequest>(br#"{"entry":"e","future":true}"#).is_err());
+    assert!(decode_request::<ForkRequest>(br#"{"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}},"future":true}"#).is_err());
     assert!(decode_request::<EmptyRequest>(br#"{"future":true}"#).is_err());
     assert!(
         decode_request::<EnrollHostRequest>(br#"{"address":"host:6161","future":true}"#).is_err()
@@ -422,8 +406,8 @@ fn oracle_settings_roundtrip_independent_choices() {
         )
         .unwrap();
         assert_eq!(creation.settings, Some(request.change.clone()));
-        let head = decode_request::<HeadRequest>(
-            &serde_json::to_vec(&json!({"entry": "head", "changes": {"settings": value}})).unwrap(),
+        let head = decode_request::<ForkRequest>(
+            &serde_json::to_vec(&json!({"at": {"entry": "head"}, "start":{"kind":"prompt","input":{"text":"first"}}, "changes": {"settings": value}})).unwrap(),
         )
         .unwrap();
         assert_eq!(head.changes.settings, request.change);
@@ -431,7 +415,7 @@ fn oracle_settings_roundtrip_independent_choices() {
         if let Some(model) = recorded_value.get_mut("oracle_model") {
             model.as_object_mut().unwrap().remove("url");
         }
-        let recorded: aj_wire::BranchSettings =
+        let recorded: aj_wire::ThreadSettings =
             serde_json::from_value(recorded_value.clone()).unwrap();
         assert_eq!(
             recorded.oracle_model,
@@ -463,14 +447,14 @@ fn oracle_speed_is_not_a_request_axis_but_recorded_history_remains_readable() {
             .is_err()
         );
         assert!(
-            decode_request::<HeadRequest>(
-                &serde_json::to_vec(&json!({"entry": "head", "changes": {"settings": settings}}))
+            decode_request::<ForkRequest>(
+                &serde_json::to_vec(&json!({"at": {"entry": "head"}, "start":{"kind":"prompt","input":{"text":"first"}}, "changes": {"settings": settings}}))
                     .unwrap()
             )
             .is_err()
         );
     }
-    let recorded: aj_wire::BranchSettings =
+    let recorded: aj_wire::ThreadSettings =
         serde_json::from_value(json!({"oracle_speed": "fast"})).unwrap();
     assert_eq!(recorded.oracle_speed.as_deref(), Some("fast"));
 }
@@ -489,7 +473,7 @@ fn oracle_models_require_concrete_api_and_name() {
         let body = serde_json::to_vec(&value).unwrap();
         assert!(decode_request::<SettingsRequest>(&body).is_err());
         assert!(serde_json::from_value::<SessionSettings>(value.clone()).is_err());
-        assert!(serde_json::from_value::<aj_wire::BranchSettings>(value.clone()).is_err());
+        assert!(serde_json::from_value::<aj_wire::ThreadSettings>(value.clone()).is_err());
         assert!(
             decode_request::<CreateSessionRequest>(
                 &serde_json::to_vec(&json!({"settings": value})).unwrap()
@@ -497,8 +481,8 @@ fn oracle_models_require_concrete_api_and_name() {
             .is_err()
         );
         assert!(
-            decode_request::<HeadRequest>(
-                &serde_json::to_vec(&json!({"entry": "head", "changes": {"settings": value}}))
+            decode_request::<ForkRequest>(
+                &serde_json::to_vec(&json!({"at": {"entry": "head"}, "start":{"kind":"prompt","input":{"text":"first"}}, "changes": {"settings": value}}))
                     .unwrap()
             )
             .is_err()
@@ -801,6 +785,7 @@ fn state_frame_carries_display_settings_and_credential_warning() {
         verbosity: "medium".into(),
     };
     let frame = Frame::State {
+        thread: None,
         turn_interrupted: false,
         session: "session-1".into(),
         epoch: "epoch-1".into(),
@@ -857,6 +842,7 @@ fn every_state_frame_says_which_sub_agents_run() {
     };
     assert_eq!(sub_agents, aj_wire::LiveSubAgents::default());
     let idle = serde_json::to_value(Frame::State {
+        thread: None,
         turn_interrupted: false,
         session: "s".into(),
         epoch: "e".into(),
@@ -985,6 +971,7 @@ fn state_round_trips_independent_oracle_settings() {
     };
     for oracle_settings in [Some(oracle), None] {
         let frame = Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: "session-1".into(),
             epoch: "epoch-1".into(),
@@ -1192,6 +1179,7 @@ fn message_update_omits_its_duplicate_message_on_the_wire() {
         },
     };
     let frame = Frame::Event {
+        thread: None,
         session: "session-1".into(),
         epoch: "e".into(),
         event: original.clone().into(),
@@ -1378,6 +1366,7 @@ fn every_frame_kind_has_a_pinned_round_trip_fixture() {
 #[test]
 fn an_entries_frame_carries_its_entries_uninterpreted() {
     let mut value = fixture("frames")[0].clone();
+    value["thread"] = json!(42);
     // A kind and a field no build knows.
     value["entries"][0]["entry"]["type"] = json!("kind_from_the_future");
     value["entries"][0]["entry"]["added"] = json!({"n": 1.50});
@@ -1393,6 +1382,7 @@ fn an_entries_frame_carries_its_entries_uninterpreted() {
     let reported = start.as_ref().map(|start| start.sub_usage[&1].input);
     assert_eq!(reported, Some(3));
     assert_eq!(frame.value().durable_seq(), Some(8));
+    assert_eq!(frame.value().thread(), Some(42));
     let placed = &entries.entries[0];
     assert_eq!((placed.seq, placed.thread), (7, 1));
     // This build cannot read the entry, and holds it all the same.
@@ -1402,6 +1392,10 @@ fn an_entries_frame_carries_its_entries_uninterpreted() {
     assert_eq!(entries.threads[1].parent, Some((1, 7)));
     // Built again from the typed value, the entry is still what it was.
     let rebuilt = serde_json::to_value(frame.value()).unwrap();
+    assert_eq!(rebuilt["thread"], 42);
+    assert_eq!(rebuilt["entries"][0]["thread"], 1);
+    assert_eq!(rebuilt["entries"][0]["entry"]["thread"], "user");
+    assert_eq!(rebuilt["threads"], value["threads"]);
     assert_eq!(rebuilt["entries"][0]["entry"], value["entries"][0]["entry"]);
 }
 
@@ -1768,6 +1762,7 @@ fn a_rewritten_frame_can_be_rewritten_again() {
     assert_eq!(top_level_fields(&frame)["added_later"], "true");
 
     let mut local = DecodedFrame::from(Frame::Reset {
+        thread: None,
         session: "old".to_string(),
     });
     assert!(local.rewrite_session("first:old").unwrap());
@@ -2449,7 +2444,6 @@ fn non_event_wire_models_have_pinned_round_trip_fixtures() {
     assert_round_trip::<SessionList>(&fixtures["session_list"]);
     assert_round_trip::<TaskTable>(&fixtures["tasks"]);
     assert_round_trip::<QueueState>(&fixtures["queue"]);
-    assert_round_trip::<SessionTree>(&fixtures["tree"]);
     assert_round_trip::<HostList>(&fixtures["hosts"]);
     assert_round_trip::<ErrorResponse>(&fixtures["error"]);
 }
@@ -2608,6 +2602,7 @@ fn a_rows_tag_and_host_are_absent_rather_than_empty() {
     assert_eq!((plain.tag.as_deref(), plain.host.as_deref()), (None, None));
 
     let row = SessionSummary {
+        threads: Vec::new(),
         id: "session-2".to_string(),
         live: false,
         working: false,
@@ -2864,6 +2859,7 @@ fn a_tag_request_carries_one_string_and_defaults_to_clearing() {
 #[test]
 fn an_error_frame_carries_the_envelope() {
     let refusal = Frame::Error {
+        thread: None,
         session: "session-1".to_string(),
         code: "unknown_session".to_string(),
         message: "unknown session session-1".to_string(),
@@ -2883,11 +2879,12 @@ fn an_error_frame_carries_the_envelope() {
         "kind": "error",
         "session": "session-1",
         "code": "stale_branch",
-        "message": "that branch is gone",
+        "message": "that thread is gone",
         "added_later": {"entry": "entry-7"},
     }))
     .expect("a newer peer's error frame decodes");
     let Frame::Error {
+        thread: _,
         session,
         code,
         message,
@@ -2898,7 +2895,7 @@ fn an_error_frame_carries_the_envelope() {
     assert_eq!(session, "session-1");
     assert_eq!(
         (code.as_str(), message.as_str()),
-        ("stale_branch", "that branch is gone"),
+        ("stale_branch", "that thread is gone"),
         "an unknown code decodes and carries its own sentence",
     );
 
@@ -3024,17 +3021,20 @@ fn local_frames() -> Vec<Frame> {
     .expect("the notice event decodes");
     vec![
         Frame::Event {
+            thread: None,
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
             event: DecodedAgentEvent::from(notice),
         },
         Frame::Entries {
+            thread: None,
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
             start: None,
             entries: Default::default(),
         },
         Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
@@ -3058,6 +3058,7 @@ fn local_frames() -> Vec<Frame> {
             draft_context: None,
         },
         Frame::CaughtUp {
+            thread: None,
             session: "old".to_string(),
             epoch: "epoch-1".to_string(),
             last_seq: 7,
@@ -3069,15 +3070,51 @@ fn local_frames() -> Vec<Frame> {
             hosts: Vec::new(),
         },
         Frame::Error {
+            thread: None,
             session: "old".to_string(),
             code: "unknown_session".to_string(),
             message: "unknown session old".to_string(),
         },
         Frame::Reset {
+            thread: None,
             session: "old".to_string(),
         },
         Frame::Heartbeat,
     ]
+}
+
+#[test]
+fn thread_identity_survives_serialization_and_gateway_namespacing() {
+    for mut frame in local_frames() {
+        let scoped = frame_carries_session(&frame);
+        frame.set_thread(42);
+        assert_eq!(frame.thread(), scoped.then_some(42));
+        let value = serde_json::to_value(&frame).unwrap();
+        assert!(value.get("branch").is_none());
+        assert_eq!(value.get("thread"), scoped.then_some(&json!(42)));
+        let json = serde_json::to_string(&frame).unwrap();
+        let decoded: Frame = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.address(), frame.address());
+
+        let mut forwarded: DecodedFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(42));
+        let before = forwarded.clone();
+        assert_eq!(forwarded.rewrite_session("host:old").unwrap(), scoped);
+        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(42));
+        if scoped {
+            assert_rewrote_session(&before, &forwarded, "host:old");
+        }
+    }
+
+    let mut future: DecodedFrame = serde_json::from_str(
+        r#"{"kind":"future_frame","session":"s","thread":7,"payload":{"thread":8}}"#,
+    )
+    .unwrap();
+    assert_eq!(future.thread().unwrap(), Some(7));
+    let before = future.clone();
+    future.rewrite_session("host:s").unwrap();
+    assert_rewrote_session(&before, &future, "host:s");
+    assert_eq!(future.thread().unwrap(), Some(7));
 }
 
 /// The session a known frame's typed value reports, which is what a gateway
@@ -3184,9 +3221,9 @@ fn environment_requests_distinguish_empty_values_from_removal() {
 }
 
 #[test]
-fn head_changes_round_trip_and_preserve_removals() {
-    let body = br#"{"before":"message","changes":{"settings":{"speed":"fast"},"accounts":{"anthropic":"","openai":null}}}"#;
-    let request = decode_request::<HeadRequest>(body).unwrap();
+fn fork_changes_round_trip_and_preserve_removals() {
+    let body = br#"{"at":{"before":"message"},"start":{"kind":"prompt","input":{"text":"first"}},"changes":{"settings":{"speed":"fast"},"accounts":{"anthropic":"","openai":null}}}"#;
+    let request = decode_request::<ForkRequest>(body).unwrap();
     assert!(!request.changes.is_empty());
     assert_eq!(request.changes.accounts["openai"], None);
     assert_eq!(request.changes.accounts["anthropic"], Some(String::new()));
@@ -3196,27 +3233,30 @@ fn head_changes_round_trip_and_preserve_removals() {
     );
     assert_public_request_round_trip(request);
     let empty =
-        decode_request::<HeadRequest>(br#"{"entry":"e","changes":{"settings":{},"accounts":{}}}"#)
+        decode_request::<ForkRequest>(br#"{"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}},"changes":{"settings":{},"accounts":{}}}"#)
             .unwrap();
     assert!(empty.changes.is_empty());
-    assert_eq!(serde_json::to_value(empty).unwrap(), json!({"entry":"e"}));
+    assert_eq!(
+        serde_json::to_value(empty).unwrap(),
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}})
+    );
 }
 
 #[test]
-fn head_changes_schema_is_closed_at_each_settings_boundary() {
+fn fork_changes_schema_is_closed_at_each_settings_boundary() {
     for body in [
-        json!({"entry":"e", "changes":{"future":true}}),
-        json!({"entry":"e", "changes":{"settings":{"future":true}}}),
-        json!({"entry":"e", "changes":{"settings":{"model":{"api":"test","name":"model","future":true}}}}),
-        // A head switch carries no environment change.
-        json!({"entry":"e", "changes":{"env":{"KEY":"value"}}}),
-        json!({"entry":"e", "changes":{"accounts":{"provider":false}}}),
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}, "changes":{"future":true}}),
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}, "changes":{"settings":{"future":true}}}),
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}, "changes":{"settings":{"model":{"api":"test","name":"model","future":true}}}}),
+        // A fork carries no environment change.
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}, "changes":{"env":{"KEY":"value"}}}),
+        json!({"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}}, "changes":{"accounts":{"provider":false}}}),
     ] {
         assert!(
-            decode_request::<HeadRequest>(&serde_json::to_vec(&body).unwrap()).is_err(),
+            decode_request::<ForkRequest>(&serde_json::to_vec(&body).unwrap()).is_err(),
             "{body}"
         );
-        assert!(serde_json::from_value::<HeadRequest>(body).is_err());
+        assert!(serde_json::from_value::<ForkRequest>(body).is_err());
     }
 }
 

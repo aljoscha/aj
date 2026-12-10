@@ -58,6 +58,7 @@ async fn credential_writes_and_logout_refresh_keep_the_drive_responsive() {
         };
         *shell.borrow().auth_request.borrow_mut() = Some(
             AuthPickerTarget {
+                thread: None,
                 session: world.session().into(),
                 host: "opening-host".into(),
             }

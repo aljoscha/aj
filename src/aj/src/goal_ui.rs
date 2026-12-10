@@ -26,11 +26,14 @@ use crate::toasts::{ToastStack, show_toast};
 pub(crate) fn open_goal(
     handles: OverlayHandles,
     control: Control,
-    session: String,
+    target: (String, Option<i64>),
+    draft: Option<crate::branch::BranchDraft>,
     chat: Rc<RefCell<ChatState>>,
     redraw: UnboundedSender<()>,
     entry: bool,
 ) -> futures::future::LocalBoxFuture<'static, ()> {
+    let (session, thread) = target;
+    let navigation = Rc::clone(&handles.session_request);
     let (requests, mut receiver) = unbounded_channel::<GoalRequest>();
     let toasts = Rc::clone(&handles.toasts);
     let ui = GoalUi::open(&handles, chat, requests, entry);
@@ -40,7 +43,54 @@ pub(crate) fn open_goal(
     Box::pin(async move {
         while let Some(request) = receiver.recv().await {
             let action = request.action.clone();
-            let result = match control.command(&session, Command::Goal(request)).await {
+            let create = match (&draft, thread, &action) {
+                (
+                    Some(draft),
+                    Some(thread),
+                    GoalAction::Create {
+                        objective,
+                        token_budget,
+                    }
+                    | GoalAction::Replace {
+                        objective,
+                        token_budget,
+                    },
+                ) => Some((
+                    aj_wire::ThreadAddress {
+                        session: session.clone(),
+                        thread,
+                    },
+                    aj_wire::ForkRequest {
+                        at: aj_wire::ForkPoint::Before(draft.message.clone()),
+                        changes: draft.changes.clone(),
+                        start: aj_wire::ForkStart::Goal {
+                            objective: objective.clone(),
+                            token_budget: *token_budget,
+                        },
+                    },
+                )),
+                _ => None,
+            };
+            let outcome = if let Some((source, request)) = create {
+                control.fork(&source, request).await.map(|created| {
+                    if let Some(reason) = created.incomplete {
+                        show_toast(&toasts, format!("Thread saved, but not started: {reason}"));
+                    }
+                    let address = created.address;
+                    *navigation.borrow_mut() =
+                        Some(aj_app::session::SessionRequest::ResumeThread(address));
+                    CommandOutcome::Goal(None)
+                })
+            } else if draft.is_some() {
+                Err(aj_app::host::HostError::Invalid(
+                    "Create a goal for the draft thread, or cancel the draft before changing the original goal. A host without thread support must be updated first.".into(),
+                ).into())
+            } else {
+                control
+                    .command_at(&session, thread, Command::Goal(request))
+                    .await
+            };
+            let result = match outcome {
                 // Only the event stream writes the live goal projection.
                 Ok(CommandOutcome::Goal(_)) => Ok(()),
                 Ok(_) => Err("Unexpected response while saving the goal.".into()),

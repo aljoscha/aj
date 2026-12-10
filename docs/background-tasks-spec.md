@@ -217,8 +217,9 @@ not wake such an agent either
 
 Forking does not transfer task or sub-agent ownership. A fork may show their
 historical tool calls, but it does not resume their work or receive their
-notifications. Those stay with the originating thread. Switching back to an
-existing branch restores its own pending work.
+notifications. Those stay with the originating thread. Opening an existing
+branch restores its own pending work. Selecting another branch does not stop
+the owner or its tasks.
 
 ## 5. Cancellation and shutdown
 
@@ -321,7 +322,6 @@ collected. Tool calls it had made may or may not have run.
 A cell that never yielded belongs to its `exec` call, which the open answers
 as interrupted.
 
-A head switch is refused while any task runs
-([remote control](remote-control-spec.md), section 4). A task notification
-that waits does not refuse it. The notification stays with its thread and is
-delivered when a turn next runs there.
+Selecting another branch does not stop or move a cell, task or pending
+notification. Notifications stay with their threads and are delivered when a
+turn next runs there. Forks inherit history, not those owners' live work.

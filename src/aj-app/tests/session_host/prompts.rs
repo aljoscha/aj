@@ -87,46 +87,31 @@ async fn an_idle_prompt_is_stored_before_it_is_acknowledged() {
     // A prompt and its answer are two commits.
     assert_eq!(harness.persistence.committed_writes(), writes + 2);
 
-    // At a fork point a prompt the store refuses is refused, and creates
-    // no branch. The fork point is still there for one that can be saved.
+    // Refusing the first action leaves no partial thread or pending prompt.
     let (root, tip) = root_and_head(&harness, &session).await;
+    let before = harness.stored(&session);
+    let threads = harness.persistence.branches(&session).unwrap();
     harness.persistence.refuse_sqlite_entry_writes(true);
-    // Head-only switches write nothing, even while entry writes are refused.
-    for entry in [&root, &tip, &root] {
-        switch_to(&harness, &session, entry, false).await;
-    }
-    let stored = harness.stored(&session);
-    let refused = harness.host.command(&session, prompt("forked")).await;
-    let said = refused.expect_err("the save was refused").to_string();
-    assert!(said.contains("the prompt could not be saved"), "{said}");
+    let refused = fork_prompt(&harness, &session, &root, true, "forked").await;
     harness.persistence.refuse_sqlite_entry_writes(false);
-    client.pump_until_idle().await;
-    assert_eq!(harness.stored(&session), stored);
+    assert!(refused.is_err(), "a refused first action must fail");
+    assert_eq!(harness.stored(&session), before);
+    assert_eq!(harness.persistence.branches(&session).unwrap(), threads);
+    assert_eq!(handles.journal.lock().await.head(), Some(&tip));
     assert_eq!(queued_kind(&handles.journal, AgentId::Main), None);
-    {
-        let log = handles.log.lock().await;
-        assert!(log.is_draft(), "no fork was created");
-        assert_eq!(log.head(), Some(&root));
-    }
-    harness.prompt(&session, "forked").await;
-    next(&mut requests)
+    let fork = fork_prompt(&harness, &session, &root, true, "forked")
         .await
-        .answer(finalized_text_message("done"));
-    client.pump_until_idle().await;
-    assert!(!handles.log.lock().await.is_draft());
+        .unwrap();
+    let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+    let inference = next(&mut requests).await;
+    assert_eq!(said(&inference), ["forked"]);
+    inference.answer(finalized_text_message("done"));
+    fork_client.pump_until_idle().await;
     assert_eq!(
         stored_prompts(&harness, &session),
         ["first", "saved", "forked"]
     );
-    let stored = harness.stored(&session);
-    let forked = stored
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|record| record["message"]["content"][0]["text"] == "forked")
-        .unwrap();
-    assert_eq!(forked["parent_id"], root.as_str());
-    drop(handles);
+    assert_eq!(handles.journal.lock().await.head(), Some(&tip));
     harness.host.shutdown().await;
 }
 
@@ -241,15 +226,37 @@ async fn root_and_head(harness: &Harness, session: &str) -> (String, String) {
     (root, log.head().cloned().expect("a head"))
 }
 
-/// Switch the head of `session` to `entry`, setting the thinking effort
-/// when `change` says so. That is an entry the switch writes.
-async fn switch_to(harness: &Harness, session: &str, entry: &str, change: bool) {
-    let mut changes = aj_wire::BranchChanges::default();
+/// Accept a fork with its first prompt, optionally changing thinking effort
+/// in the same creation transaction.
+async fn fork_prompt(
+    harness: &Harness,
+    session: &str,
+    entry: &str,
+    change: bool,
+    text: &str,
+) -> Result<ThreadAddress, HostError> {
+    let source = branch_address(&harness.host, session).await;
+    let mut changes = ThreadChanges::default();
     if change {
         changes.settings.thinking = Some("off".into());
     }
-    let target = HeadTarget::Entry(entry.to_owned());
-    command(harness, session, Command::Head { changes, target }).await;
+    harness
+        .host
+        .fork(
+            &source,
+            ForkRequest {
+                at: ForkPoint::Entry(entry.to_owned()),
+                changes,
+                start: ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text { text: text.into() },
+                },
+            },
+        )
+        .await
+        .map(|created| {
+            assert!(created.incomplete.is_none(), "{created:?}");
+            created.address
+        })
 }
 
 /// The first prompt of a new session creates the session, in the
@@ -280,134 +287,139 @@ async fn the_first_prompt_of_a_new_session_survives_a_crash() {
     continued_once_by(revived, requests, &session, &["first"]).await;
 }
 
-/// The first prompt at a fork point creates the branch, with the entry the
-/// switch produced, in the transaction that stores it. A host that dies
-/// then leaves a session that reopens on the branch, and the turn is
-/// continued there.
+/// Fork acceptance stores the thread with its first input and overrides.
+/// A later host resumes that explicit owner without replaying the input.
 #[tokio::test]
 async fn the_first_prompt_at_a_fork_point_survives_a_crash() {
-    let (harness, _requests, session) = idle_after_a_turn().await;
-    let (root, tip) = root_and_head(&harness, &session).await;
-    let before = harness.stored(&session);
-    switch_to(&harness, &session, &root, true).await;
-    let (_, draft) = root_and_head(&harness, &session).await;
-    assert_ne!(draft, root, "the switch's record is read at the fork point");
-    assert_eq!(harness.stored(&session), before, "and is not stored");
-
-    let writes = harness.persistence.committed_writes();
-    harness.prompt(&session, "forked").await;
-    assert_eq!(harness.persistence.committed_writes(), writes + 1);
-    let created = harness.stored(&session);
-    let records = created.as_array().unwrap();
-    assert_eq!(records.len(), before.as_array().unwrap().len() + 2);
-    let change = &records[records.len() - 2];
-    assert_eq!(
-        (&change["type"], &change["id"]),
-        (&"thinking_change".into(), &draft.clone().into())
-    );
-    assert_eq!(change["parent_id"], root.as_str());
-    let forked = records.last().unwrap();
-    assert_eq!(forked["parent_id"], draft.as_str());
-
-    let (revived, requests, _store) = crashed(harness, &session).await;
-    assert_eq!(revived.stored(&session), created);
-    let (_, head) = root_and_head(&revived, &session).await;
-    assert_eq!(
-        Some(head.as_str()),
-        forked["id"].as_str(),
-        "the reopen is on the fork, not on {tip}"
-    );
-    // The branch's context does not hold the other thread's prompt.
-    continued_once_by(revived, requests, &session, &["forked"]).await;
-}
-
-/// A fork point that is picked and left without input leaves nothing in
-/// the store, whatever the switch produced: left by another switch, or by
-/// the host ending.
-#[tokio::test]
-async fn an_abandoned_fork_point_leaves_nothing_in_the_store() {
-    let (harness, _requests, session) = idle_after_a_turn().await;
-    let (root, tip) = root_and_head(&harness, &session).await;
-    let before = (
-        harness.stored(&session),
-        harness.persistence.committed_writes(),
-    );
-    let unchanged = |harness: &Harness| {
-        (
-            harness.stored(&session),
-            harness.persistence.committed_writes(),
-        ) == before
-    };
-
-    switch_to(&harness, &session, &root, true).await;
-    assert!(unchanged(&harness), "the switch wrote");
-    switch_to(&harness, &session, &tip, false).await;
-    assert!(unchanged(&harness), "leaving the fork point wrote");
-    assert_eq!(root_and_head(&harness, &session).await.1, tip);
-    switch_to(&harness, &session, &root, true).await;
-    assert!(unchanged(&harness));
-    let stored = harness.stored(&session);
-    harness.host.shutdown().await;
-
-    let revived = harness.revive(Vec::new());
-    assert_eq!(root_and_head(&revived, &session).await.1, tip);
-    assert_eq!(revived.stored(&session), stored);
-    revived.host.shutdown().await;
-}
-
-/// Which thread a reopen is on is read off what was done, not off
-/// what was looked at: a switch to another thread's end stores
-/// nothing, and a prompt there makes that thread the last active.
-#[tokio::test]
-async fn a_reopen_lands_on_the_thread_last_worked_on() {
     let (harness, mut requests, session) = idle_after_a_turn().await;
-    let (root, first) = root_and_head(&harness, &session).await;
-    let turn = |harness: &Harness, text: &'static str| {
-        let (host, session) = (harness.host.clone(), session.clone());
-        async move {
-            let client = Client::attach(&host, &session).await;
-            host.command(&session, prompt(text))
-                .await
-                .expect("accepted");
-            client
-        }
-    };
-    // A branch from the root, worked on last.
-    switch_to(&harness, &session, &root, false).await;
-    let mut client = turn(&harness, "second").await;
-    next(&mut requests)
+    let (root, tip) = root_and_head(&harness, &session).await;
+    let original = branch_address(&harness.host, &session).await;
+    let fork = fork_prompt(&harness, &session, &root, true, "forked")
         .await
-        .answer(finalized_text_message("done"));
-    client.pump_until_idle().await;
-    let (_, second) = root_and_head(&harness, &session).await;
-    assert_ne!(second, first);
-
-    // A switch to the first thread's end with nothing done there is
-    // not remembered.
-    let writes = harness.persistence.committed_writes();
-    switch_to(&harness, &session, &first, false).await;
-    assert_eq!(root_and_head(&harness, &session).await.1, first);
-    assert_eq!(harness.persistence.committed_writes(), writes);
-    drop(client);
+        .unwrap();
+    let inference = next(&mut requests).await;
+    assert_eq!(said(&inference), ["forked"]);
+    let created = harness.stored(&session);
+    assert_eq!(harness.persistence.branches(&session).unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .host
+            .thread_local_handles(&original)
+            .await
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .head(),
+        Some(&tip)
+    );
     harness.host.shutdown().await;
     let (revived, mut requests) = held_over(&harness);
-    assert_eq!(root_and_head(&revived, &session).await.1, second);
-
-    // A prompt after the switch is.
-    switch_to(&revived, &session, &first, false).await;
-    let mut client = turn(&revived, "third").await;
-    let inference = next(&mut requests).await;
-    assert_eq!(said(&inference), ["first", "done", "third"]);
-    inference.answer(finalized_text_message("done"));
+    let mut client = Client::attach_branch(&revived.host, &fork).await;
+    assert!(
+        requests.try_recv().is_err(),
+        "opening never resumes inference"
+    );
+    assert_eq!(revived.stored(&session), created);
+    revived
+        .host
+        .thread_command(&fork, Command::Continue)
+        .await
+        .unwrap();
+    let resumed = next(&mut requests).await;
+    let told = said(&resumed);
+    assert_eq!(told[0], "forked");
+    assert_eq!(told.len(), 2);
+    assert!(
+        told[1].contains("The previous turn was interrupted before it finished"),
+        "{told:?}"
+    );
+    resumed.answer(finalized_text_message("continued"));
     client.pump_until_idle().await;
-    let (_, third) = root_and_head(&revived, &session).await;
-    drop(client);
+    assert_eq!(stored_prompts(&revived, &session), ["first", "forked"]);
     revived.host.shutdown().await;
-    let last = revived.revive(Vec::new());
-    assert_eq!(root_and_head(&last, &session).await.1, third);
+}
+
+/// Inspecting history while preparing a client-side fork creates nothing.
+#[tokio::test]
+async fn inspecting_a_fork_point_creates_no_branch() {
+    let (harness, _requests, session) = idle_after_a_turn().await;
+    let source = branch_address(&harness.host, &session).await;
+    let before = (
+        harness.stored(&session),
+        harness.persistence.branches(&session).unwrap(),
+        harness.persistence.committed_writes(),
+    );
+    let _history = harness
+        .host
+        .thread_history(&source, AgentId::Main, u64::MAX, 100)
+        .await
+        .unwrap();
+    let _view = Client::attach_branch(&harness.host, &source).await;
     assert_eq!(
-        stored_prompts(&last, &session),
+        (
+            harness.stored(&session),
+            harness.persistence.branches(&session).unwrap(),
+            harness.persistence.committed_writes()
+        ),
+        before
+    );
+    harness.host.shutdown().await;
+}
+
+/// Branch IDs remain stable across restart. Viewing one writes nothing
+/// and a later prompt still reaches the explicitly named owner.
+#[tokio::test]
+async fn explicit_branch_addresses_survive_reopen_without_persisting_selection() {
+    let (harness, mut requests, session) = idle_after_a_turn().await;
+    let (root, first) = root_and_head(&harness, &session).await;
+    let original = branch_address(&harness.host, &session).await;
+    let fork = fork_prompt(&harness, &session, &root, false, "second")
+        .await
+        .unwrap();
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("second done"));
+    client.pump_until_idle().await;
+    let writes = harness.persistence.committed_writes();
+    let original_view = Client::attach_branch(&harness.host, &original).await;
+    assert_eq!(
+        harness
+            .host
+            .thread_local_handles(&original)
+            .await
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .head(),
+        Some(&first)
+    );
+    assert_eq!(
+        harness.persistence.committed_writes(),
+        writes,
+        "navigation writes nothing"
+    );
+    drop((client, original_view));
+    harness.host.shutdown().await;
+    let (revived, mut requests) = held_over(&harness);
+    let mut original_view = Client::attach_branch(&revived.host, &original).await;
+    let fork_view = Client::attach_branch(&revived.host, &fork).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(assistant_rows(&original_view.chat, AgentId::Main), ["done"]);
+    assert_eq!(
+        assistant_rows(&fork_view.chat, AgentId::Main),
+        ["second done"]
+    );
+    branch_prompt(&revived.host, &original, "third").await;
+    let request = next(&mut requests).await;
+    assert_eq!(said(&request), ["first", "done", "third"]);
+    request.answer(finalized_text_message("third done"));
+    original_view.pump_until_idle().await;
+    assert_eq!(
+        stored_prompts(&revived, &session),
         ["first", "second", "third"]
     );
-    last.host.shutdown().await;
+    revived.host.shutdown().await;
 }

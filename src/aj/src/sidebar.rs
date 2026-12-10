@@ -65,7 +65,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use aj_wire::{DirectoryHost, SessionSummary};
+use aj_wire::{DirectoryHost, SessionSummary, ThreadAddress};
 use chrono::{DateTime, Utc};
 use vaxis::cell::{Color, Style};
 use vaxis::gwidth::{Method, gwidth};
@@ -115,7 +115,7 @@ const UNFOLDED_MARKER: &str = "▴";
 ///
 /// Boring is [`SidebarRow::boring`]: the rows the cap is allowed to hold back.
 /// The exempt ones are usually the recent ones anyway, so the exemptions
-/// rarely add a line.
+/// rarely add a line. A visible fork also keeps its main row as context.
 ///
 /// Five, because three hosts then fit a laptop-height pane with room to spare,
 /// which is the case that made the strip unreadable: one host with two dozen
@@ -206,6 +206,9 @@ pub(crate) enum Presence {
 /// One row of the sidebar.
 pub(crate) struct SidebarRow {
     pub(crate) id: String,
+    pub(crate) thread: Option<i64>,
+    /// An additional thread, indented beneath its session's original Main row.
+    pub(crate) fork: bool,
     /// The name the user gave the session, shown in place of the id-derived
     /// label.
     pub(crate) tag: Option<String>,
@@ -283,8 +286,8 @@ impl SidebarRow {
         self.archived && !self.focused && !self.attached
     }
 
-    /// What the row shows in a label field of `cols` columns: the id-derived
-    /// label in a fixed leading column, then the tag.
+    /// Main rows keep the session's id-derived label and fixed tag column.
+    /// Fork rows show an indented identifier followed by their optional tag.
     ///
     /// The id column is what the strip is scanned down, so it holds one width
     /// and one place on every row and a tag supplements it rather than
@@ -297,6 +300,16 @@ impl SidebarRow {
     /// hand-named session, whose label is a filename rather than a time of
     /// day, readable.
     fn label(&self, cols: usize) -> String {
+        if self.fork
+            && let Some(thread) = self.thread
+        {
+            let id = format!("  ↳ #{thread}");
+            let label = match &self.tag {
+                Some(tag) => format!("{id} {}", one_line(tag)),
+                None => id,
+            };
+            return field(&label, cols);
+        }
         let session = self.label_source();
         let Some(tag) = &self.tag else {
             return field(&session_label(session, cols), cols);
@@ -382,7 +395,7 @@ pub(crate) struct SidebarState {
     /// Whether the terminal is too narrow to spare the columns, resolved per
     /// frame by the application's visibility policy.
     pub(crate) too_narrow: bool,
-    /// Rows in display order (see [`rows_for_display`]).
+    /// Rows in display order (see [`rows_for_threads`]).
     pub(crate) rows: Vec<SidebarRow>,
     /// The hosts the peer named alongside its rows, empty against a plain host.
     ///
@@ -416,7 +429,7 @@ struct Anchor {
     /// Index into the display order the window starts at.
     at: usize,
     /// The session focused when the wheel set it.
-    focused: Option<String>,
+    focused: Option<(String, Option<i64>)>,
 }
 
 impl SidebarState {
@@ -429,7 +442,13 @@ impl SidebarState {
     fn anchor(&self) -> Option<usize> {
         self.scroll
             .as_ref()
-            .filter(|anchor| anchor.focused.as_deref() == focused_id(&self.rows))
+            .filter(|anchor| {
+                anchor
+                    .focused
+                    .as_ref()
+                    .map(|(id, thread)| (id.as_str(), *thread))
+                    == focused_id(&self.rows)
+            })
             .map(|anchor| anchor.at)
     }
 
@@ -509,17 +528,17 @@ impl SidebarState {
         }
         self.scroll = Some(Anchor {
             at: to,
-            focused: focused_id(&self.rows).map(str::to_string),
+            focused: focused_id(&self.rows).map(|(id, thread)| (id.to_string(), thread)),
         });
         true
     }
 }
 
 /// The session the rows say is on screen, if any.
-fn focused_id(rows: &[SidebarRow]) -> Option<&str> {
+fn focused_id(rows: &[SidebarRow]) -> Option<(&str, Option<i64>)> {
     rows.iter()
         .find(|row| row.focused)
-        .map(|row| row.id.as_str())
+        .map(|row| (row.id.as_str(), row.thread))
 }
 
 /// Build the display rows from the peer's directory.
@@ -558,10 +577,105 @@ pub(crate) fn rows_for_display(
             tag: row.tag.clone(),
             host: row.host.clone(),
             id: row.id.clone(),
+            thread: None,
+            fork: false,
             last_activity: row.last_activity,
         })
         .filter(|row| reveal_archived || !row.put_away())
         .collect()
+}
+
+/// The session row opens its original Main thread. Other threads follow in
+/// creation order, indented and identified without synthesizing names.
+pub(crate) fn rows_for_threads(
+    directory: &aj_app::directory::SessionDirectory,
+    reveal_archived: bool,
+) -> Vec<SidebarRow> {
+    let mut sessions: Vec<_> = directory.rows().iter().collect();
+    sessions.sort_by(|left, right| right.id.cmp(&left.id));
+    let focused = directory.focused_address();
+    let mut rows = Vec::new();
+    for session in sessions {
+        if session.threads.is_empty() {
+            rows.extend(rows_for_display(
+                std::slice::from_ref(session),
+                directory.focused(),
+                |row| directory.is_unseen(row),
+                |id| directory.is_attached(id),
+                reveal_archived,
+            ));
+            continue;
+        }
+        let mut threads: Vec<_> = session.threads.iter().collect();
+        threads.sort_by_key(|thread| thread.id);
+        let mut family = Vec::with_capacity(threads.len());
+        for (index, thread) in threads.into_iter().enumerate() {
+            let address = ThreadAddress {
+                session: session.id.clone(),
+                thread: thread.id,
+            };
+            let row = SidebarRow {
+                id: session.id.clone(),
+                thread: Some(thread.id),
+                fork: index != 0,
+                tag: if index == 0 {
+                    session.tag.clone()
+                } else {
+                    thread.tag.clone()
+                },
+                host: session.host.clone(),
+                status: if session.unreachable {
+                    RowStatus::Unreachable
+                } else if thread.working {
+                    RowStatus::Working
+                } else if directory.is_thread_unseen(&session.id, thread) {
+                    RowStatus::Unseen
+                } else {
+                    RowStatus::Idle
+                },
+                focused: focused.as_ref() == Some(&address),
+                attached: directory.is_thread_attached(&address),
+                archived: session.archived || thread.archived,
+                last_activity: thread.last_activity,
+            };
+            family.push(row);
+        }
+        let visible_fork = family
+            .iter()
+            .any(|row| row.fork && (reveal_archived || !row.put_away()));
+        rows.extend(
+            family
+                .into_iter()
+                .filter(|row| reveal_archived || !row.put_away() || (!row.fork && visible_fork)),
+        );
+    }
+    rows
+}
+
+/// Walk the rendered order, preserving the selected thread address.
+pub(crate) fn step_target(state: &SidebarState, forward: bool) -> Option<StripGesture> {
+    let layout = Layout::of(&state.rows, &state.hosts, &state.unfolded);
+    let order = &layout.order;
+    if order.len() < 2 {
+        return None;
+    }
+    let at = order.iter().position(|&index| state.rows[index].focused)?;
+    let next = if forward {
+        (at + 1) % order.len()
+    } else {
+        (at + order.len() - 1) % order.len()
+    };
+    Some(row_gesture(&state.rows[order[next]]))
+}
+
+fn row_gesture(row: &SidebarRow) -> StripGesture {
+    match row.thread {
+        Some(thread) => StripGesture::FocusBranch(ThreadAddress {
+            session: row.id.clone(),
+            thread,
+        }),
+        None => StripGesture::Focus(row.id.clone()),
+    }
 }
 
 /// The session a next/previous step lands on, walking the displayed order and
@@ -578,6 +692,7 @@ pub(crate) fn rows_for_display(
 /// no row claiming focus (the directory and the rows disagree, so any answer
 /// would be a guess). A focused row is never one the cap holds back, so it is
 /// always in the order this walks.
+#[cfg(test)]
 pub(crate) fn step_session(state: &SidebarState, forward: bool) -> Option<String> {
     let layout = Layout::of(&state.rows, &state.hosts, &state.unfolded);
     let order = &layout.order;
@@ -636,6 +751,7 @@ pub(crate) enum StripLine {
 pub(crate) enum StripGesture {
     /// Focus the session on the row that was clicked.
     Focus(String),
+    FocusBranch(ThreadAddress),
     /// Fold or unfold the group whose fold line was clicked, `None` being the
     /// unlabeled group (see [`SidebarState::toggle_fold`]).
     Fold(Option<String>),
@@ -861,11 +977,19 @@ impl<'a> Layout<'a> {
             group.unreachable = members
                 .iter()
                 .all(|&at| rows[at].status == RowStatus::Unreachable);
-            let held = if group.unfolded {
+            let mut held = if group.unfolded {
                 Vec::new()
             } else {
                 held_back(rows, &members)
             };
+            // A surviving fork needs its session row for context, even when
+            // that quiet Main thread would otherwise fall beyond the cap.
+            let parents: std::collections::HashSet<_> = members
+                .iter()
+                .filter(|at| rows[**at].fork && !held.contains(at))
+                .map(|at| rows[*at].id.as_str())
+                .collect();
+            held.retain(|at| rows[*at].fork || !parents.contains(rows[*at].id.as_str()));
             group.hidden = held.len();
             order.extend(members.iter().copied().filter(|at| !held.contains(at)));
             group.span = start..order.len();
@@ -1521,7 +1645,7 @@ fn fold_label(hidden: usize) -> String {
 /// produced it was built from.
 fn gesture_for(line: &StripLine, rows: &[SidebarRow]) -> Option<StripGesture> {
     match line {
-        StripLine::Session { index } => Some(StripGesture::Focus(rows.get(*index)?.id.clone())),
+        StripLine::Session { index } => Some(row_gesture(rows.get(*index)?)),
         StripLine::Fold { host, .. } => Some(StripGesture::Fold(host.clone())),
         StripLine::New => Some(StripGesture::New),
         StripLine::Header { .. } | StripLine::Overflow { .. } => None,
@@ -1703,6 +1827,7 @@ mod tests {
 
     fn summary(working: bool, unreachable: bool) -> SessionSummary {
         SessionSummary {
+            threads: Vec::new(),
             id: "session-1".to_string(),
             live: true,
             working,
@@ -1956,6 +2081,8 @@ mod tests {
     fn row(id: &str) -> Build {
         Build {
             row: SidebarRow {
+                thread: None,
+                fork: false,
                 id: id.to_string(),
                 tag: None,
                 host: None,
@@ -3796,6 +3923,111 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|cell| cell.char.grapheme()).collect())
             .collect()
+    }
+
+    #[test]
+    fn sibling_rows_render_the_group_and_keep_distinct_pointer_targets() {
+        let mut a = row("session").tag("topic").build();
+        a.thread = Some(11);
+        a.focused = true;
+        a.status = RowStatus::Working;
+        let mut b = row("session").tag("two").build();
+        b.thread = Some(12);
+        b.fork = true;
+        b.status = RowStatus::Unseen;
+        let lines = painted(vec![a, b], Vec::new(), 4);
+        assert!(
+            lines[0].contains("topic") && !lines[0].contains("↳"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("  ↳ #12 two") && !lines[1].contains("topic"),
+            "{lines:?}"
+        );
+        assert!(lines[0].starts_with("▌*"), "{lines:?}");
+        assert!(lines[1].contains('•'), "{lines:?}");
+        let mut a = row("session").tag("one").build();
+        a.thread = Some(11);
+        let mut b = row("session").tag("two").build();
+        b.thread = Some(12);
+        b.fork = true;
+        let strip = strip(vec![a, b], Vec::new(), 4);
+        assert_eq!(
+            strip.gesture_at(0),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session".into(),
+                thread: 11
+            }))
+        );
+        assert_eq!(
+            strip.gesture_at(1),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session".into(),
+                thread: 12
+            }))
+        );
+    }
+
+    #[test]
+    fn visible_forks_keep_their_main_row_through_the_host_cap() {
+        let mut main = row("session").active(99).build();
+        main.thread = Some(11);
+        let mut fork = row("session").status(RowStatus::Working).focused().build();
+        fork.thread = Some(19);
+        fork.fork = true;
+        let mut rows = vec![main, fork];
+        rows.extend((0..GROUP_CAP + 2).map(|i| {
+            row(&format!("other-{i}"))
+                .active(i64::try_from(i).unwrap())
+                .build()
+        }));
+        let state = SidebarState {
+            rows,
+            ..SidebarState::default()
+        };
+        let layout = Layout::of(&state.rows, &[], &Unfolded::default());
+        assert_eq!(&layout.order[..2], &[0, 1]);
+        assert_eq!(
+            step_target(&state, false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session".into(),
+                thread: 11
+            }))
+        );
+        assert!(
+            layout.groups[0].hidden > 0,
+            "the cap was actually exercised"
+        );
+    }
+
+    #[test]
+    fn indented_branch_identifiers_render_without_invented_names() {
+        let mut main = row(MINTED).tag("auth fix").build();
+        main.thread = Some(11);
+        let mut named = row(MINTED)
+            .tag("retry handling")
+            .status(RowStatus::Working)
+            .build();
+        named.thread = Some(19);
+        named.fork = true;
+        let mut unnamed = row(MINTED).status(RowStatus::Unseen).focused().build();
+        unnamed.thread = Some(24);
+        unnamed.fork = true;
+        let narrow = unnamed.label(8);
+        assert_eq!(narrow.trim_end(), "  ↳ #24");
+        assert_eq!(named.label(32).trim_end(), "  ↳ #19 retry handling");
+        let lines = painted(vec![main, named, unnamed], Vec::new(), 4);
+        println!("{}", lines.join("\n"));
+        assert!(
+            lines[0].contains("auth fix") && !lines[0].contains('↳'),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("  ↳ #19 retry hand…"), "{lines:?}");
+        assert!(
+            lines[2].contains("  ↳ #24") && lines[2].starts_with("▌•"),
+            "{lines:?}"
+        );
+        assert!(!lines.join("\n").contains("thread 2"));
     }
 
     /// Extra layout width goes to the label rather than only padding the pane.

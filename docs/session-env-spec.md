@@ -1,12 +1,12 @@
-# Session environment
+# Thread environment
 
-A session environment is a map of variables laid over the environment its
-tool processes inherit. It can be supplied when a session is created and
-edited afterwards. It belongs to the branch, like the inference settings.
+A thread environment is a map of variables laid over the environment its
+tool processes inherit. The initial map can be supplied when a session is
+created and edited afterwards. It belongs to the thread, like inference settings.
 
 ## Editing
 
-The `env` command in the command palette opens **Session environment**, a
+The **thread environment** command opens **Thread environment**, a
 list of key and value rows:
 
 - Enter on a variable opens its value editor. Enter confirms, Escape cancels.
@@ -22,21 +22,20 @@ Ordinary text and spaces are literal. A newline is `\n`, a tab is `\t`, a
 backslash is `\\`, and a quote is `\"`. Non-ASCII text is displayed as
 Unicode escapes. An invalid escape or entry leaves the field open to correct.
 
-An edit is refused while any agent or task is running. An unchanged value or
+An edit is refused while an agent or task on that thread is running. An unchanged value or
 the removal of an absent key stores nothing.
 
-While a branch is being drafted from an earlier message, the command shows a
-notice and opens nothing. The new branch starts with the map at its fork
-point, and the command edits it after the branch's first message.
+While a fork is being prepared from an earlier message, the command shows a
+notice and opens nothing. The new thread starts with the map at its fork
+point. Its first prompt or goal creates it, after which the map can be edited.
 
-## Branches
+## Threads
 
 Each change stores the complete resulting map, and the last change on the
-branch wins. An empty map clears the overlay. A branch inherits the map at
-its fork point, and later changes on one branch do not reach another. A head
-switch restores the map of the branch it moves to. Opening a session
-restores the map of the branch it lands on, not the `--env` values of the
-launching process.
+thread wins. An empty map clears the overlay. A fork inherits the map at its
+fork point, and later changes on one thread do not reach another. Each runtime
+keeps its own map when the user switches views. Opening a stored thread
+restores its map, not the `--env` values of the launching process.
 
 ## Layering
 
@@ -44,11 +43,11 @@ In a tool process, later layers win:
 
 1. The environment the host process inherited, including loaded `.env`
    files.
-2. The branch's session map.
+2. The thread's map.
 3. The tool's fixed overrides, such as `TERM=dumb`, `NO_COLOR=1` and
    `AGENT=aj`.
 
-Removing a session key exposes any inherited value. It does not unset a
+Removing a thread key exposes any inherited value. It does not unset a
 variable of the host process. An accepted edit applies to the tool calls the
 main agent and its sub-agents start afterwards. It cannot change a process
 that is already running. The system prompt's `<env>` block is unrelated to

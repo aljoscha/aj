@@ -439,10 +439,15 @@ pub(crate) struct AttachGroup {
 impl AttachGroup {
     /// The namespaced ids of this group's sessions, as a client of this gateway
     /// addresses them.
-    pub(crate) fn namespaced(&self) -> Vec<String> {
+    pub(crate) fn namespaced(&self) -> Vec<(String, Option<i64>)> {
         self.attach
             .iter()
-            .map(|request| SessionAddress::new(&self.host_id, &request.session).to_string())
+            .map(|request| {
+                (
+                    SessionAddress::new(&self.host_id, &request.session).to_string(),
+                    request.thread,
+                )
+            })
             .collect()
     }
 }
@@ -460,6 +465,7 @@ pub(crate) struct AttachPlan {
 /// A session a client named that resolves to no enrolled host. It is refused
 /// with its own `error` frame while the rest of the stream is served.
 pub(crate) struct Unresolvable {
+    pub(crate) thread: Option<i64>,
     /// The id as the client wrote it, which is the vocabulary its refusal has
     /// to name: it is what that client asked about, and it may be no id this
     /// gateway could ever have minted.
@@ -717,6 +723,7 @@ impl Directory {
                 Ok(owner) => owner,
                 Err(err) => {
                     refused.push(Unresolvable {
+                        thread: request.thread,
                         session: request.session.clone(),
                         message: err.to_string(),
                     });
@@ -741,6 +748,7 @@ impl Directory {
                 });
             group.attach.push(AttachRequest {
                 session,
+                thread: request.thread,
                 cursor: request.cursor.clone(),
             });
         }
@@ -1204,6 +1212,7 @@ mod tests {
     /// travels.
     fn row(id: &str) -> RawObject {
         let mut raw = RawObject::encode(&SessionSummary {
+            threads: Vec::new(),
             id: id.to_string(),
             live: true,
             working: false,
@@ -1812,6 +1821,7 @@ mod tests {
 
     fn attaching(session: &str, cursor: Option<&str>) -> AttachRequest {
         AttachRequest {
+            thread: None,
             session: session.to_string(),
             cursor: cursor.map(|cursor| cursor.parse().expect("a cursor")),
         }

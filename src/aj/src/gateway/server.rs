@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aj_app::host::AttachRequest;
-use aj_wire::{Cursor, EnrollHostRequest, ErrorResponse, RawObject, RequestBody, decode_request};
+use aj_wire::{EnrollHostRequest, ErrorResponse, RawObject, RequestBody, decode_request};
 use axum::body::{Body as AxumBody, Bytes};
 use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -215,6 +215,7 @@ async fn session_previews(
         .into_iter()
         .filter(|(key, _)| key == "session")
         .map(|(_, session)| AttachRequest {
+            thread: None,
             session,
             cursor: None,
         })
@@ -556,26 +557,7 @@ async fn events(
 /// one opaque half, and only the enrolled hosts say whether the namespace names
 /// anything.
 fn attach_requests(params: &[(String, String)]) -> Result<Vec<AttachRequest>, ApiError> {
-    let mut requests = Vec::new();
-    for (key, value) in params {
-        if key != "session" {
-            continue;
-        }
-        let (session, cursor) = match value.split_once('@') {
-            Some((session, cursor)) => {
-                let cursor: Cursor = cursor.parse().map_err(|err| {
-                    ApiError::invalid(format!("invalid cursor in session={value:?}: {err}"))
-                })?;
-                (session, Some(cursor))
-            }
-            None => (value.as_str(), None),
-        };
-        requests.push(AttachRequest {
-            session: session.to_string(),
-            cursor,
-        });
-    }
-    Ok(requests)
+    crate::remote::parse_attachments(params).map_err(ApiError::invalid)
 }
 
 async fn unknown_endpoint() -> ApiError {
@@ -689,6 +671,19 @@ async fn forward(
         return Ok(answer);
     }
     let mut answer = read_answer(response, &route.address).await?;
+    if answer.status.is_success()
+        && rest.is_some_and(|path| path.starts_with("threads/") && path.ends_with("/fork"))
+    {
+        let mut created: aj_wire::ThreadCreated =
+            serde_json::from_slice(&answer.body).map_err(|error| {
+                ApiError::invalid(format!("host returned an invalid thread address: {error}"))
+            })?;
+        created.address.session =
+            SessionAddress::new(&route.host_id, &created.address.session).to_string();
+        answer.body = serde_json::to_vec(&created)
+            .expect("thread creation serializes")
+            .into();
+    }
     // A refusal the host wrote names its session in the host's own vocabulary,
     // which no client of this gateway can address.
     if !answer.status.is_success()

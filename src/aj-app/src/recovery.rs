@@ -24,12 +24,188 @@ use aj_agent::message::AgentMessage;
 use aj_models::types::{Message, ToolResultMessage, UserMessage};
 use aj_session::{
     LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
-    answer_tool_call, repair_interrupted_tool_uses, unanswered_spawns, unanswered_tool_calls,
+    unanswered_spawns, unanswered_tool_calls,
 };
 use aj_tools::tools::bash::{
     DetachedProcess, SavedBashTask, ended_background_bash, still_running_outcome,
 };
 use anyhow::Result;
+
+/// The thread-bound operations recovery needs. Recovery never selects a
+/// different branch, and every write goes back to the owner it read.
+pub trait RecoveryLog {
+    fn append(
+        &mut self,
+        agent: AgentId,
+        entry: LogEntryKind,
+    ) -> Result<aj_session::EntryRef, SessionError>;
+    fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError>;
+    fn state(&self) -> Result<LogSnapshot, SessionError>;
+    fn goal_usage(&self) -> Result<aj_session::GoalUsage, SessionError>;
+    fn sub_agents_with_work(&self) -> Result<Vec<aj_session::LeftSubAgent>, SessionError>;
+    fn owns_sub_agent(&self, n: usize) -> bool;
+    fn restore_tasks(&self, agent: AgentId) -> Result<Vec<TaskRecord>, SessionError>;
+    fn finish_task(
+        &self,
+        id: usize,
+        owner: AgentId,
+        notification: &AgentMessage,
+    ) -> Result<(), SessionError>;
+    fn turn(&self, agent: AgentId) -> TurnState;
+    fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList;
+    fn pick_up_turn(&mut self, n: usize) -> Result<TurnState, SessionError>;
+    fn append_subagent_end(
+        &mut self,
+        n: usize,
+        conclusion: SubAgentConclusion,
+        report: &str,
+        notification: Option<&AgentMessage>,
+    ) -> Result<Option<aj_session::EntryRef>, SessionError>;
+}
+
+impl RecoveryLog for SessionLog {
+    fn append(
+        &mut self,
+        agent: AgentId,
+        entry: LogEntryKind,
+    ) -> Result<aj_session::EntryRef, SessionError> {
+        SessionLog::append(self, agent, entry)
+    }
+    fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
+        SessionLog::branch(self, agent)
+    }
+    fn state(&self) -> Result<LogSnapshot, SessionError> {
+        SessionLog::state(self)
+    }
+    fn goal_usage(&self) -> Result<aj_session::GoalUsage, SessionError> {
+        SessionLog::goal_usage(self)
+    }
+    fn sub_agents_with_work(&self) -> Result<Vec<aj_session::LeftSubAgent>, SessionError> {
+        SessionLog::sub_agents_with_work(self)
+    }
+    fn owns_sub_agent(&self, n: usize) -> bool {
+        SessionLog::owns_sub_agent(self, n)
+    }
+    fn restore_tasks(&self, agent: AgentId) -> Result<Vec<TaskRecord>, SessionError> {
+        SessionLog::restore_tasks(self, agent)
+    }
+    fn finish_task(
+        &self,
+        id: usize,
+        owner: AgentId,
+        notification: &AgentMessage,
+    ) -> Result<(), SessionError> {
+        SessionLog::finish_task(self, id, owner, notification)
+    }
+    fn turn(&self, agent: AgentId) -> TurnState {
+        SessionLog::turn(self, agent)
+    }
+    fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
+        SessionLog::waiting(self, agent)
+    }
+    fn pick_up_turn(&mut self, n: usize) -> Result<TurnState, SessionError> {
+        SessionLog::pick_up_turn(self, n)
+    }
+    fn append_subagent_end(
+        &mut self,
+        n: usize,
+        conclusion: SubAgentConclusion,
+        report: &str,
+        notification: Option<&AgentMessage>,
+    ) -> Result<Option<aj_session::EntryRef>, SessionError> {
+        SessionLog::append_subagent_end(self, n, conclusion, report, notification)
+    }
+}
+
+impl RecoveryLog for aj_session::log::BranchLog<'_> {
+    fn append(
+        &mut self,
+        agent: AgentId,
+        entry: LogEntryKind,
+    ) -> Result<aj_session::EntryRef, SessionError> {
+        aj_session::log::BranchLog::append(self, agent, entry)
+    }
+    fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
+        aj_session::log::BranchLog::branch(self, agent)
+    }
+    fn state(&self) -> Result<LogSnapshot, SessionError> {
+        aj_session::log::BranchLog::state(self)
+    }
+    fn goal_usage(&self) -> Result<aj_session::GoalUsage, SessionError> {
+        aj_session::log::BranchLog::goal_usage(self)
+    }
+    fn sub_agents_with_work(&self) -> Result<Vec<aj_session::LeftSubAgent>, SessionError> {
+        aj_session::log::BranchLog::sub_agents_with_work(self)
+    }
+    fn owns_sub_agent(&self, n: usize) -> bool {
+        aj_session::log::BranchLog::owns_sub_agent(self, n)
+    }
+    fn restore_tasks(&self, agent: AgentId) -> Result<Vec<TaskRecord>, SessionError> {
+        aj_session::log::BranchLog::restore_tasks(self, agent)
+    }
+    fn finish_task(
+        &self,
+        id: usize,
+        owner: AgentId,
+        notification: &AgentMessage,
+    ) -> Result<(), SessionError> {
+        aj_session::log::BranchLog::finish_task(self, id, owner, notification)
+    }
+    fn turn(&self, agent: AgentId) -> TurnState {
+        aj_session::log::BranchLog::turn(self, agent)
+    }
+    fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
+        aj_session::log::BranchLog::waiting(self, agent)
+    }
+    fn pick_up_turn(&mut self, n: usize) -> Result<TurnState, SessionError> {
+        aj_session::log::BranchLog::pick_up_turn(self, n)
+    }
+    fn append_subagent_end(
+        &mut self,
+        n: usize,
+        conclusion: SubAgentConclusion,
+        report: &str,
+        notification: Option<&AgentMessage>,
+    ) -> Result<Option<aj_session::EntryRef>, SessionError> {
+        aj_session::log::BranchLog::append_subagent_end(self, n, conclusion, report, notification)
+    }
+}
+
+fn answer_tool_call(
+    log: &mut impl RecoveryLog,
+    agent: AgentId,
+    result: ToolResultMessage,
+) -> Result<(), SessionError> {
+    log.append(
+        agent,
+        LogEntryKind::Message {
+            message: AgentMessage::wire(Message::ToolResult(result)),
+        },
+    )?;
+    Ok(())
+}
+
+fn repair_interrupted_tool_uses(
+    log: &mut impl RecoveryLog,
+    agent: AgentId,
+    branch: &aj_session::BranchView,
+) -> Result<bool, SessionError> {
+    let dangling = unanswered_tool_calls(branch);
+    let changed = !dangling.is_empty();
+    for (id, name) in dangling {
+        answer_tool_call(
+            log,
+            agent,
+            ToolResultMessage::text(
+                id,
+                name,
+                "Previous session was interrupted before this tool call completed.",
+                true,
+            ),
+        )?;
+    }
+    Ok(changed)
+}
 
 /// What a user is told about an interrupted turn that waits for them.
 pub const TURN_INTERRUPTED_NOTICE: &str = "The last turn did not finish. Run \"continue\" \
@@ -157,7 +333,7 @@ pub(crate) fn pending_run(branch: &aj_session::BranchView, turn: TurnState) -> O
 /// as stored for the next open, and [`Recovered::notices`] names it. An
 /// error that means this writer can no longer write the session is
 /// returned.
-pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
+pub fn recover(log: &mut impl RecoveryLog) -> Result<Recovered> {
     let mut recovered = Recovered::default();
     let main = AgentId::Main;
 
@@ -322,7 +498,7 @@ pub(crate) fn goal_of(branch: &LogSnapshot) -> Option<aj_session::GoalRecord> {
 ///
 /// A command whose end cannot be saved stays recorded for the next open,
 /// and so does every command after a failed read.
-fn settle_tasks(log: &SessionLog, agent: AgentId, into: &mut RecoveredAgent) {
+fn settle_tasks(log: &impl RecoveryLog, agent: AgentId, into: &mut RecoveredAgent) {
     let saved = match log.restore_tasks(agent) {
         Ok(saved) => saved,
         Err(error) => {
@@ -374,7 +550,7 @@ pub(crate) fn saved_bash_task(task: &TaskRecord) -> SavedBashTask {
 /// their explanation. Its usage is what the log sums for it
 /// ([`SessionLog::goal_usage`]), which no record holds.
 pub(crate) fn pause_goal(
-    log: &mut SessionLog,
+    log: &mut impl RecoveryLog,
     goal: Option<aj_session::GoalRecord>,
 ) -> Result<Option<Goal>, SessionError> {
     let Some(mut goal) = goal else {
@@ -421,7 +597,7 @@ pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
 /// Returns the read of what `agent` continues from, as it is once the
 /// calls are answered. A thread without an open call is read once.
 pub(crate) fn settle_interrupted_calls(
-    log: &mut SessionLog,
+    log: &mut impl RecoveryLog,
     agent: AgentId,
 ) -> Result<LogSnapshot, SessionError> {
     let read = log.branch(agent)?;
@@ -451,12 +627,15 @@ pub(crate) fn settle_interrupted_calls(
         };
         answer_tool_call(log, agent, result)?;
     }
-    let answered = |log: &mut SessionLog| -> Result<_, SessionError> {
+    fn answered(
+        log: &impl RecoveryLog,
+        agent: AgentId,
+    ) -> Result<(aj_session::BranchView, LogSnapshot), SessionError> {
         let read = log.branch(agent)?;
         let branch = read.agent_branch(agent);
         Ok((branch.expect("answering keeps the branch"), read))
-    };
-    let (branch, read) = answered(log)?;
+    }
+    let (branch, read) = answered(log, agent)?;
     for (call, tool, sub_agent) in unanswered_spawns(&read, &branch) {
         if !log.owns_sub_agent(sub_agent) {
             answer_tool_call(
@@ -494,14 +673,14 @@ pub(crate) fn settle_interrupted_calls(
         let result = ToolResultMessage::text(call, tool, text, is_error);
         answer_tool_call(log, agent, result)?;
     }
-    let (branch, _) = answered(log)?;
+    let (branch, _) = answered(log, agent)?;
     repair_interrupted_tool_uses(log, agent, &branch)?;
     log.branch(agent)
 }
 
 /// How sub-agent `n`'s run on the selected branch ended, if it has its end
 /// record. A run that cannot be read is taken for one that has none.
-fn sub_agent_end(log: &SessionLog, n: usize) -> Option<(SubAgentConclusion, String)> {
+fn sub_agent_end(log: &impl RecoveryLog, n: usize) -> Option<(SubAgentConclusion, String)> {
     let run = match log.branch(AgentId::Sub(n)) {
         Ok(runs) => runs.agent_branch(AgentId::Sub(n))?,
         Err(error) => {
@@ -540,7 +719,7 @@ pub(crate) fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 /// record is the durable once-only guard, including a reopen before
 /// delivery: a run that has ended is left as it is.
 pub(crate) fn fail_restored_run(
-    log: &mut SessionLog,
+    log: &mut impl RecoveryLog,
     n: usize,
     failure: &str,
 ) -> Result<(), SessionError> {
@@ -557,7 +736,10 @@ pub(crate) fn fail_restored_run(
 }
 
 /// Pick up an abandoned turn without ending its assignment.
-pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState, SessionError> {
+pub(crate) fn restore_sub_agent(
+    log: &mut impl RecoveryLog,
+    n: usize,
+) -> Result<TurnState, SessionError> {
     if !log.owns_sub_agent(n) {
         return Ok(TurnState::Idle);
     }
@@ -615,7 +797,7 @@ pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -
 /// Close a live run whose caller was dropped, answering its open calls
 /// before committing its failed end. Shutdown uses restoration instead:
 /// losing the host must not manufacture a terminal report.
-pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<TurnState> {
+pub(crate) fn close_abandoned_run(log: &mut impl RecoveryLog, n: usize) -> Result<TurnState> {
     let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
@@ -645,4 +827,79 @@ pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<Turn
     )?;
 
     Ok(TurnState::Stopped)
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{AssistantContent, AssistantMessage, StopReason, ToolCall};
+
+    #[test]
+    fn recovering_a_fork_does_not_repair_or_stop_its_live_source() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let store = aj_session::ProjectSessions::new(scratch.path().join("sessions"));
+        let mut log = SessionLog::create(&store).unwrap();
+        log.set_system_prompt("test".into()).unwrap();
+        log.append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text("original"))),
+            },
+        )
+        .unwrap();
+        log.append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContent::ToolCall(ToolCall {
+                        id: "live-call".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "true"}),
+                        is_raw: false,
+                    })],
+                    stop_reason: StopReason::ToolUse,
+                    api: "test".into(),
+                    provider: "test".into(),
+                    model: "test".into(),
+                    account: None,
+                    response_id: None,
+                    usage: Default::default(),
+                    error: None,
+                    timestamp: 0,
+                })),
+            },
+        )
+        .unwrap();
+        let original = log.current_branch_id().unwrap();
+        let tip = log.head().cloned().unwrap();
+        assert_eq!(log.turn(AgentId::Main), TurnState::Working);
+        let fork = log
+            .fork_branch(
+                &tip,
+                vec![LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::User(UserMessage::text("alternative"))),
+                }],
+                None,
+            )
+            .unwrap();
+        let recovered = recover(&mut log.bind_branch(fork).unwrap()).unwrap();
+        assert!(recovered.main.transcript.iter().any(|message| {
+            matches!(message.as_stored_wire(), Some(Message::ToolResult(result))
+                if result.tool_call_id == "live-call" && result.is_error)
+        }));
+        let source = log.bind_branch(original).unwrap();
+        assert_eq!(source.head(), Some(&tip));
+        assert_eq!(source.turn(AgentId::Main), TurnState::Working);
+        let read = source.branch(AgentId::Main).unwrap();
+        let branch = read.agent_branch(AgentId::Main).unwrap();
+        assert_eq!(
+            unanswered_tool_calls(&branch),
+            vec![("live-call".into(), "bash".into())]
+        );
+        assert!(!branch.agent_messages().iter().any(|message| {
+            matches!(message.as_stored_wire(), Some(Message::User(user))
+                if serde_json::to_string(user).unwrap().contains("alternative"))
+        }));
+    }
 }

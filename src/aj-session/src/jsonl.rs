@@ -1,9 +1,7 @@
 //! JSONL as the format a session is exported to and imported from.
 //!
-//! A session is one file, `ID.jsonl`, with one entry per line in append
-//! order. Its label and archive marker are sidecars beside it:
-//! `meta/ID.tag` holds the label on one line, and `meta/ID.archived` marks
-//! the session archived by existing. [`Directory`] is that layout.
+//! Current exports are self-contained, versioned history files. Legacy files
+//! contain plain entries and optional annotation sidecars ([`Directory`]).
 //!
 //! This module reads and writes the format and knows nothing of where
 //! sessions are kept. `aj export-session` and `aj import-session` end here.
@@ -20,6 +18,210 @@ use chrono::{DateTime, Utc};
 use crate::log::{validate_recorded_session_env, validate_recorded_system_prompt};
 use crate::sqlite::{SessionAnnotations, SqliteStore};
 use crate::{EntryId, LogEntry, LogEntryKind, ProjectSessions, SessionError, ThreadKind};
+
+/// Thread IDs are file-local names. Array order is creation order.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportThread {
+    pub id: i64,
+    pub kind: String,
+    pub agent: Option<usize>,
+    pub parent: Option<(i64, u64)>,
+    pub tag: Option<String>,
+    pub archived: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Header {
+    pub format: String,
+    pub version: u32,
+    pub entry_count: usize,
+    pub annotations: SessionAnnotations,
+    pub threads: Vec<ExportThread>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedEntry {
+    pub thread: i64,
+    pub entry: LogEntry,
+}
+
+pub(crate) struct Interchange {
+    pub header: Header,
+    pub entries: Vec<OwnedEntry>,
+}
+
+impl Interchange {
+    pub(crate) fn validate(&self) -> Result<(), SessionError> {
+        let bad = |message: &str| SessionError::Corrupt(message.into());
+        if self.header.format != "aj-session" || self.header.version != 1 {
+            return Err(bad("unsupported session interchange format/version"));
+        }
+        if self.entries.len() != self.header.entry_count {
+            return Err(bad("incomplete session interchange history"));
+        }
+        crate::sqlite::validate_tag(self.header.annotations.tag.as_deref())?;
+        let mut threads = HashMap::new();
+        for (index, thread) in self.header.threads.iter().enumerate() {
+            crate::sqlite::validate_tag(thread.tag.as_deref())?;
+            if thread.id <= 0
+                || threads.contains_key(&thread.id)
+                || !matches!(
+                    (thread.kind.as_str(), thread.agent),
+                    ("main", None) | ("sub", Some(_))
+                )
+                || (index == 0 && thread.parent.is_some())
+                || (index > 0 && thread.parent.is_none())
+            {
+                return Err(bad("invalid thread identity or kind"));
+            }
+            if let Some((parent, at)) = thread.parent {
+                if !threads.contains_key(&parent)
+                    || at == 0
+                    || self
+                        .entries
+                        .get(
+                            usize::try_from(at - 1)
+                                .map_err(|_| bad("ancestry position out of range"))?,
+                        )
+                        .is_none_or(|e| e.thread != parent)
+                {
+                    return Err(bad("invalid thread ancestry"));
+                }
+            }
+            threads.insert(thread.id, thread);
+        }
+        if threads.is_empty() {
+            return Err(bad("session has no root thread"));
+        }
+        let mut order = Vec::new();
+        let mut entries = HashMap::new();
+        let mut tips = HashMap::new();
+        for (index, owned) in self.entries.iter().enumerate() {
+            let entry = &owned.entry;
+            let thread = threads
+                .get(&owned.thread)
+                .ok_or_else(|| bad("unknown entry owner"))?;
+            let kind = match entry.thread {
+                ThreadKind::Sub => "sub",
+                _ => "main",
+            };
+            // Legacy import permits a sub-agent root. Meta entries still live
+            // beside that root, independently of its agent identity.
+            let wrong_owner = if entry.thread == ThreadKind::Meta {
+                thread.parent.is_some() || entry.agent_id.is_some()
+            } else {
+                kind != thread.kind || entry.agent_id != thread.agent
+            };
+            if wrong_owner || entry.id.is_empty() || entries.contains_key(&entry.id) {
+                return Err(bad("invalid entry identity or owner/kind agreement"));
+            }
+            let inherited = thread.parent.map(|(_, at)| at);
+            let previous = tips.get(&owned.thread).copied().or(inherited);
+            if let Some(at) = previous {
+                if at > u64::try_from(index).expect("entry count fits u64") {
+                    return Err(bad("entry precedes its ancestry"));
+                }
+            }
+            if entry.thread != ThreadKind::Meta {
+                let expected = previous.map(|at| {
+                    &self.entries[usize::try_from(at - 1).expect("validated position")]
+                        .entry
+                        .id
+                });
+                if entry.parent_id.as_ref() != expected {
+                    return Err(bad("entry does not continue its owner thread"));
+                }
+            } else if let Some(parent) = &entry.parent_id {
+                if !entries.contains_key(parent) {
+                    return Err(bad("invalid meta entry parent"));
+                }
+            }
+            if crate::threads::ends_thread(
+                entry.thread,
+                u64::try_from(index).expect("entry count fits u64") + 1,
+            ) {
+                tips.insert(
+                    owned.thread,
+                    u64::try_from(index).expect("entry count fits u64") + 1,
+                );
+            }
+            order.push(entry.id.clone());
+            entries.insert(entry.id.clone(), entry.clone());
+        }
+        validate_recorded_system_prompt(&order, &entries)?;
+        validate_recorded_session_env(&order, &entries)?;
+        Ok(())
+    }
+}
+
+/// Recognize a header before parsing entries. A damaged or unsupported header
+/// must never be treated as legacy history and reconstructed heuristically.
+fn read_interchange(path: &Path) -> Result<Option<Interchange>, SessionError> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut first = Vec::new();
+    loop {
+        if reader.read_until(b'\n', &mut first)? == 0 {
+            return Ok(None);
+        }
+        if !first.iter().all(u8::is_ascii_whitespace) {
+            break;
+        }
+        first.clear();
+    }
+    let value: serde_json::Value = match serde_json::from_slice(&first) {
+        Ok(value) => value,
+        Err(error) => {
+            // Identify a declared header even when its value is truncated.
+            // Deserialize only its first key, without requiring a complete map.
+            let key = first
+                .trim_ascii_start()
+                .strip_prefix(b"{")
+                .and_then(|rest| {
+                    <String as serde::Deserialize>::deserialize(
+                        &mut serde_json::Deserializer::from_slice(rest),
+                    )
+                    .ok()
+                });
+            if key.as_deref().is_some_and(|key| {
+                matches!(
+                    key,
+                    "format" | "version" | "entry_count" | "annotations" | "threads"
+                )
+            }) {
+                return Err(error.into());
+            }
+            return Ok(None);
+        }
+    };
+    if value.get("format").is_none() && value.get("version").is_none() {
+        return Ok(None);
+    }
+    let header = serde_json::from_value(value)?;
+    let mut entries = Vec::new();
+    let mut line = String::from_utf8(first).expect("parsed JSON is UTF-8");
+    loop {
+        if !line.ends_with('\n') {
+            return Err(SessionError::Corrupt(
+                "unterminated interchange record".into(),
+            ));
+        }
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let mut owned: OwnedEntry = serde_json::from_str(&line)?;
+        if let LogEntryKind::Message { message } = &mut owned.entry.entry {
+            message.set_id(owned.entry.id.clone());
+        }
+        entries.push(owned);
+    }
+    let result = Interchange { header, entries };
+    result.validate()?;
+    Ok(Some(result))
+}
 
 /// The extension of the sidecar holding a session's label.
 pub(crate) const TAG_SIDECAR: &str = "tag";
@@ -103,83 +305,6 @@ impl Directory<'_> {
         })
     }
 
-    /// Set or clear the session's label sidecar.
-    ///
-    /// The body lands in a temporary file in the same directory and is
-    /// renamed over the target. Readers see the old tag or the new one, never
-    /// a torn line.
-    ///
-    /// `tag` is expected to have been through [`crate::tag::normalize_tag`]
-    /// already, so this writes what it is given. An id the grammar rejects
-    /// is an error, not a quiet no-op.
-    pub(crate) fn write_tag(
-        &self,
-        session_id: &str,
-        tag: Option<&str>,
-    ) -> Result<(), SessionError> {
-        let Some(path) = self.sidecar_path(session_id, TAG_SIDECAR) else {
-            return Err(SessionError::InvalidSessionId(session_id.to_string()));
-        };
-        let Some(tag) = tag else {
-            match fs::remove_file(&path) {
-                Ok(()) => return Ok(()),
-                // Already untagged, which is what the caller asked for.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err.into()),
-            }
-        };
-        fs::create_dir_all(self.meta_dir())?;
-        let mut temp = tempfile::Builder::new()
-            .prefix(".tag-")
-            .tempfile_in(self.meta_dir())?;
-        std::io::Write::write_all(&mut temp, tag.as_bytes())?;
-        std::io::Write::write_all(&mut temp, b"\n")?;
-        temp.persist(&path).map_err(|err| err.error)?;
-        Ok(())
-    }
-
-    /// Create or remove the session's archive marker.
-    ///
-    /// The existence of the marker is the bit, so there is no content to
-    /// tear: the create and the remove each publish the whole answer in one
-    /// operation, and a reader sees one state or the other. An id the
-    /// grammar rejects is an error, not a quiet no-op.
-    pub(crate) fn write_archived(
-        &self,
-        session_id: &str,
-        archived: bool,
-    ) -> Result<(), SessionError> {
-        let Some(path) = self.sidecar_path(session_id, ARCHIVED_SIDECAR) else {
-            return Err(SessionError::InvalidSessionId(session_id.to_string()));
-        };
-        if !archived {
-            return match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                // Already unarchived, which is what the caller asked for.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                // A directory under the sidecar's name is not the bit either
-                // (see [`Self::read_archived`]), so the session already reads
-                // as unarchived and the remove had nothing to do. Raising here
-                // would refuse the state the store is in, and go on refusing
-                // it.
-                Err(_) if fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) => Ok(()),
-                Err(err) => Err(err.into()),
-            };
-        }
-        fs::create_dir_all(self.meta_dir())?;
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(_) => Ok(()),
-            // Already archived, and the file holds nothing to bring up to
-            // date, so this leaves it exactly as it is.
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(err.into()),
-        }
-    }
-
     /// A session's file and sidecars, read without changing them (see
     /// [`read`] for `tolerant`).
     pub(crate) fn source(&self, session_id: &str, tolerant: bool) -> Result<Source, SessionError> {
@@ -187,11 +312,20 @@ impl Directory<'_> {
             return Err(SessionError::InvalidSessionId(session_id.to_string()));
         }
         let path = self.session_path(session_id);
-        let (entries, tail_repair) = read(&path, tolerant)?;
+        let interchange = read_interchange(&path)?;
+        let (entries, tail_repair) = if let Some(data) = &interchange {
+            (data.entries.iter().map(|e| e.entry.clone()).collect(), None)
+        } else {
+            read(&path, tolerant)?
+        };
         Ok(Source {
             entries,
             modified: fs::metadata(&path)?.modified()?.into(),
-            annotations: self.annotations(session_id)?,
+            annotations: match &interchange {
+                Some(data) => data.header.annotations.clone(),
+                None => self.annotations(session_id)?,
+            },
+            interchange,
             tail_repair,
         })
     }
@@ -199,6 +333,7 @@ impl Directory<'_> {
 
 /// One session as its file and sidecars hold it.
 pub(crate) struct Source {
+    interchange: Option<Interchange>,
     pub(crate) entries: Vec<LogEntry>,
     modified: DateTime<Utc>,
     pub(crate) annotations: SessionAnnotations,
@@ -206,12 +341,23 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// A legacy empty file is a draft. An explicit thread structure is stored
+    /// history even when pending omission left it with no entries.
+    pub(crate) fn is_empty_draft(&self) -> bool {
+        self.entries.is_empty() && self.interchange.is_none()
+    }
+
     pub(crate) fn import_into(
         &self,
         store: &mut SqliteStore,
         id: &str,
     ) -> Result<(), SessionError> {
-        import_entries(store, id, &self.entries, self.modified, &self.annotations)
+        if let Some(data) = &self.interchange {
+            store.import_interchange(id, data, self.modified)?;
+            Ok(())
+        } else {
+            import_entries(store, id, &self.entries, self.modified, &self.annotations)
+        }
     }
 
     /// Store the session as `id` in `store`'s database, in one transaction.
@@ -220,7 +366,7 @@ impl Source {
     }
 
     pub(crate) fn nonempty(self) -> Result<Self, SessionError> {
-        if self.entries.is_empty() {
+        if self.is_empty_draft() {
             return Err(SessionError::MigrationConflict(
                 "the source has no entries".into(),
             ));
@@ -229,7 +375,7 @@ impl Source {
     }
 }
 
-/// Store `entries` as session `id` in one transaction. A file names no
+/// Store legacy `entries` as session `id` in one transaction. A legacy file names no
 /// threads, so the store files each entry by its parent link (see
 /// [`SqliteStore::import_session`]). Nothing else is filed that way.
 pub(crate) fn import_entries(
@@ -245,37 +391,35 @@ pub(crate) fn import_entries(
 }
 
 impl ProjectSessions {
-    /// Write a session as a JSONL file: `directory/ID.jsonl` plus its
-    /// `meta/` label and archive sidecars. An existing `ID.jsonl` is never
-    /// replaced: the export fails. A label sidecar already in `meta/` under
-    /// the same id is replaced.
-    /// This is history interchange, not a backup: external tool-output
-    /// files are not copied.
-    ///
-    /// A session that was never imported is exported from its file and
-    /// sidecars, read strictly.
+    /// Write a self-contained versioned history file, refusing an existing file.
+    /// Pending inputs, notifications, execution state and task files are omitted.
     pub fn export_jsonl(
         &self,
         session_id: &str,
         directory: &Path,
     ) -> Result<PathBuf, SessionError> {
         use std::io::Write;
-        let (entries, SessionAnnotations { tag, archived }) = if self.in_database(session_id)? {
-            let annotations = SessionAnnotations {
-                tag: self.read_tag(session_id)?,
-                archived: self.read_archived(session_id)?,
-            };
-            (self.read_entries(session_id)?, annotations)
+        let data = if self.in_database(session_id)? {
+            self.sqlite_reader()?
+                .expect("stored session")
+                .export_interchange(session_id)?
         } else {
             let source = Directory(self.sessions_dir()).source(session_id, false)?;
-            (source.entries, source.annotations)
+            let scratch = tempfile::tempdir()?;
+            let mut store =
+                SqliteStore::open_project(&scratch.path().join("session.sqlite3"), "export")?;
+            source.import_into(&mut store, session_id)?;
+            store.export_interchange(session_id)?
         };
+        data.validate()?;
         fs::create_dir_all(directory)?;
         let target = Directory(directory);
         let path = target.session_path(session_id);
         let mut file = std::io::BufWriter::new(File::create_new(&path)?);
         let write = (|| -> Result<(), SessionError> {
-            for entry in &entries {
+            serde_json::to_writer(&mut file, &data.header)?;
+            file.write_all(b"\n")?;
+            for entry in &data.entries {
                 serde_json::to_writer(&mut file, entry)?;
                 file.write_all(b"\n")?;
             }
@@ -286,16 +430,10 @@ impl ProjectSessions {
             let _ = fs::remove_file(&path);
         }
         write?;
-        if tag.is_some() {
-            target.write_tag(session_id, tag.as_deref())?;
-        }
-        if archived {
-            target.write_archived(session_id, true)?;
-        }
         Ok(path)
     }
 
-    /// Import a JSONL session file, with any `meta/` sidecars beside it, into
+    /// Import a versioned history file or legacy JSONL with `meta/` sidecars into
     /// this project's SQLite store under the file's session ID. The file is
     /// left untouched. An ID this project already uses is refused. Rename the
     /// file to import a copy.
@@ -322,7 +460,11 @@ impl ProjectSessions {
 /// refused. For a tool that works on session files. A stored session is
 /// read with [`ProjectSessions::read_entries`].
 pub fn read_jsonl(path: &Path) -> Result<Vec<LogEntry>, SessionError> {
-    Ok(read(path, false)?.0)
+    if let Some(data) = read_interchange(path)? {
+        Ok(data.entries.into_iter().map(|e| e.entry).collect())
+    } else {
+        Ok(read(path, false)?.0)
+    }
 }
 
 /// Read a session's JSONL file in append order. Writes nothing.

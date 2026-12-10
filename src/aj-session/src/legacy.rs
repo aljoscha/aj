@@ -111,7 +111,7 @@ pub(crate) fn archived(store: &ProjectSessions) -> Result<Vec<String>, SessionEr
 /// entries with its label and archive marker, in one transaction. Returns
 /// what the read did about an interrupted final entry.
 ///
-/// A file without entries has nothing to import: the session opens empty
+/// A legacy file without entries has nothing to import: the session opens empty
 /// and its first commit creates it. Its label and archive marker are
 /// returned for that commit to store.
 pub(crate) fn import_on_resume(
@@ -119,7 +119,7 @@ pub(crate) fn import_on_resume(
     session_id: &str,
 ) -> Result<(Option<TailRepair>, Option<SessionAnnotations>), SessionError> {
     let source = directory(store).source(session_id, true)?;
-    if source.entries.is_empty() {
+    if source.is_empty_draft() {
         return Ok((source.tail_repair, Some(source.annotations)));
     }
     source.import(store, session_id)?;

@@ -1,4 +1,4 @@
-//! Sub-agents across hosts and head switches: a sub-agent is its stored
+//! Sub-agents across hosts and independent threads: a sub-agent is its stored
 //! thread, and a host that holds no live agent for it builds one from
 //! that. `host.shutdown()` stands in for a process ending.
 //!
@@ -277,6 +277,7 @@ async fn a_client_given_nothing_of_a_run_starts_afresh_when_the_run_goes_on() {
     let again = async |client: &mut Client| {
         client.client.attach_requested();
         let request = AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: client.client.cursor(),
         };
@@ -311,16 +312,15 @@ async fn a_client_given_nothing_of_a_run_starts_afresh_when_the_run_goes_on() {
     revived.host.shutdown().await;
 }
 
-/// A head switch drops the live sub-agents. One the new branch does not
-/// show is refused. Back on a branch that shows it, it is built from its
-/// stored run and answers with its earlier context.
+/// An independent fork cannot control an inherited child. Its original
+/// owner retains the live child and can prompt it with its earlier context.
 #[tokio::test]
-async fn a_sub_agent_is_prompted_after_a_head_switch_away_and_back() {
+async fn a_sub_agent_stays_promptable_on_its_owner_after_an_independent_fork() {
     let (harness, session) = delegated().await;
     harness.host.shutdown().await;
     let (revived, mut requests) = held_over(&harness);
     let mut client = Client::attach(&revived.host, &session).await;
-    // The agent is live before the switch, so the switch has one to drop.
+    // The original child is live before another thread is opened.
     resume(&revived, &session, 1, "what did you find?").await;
     next(&mut requests)
         .await
@@ -329,34 +329,54 @@ async fn a_sub_agent_is_prompted_after_a_head_switch_away_and_back() {
     let handles = revived.host.local_handles(&session).await.unwrap();
     assert_eq!(handles.registry.ids(), [1]);
 
-    let (root, tip) = {
-        let log = handles.log.lock().await;
-        let root = log.system_prompt_id().cloned().expect("a root");
-        (root, log.head().cloned().expect("a head"))
-    };
-    let head = |entry: &String| Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(entry.clone()),
-    };
-    command(&revived, &session, head(&root)).await;
-    assert!(handles.registry.ids().is_empty());
+    let source = branch_address(&revived.host, &session).await;
+    let root = handles
+        .log
+        .lock()
+        .await
+        .system_prompt_id()
+        .cloned()
+        .unwrap();
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let mut fork_client = Client::attach_branch(&revived.host, &fork).await;
+    let own = next(&mut requests).await;
+    assert_ne!(own.cache_key, Some(format!("{session}:sub:1")));
+    own.answer(finalized_text_message("independent fork ready"));
+    fork_client.pump_until_idle().await;
+
+    assert_eq!(
+        handles.registry.ids(),
+        [1],
+        "navigation does not drop original agents"
+    );
     let prompt = Command::Prompt {
         agent: AgentId::Sub(1),
         content: vec![UserContent::text("still there?")],
     };
-    let refused = revived.host.command(&session, prompt).await;
+    let refused = revived.host.thread_command(&fork, prompt).await;
     assert!(
-        matches!(&refused, Err(HostError::Conflict { reason }) if reason.contains("no run on this branch")),
+        matches!(refused, Err(HostError::Conflict { .. })),
         "{refused:?}"
     );
-
-    command(&revived, &session, head(&tip)).await;
-    assert!(
-        handles.registry.ids().is_empty(),
-        "built on use, not on the switch"
-    );
-    let mut client = Client::attach(&revived.host, &session).await;
-    resume(&revived, &session, 1, "still there?").await;
+    let mut client = Client::attach_branch(&revived.host, &source).await;
+    revived
+        .host
+        .thread_command(
+            &source,
+            Command::Prompt {
+                agent: AgentId::Sub(1),
+                content: vec![UserContent::text("still there?")],
+            },
+        )
+        .await
+        .unwrap();
     let inference = next(&mut requests).await;
     assert_eq!(
         &said(&inference)[3..],
@@ -1000,6 +1020,7 @@ async fn an_open_skips_a_damaged_sub_agent_and_restores_the_others() {
     let mut stream = revived
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -1044,39 +1065,31 @@ async fn an_open_skips_a_damaged_sub_agent_and_restores_the_others() {
     let ended = bounded("the task to end", tasks.wait_terminal(task)).await;
     assert_eq!(ended, Some(TaskStatus::Exited(Some(0))));
     super::tasks::quiet(&revived, &session).await;
-    let tip = handles.log.lock().await.head().cloned().unwrap();
-    command(
-        &revived,
-        &session,
-        Command::Head {
-            target: HeadTarget::Before(before),
-            changes: Default::default(),
-        },
+    let source = branch_address(&revived.host, &session).await;
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Before(before),
+        Default::default(),
+        "create alternative",
     )
     .await;
-    command(
-        &revived,
-        &session,
-        Command::Head {
-            target: HeadTarget::Entry(tip),
-            changes: Default::default(),
-        },
-    )
-    .await;
+    let _fork_view = Client::attach_branch(&revived.host, &fork).await;
+    let _source_view = Client::attach_branch(&revived.host, &source).await;
     assert!(
         !handles.journal.is_closed(),
-        "the damaged child must not stop a branch switch"
+        "the damaged child must not prevent independent thread navigation"
     );
     assert!(handles.registry.get(1).is_none());
     drop(handles);
     revived.host.shutdown().await;
 
-    // The branch restoration warns once more, not on unrelated events.
+    // Navigation does not repeat recovery or its warning.
     let mut warned = 0;
     while let Some(frame) = bounded("the stream to close", stream.recv()).await {
         warned += usize::from(unrestored(&frame));
     }
-    assert_eq!(warned, 1);
+    assert_eq!(warned, 0);
 }
 
 /// A run cancelled with its parent's turn was ended by its host: it has
@@ -1354,6 +1367,7 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     calls.sort_unstable();
     assert_eq!(calls, ["call-a", "call-b"], "{spawned_by:?}");
 
+    drop(client);
     let (revived, _requests, _store) = crashed(harness, &session).await;
     {
         let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
@@ -1420,7 +1434,7 @@ async fn a_sub_agent_of_an_earlier_host_continues_its_stored_usage() {
 /// other, costs in frames: the `state` frames, the `AgentStart` and
 /// `AgentEnd` events, and the stream deltas.
 async fn turn_frames(subs: usize) -> (usize, usize, usize) {
-    let mut script = Vec::new();
+    let mut script = vec![finalized_text_message("fixture ready")];
     for n in 0..subs {
         script.push(calling(
             "delegating that",
@@ -1434,6 +1448,25 @@ async fn turn_frames(subs: usize) -> (usize, usize, usize) {
     // One character per delta, so a frame per delta would show.
     let harness = Harness::with_provider(scripted(script, 1, Duration::ZERO));
     let session = harness.create().await;
+    harness
+        .host
+        .command(
+            &session,
+            Command::Tag {
+                tag: Some("frame-count fixture".into()),
+            },
+        )
+        .await
+        .unwrap();
+    harness.prompt(&session, "prepare fixture").await;
+    let mut prepared = Client::attach(&harness.host, &session).await;
+    if prepared.client.working() {
+        prepared.pump_until_idle().await;
+    }
+    assert!(
+        harness.persistence.in_database(&session).unwrap(),
+        "measure turn traffic after creation handoff"
+    );
     let mut stream = harness
         .host
         .attach(&[attach_request(&session)])
@@ -1730,11 +1763,11 @@ async fn interrupted_foreground() -> (Harness, String) {
 }
 
 #[tokio::test]
-async fn a_head_switch_restores_assignments_before_any_parent_prompt() {
+async fn opening_a_fork_does_not_move_the_original_foreground_assignment() {
     let (harness, session) = interrupted_foreground().await;
     let (revived, mut requests) = held_over(&harness);
     let handles = revived.host.local_handles(&session).await.unwrap();
-    let tip = handles.log.lock().await.head().cloned().unwrap();
+    let source = branch_address(&revived.host, &session).await;
     let stored = revived.stored(&session);
     let before = stored
         .as_array()
@@ -1760,42 +1793,39 @@ async fn a_head_switch_restores_assignments_before_any_parent_prompt() {
         handles.registry.assignment(1).is_some(),
         "cancelling an idle Main is a no-op"
     );
-    command(
-        &revived,
-        &session,
-        Command::Head {
-            target: HeadTarget::Before(before),
-            changes: Default::default(),
-        },
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Before(before),
+        Default::default(),
+        "create alternative",
     )
     .await;
-    assert!(handles.registry.assignment(1).is_none());
-    command(
-        &revived,
-        &session,
-        Command::Head {
-            target: HeadTarget::Entry(tip),
-            changes: Default::default(),
-        },
-    )
-    .await;
+    let mut fork_client = Client::attach_branch(&revived.host, &fork).await;
+    let own = next(&mut requests).await;
+    assert_ne!(own.cache_key, Some(format!("{session}:sub:1")));
+    own.answer(finalized_text_message("independent fork ready"));
+    fork_client.pump_until_idle().await;
+
+    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    assert!(alternative.registry.assignment(1).is_none());
     assert!(
         handles.registry.assignment(1).is_some(),
-        "the branch restores ownership before Continue"
+        "the original retains ownership without navigation side effects"
     );
     assert!(requests.try_recv().is_err());
-    let mut client = Client::attach(&revived.host, &session).await;
-    revived.prompt(&session, "use the existing child").await;
+    let mut client = Client::attach_branch(&revived.host, &source).await;
+    branch_prompt(&revived.host, &source, "use the existing child").await;
     assert!(requests.try_recv().is_err());
     command(&revived, &session, Command::Continue).await;
     let child = next(&mut requests).await;
     assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
-    child.answer(finalized_text_message("branch report"));
+    child.answer(finalized_text_message("thread report"));
     let parent = next(&mut requests).await;
     assert!(
         said(&parent)
             .iter()
-            .any(|text| text.contains("branch report"))
+            .any(|text| text.contains("thread report"))
     );
     parent.answer(finalized_text_message("received"));
     client.pump_until_idle().await;

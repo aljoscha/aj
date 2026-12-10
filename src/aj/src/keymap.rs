@@ -233,7 +233,7 @@ pub(crate) fn build_keymap() -> Keymap<AjAction, HostCtx> {
             AjAction::CloseAllOverlays => overlay_open_no_login,
             AjAction::PaletteOpen
             | AjAction::HistoryOpen
-            | AjAction::AgentPickerOpen
+            | AjAction::AgentView
             | AjAction::Dequeue
             | AjAction::ChatPageUp
             | AjAction::ChatPageDown
@@ -246,11 +246,11 @@ pub(crate) fn build_keymap() -> Keymap<AjAction, HostCtx> {
             | AjAction::SidebarToggle
             | AjAction::SidebarFold
             | AjAction::SidebarArchived
-            | AjAction::SessionNext
-            | AjAction::SessionPrev
+            | AjAction::ThreadNext
+            | AjAction::ThreadPrev
             | AjAction::SessionNew
-            | AjAction::SessionTag
-            | AjAction::SessionArchive => no_overlay,
+            | AjAction::ThreadTag
+            | AjAction::ThreadArchive => no_overlay,
             // Alt+Enter submits editor text, so it is inert when the transcript
             // or an overlay owns focus.
             AjAction::Steer => in_editor_focus,
@@ -260,8 +260,8 @@ pub(crate) fn build_keymap() -> Keymap<AjAction, HostCtx> {
             AjAction::TranscriptFocus => focus_enabled,
             // The copy chord is live only while the transcript is focused (see
             // `in_transcript_focus`), so `y` types normally in the editor. The
-            // branch chord (`b`) rides the same gate for the same reason.
-            AjAction::CopyMessage | AjAction::BranchMessage => in_transcript_focus,
+            // thread chord (`b`) rides the same gate for the same reason.
+            AjAction::CopyMessage | AjAction::ForkMessage => in_transcript_focus,
             _ => |_| true,
         };
         entries.push(
@@ -562,7 +562,7 @@ mod tests {
         let cx = ctx(false);
         match action {
             AjAction::CloseAllOverlays => push_scrim(&cx),
-            AjAction::CopyMessage | AjAction::BranchMessage => cx.focus_mode.set(true),
+            AjAction::CopyMessage | AjAction::ForkMessage => cx.focus_mode.set(true),
             _ => {}
         }
         cx
@@ -924,7 +924,7 @@ mod tests {
         );
     }
 
-    /// The branch chord (`b`) matches in the capture phase only while the
+    /// The thread chord (`b`) matches in the capture phase only while the
     /// transcript-focus flag is set, mirroring the copy chord: with the editor
     /// focused it declines, so `b` descends to the editor and types normally.
     #[test]
@@ -943,8 +943,8 @@ mod tests {
         transcript_focused.focus_mode.set(true);
         assert_eq!(
             keymap.match_single(&b, BindingPhase::Capture, &transcript_focused),
-            Some(&AjAction::BranchMessage),
-            "focus mode: b branches from the focused message",
+            Some(&AjAction::ForkMessage),
+            "focus mode: b forks from the focused message",
         );
     }
 

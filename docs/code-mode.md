@@ -64,8 +64,9 @@ and commits only writes made before it was called.
 ## Lifetime and visibility
 
 Cells can survive an answer and be collected in a later turn. Each sub-agent
-has its own evaluator. Running cells are not restored after a restart, and
-a head switch shuts down the live evaluator.
+has its own evaluator. Running cells are not restored after a restart.
+Selecting another branch leaves its evaluator and cells running with their
+owner. A fork inherits no live cells.
 
 A cell that was running when its host ended is lost. A cell still inside its
 `exec` call has that call answered as interrupted by the next open. Nothing
@@ -75,8 +76,9 @@ and says the cell was lost
 
 `store()` and `load()` keep JSON values on the agent's branch.
 Committed values survive a restart, a compaction, and disabling Code Mode.
-A head switch restores the values of the branch it moves to. Sub-agent stores
-are separate from the main agent's and from each other.
+A fork inherits values committed before its fork point. Later writes belong
+only to the branch that made them. Sub-agent stores are separate from the
+main agent's and from each other.
 
 When a script finishes, its writes are stored as one `code_mode_store` entry
 of the session, including if the script ends with an ordinary error.

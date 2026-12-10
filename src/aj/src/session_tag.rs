@@ -40,6 +40,14 @@ pub(crate) struct TagEdit {
 /// submit therefore only travels as a clear when there was a label to clear
 /// (see below).
 pub(crate) fn open_session_tag(handles: &OverlayHandles, current: Option<&str>) {
+    open_tag(handles, current, "Session tag");
+}
+
+pub(crate) fn open_thread_tag(handles: &OverlayHandles, current: Option<&str>) {
+    open_tag(handles, current, "Thread tag");
+}
+
+fn open_tag(handles: &OverlayHandles, current: Option<&str>, title: &str) {
     let overlay = Rc::new(RefCell::new(TextEditOverlay::new(current.unwrap_or(""))));
     let focus = overlay.borrow().focus_target();
     {
@@ -78,7 +86,7 @@ pub(crate) fn open_session_tag(handles: &OverlayHandles, current: Option<&str>) 
     push_window(
         &handles.stack,
         &handles.chrome,
-        "Session tag",
+        title,
         subtitle(),
         to_widget_ref(overlay),
         focus,

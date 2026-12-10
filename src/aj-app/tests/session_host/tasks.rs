@@ -127,16 +127,16 @@ pub(super) async fn delivered_to(harness: &Harness, session: &str, agent: AgentI
         .collect()
 }
 
-pub(super) async fn switch(
-    harness: &Harness,
-    session: &str,
-    entry: &str,
-) -> Result<CommandOutcome, HostError> {
-    let head = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(entry.to_string()),
-    };
-    harness.host.command(session, head).await
+pub(super) async fn fork_from(harness: &Harness, session: &str, entry: &str) -> ThreadAddress {
+    let source = branch_address(&harness.host, session).await;
+    fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(entry.to_owned()),
+        Default::default(),
+        "create alternative",
+    )
+    .await
 }
 
 pub(super) async fn root_and_tip(harness: &Harness, session: &str) -> (String, String) {
@@ -148,7 +148,7 @@ pub(super) async fn root_and_tip(harness: &Harness, session: &str) -> (String, S
 
 /// A turn has a thread from its first moment, so a command it starts
 /// in the background is recorded: on the first turn of a new session (see
-/// [`started`]) and on the first turn of a branch.
+/// [`started`]) and on the first turn of a thread.
 #[tokio::test]
 async fn a_task_started_on_a_forks_first_turn_is_recorded() {
     let scratch = TempDir::new().unwrap();
@@ -163,20 +163,24 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
     client.pump_until_idle().await;
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
     let (root, _) = root_and_tip(&harness, &session).await;
-    switch(&harness, &session, &root)
-        .await
-        .expect("a fork point");
-
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "start it").await;
-    client.pump_until_idle().await;
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_from(&harness, &session, &root).await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    if client.client.working() {
+        client.pump_until_idle().await;
+    }
     let recorded = harness.persistence.recorded_tasks(&session);
     assert_eq!(recorded.len(), 1, "the launch is recorded");
     let (task, pid) = recorded[0];
     assert!(process_running(pid), "the recorded process runs");
-    let tasks = registry(&harness, &session).await;
+    let tasks = harness
+        .host
+        .thread_local_handles(&fork)
+        .await
+        .unwrap()
+        .task_registry;
     assert_eq!(tasks.status(task), Some(TaskStatus::Running));
-    // It belongs to the branch: the thread it was started from has none.
+    // It belongs to the thread: the thread it was started from has none.
     let transcript = harness.stored(&session).to_string();
     assert!(
         !transcript.contains("could not be recorded"),
@@ -185,7 +189,35 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
 
     std::fs::write(&gate, "").unwrap();
     eventually("the process to be gone", || !process_running(pid)).await;
-    quiet(&harness, &session).await;
+    bounded("fork notification delivered", async {
+        loop {
+            let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+            if waiting_notices(&handles.journal, AgentId::Main) == 0
+                && handles.task_registry.status(task) != Some(TaskStatus::Running)
+                && !harness
+                    .host
+                    .threads(&session)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|thread| thread.id == fork.thread && thread.working)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        harness
+            .host
+            .thread_local_handles(&source)
+            .await
+            .unwrap()
+            .task_registry
+            .snapshot()
+            .is_empty()
+    );
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
     harness.host.shutdown().await;
 }
@@ -511,59 +543,63 @@ async fn a_launch_that_cannot_be_recorded_fails_and_runs_nothing() {
     }
 }
 
-/// A head switch waits for a branch's tasks and not for their notices: it
-/// is refused while a task runs and lets go of nothing. A notice that
-/// waits does not hold the branch. It stays with it, so it does not wait
-/// on the branch the session moves to, and waits again on the way back,
-/// where a turn takes it.
+/// Forking leaves running tasks and later notifications with their owner.
+/// Opening the fork neither restores nor consumes that executable work.
 #[tokio::test]
-async fn a_head_switch_waits_for_a_branchs_tasks_and_leaves_their_notices() {
+async fn forking_leaves_running_tasks_and_pending_notices_with_their_owner() {
     let scratch = TempDir::new().unwrap();
     let gate = scratch.path().join("gate");
     let (harness, session, recorded) = started(&[gated(&gate)]).await;
+    let source = branch_address(&harness.host, &session).await;
     let (task, pid) = recorded[0];
     let (root, tip) = root_and_tip(&harness, &session).await;
-    let tasks = registry(&harness, &session).await;
-
-    let said = match switch(&harness, &session, &root).await {
-        Err(HostError::Conflict { reason }) => reason,
-        other => panic!("the switch was not refused: {other:?}"),
-    };
+    let original = harness.host.thread_local_handles(&source).await.unwrap();
+    let fork = fork_from(&harness, &session, &root).await;
     assert!(
-        said.contains("1 background tasks are still running") && said.contains("stop them"),
-        "{said}"
+        process_running(pid),
+        "forking does not cancel its source's process"
     );
-    assert!(process_running(pid), "a refused switch stops nothing");
     assert_eq!(harness.persistence.recorded_tasks(&session), recorded);
-    assert_eq!(tasks.status(task), Some(TaskStatus::Running));
-    assert_eq!(root_and_tip(&harness, &session).await.1, tip);
-
-    // The task ends with no host up, so the next one restores its notice
-    // and starts no turn for it.
+    assert_eq!(
+        original.task_registry.status(task),
+        Some(TaskStatus::Running)
+    );
+    assert_eq!(original.journal.lock().await.head(), Some(&tip));
+    let alternative = harness.host.thread_local_handles(&fork).await.unwrap();
+    assert!(alternative.task_registry.snapshot().is_empty());
+    assert!(alternative.journal.all_waiting().is_empty());
     harness.host.shutdown().await;
     std::fs::write(&gate, "").unwrap();
-    eventually("the command to finish", || !process_running(pid)).await;
+    eventually("command finishes", || !process_running(pid)).await;
     let revived = harness.revive(vec![finalized_text_message("noted")]);
-    let tasks = registry(&revived, &session).await;
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
-    switch(&revived, &session, &root)
-        .await
-        .expect("a notice that waits does not hold the branch");
-    assert_eq!(root_and_tip(&revived, &session).await.1, root);
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
-    assert!(tasks.snapshot().is_empty(), "the other branch has no tasks");
-
-    switch(&revived, &session, &tip).await.expect("back");
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 1);
-    let mut client = Client::attach(&revived.host, &session).await;
+    let original = revived.host.thread_local_handles(&source).await.unwrap();
+    assert_eq!(waiting_notices(&original.journal, AgentId::Main), 1);
+    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    assert!(alternative.journal.all_waiting().is_empty());
+    assert!(alternative.task_registry.snapshot().is_empty());
+    let fork_client = Client::attach_branch(&revived.host, &fork).await;
+    assert_eq!(fork_client.chat.task_notifications(AgentId::Main), 0);
+    let mut original_client = Client::attach_branch(&revived.host, &source).await;
+    assert_eq!(original_client.chat.task_notifications(AgentId::Main), 1);
     revived
         .host
-        .command(&session, Command::Continue)
+        .thread_command(&source, Command::Continue)
         .await
-        .expect("continue");
-    client.pump_until_idle().await;
-    assert_eq!(delivered(&revived, &session).await.len(), 1);
-    assert_eq!(notices_waiting(&revived, &session, AgentId::Main).await, 0);
+        .unwrap();
+    original_client.pump_until_idle().await;
+    assert_eq!(waiting_notices(&original.journal, AgentId::Main), 0);
+    let state = original_client.canonical();
+    let entries = &state.agent(AgentId::Main).unwrap().entries;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry,
+                aj_app::test_support::CanonicalEntry::TaskNotification { .. }
+            ))
+            .count(),
+        1
+    );
     revived.host.shutdown().await;
 }
 
@@ -608,18 +644,38 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
         Some(AgentId::Sub(1))
     );
 
+    let source = branch_address(&harness.host, &session).await;
     let (root, _) = root_and_tip(&harness, &session).await;
-    let refused = switch(&harness, &session, &root).await;
+    harness
+        .install_script(&session, vec![finalized_text_message("independent fork")])
+        .await;
+    let fork = fork_from(&harness, &session, &root).await;
+    let mut prepared = Client::attach_branch(&harness.host, &fork).await;
+    if prepared.client.working() {
+        prepared.pump_until_idle().await;
+    }
     assert!(
-        matches!(refused, Err(HostError::Conflict { .. })),
-        "{refused:?}"
+        harness
+            .host
+            .thread_local_handles(&fork)
+            .await
+            .unwrap()
+            .task_registry
+            .snapshot()
+            .is_empty()
     );
+    assert_eq!(tasks.summary(task).unwrap().owner, AgentId::Sub(1));
     harness.host.shutdown().await;
     assert!(process_running(pid));
 
     // The wake the task's end starts on the sub-agent.
     let revived = harness.revive(vec![finalized_text_message("noted")]);
-    let tasks = registry(&revived, &session).await;
+    let tasks = revived
+        .host
+        .thread_local_handles(&source)
+        .await
+        .unwrap()
+        .task_registry;
     let summary = tasks.summary(task).expect("the task is tracked again");
     assert_eq!(summary.status, TaskStatus::Running);
     assert_eq!(summary.owner, AgentId::Sub(1));
@@ -653,7 +709,12 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
 
     // Delivered once: a third host has nothing left to deliver or track.
     let third = revived.revive(Vec::new());
-    let tasks = registry(&third, &session).await;
+    let tasks = third
+        .host
+        .thread_local_handles(&source)
+        .await
+        .unwrap()
+        .task_registry;
     assert_eq!(notices_waiting(&third, &session, AgentId::Sub(1)).await, 0);
     assert!(tasks.snapshot().is_empty());
     let notices = delivered_to(&third, &session, AgentId::Sub(1)).await;

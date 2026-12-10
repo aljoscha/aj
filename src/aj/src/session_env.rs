@@ -1,4 +1,4 @@
-//! The current branch's environment, edited through the settings list.
+//! The current thread's environment, edited through the settings list.
 //!
 //! Each confirmation changes one key at the host. The host records the complete
 //! resulting map, so editing a stale row cannot overwrite unrelated variables.
@@ -27,6 +27,7 @@ const FIELD_HINT: &str = r#"Enter to set  •  Esc to cancel  •  \n \t \\ \" f
 struct EnvUi {
     handles: OverlayHandles,
     session: String,
+    thread: Option<i64>,
     values: Rc<RefCell<BTreeMap<String, String>>>,
     list: Weak<RefCell<SettingList>>,
 }
@@ -34,6 +35,7 @@ struct EnvUi {
 /// A confirmed field edit, addressed to the session the window opened on.
 pub(crate) struct EnvEdit {
     pub(crate) session: String,
+    pub(crate) thread: Option<i64>,
     pub(crate) key: String,
     pub(crate) value: Option<String>,
     ui: EnvUi,
@@ -61,6 +63,7 @@ impl EnvEdit {
 pub(crate) fn open_session_env(
     handles: OverlayHandles,
     session: String,
+    thread: Option<i64>,
     values: BTreeMap<String, String>,
 ) {
     let list = Rc::new(RefCell::new(SettingList::new(
@@ -71,6 +74,7 @@ pub(crate) fn open_session_env(
     let ui = EnvUi {
         handles,
         session,
+        thread,
         values: Rc::new(RefCell::new(values)),
         list: Rc::downgrade(&list),
     };
@@ -103,7 +107,7 @@ pub(crate) fn open_session_env(
     push_window(
         &ui.handles.stack,
         &ui.handles.chrome,
-        "Session environment",
+        "Thread environment",
         subtitle,
         to_widget_ref(list),
         focus,
@@ -118,6 +122,7 @@ impl EnvUi {
             .borrow_mut()
             .push(SelectorActivity::EnvironmentEdit(EnvEdit {
                 session: self.session.clone(),
+                thread: self.thread,
                 key,
                 value,
                 ui: self.clone(),
@@ -214,7 +219,7 @@ fn rows(values: &BTreeMap<String, String>) -> Vec<SettingRow> {
         id: ADD_ROW.to_string(),
         label: "Add variable".to_string(),
         value: String::new(),
-        description: "Add an environment variable to this branch.".to_string(),
+        description: "Add an environment variable to this thread.".to_string(),
         kind: RowKind::Submenu,
         inherited: false,
         clear_to: String::new(),

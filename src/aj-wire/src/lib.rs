@@ -22,6 +22,9 @@ use serde_json::value::RawValue;
 mod credentials;
 pub use credentials::*;
 
+mod threads;
+pub use threads::{ForkPoint, ForkRequest, ForkStart, ThreadAddress, ThreadCreated, ThreadSummary};
+
 mod session_preview;
 pub use session_preview::{SessionPreview, SessionPreviews};
 
@@ -44,7 +47,7 @@ pub use prompt_history::{HistoryPrompt, PROMPT_HISTORY_LIMIT, PromptHistory};
 pub use aj_session_format::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
 
 /// The current remote-control protocol version.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Host-rendered full-session HTML, saved by the requesting client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,17 +442,17 @@ pub struct AccountList {
     pub source: String,
 }
 
-/// Session-scoped changes applied to the inherited state of a head target.
+/// Thread-scoped changes applied to the inherited state of a fork target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BranchChanges {
+pub struct ThreadChanges {
     #[serde(default, skip_serializing_if = "session_settings_empty")]
     pub settings: SessionSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, Option<String>>,
 }
 
-impl BranchChanges {
+impl ThreadChanges {
     pub fn is_empty(&self) -> bool {
         session_settings_empty(&self.settings) && self.accounts.is_empty()
     }
@@ -469,7 +472,7 @@ pub struct RecordedModel {
 /// Recorded settings before a main user message. Missing axes are unknown,
 /// not defaults. Environment values and live display preferences are excluded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchSettings {
+pub struct ThreadSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<RecordedModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,45 +491,6 @@ pub struct BranchSettings {
     pub verbosity: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, String>,
-}
-
-/// Selects a session head target for switching.
-///
-/// Exactly one target: [`Self::entry`] names the head directly, and
-/// [`Self::before`] names an entry whose *parent* becomes the head, which is
-/// the branch-from-a-message gesture (a branch replaces the message rather
-/// than continuing after it).
-///
-/// The host resolves the parent under the session lock.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HeadRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<String>,
-    #[serde(default, skip_serializing_if = "BranchChanges::is_empty")]
-    pub changes: BranchChanges,
-}
-
-impl HeadRequest {
-    /// Switch the head to `entry`.
-    pub fn entry(entry: impl Into<String>) -> Self {
-        Self {
-            entry: Some(entry.into()),
-            before: None,
-            changes: BranchChanges::default(),
-        }
-    }
-
-    /// Switch the head to the parent of `entry`.
-    pub fn before(entry: impl Into<String>) -> Self {
-        Self {
-            entry: None,
-            before: Some(entry.into()),
-            changes: BranchChanges::default(),
-        }
-    }
 }
 
 /// Sets one session environment value, or removes the key when `value` is null.
@@ -717,6 +681,8 @@ pub fn normalize_host_name(name: &str) -> Result<Option<String>, HostNameError> 
 /// One session in the host or gateway directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadSummary>,
     pub id: String,
     pub live: bool,
     /// Any agent turn, compaction, or background task is running in the session.
@@ -745,8 +711,8 @@ pub struct SessionSummary {
     ///
     /// Display metadata and never an id: a client shows it in a row
     /// instead of the id, and addresses the session by [`Self::id`] all the
-    /// same. Session-scoped rather than branch-scoped, so a head switch does
-    /// not move it.
+    /// same. Session-scoped rather than thread-scoped, so selecting another
+    /// thread does not move it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     /// Which enrolled host the row belongs to.
@@ -936,33 +902,6 @@ pub struct AgentQueue {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QueueState {
     pub queues: Vec<AgentQueue>,
-}
-
-/// The segment-collapsed branch tree for a session.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionTree {
-    pub segments: Vec<TreeSegment>,
-    /// The session's current head entry, absent only for a log with no head
-    /// yet.
-    ///
-    /// Not derivable from the segments: a head can sit mid-segment, and both
-    /// the active-row pre-selection and the "switching to the current tip is
-    /// a no-op" rule need the exact entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-}
-
-/// One maximal linear segment in a session branch tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TreeSegment {
-    pub head: String,
-    pub label: String,
-    pub message_count: usize,
-    pub last_timestamp: Option<DateTime<Utc>>,
-    pub parent: Option<usize>,
-    pub children: Vec<usize>,
-    pub on_active_path: bool,
-    pub is_leaf: bool,
 }
 
 /// Where an enrollment came from, which decides whether it can be withdrawn
@@ -1271,7 +1210,47 @@ mod request {
         }
     );
 
-    request_body!(HeadRequest, HeadRequest, |request| request);
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum StrictForkStart {
+        Prompt {
+            input: StrictPromptInput,
+        },
+        Goal {
+            objective: String,
+            token_budget: Option<u64>,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictForkRequest {
+        at: ForkPoint,
+        #[serde(default)]
+        changes: ThreadChanges,
+        start: StrictForkStart,
+    }
+
+    request_body!(
+        ForkRequest,
+        StrictForkRequest,
+        |request: StrictForkRequest| ForkRequest {
+            at: request.at,
+            changes: request.changes,
+            start: match request.start {
+                StrictForkStart::Prompt { input } => ForkStart::Prompt {
+                    input: input.into()
+                },
+                StrictForkStart::Goal {
+                    objective,
+                    token_budget,
+                } => ForkStart::Goal {
+                    objective,
+                    token_budget
+                },
+            },
+        }
+    );
 
     request_body!(EnvRequest, EnvRequest, |request| request);
     request_body!(AccountRequest, AccountRequest, |request| request);
@@ -1365,6 +1344,20 @@ pub struct ErrorResponse {
 pub struct Cursor {
     pub epoch: String,
     pub seq: u64,
+}
+
+impl Serialize for Cursor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cursor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
 }
 
 impl fmt::Display for Cursor {
@@ -1567,6 +1560,7 @@ pub enum Frame {
     /// bracket, a notice. Nothing is rebuilt from it.
     Event {
         session: String,
+        thread: Option<i64>,
         epoch: String,
         event: DecodedAgentEvent,
     },
@@ -1574,6 +1568,7 @@ pub enum Frame {
     /// block is made of, and one frame per commit afterwards.
     Entries {
         session: String,
+        thread: Option<i64>,
         epoch: String,
         /// Present on the first such frame of a block that starts afresh:
         /// what a reader of the window needs and cannot derive from it.
@@ -1582,6 +1577,7 @@ pub enum Frame {
     },
     State {
         session: String,
+        thread: Option<i64>,
         epoch: String,
         /// Whether this frame opens an attach block, which is how a client tells
         /// a block's opening from the `state` a host sends whenever what it
@@ -1601,7 +1597,7 @@ pub enum Frame {
         /// Oracle settings staged for the next main turn. Absent when unresolved
         /// or when the host has no Oracle support.
         oracle_settings: Option<AgentSettings>,
-        /// Main's branch-local goal. Null clears it, and an absent field from
+        /// Main's thread-local goal. Null clears it, and an absent field from
         /// a host without goal support also decodes as no goal.
         goal: Option<aj_agent::goal::Goal>,
         /// A problem with the host-side credentials for `settings.provider`,
@@ -1612,7 +1608,7 @@ pub enum Frame {
         /// The sub-agents the host runs. A host without the field decodes
         /// as running none.
         sub_agents: LiveSubAgents,
-        /// The agents of the selected branch that task notifications wait
+        /// The agents of the selected thread that task notifications wait
         /// for, with how many. Not an entry until it is delivered. An
         /// agent that is not named has none, and a host without the field
         /// decodes as none waiting.
@@ -1627,9 +1623,10 @@ pub enum Frame {
     /// pending messages as of the block, because neither is an entry.
     CaughtUp {
         session: String,
+        thread: Option<i64>,
         epoch: String,
         /// Position of the session's last entry when the block was read.
-        /// The client holds every entry of its branch up to it.
+        /// The client holds every entry of its thread up to it.
         last_seq: u64,
         tasks: TaskTable,
         queues: QueueState,
@@ -1648,6 +1645,7 @@ pub enum Frame {
     /// is neither dropped as lossy nor treated as durable.
     Error {
         session: String,
+        thread: Option<i64>,
         /// A stable snake_case token a client may branch on. A code this build
         /// does not know renders as its `message`.
         code: String,
@@ -1657,11 +1655,47 @@ pub enum Frame {
     },
     Reset {
         session: String,
+        thread: Option<i64>,
     },
     Heartbeat,
 }
 
 impl Frame {
+    /// The owning Main thread. Absent on host-wide frames and legacy or
+    /// initial-draft session frames, never an instruction to change selection.
+    pub fn thread(&self) -> Option<i64> {
+        match self {
+            Self::Event { thread, .. }
+            | Self::Entries { thread, .. }
+            | Self::State { thread, .. }
+            | Self::CaughtUp { thread, .. }
+            | Self::Error { thread, .. }
+            | Self::Reset { thread, .. } => *thread,
+            Self::List { .. } | Self::Heartbeat => None,
+        }
+    }
+
+    pub fn address(&self) -> Option<ThreadAddress> {
+        Some(ThreadAddress {
+            session: self.session()?.to_owned(),
+            thread: self.thread()?,
+        })
+    }
+
+    /// Route a frame produced by a thread runtime without changing its
+    /// contents or epoch. Host-wide frames have no thread to set.
+    pub fn set_thread(&mut self, id: i64) {
+        match self {
+            Self::Event { thread, .. }
+            | Self::Entries { thread, .. }
+            | Self::State { thread, .. }
+            | Self::CaughtUp { thread, .. }
+            | Self::Error { thread, .. }
+            | Self::Reset { thread, .. } => *thread = Some(id),
+            Self::List { .. } | Self::Heartbeat => {}
+        }
+    }
+
     /// The session a session-scoped frame belongs to, `None` for the
     /// host-level kinds (`list`, `heartbeat`).
     pub fn session(&self) -> Option<&str> {
@@ -1671,7 +1705,7 @@ impl Frame {
             | Self::State { session, .. }
             | Self::CaughtUp { session, .. }
             | Self::Error { session, .. }
-            | Self::Reset { session } => Some(session),
+            | Self::Reset { session, .. } => Some(session),
             Self::List { .. } | Self::Heartbeat => None,
         }
     }
@@ -1717,7 +1751,7 @@ impl Frame {
             | Self::State { session, .. }
             | Self::CaughtUp { session, .. }
             | Self::Error { session, .. }
-            | Self::Reset { session } => session,
+            | Self::Reset { session, .. } => session,
             Self::List { .. } | Self::Heartbeat => return false,
         };
         replacement.clone_into(session);
@@ -1730,11 +1764,15 @@ impl Frame {
 enum FrameRef<'a> {
     Event {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
         epoch: &'a str,
         event: &'a DecodedAgentEvent,
     },
     Entries {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
         epoch: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         start: Option<&'a ViewStart>,
@@ -1743,6 +1781,8 @@ enum FrameRef<'a> {
     },
     State {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
         epoch: &'a str,
         #[serde(skip_serializing_if = "unset")]
         opens_block: bool,
@@ -1765,6 +1805,8 @@ enum FrameRef<'a> {
     },
     CaughtUp {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
         epoch: &'a str,
         last_seq: u64,
         tasks: &'a [TaskSummary],
@@ -1777,11 +1819,15 @@ enum FrameRef<'a> {
     },
     Error {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
         code: &'a str,
         message: &'a str,
     },
     Reset {
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: &'a Option<i64>,
     },
     Heartbeat,
 }
@@ -1794,26 +1840,31 @@ impl Serialize for Frame {
         let frame = match self {
             Self::Event {
                 session,
+                thread,
                 epoch,
                 event,
             } => FrameRef::Event {
                 session,
+                thread,
                 epoch,
                 event,
             },
             Self::Entries {
                 session,
+                thread,
                 epoch,
                 start,
                 entries,
             } => FrameRef::Entries {
                 session,
+                thread,
                 epoch,
                 start: start.as_ref(),
                 entries,
             },
             Self::State {
                 session,
+                thread,
                 epoch,
                 opens_block,
                 working,
@@ -1828,6 +1879,7 @@ impl Serialize for Frame {
                 draft_context,
             } => FrameRef::State {
                 session,
+                thread,
                 epoch,
                 opens_block: *opens_block,
                 working: *working,
@@ -1843,12 +1895,14 @@ impl Serialize for Frame {
             },
             Self::CaughtUp {
                 session,
+                thread,
                 epoch,
                 last_seq,
                 tasks,
                 queues,
             } => FrameRef::CaughtUp {
                 session,
+                thread,
                 epoch,
                 last_seq: *last_seq,
                 tasks: &tasks.tasks,
@@ -1857,14 +1911,16 @@ impl Serialize for Frame {
             Self::List { sessions, hosts } => FrameRef::List { sessions, hosts },
             Self::Error {
                 session,
+                thread,
                 code,
                 message,
             } => FrameRef::Error {
                 session,
+                thread,
                 code,
                 message,
             },
-            Self::Reset { session } => FrameRef::Reset { session },
+            Self::Reset { session, thread } => FrameRef::Reset { session, thread },
             Self::Heartbeat => FrameRef::Heartbeat,
         };
         frame.serialize(serializer)
@@ -1882,11 +1938,13 @@ impl<'de> Deserialize<'de> for Frame {
             "event" => {
                 let EventFrameFields {
                     session,
+                    thread,
                     epoch,
                     event,
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::Event {
                     session,
+                    thread,
                     epoch,
                     event,
                 })
@@ -1894,6 +1952,7 @@ impl<'de> Deserialize<'de> for Frame {
             "entries" => {
                 let EntriesFrameFields {
                     session,
+                    thread,
                     epoch,
                     start,
                     threads,
@@ -1901,6 +1960,7 @@ impl<'de> Deserialize<'de> for Frame {
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::Entries {
                     session,
+                    thread,
                     epoch,
                     start,
                     entries: Entries { threads, entries },
@@ -1909,6 +1969,7 @@ impl<'de> Deserialize<'de> for Frame {
             "state" => {
                 let StateFrameFields {
                     session,
+                    thread,
                     epoch,
                     opens_block,
                     working,
@@ -1924,6 +1985,7 @@ impl<'de> Deserialize<'de> for Frame {
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::State {
                     session,
+                    thread,
                     epoch,
                     opens_block,
                     working,
@@ -1941,6 +2003,7 @@ impl<'de> Deserialize<'de> for Frame {
             "caught_up" => {
                 let CaughtUpFrameFields {
                     session,
+                    thread,
                     epoch,
                     last_seq,
                     tasks,
@@ -1948,6 +2011,7 @@ impl<'de> Deserialize<'de> for Frame {
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::CaughtUp {
                     session,
+                    thread,
                     epoch,
                     last_seq,
                     tasks: TaskTable { tasks },
@@ -1962,19 +2026,21 @@ impl<'de> Deserialize<'de> for Frame {
             "error" => {
                 let ErrorFrameFields {
                     session,
+                    thread,
                     code,
                     message,
                 } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
                 Ok(Self::Error {
                     session,
+                    thread,
                     code,
                     message,
                 })
             }
             "reset" => {
-                let ResetFrameFields { session } =
+                let ResetFrameFields { session, thread } =
                     serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
-                Ok(Self::Reset { session })
+                Ok(Self::Reset { session, thread })
             }
             "heartbeat" => Ok(Self::Heartbeat),
             _ => Err(D::Error::custom(format!("unknown frame kind {kind:?}"))),
@@ -1985,6 +2051,7 @@ impl<'de> Deserialize<'de> for Frame {
 #[derive(Deserialize)]
 struct EventFrameFields {
     session: String,
+    thread: Option<i64>,
     epoch: String,
     event: DecodedAgentEvent,
 }
@@ -1992,6 +2059,7 @@ struct EventFrameFields {
 #[derive(Deserialize)]
 struct EntriesFrameFields {
     session: String,
+    thread: Option<i64>,
     epoch: String,
     #[serde(default)]
     start: Option<ViewStart>,
@@ -2003,6 +2071,7 @@ struct EntriesFrameFields {
 #[derive(Deserialize)]
 struct StateFrameFields {
     session: String,
+    thread: Option<i64>,
     epoch: String,
     #[serde(default)]
     opens_block: bool,
@@ -2029,6 +2098,7 @@ struct StateFrameFields {
 #[derive(Deserialize)]
 struct CaughtUpFrameFields {
     session: String,
+    thread: Option<i64>,
     epoch: String,
     last_seq: u64,
     tasks: Vec<TaskSummary>,
@@ -2045,6 +2115,7 @@ struct ListFrameFields {
 #[derive(Deserialize)]
 struct ErrorFrameFields {
     session: String,
+    thread: Option<i64>,
     code: String,
     message: String,
 }
@@ -2052,6 +2123,7 @@ struct ErrorFrameFields {
 #[derive(Deserialize)]
 struct ResetFrameFields {
     session: String,
+    thread: Option<i64>,
 }
 
 /// A known protocol frame or an unknown frame retained for forwarding.
@@ -2062,6 +2134,22 @@ pub enum DecodedFrame {
 }
 
 impl DecodedFrame {
+    /// Read the top-level thread while preserving unknown frame payloads.
+    pub fn thread(&self) -> Result<Option<i64>, serde_json::Error> {
+        let raw = match self {
+            Self::Known(frame) => match frame.raw_json() {
+                Some(raw) => raw,
+                None => return Ok(frame.value().thread()),
+            },
+            Self::Unknown { raw, .. } => raw,
+        };
+        #[derive(Deserialize)]
+        struct Target {
+            thread: Option<i64>,
+        }
+        Ok(serde_json::from_str::<Target>(raw.get())?.thread)
+    }
+
     /// The frame's top-level session id, `None` for a host-scoped frame.
     ///
     /// The read side of [`Self::rewrite_session`], answering for the same

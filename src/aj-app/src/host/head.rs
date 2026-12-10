@@ -1,15 +1,15 @@
-//! Detached branch preparation and explicit branch entries.
+//! Detached thread preparation and explicit thread entries.
 use aj_session::LogEntryKind;
 
 use super::*;
 
 /// Build against private account choices. Cloning the runtime alone would
-/// leave its lazy credential resolvers attached to the live branch.
+/// leave its lazy credential resolvers attached to the live thread.
 pub(super) async fn prepare(
     mut run: RunConfigSnapshot,
     historical: &aj_session::SessionSettings,
     shared: &HostShared,
-    changes: &aj_wire::BranchChanges,
+    changes: &aj_wire::ThreadChanges,
 ) -> Result<RunConfigSnapshot, HostError> {
     let auth = &shared.auth;
     run.accounts = crate::model::SessionAccounts::default();
@@ -22,7 +22,7 @@ pub(super) async fn prepare(
     }
     if changes.settings.account.is_some() {
         return Err(HostError::Invalid(
-            "branch settings.account is not supported. Use accounts instead.".into(),
+            "thread settings.account is not supported. Use accounts instead.".into(),
         ));
     }
     if changes.settings.thinking_display.is_some() {
@@ -43,81 +43,108 @@ pub(super) async fn prepare(
     Ok(run)
 }
 
-/// Append the entries of a branch's explicit `changes`. Call inside a
-/// journal write.
-pub(super) fn append_changes(
-    log: &mut aj_session::SessionLog,
-    changes: &aj_wire::BranchChanges,
+/// The explicit changes stored with a fork's first durable action.
+pub(super) fn entries(
+    changes: &aj_wire::ThreadChanges,
     run: &RunConfigSnapshot,
-) -> Result<(), aj_session::SessionError> {
+) -> Vec<LogEntryKind> {
+    let mut entries = Vec::new();
     let settings = run.settings();
     if let Some(model) = &changes.settings.oracle_model {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::OracleModelChange {
-                provider: model.api.to_string(),
-                model_id: model.name.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::OracleModelChange {
+            provider: model.api.to_string(),
+            model_id: model.name.to_string(),
+        });
     }
     if let Some(effort) = &changes.settings.oracle_thinking {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::OracleThinkingChange {
-                level: effort.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::OracleThinkingChange {
+            level: effort.to_string(),
+        });
     }
     if let Some(verbosity) = &changes.settings.oracle_verbosity {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::OracleVerbosityChange {
-                verbosity: verbosity.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::OracleVerbosityChange {
+            verbosity: verbosity.to_string(),
+        });
     }
     if changes.settings.model.is_some() {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::ModelChange {
-                provider: settings.provider.to_string(),
-                model_id: settings.model_id.to_string(),
-                context_window: settings.context_window,
-            },
-        )?;
+        entries.push(LogEntryKind::ModelChange {
+            provider: settings.provider.to_string(),
+            model_id: settings.model_id.to_string(),
+            context_window: settings.context_window,
+        });
     }
     if changes.settings.thinking.is_some() {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::ThinkingChange {
-                level: settings.thinking.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::ThinkingChange {
+            level: settings.thinking.to_string(),
+        });
     }
     if changes.settings.speed.is_some() {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::SpeedChange {
-                speed: settings.speed.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::SpeedChange {
+            speed: settings.speed.to_string(),
+        });
     }
     if changes.settings.verbosity.is_some() {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::VerbosityChange {
-                verbosity: settings.verbosity.to_string(),
-            },
-        )?;
+        entries.push(LogEntryKind::VerbosityChange {
+            verbosity: settings.verbosity.to_string(),
+        });
     }
     for (provider, account) in &changes.accounts {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::AccountChange {
-                provider: provider.to_string(),
-                account: account.as_deref().map(str::to_string),
-            },
-        )?;
+        entries.push(LogEntryKind::AccountChange {
+            provider: provider.to_string(),
+            account: account.as_deref().map(str::to_string),
+        });
     }
-    Ok(())
+    entries
+}
+
+/// Resolve a fork point against `log` to the entry the new thread continues from.
+///
+/// A `before` target answers its entry's parent, which is what makes a thread
+/// replace the message it was taken from rather than continue after it. An
+/// entry the session does not have is a 404, and one with no parent is refused:
+/// branching before a root would leave the session with no history at all,
+/// and no transcript gesture can legitimately ask for it.
+pub(super) fn resolve_target(
+    log: &aj_session::SessionLog,
+    target: &ForkPoint,
+) -> Result<String, HostError> {
+    let known = |id: &String| Ok::<_, HostError>(log.find(id).map_err(internal)?.is_some());
+    let entry = match target {
+        ForkPoint::Entry(entry) => Ok(entry.clone()),
+        // Each lookup is a point read of the store.
+        ForkPoint::Before(entry) => match log.find(entry).map_err(internal)? {
+            Some(found) => match found.parent_id {
+                Some(parent) if known(&parent)? => Ok(parent),
+                // The client named a real entry, so a parent id the session does
+                // not hold is a torn log rather than a bad request.
+                Some(parent) => Err(HostError::Internal(
+                    format!("entry {entry} names parent {parent}, which the log does not hold")
+                        .into(),
+                )),
+                None => Err(HostError::Invalid(format!(
+                    "entry {entry} starts the session, so there is nothing before it"
+                ))),
+            },
+            None => Err(HostError::UnknownEntry(entry.clone())),
+        },
+    }?;
+    let named = known(&entry)?;
+    log.validate_head(&entry).map_err(|err| match err {
+        aj_session::SessionError::InvalidHead(_) if named => {
+            // A before request names the child, not the rejected parent.
+            HostError::Invalid(match target {
+                ForkPoint::Entry(entry) => {
+                    format!("entry {entry} is not on the main thread and cannot be a head")
+                }
+                ForkPoint::Before(entry) => format!(
+                    "cannot fork before entry {entry}: its parent is not on the main thread"
+                ),
+            })
+        }
+        aj_session::SessionError::InvalidHead(_) => HostError::UnknownEntry(match target {
+            ForkPoint::Entry(id) | ForkPoint::Before(id) => id.clone(),
+        }),
+        other => internal(other),
+    })?;
+    Ok(entry)
 }

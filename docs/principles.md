@@ -94,10 +94,12 @@ machine loses power. That is enough.
 
 ## Words
 
-- **Session**: what a user opens, lists and resumes. It holds threads.
+- **Session**: a group of related threads, owned by one host.
 - **Thread**: one line of entries with one agent working on it: the main
   line, a line that continues from an entry of another, or a sub-agent's.
-- **Branch**: a thread plus the ones it continues from. The word a user sees.
+- **Branch**: a thread plus the ones it continues from. The UI calls this
+  conversation a thread. Forking creates a new thread that continues from a
+  chosen point. Several branches of a session can work concurrently.
 - **Entry**: one committed item of a thread.
 - **Input**: a prompt the host accepted while its agent was busy. It waits,
   then becomes a message.

@@ -7,7 +7,7 @@
 
 use super::recovery::{mid_turn, stored_state};
 use super::sub_agents::crashed;
-use super::tasks::{eventually, gated, root_and_tip, started, switch};
+use super::tasks::{eventually, fork_from, gated, root_and_tip, started};
 use super::*;
 
 /// What `host` answers the reads of `session` with, as a client is sent
@@ -22,13 +22,31 @@ async fn answers(host: &SessionHost, session: &str) -> Result<serde_json::Value,
     };
     let info = aj_app::session_info::to_wire(&host.session_info(session).await?);
     Ok(serde_json::json!({
-        "tree": host.tree(session).await?,
         "info": info,
         "main": page(AgentId::Main).await?,
         "sub": page(AgentId::Sub(1)).await?,
         "environment": host.environment(session).await?,
         "accounts": host.accounts(session, None).await?,
         "export": host.export_html(session).await?.html,
+    }))
+}
+
+async fn branch_answers(
+    host: &SessionHost,
+    address: &ThreadAddress,
+) -> Result<serde_json::Value, HostError> {
+    let page = async |agent| {
+        let mut value =
+            serde_json::to_value(host.thread_history(address, agent, u64::MAX, 50).await?).unwrap();
+        value.as_object_mut().unwrap().remove("epoch");
+        Ok::<_, HostError>(value)
+    };
+    Ok(serde_json::json!({
+        "info": aj_app::session_info::to_wire(&host.thread_session_info(address).await?),
+        "main": page(AgentId::Main).await?, "sub": page(AgentId::Sub(1)).await?,
+        "environment": host.thread_environment(address).await?,
+        "accounts": host.thread_accounts(address, None).await?,
+        "export": host.export_html(&address.session).await?.html,
     }))
 }
 
@@ -95,7 +113,6 @@ async fn a_read_of_an_interrupted_turn_stores_nothing() {
     let answered = answers(&revived.host, &session).await.expect("the reads");
     assert!(answered["main"].to_string().contains("call-fg"));
     assert!(!answered["sub"]["entries"].as_array().unwrap().is_empty());
-    assert!(!answered["tree"]["segments"].as_array().unwrap().is_empty());
     let (calls, results) = (
         &answered["info"]["tool_calls"],
         &answered["info"]["tool_results"],
@@ -123,10 +140,10 @@ async fn a_read_of_an_interrupted_turn_stores_nothing() {
 
 /// A read answers the same for a session its host runs and for the same
 /// session read from the store by a host that does not run it, whoever
-/// holds its lock. The session has a branch and a sub-agent's run.
+/// holds its lock. The session has a thread and a sub-agent's run.
 #[tokio::test]
 async fn a_read_answers_alike_live_and_from_the_store() {
-    // The sub-agent runs on the second branch, which is the selected one.
+    // The sub-agent runs on the second thread, which is the selected one.
     let harness = Harness::new(vec![
         finalized_text_message("a first answer"),
         calling(
@@ -143,12 +160,15 @@ async fn a_read_answers_alike_live_and_from_the_store() {
     harness.prompt(&session, "one way").await;
     client.pump_until_idle().await;
     let (root, _) = root_and_tip(&harness, &session).await;
-    switch(&harness, &session, &root).await.expect("switch");
-    harness.prompt(&session, "another way").await;
+    let fork = fork_from(&harness, &session, &root).await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    branch_prompt(&harness.host, &fork, "another way").await;
     client.pump_until_idle().await;
 
-    let running = answers(&harness.host, &session).await.expect("the reads");
-    assert_eq!(running["tree"]["segments"].as_array().unwrap().len(), 2);
+    let running = branch_answers(&harness.host, &fork)
+        .await
+        .expect("the reads");
+    assert_eq!(harness.persistence.branches(&session).unwrap().len(), 2);
     assert_eq!(running["info"]["subagents"], 1);
     assert!(!running["sub"]["entries"].as_array().unwrap().is_empty());
     assert!(running["main"].to_string().contains("another way"));
@@ -156,8 +176,10 @@ async fn a_read_answers_alike_live_and_from_the_store() {
     // A second host reads it while the first holds its lock.
     assert!(SessionLock::is_held(&harness.persistence, &session).unwrap());
     let other = harness.revive(Vec::new());
-    let stored = answers(&other.host, &session).await.expect("the reads");
-    assert_eq!(stored, running);
+    let stored = branch_answers(&other.host, &fork).await.expect("the reads");
+    for (key, value) in running.as_object().unwrap() {
+        assert_eq!(&stored[key], value, "read {key}");
+    }
     assert!(!live(&other.host, &session).await);
     other.host.shutdown().await;
     harness.host.shutdown().await;
@@ -182,7 +204,6 @@ async fn a_read_does_not_import_a_session_file() {
     assert!(matches!(refusal, HostError::Unsupported(_)), "{refusal:?}");
     assert!(refusal.to_string().contains("open it first"), "{refusal}");
     for refused in [
-        revived.host.tree(&session).await.is_err(),
         revived.host.session_info(&session).await.is_err(),
         revived
             .host
@@ -203,7 +224,7 @@ async fn a_read_does_not_import_a_session_file() {
 }
 
 /// The accounts of a stored session are what an open would give them,
-/// read without opening it: the pin stored on the branch an open lands
+/// read without opening it: the pin stored on the thread an open lands
 /// on, and the provider of the model stored there, which this host's
 /// registry holds and which is not the provider of its default model.
 #[tokio::test]

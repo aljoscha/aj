@@ -54,10 +54,10 @@ pub struct Command {
 /// help UI are the discovery surface.
 pub const COMMANDS: &[Command] = &[
     Command {
-        name: "goal",
+        name: "thread-goal",
         title: "goal",
-        category: "session",
-        description: "Set, pause or clear this session's goal.",
+        category: "thread",
+        description: "Set, pause or clear this thread's goal.",
         action_id: None,
         action: CommandAction::Goal,
     },
@@ -65,7 +65,7 @@ pub const COMMANDS: &[Command] = &[
         name: "thinking",
         title: "thinking effort",
         category: "agent",
-        description: "Set the focused agent's thinking effort for this session.",
+        description: "Set the focused agent's thinking effort for this thread.",
         action_id: None,
         action: CommandAction::OpenThinkingSelector,
     },
@@ -73,7 +73,7 @@ pub const COMMANDS: &[Command] = &[
         name: "speed",
         title: "speed",
         category: "agent",
-        description: "Set response speed for this session.",
+        description: "Set response speed for this thread.",
         action_id: None,
         action: CommandAction::OpenSpeedSelector,
     },
@@ -81,7 +81,7 @@ pub const COMMANDS: &[Command] = &[
         name: "model",
         title: "model",
         category: "agent",
-        description: "Use a different model for the focused agent in this session.",
+        description: "Use a different model for the focused agent in this thread.",
         action_id: None,
         action: CommandAction::OpenModelSelector,
     },
@@ -89,7 +89,7 @@ pub const COMMANDS: &[Command] = &[
         name: "oracle-model",
         title: "oracle model",
         category: "agent",
-        description: "Set this session's Oracle model, from the next turn.",
+        description: "Set this thread's Oracle model, from the next turn.",
         action_id: None,
         action: CommandAction::OpenOracleModelSelector,
     },
@@ -97,7 +97,7 @@ pub const COMMANDS: &[Command] = &[
         name: "oracle-thinking",
         title: "oracle thinking effort",
         category: "agent",
-        description: "Set this session's Oracle thinking effort, from the next turn.",
+        description: "Set this thread's Oracle thinking effort, from the next turn.",
         action_id: None,
         action: CommandAction::OpenOracleThinkingSelector,
     },
@@ -121,7 +121,7 @@ pub const COMMANDS: &[Command] = &[
         name: "account",
         title: "account",
         category: "auth",
-        description: "Choose an account for this session.",
+        description: "Choose an account for this thread.",
         action_id: None,
         action: CommandAction::OpenAccountSelector,
     },
@@ -150,23 +150,15 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::OpenUsageStatus,
     },
     Command {
-        name: "resume",
-        title: "resume",
-        category: "session",
-        description: "Resume a different session.",
+        name: "thread-switch",
+        title: "switch",
+        category: "thread",
+        description: "Find and view a thread.",
         action_id: None,
-        action: CommandAction::OpenSessionSelector,
+        action: CommandAction::OpenThreadSelector,
     },
     Command {
-        name: "tree",
-        title: "tree",
-        category: "session",
-        description: "Navigate this session's branches and switch between them.",
-        action_id: None,
-        action: CommandAction::OpenSessionTree,
-    },
-    Command {
-        name: "new",
+        name: "session-new",
         title: "new",
         category: "session",
         description: "Start a new session.",
@@ -174,7 +166,7 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::NewSession,
     },
     Command {
-        name: "info",
+        name: "session-info",
         title: "info",
         category: "session",
         description: "Show details and statistics for the current session.",
@@ -182,31 +174,47 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::OpenSessionInfo,
     },
     Command {
-        name: "tag",
+        name: "thread-tag",
+        title: "tag",
+        category: "thread",
+        description: "Name this thread.",
+        action_id: Some(crate::keybindings::ACTION_THREAD_TAG),
+        action: CommandAction::OpenThreadTag,
+    },
+    Command {
+        name: "session-tag",
         title: "tag",
         category: "session",
-        description: "Name this session.",
-        action_id: Some(crate::keybindings::ACTION_SESSION_TAG),
+        description: "Name the session containing this thread.",
+        action_id: None,
         action: CommandAction::OpenSessionTag,
     },
     Command {
-        name: "env",
+        name: "thread-environment",
         title: "environment",
-        category: "session",
-        description: "Add, edit, or remove environment variables on this branch.",
+        category: "thread",
+        description: "Add, edit, or remove environment variables on this thread.",
         action_id: None,
-        action: CommandAction::OpenSessionEnv,
+        action: CommandAction::OpenThreadEnv,
     },
     Command {
-        name: "archive",
+        name: "thread-archive",
+        title: "archive",
+        category: "thread",
+        description: "Hide this thread from the sidebar, or show it again.",
+        action_id: Some(crate::keybindings::ACTION_THREAD_ARCHIVE),
+        action: CommandAction::ArchiveThread,
+    },
+    Command {
+        name: "session-archive",
         title: "archive",
         category: "session",
-        description: "Hide this session from the session lists, or show it again.",
-        action_id: Some(crate::keybindings::ACTION_SESSION_ARCHIVE),
+        description: "Hide the whole session group, or show it again.",
+        action_id: None,
         action: CommandAction::ArchiveSession,
     },
     Command {
-        name: "export",
+        name: "session-export",
         title: "export",
         category: "session",
         description: "Export this session to a shareable HTML file.",
@@ -214,17 +222,17 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::ExportHtml,
     },
     Command {
-        name: "continue",
+        name: "thread-continue",
         title: "continue",
-        category: "session",
+        category: "thread",
         description: "Resume a turn that was interrupted, without a new message.",
         action_id: None,
         action: CommandAction::Continue,
     },
     Command {
-        name: "compact",
+        name: "thread-compact",
         title: "compact",
-        category: "session",
+        category: "thread",
         description: "Summarize earlier context to free up the window.",
         action_id: None,
         action: CommandAction::Compact,
@@ -238,12 +246,12 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::OpenPromptHistory,
     },
     Command {
-        name: "agents",
-        title: "switch",
+        name: "agent-view",
+        title: "view",
         category: "agent",
-        description: "Switch which agent's transcript is shown.",
-        action_id: Some(crate::keybindings::ACTION_AGENT_PICKER),
-        action: CommandAction::OpenAgentPicker,
+        description: "Choose which agent's transcript to view.",
+        action_id: Some(crate::keybindings::ACTION_AGENT_VIEW),
+        action: CommandAction::OpenAgentView,
     },
     Command {
         name: "settings",
@@ -334,21 +342,21 @@ pub enum CommandAction {
     OpenCommandPalette,
     /// Open the thinking-effort selector overlay. The current level
     /// is highlighted. `Esc` cancels, `Enter` applies. The choice
-    /// affects the current session only. Use the settings window to
+    /// affects the current thread only. Use the settings window to
     /// change the default for new sessions.
     OpenThinkingSelector,
-    /// Choose session-only speed, shared by Main and Oracle or overridden for a sub-thread.
+    /// Choose thread-only speed, shared by Main and Oracle or overridden for a sub-thread.
     OpenSpeedSelector,
     /// Open the model selector overlay. The current model is
     /// pre-selected. `Esc` cancels, `Enter` applies. The choice
-    /// affects the current session only. Use the settings window to
+    /// affects the current thread only. Use the settings window to
     /// change the default for new sessions.
     OpenModelSelector,
-    /// Choose the model for this session's Oracle consultations.
+    /// Choose the model for this thread's Oracle consultations.
     OpenOracleModelSelector,
-    /// Choose reasoning effort for this session's Oracle consultations.
+    /// Choose reasoning effort for this thread's Oracle consultations.
     OpenOracleThinkingSelector,
-    /// Choose a session-specific account for the viewed model's provider.
+    /// Choose a thread-specific account for the viewed model's provider.
     OpenAccountSelector,
     /// Open the OAuth provider/account picker. Adding an account opens the login
     /// dialog, which prompts for a label before OAuth begins when the provider
@@ -371,34 +379,33 @@ pub enum CommandAction {
     /// id, on-disk path, message and tool-call counts, and recorded
     /// settings. Read-only, so it's safe mid-turn.
     OpenSessionInfo,
-    /// Open the session selector overlay. The currently-active
-    /// session is pre-selected; `Enter` swaps the agent over to the
-    /// chosen session, `Esc` cancels.
-    OpenSessionSelector,
-    /// Open the session-tree overlay: the current session's branch
-    /// structure, one row per segment. `Enter` switches the active
-    /// branch to the chosen segment's tip (a no-op on the current
-    /// tip); `Esc` cancels. Opening is read-only.
-    OpenSessionTree,
-    /// Open the one-line editor for the focused session's tag,
+    /// Open the thread selector with the current thread preselected.
+    /// Enter changes the viewed thread.
+    /// Esc cancels.
+    OpenThreadSelector,
+    /// Open the one-line editor for the focused sidebar row's name,
     /// prefilled with the label it currently carries. `Enter` sets it
     /// (an empty submission clears it), `Esc` cancels. A label the
     /// store would refuse is reported and changes nothing.
+    OpenThreadTag,
+    /// Name the session group without changing any thread name.
     OpenSessionTag,
-    /// Open the current branch's environment as editable settings rows.
-    OpenSessionEnv,
-    /// Archive the focused session, or unarchive one that is archived.
+    /// Open the current thread's environment as editable settings rows.
+    OpenThreadEnv,
+    /// Archive the focused thread, or unarchive one that is archived.
     ///
     /// Display metadata only: the log, the lock and any turn in flight are
     /// untouched, so this is never refused for being busy. An archived
     /// session leaves the default views and stays reachable by name.
+    ArchiveThread,
+    /// Archive or unarchive the session group, preserving thread markers.
     ArchiveSession,
     /// Open the prompt-history search overlay. `Enter` recalls the
     /// chosen prompt into the editor; `Esc` cancels.
     OpenPromptHistory,
     /// Open the agent picker overlay. `Enter` switches the chat view
     /// to the chosen agent's transcript; `Esc` cancels.
-    OpenAgentPicker,
+    OpenAgentView,
     /// Open the read-only output viewer for a background bash task,
     /// drilled into from the agent picker. Not a catalog command: it
     /// carries the task id and is dispatched only by the picker's
@@ -422,10 +429,8 @@ pub enum CommandAction {
     /// `~/.aj/exports/` and surface the path as a notice. Read-only, so
     /// it's safe mid-turn.
     ExportHtml,
-    /// Start a fresh session. The current session is preserved on
-    /// disk; the host creates a new [`SessionLog`], swaps it
-    /// in, seeds the agent's transcript empty, and clears the
-    /// scrollback.
+    /// Start a fresh session draft without stopping work on the session
+    /// the client leaves. Its first prompt or goal makes it durable.
     NewSession,
     /// Compact the current session: summarize earlier context and
     /// reseed the agent with the reduced transcript. The interactive
@@ -517,6 +522,43 @@ pub fn thinking_levels_for(model: &ModelInfo) -> Vec<&'static ThinkingOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_captions_express_scope_and_distinguish_navigation() {
+        for (action, category, title) in [
+            (CommandAction::Goal, "thread", "goal"),
+            (CommandAction::OpenThreadTag, "thread", "tag"),
+            (CommandAction::OpenThreadEnv, "thread", "environment"),
+            (CommandAction::ArchiveThread, "thread", "archive"),
+            (CommandAction::Continue, "thread", "continue"),
+            (CommandAction::Compact, "thread", "compact"),
+            (CommandAction::OpenThreadSelector, "thread", "switch"),
+            (CommandAction::OpenAgentView, "agent", "view"),
+            (CommandAction::OpenSessionTag, "session", "tag"),
+            (CommandAction::ArchiveSession, "session", "archive"),
+            (CommandAction::ExportHtml, "session", "export"),
+            (CommandAction::NewSession, "session", "new"),
+        ] {
+            let command = COMMANDS
+                .iter()
+                .find(|command| command.action == action)
+                .unwrap();
+            assert_eq!(
+                (command.category, command.title),
+                (category, title),
+                "{action:?}"
+            );
+        }
+        let captions: std::collections::BTreeSet<_> = COMMANDS
+            .iter()
+            .map(|command| (command.category, command.title))
+            .collect();
+        assert_eq!(
+            captions.len(),
+            COMMANDS.len(),
+            "palette captions route actions uniquely"
+        );
+    }
 
     #[test]
     fn thinking_level_name_round_trips() {

@@ -16,8 +16,8 @@ use aj_agent::tool::{TaskKind, TaskOutputSource, TaskRead, TaskStatus};
 use aj_app::chat::ChatState;
 use aj_app::client::SessionClient;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HeadTarget, HostError,
-    HostSetup, QueueOp, SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, HostSetup, QueueOp,
+    SessionHost, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::{ConfigLayers, PersistAction};
@@ -35,7 +35,10 @@ use aj_models::types::{
     UserContent,
 };
 use aj_session::{ProjectSessions, SessionLock, SessionLog, fail_sqlite_commits};
-use aj_wire::{Frame, ModelSelection, SessionSettings, SessionSummary};
+use aj_wire::{
+    ForkPoint, ForkRequest, ForkStart, Frame, ModelSelection, SessionSettings, SessionSummary,
+    ThreadAddress, ThreadChanges,
+};
 use tempfile::TempDir;
 
 #[path = "session_host/branch_ownership.rs"]
@@ -43,6 +46,8 @@ mod branch_ownership;
 #[cfg(target_os = "linux")]
 #[path = "session_host/cell_delegation.rs"]
 mod cell_delegation;
+#[path = "session_host/concurrent_branches.rs"]
+mod concurrent_branches;
 #[cfg(target_os = "linux")]
 #[path = "session_host/delegation_cancel.rs"]
 mod delegation_cancel;
@@ -225,15 +230,47 @@ impl Harness {
         cfg.main.provider = scripted(messages, 0, Duration::ZERO);
     }
 
+    async fn install_branch_script(
+        &self,
+        address: &ThreadAddress,
+        messages: Vec<AssistantMessage>,
+    ) {
+        let handles = self
+            .host
+            .thread_local_handles(address)
+            .await
+            .expect("thread runtime");
+        handles
+            .run_config
+            .lock()
+            .expect("run config mutex poisoned")
+            .main
+            .provider = scripted(messages, 0, Duration::ZERO);
+    }
+
     /// Leave `session` to this harness's store as a legacy JSONL file with
     /// its sidecars, not imported: what a host from before the database left
     /// behind. Hosts revived afterwards see that store. Returns the file.
     fn demote_to_jsonl(&mut self, session: &str) -> std::path::PathBuf {
         let legacy = self._dir.path().join("legacy-sessions");
-        let file = self
-            .persistence
-            .export_jsonl(session, &legacy)
-            .expect("write the session as JSONL");
+        // Current exports carry a versioned ownership envelope. These tests
+        // need the plain entry stream and sidecars written by legacy hosts.
+        let meta = legacy.join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let file = legacy.join(format!("{session}.jsonl"));
+        let entries = self.persistence.read_entries(session).unwrap();
+        let mut bytes = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut bytes, &entry).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&file, bytes).unwrap();
+        if let Some(tag) = self.persistence.read_tag(session).unwrap() {
+            std::fs::write(meta.join(format!("{session}.tag")), format!("{tag}\n")).unwrap();
+        }
+        if self.persistence.read_archived(session).unwrap() {
+            std::fs::write(meta.join(format!("{session}.archived")), "").unwrap();
+        }
         self.persistence = ProjectSessions::new(legacy);
         file
     }
@@ -312,9 +349,10 @@ impl Harness {
         self.host.create().await.expect("create session")
     }
 
+    /// Submit to this host's initial view, keeping that runtime's concrete
+    /// thread identity once its creation draft has been committed.
     async fn prompt(&self, session: &str, text: &str) {
-        self.host
-            .command(session, prompt(text))
+        initial_command(&self.host, session, prompt(text))
             .await
             .expect("prompt accepted");
     }
@@ -709,6 +747,7 @@ async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) ->
 /// One session to attach, with no cursor.
 fn attach_request(session: &str) -> AttachRequest {
     AttachRequest {
+        thread: None,
         session: session.to_string(),
         cursor: None,
     }
@@ -945,8 +984,75 @@ fn epoch_of(frames: &[Frame]) -> String {
         .expect("a state frame carries the epoch")
 }
 
+async fn initial_command(
+    host: &SessionHost,
+    session: &str,
+    command: Command,
+) -> Result<CommandOutcome, HostError> {
+    let handles = host.local_handles(session).await?;
+    match handles.journal.id() {
+        Some(thread) => {
+            host.thread_command(
+                &ThreadAddress {
+                    session: session.to_owned(),
+                    thread,
+                },
+                command,
+            )
+            .await
+        }
+        None => host.command(session, command).await,
+    }
+}
+
+/// Resolve an initial/default view once, then address its stored owner explicitly.
+async fn branch_address(host: &SessionHost, session: &str) -> ThreadAddress {
+    let handles = host.local_handles(session).await.expect("initial runtime");
+    ThreadAddress {
+        session: session.to_owned(),
+        thread: handles.journal.id().expect("stored thread"),
+    }
+}
+
+async fn fork_with_prompt(
+    host: &SessionHost,
+    source: &ThreadAddress,
+    at: ForkPoint,
+    changes: ThreadChanges,
+    text: &str,
+) -> ThreadAddress {
+    let created = host
+        .fork(
+            source,
+            ForkRequest {
+                at,
+                changes,
+                start: aj_wire::ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text { text: text.into() },
+                },
+            },
+        )
+        .await
+        .expect("fork");
+    assert!(created.incomplete.is_none(), "{created:?}");
+    created.address
+}
+
+async fn branch_prompt(host: &SessionHost, address: &ThreadAddress, text: &str) {
+    host.thread_command(
+        address,
+        Command::Prompt {
+            agent: AgentId::Main,
+            content: vec![UserContent::text(text)],
+        },
+    )
+    .await
+    .expect("thread prompt");
+}
+
 /// One attached client: the real fold plus the chat model it folds into.
 struct Client {
+    host: Option<SessionHost>,
     client: SessionClient,
     chat: ChatState,
     stream: Attachment,
@@ -957,15 +1063,32 @@ struct Client {
 impl Client {
     /// Attach `session` with no cursor and apply the whole attach block.
     async fn attach(host: &SessionHost, session: &str) -> Self {
+        Self::attach_target(host, session, None).await
+    }
+
+    async fn attach_branch(host: &SessionHost, address: &ThreadAddress) -> Self {
+        Self::attach_target(host, &address.session, Some(address.thread)).await
+    }
+
+    async fn attach_target(host: &SessionHost, session: &str, thread: Option<i64>) -> Self {
         let stream = host
             .attach(&[AttachRequest {
-                session: session.to_string(),
+                session: session.to_owned(),
+                thread,
                 cursor: None,
             }])
             .await
             .expect("attach");
+        let client = match thread {
+            Some(thread) => SessionClient::for_thread(ThreadAddress {
+                session: session.to_owned(),
+                thread,
+            }),
+            None => SessionClient::new(session.to_owned()),
+        };
         let mut this = Self {
-            client: SessionClient::new(session.to_string()),
+            host: Some(host.clone()),
+            client,
             chat: ChatState::new(aj_agent::events::AgentSettings {
                 context_window: 200_000,
                 ..settings()
@@ -998,6 +1121,7 @@ impl Client {
     async fn reattach(&mut self, host: &SessionHost, cursor: aj_wire::Cursor) -> Vec<Frame> {
         self.stream = host
             .attach(&[AttachRequest {
+                thread: self.client.thread(),
                 session: self.client.session().to_string(),
                 cursor: Some(cursor),
             }])
@@ -1020,16 +1144,44 @@ impl Client {
     /// Fold until the session reports idle, returning what was folded so a
     /// test can assert on the frames as well as on the resulting state.
     async fn pump_until_idle(&mut self) -> Vec<Frame> {
-        let frames = until_idle(&mut self.stream).await;
-        for frame in &frames {
-            self.apply(frame.clone());
-        }
+        let mut frames = Vec::new();
+        bounded("the viewed thread to settle", async {
+            loop {
+                let frame = self.stream.recv().await.expect("live stream");
+                let initial_handoff = self.client.thread().is_none()
+                    && matches!(frame, Frame::Reset { thread: None, .. });
+                let idle = idle_state(&frame);
+                self.apply(frame.clone());
+                frames.push(frame);
+                if initial_handoff {
+                    let host = self.host.as_ref().expect("initial draft control").clone();
+                    self.stream = host
+                        .attach(&[AttachRequest {
+                            session: self.client.session().to_owned(),
+                            thread: None,
+                            cursor: None,
+                        }])
+                        .await
+                        .expect("attach the newly stored initial thread");
+                    frames.extend(self.apply_block().await);
+                    if !self.client.working() {
+                        return;
+                    }
+                } else if idle {
+                    return;
+                }
+            }
+        })
+        .await;
         frames
     }
 
     fn apply(&mut self, frame: Frame) {
         self.applied.push(frame.clone());
         let _ = self.client.apply(&mut self.chat, frame);
+        if self.client.thread().is_some() {
+            self.host = None;
+        }
         // This frontend has no startup warnings to place before the notice.
         if let Some(text) = self.client.take_attach_interruption_notice() {
             let _ = self.client.apply_local(
@@ -1180,6 +1332,7 @@ async fn a_created_session_runs_a_turn_and_publishes_its_frames() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -1263,7 +1416,46 @@ async fn explicit_creation_applies_settings_before_its_first_prompt() {
 }
 
 #[tokio::test]
-async fn a_creation_label_survives_the_first_transcript_publication() {
+async fn abandoning_a_named_draft_leaves_no_stored_session() {
+    let harness = Harness::new(Vec::new());
+    let session = harness
+        .host
+        .create_with(None, None, Some("initial".into()), None)
+        .await
+        .unwrap();
+    harness
+        .host
+        .command(
+            &session,
+            Command::Tag {
+                tag: Some("renamed draft".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tag_of(&harness.host, &session).await.as_deref(),
+        Some("renamed draft")
+    );
+    assert!(
+        harness
+            .host
+            .local_handles(&session)
+            .await
+            .unwrap()
+            .journal
+            .id()
+            .is_none()
+    );
+    assert!(harness.persistence.list_sessions().unwrap().is_empty());
+    harness.host.shutdown().await;
+    let revived = harness.revive(Vec::new());
+    assert!(revived.host.sessions().await.unwrap().sessions.is_empty());
+    revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_creation_label_stays_in_the_draft_and_survives_first_prompt_publication() {
     let harness = Harness::new(vec![finalized_text_message("recorded")]);
     let session = harness
         .host
@@ -1271,12 +1463,18 @@ async fn a_creation_label_survives_the_first_transcript_publication() {
         .await
         .expect("create with a label before any prompt");
     assert!(
+        harness.persistence.list_sessions().unwrap().is_empty(),
+        "a name creates no stored session"
+    );
+    assert!(
         harness
-            .persistence
-            .list_sessions()
-            .expect("stored sessions")
-            .is_empty(),
-        "the fixture must not have published a transcript yet",
+            .host
+            .local_handles(&session)
+            .await
+            .unwrap()
+            .journal
+            .id()
+            .is_none()
     );
     assert_eq!(
         tag_of(&harness.host, &session).await.as_deref(),
@@ -1285,7 +1483,7 @@ async fn a_creation_label_survives_the_first_transcript_publication() {
     assert_eq!(
         harness.persistence.read_tag(&session).expect("read"),
         None,
-        "the label waits with the session, which is not stored yet",
+        "the label remains draft metadata before the first prompt",
     );
 
     harness.prompt(&session, "hi").await;
@@ -1454,7 +1652,7 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "check identity").await;
     client.pump_until_idle().await;
-    let edited_head = handles.log.lock().await.head().cloned().unwrap();
+    let source = branch_address(&harness.host, &session).await;
     let first = client.canonical();
     assert!(
         main_tool_content(&first, "first-env")
@@ -1462,20 +1660,24 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
             .contains("actor=edited-actor case=upper/lower fixed=aj"),
         "the real Bash child did not observe exact session layering: {first:?}"
     );
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(root),
-            },
-        )
-        .await
-        .expect("root switch");
-    assert!(harness.host.environment(&session).await.unwrap().is_empty());
-    let mut root_client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "check root").await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    assert!(
+        harness
+            .host
+            .thread_environment(&fork)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut root_client = Client::attach_branch(&harness.host, &fork).await;
+    branch_prompt(&harness.host, &fork, "check root").await;
     root_client.pump_until_idle().await;
     let inherited = format!(
         "actor={} case={}/{} fixed=aj",
@@ -1488,38 +1690,25 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
             .to_string()
             .contains(&inherited)
     );
+    assert_eq!(harness.host.thread_environment(&source).await.unwrap(), env);
     harness
         .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(edited_head),
-            },
-        )
-        .await
-        .expect("restore edited branch");
-    assert_eq!(harness.host.environment(&session).await.unwrap(), env);
-    // Resume selects the thread last appended to, not an in-memory
-    // head pick: the edit is an entry of the thread switched to.
-    harness
-        .host
-        .command(
-            &session,
+        .thread_command(
+            &source,
             Command::Env {
                 key: "AJ_CASE".into(),
                 value: Some("reselected".into()),
             },
         )
         .await
-        .expect("edit on selected branch");
+        .expect("edit original thread");
     env.insert("AJ_CASE".into(), "reselected".into());
     drop((root_client, client, handles));
     harness.host.shutdown().await;
 
     let revived = harness.revive(env_bash_turn("revived-env"));
-    let mut client = Client::attach(&revived.host, &session).await;
-    revived.prompt(&session, "check after restart").await;
+    let mut client = Client::attach_branch(&revived.host, &source).await;
+    branch_prompt(&revived.host, &source, "check after restart").await;
     client.pump_until_idle().await;
     let after_restart = client.canonical();
     assert!(
@@ -2097,7 +2286,7 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
 
         let err = harness
             .host
-            .tree(id)
+            .session_info(id)
             .await
             .err()
             .expect("the tree read names no path");
@@ -2123,7 +2312,7 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
     let session = harness.create().await;
     harness
         .host
-        .tree(&session)
+        .session_info(&session)
         .await
         .expect("a well-formed id is served");
     harness.host.shutdown().await;
@@ -2141,10 +2330,12 @@ async fn an_attach_refuses_a_duplicate() {
         .host
         .attach(&[
             AttachRequest {
+                thread: None,
                 session: first.clone(),
                 cursor: None,
             },
             AttachRequest {
+                thread: None,
                 session: first.clone(),
                 cursor: None,
             },
@@ -2159,6 +2350,7 @@ async fn an_attach_refuses_a_duplicate() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: "not-a-session".to_string(),
             cursor: None,
         }])
@@ -2426,6 +2618,7 @@ async fn a_large_attach_block_is_not_preloaded_before_attach_returns() {
     let mut attachment = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session,
             cursor: None,
         }])
@@ -2746,6 +2939,7 @@ async fn entries_frames_name_the_log_entry_at_their_append_position() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -2800,186 +2994,108 @@ async fn entries_frames_name_the_log_entry_at_their_append_position() {
 }
 
 // ---------------------------------------------------------------------------
-// 4 + 5. Epochs and head switching
+// 4 + 5. Branch identity and independent execution
 // ---------------------------------------------------------------------------
 
-/// Appends leave the epoch alone. A head switch waits for an empty queue,
-/// replaces the epoch, and emits `reset`.
 #[tokio::test]
-async fn a_head_switch_replaces_the_epoch_and_resets_the_stream() {
-    let harness = Harness::new(vec![
-        finalized_text_message("first answer"),
-        finalized_text_message("second answer"),
-    ]);
+async fn forking_keeps_source_epoch_and_queued_input_with_its_owner() {
+    let harness = Harness::new(vec![finalized_text_message("answer")]);
     let session = harness.create().await;
-    let mut stream = harness
-        .host
-        .attach(&[AttachRequest {
-            session: session.clone(),
-            cursor: None,
-        }])
-        .await
-        .expect("attach");
-    let block = frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
-    let epoch = epoch_of(&block);
-
     harness.prompt(&session, "one").await;
-    let first = until_idle(&mut stream).await;
-    assert_eq!(epoch_of(&first), epoch, "an append keeps the epoch");
-    harness.prompt(&session, "two").await;
-    let second = until_idle(&mut stream).await;
-    assert_eq!(epoch_of(&second), epoch, "still the same materialization");
-
-    // Branch at the first user message's parent: the head after turn one.
-    let head = {
-        let handles = harness
-            .host
-            .local_handles(&session)
-            .await
-            .expect("live session");
-        let log = handles.log.lock().await;
-        let head = log.head().cloned().expect("a head");
-        let branch = log.all().linearize(&head, AgentId::Main);
-        branch
-            .entries()
-            .iter()
-            .rev()
-            .nth(2)
-            .expect("an earlier entry")
-            .id
-            .clone()
-    };
-
-    // A queued message holds the head: it was accepted on this branch.
-    // Enqueued through the in-process handles rather than through a
-    // command, because an idle session runs a prompt instead of queueing
-    // it and this session has to stay idle for the switch to be allowed at
-    // all.
-    let handles = harness
-        .host
-        .local_handles(&session)
-        .await
-        .expect("live session");
+    let mut client = Client::attach(&harness.host, &session).await;
+    if client.client.working() {
+        client.pump_until_idle().await;
+    }
+    let source = branch_address(&harness.host, &session).await;
+    let before_epoch = epoch_of(&client.applied);
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let head = handles.journal.lock().await.head().unwrap().clone();
     queue_follow_up(&handles.journal, AgentId::Main, "leftover").await;
-    let switch = || Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(head.clone()),
-    };
-    let refused = harness.host.command(&session, switch()).await;
-    let said = refused.expect_err("a queued message waits").to_string();
-    assert!(said.contains("withdraw it"), "{said}");
-    assert_ne!(handles.log.lock().await.head(), Some(&head));
-    let remove = Command::Queue(QueueOp::Remove {
-        agent: AgentId::Main,
-    });
-    harness.host.command(&session, remove).await.unwrap();
-    let _ = drained(&mut stream);
-
-    harness
-        .host
-        .command(&session, switch())
-        .await
-        .expect("head switch on a quiesced session");
-
-    let frames = frames_until(&mut stream, "the reset frame", |frame| {
-        matches!(frame, Frame::Reset { .. })
-    })
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(head.clone()),
+        Default::default(),
+        "create alternative",
+    )
     .await;
+    assert_eq!(queued_text(&handles.journal, AgentId::Main), "leftover");
+    assert_eq!(handles.journal.lock().await.head(), Some(&head));
+    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    assert!(fork_handles.journal.all_waiting().is_empty());
+    let fork_client = Client::attach_branch(&harness.host, &fork).await;
+    assert_ne!(epoch_of(&fork_client.applied), before_epoch);
+    let again = Client::attach_branch(&harness.host, &source).await;
+    assert_eq!(epoch_of(&again.applied), before_epoch);
     assert!(
-        frames
+        !client
+            .drain_into_fold()
             .iter()
-            .any(|frame| matches!(frame, Frame::Reset { session: s, .. } if *s == session)),
-    );
-    let after = frames_until(&mut stream, "a state frame under the new epoch", |frame| {
-        matches!(frame, Frame::State { .. })
-    })
-    .await;
-    assert_ne!(epoch_of(&after), epoch, "a head switch mints a fresh epoch",);
-    assert_eq!(
-        handles.log.lock().await.head().cloned(),
-        Some(head),
-        "the log head moved",
+            .any(|frame| matches!(frame, Frame::Reset { .. }))
     );
     harness.host.shutdown().await;
 }
 
-/// What a head switch itself appends belongs to the branch it lands on, so
-/// it is published under the new epoch. A client of the epoch being left
-/// drops it, and reads it after the `reset` instead of showing rows of the
-/// new branch in the transcript it is about to discard.
 #[tokio::test]
-async fn what_a_head_switch_appends_is_published_under_the_new_epoch() {
+async fn fork_changes_are_visible_only_on_the_new_branch() {
     let harness = Harness::new(vec![finalized_text_message("answer")]);
     let session = harness.create().await;
-    let mut stream = harness
-        .host
-        .attach(&[attach_request(&session)])
-        .await
-        .expect("attach");
-    // Past the block first: it opens with a `state` frame that reads idle
-    // when it is served before the prompt, which `until_idle` would take
-    // for the turn's end.
-    frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
     harness.prompt(&session, "one").await;
-    let left = epoch_of(&until_idle(&mut stream).await);
-    let handles = harness.host.local_handles(&session).await.expect("live");
-    let head = handles.log.lock().await.head().cloned().expect("a head");
-    let _ = drained(&mut stream);
-
-    // The head stays on its stored thread, so the change is committed
-    // by the switch and not held in a draft.
-    let switch = Command::Head {
-        target: HeadTarget::Entry(head),
-        changes: aj_wire::BranchChanges {
+    let mut source_client = Client::attach(&harness.host, &session).await;
+    if source_client.client.working() {
+        source_client.pump_until_idle().await;
+    }
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let head = handles.journal.lock().await.head().unwrap().clone();
+    source_client.drain_into_fold();
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(head),
+        ThreadChanges {
             settings: SessionSettings {
                 thinking: Some("off".into()),
                 ..Default::default()
             },
             ..Default::default()
         },
-    };
-    harness
-        .host
-        .command(&session, switch)
-        .await
-        .expect("switch");
-    let frames = frames_until(&mut stream, "the reset frame", |frame| {
-        matches!(frame, Frame::Reset { .. })
-    })
+        "create alternative",
+    )
     .await;
-    let after = frames_until(&mut stream, "a state frame under the new epoch", |frame| {
-        matches!(frame, Frame::State { .. })
-    })
-    .await;
-    let landed = epoch_of(&after);
-    assert_ne!(landed, left);
-
-    let published: Vec<_> = frames
-        .iter()
-        .filter_map(|frame| match frame {
-            Frame::Entries { epoch, .. } => Some(epoch.clone()),
-            _ => None,
+    let fork_client = Client::attach_branch(&harness.host, &fork).await;
+    assert_ne!(
+        epoch_of(&source_client.applied),
+        epoch_of(&fork_client.applied)
+    );
+    let changes: Vec<_> = placed(&fork_client.applied)
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.entry.entry,
+                aj_session::LogEntryKind::ThinkingChange { .. }
+            )
         })
         .collect();
-    assert_eq!(published, [landed], "the switch's entry, once");
+    assert!(
+        !changes.is_empty(),
+        "fork backfill includes its explicit settings"
+    );
+    assert!(
+        !source_client
+            .drain_into_fold()
+            .iter()
+            .any(|frame| matches!(frame, Frame::Entries { .. } | Frame::Reset { .. }))
+    );
     harness.host.shutdown().await;
 }
 
-/// A head switch is refused while a turn runs: a mid-turn switch would let
-/// the running turn persist onto the wrong branch. A running background
-/// task refuses it too, recorded or not, as it refuses an environment edit.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: paced streaming on the successful path"
 )]
-async fn a_head_switch_is_refused_while_work_is_live() {
+async fn environment_edits_are_refused_while_branch_work_is_live() {
     async fn assert_env_edit_refused(harness: &Harness, session: &str) {
         let handles = harness.host.local_handles(session).await.unwrap();
         let env_entries = |log: &aj_session::SessionLog| {
@@ -3017,18 +3133,6 @@ async fn a_head_switch_is_refused_while_work_is_live() {
     let mut stream = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
 
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry("whatever".to_string()),
-            },
-        )
-        .await
-        .expect_err("a mid-turn head switch is refused");
-    assert!(matches!(err, HostError::Conflict { .. }), "got {err:?}");
     assert_env_edit_refused(&harness, &session).await;
 
     stream.pump_until_idle().await;
@@ -3060,91 +3164,64 @@ async fn a_head_switch_is_refused_while_work_is_live() {
     // The task is recorded and would outlive a switch, but its notice
     // belongs to this thread, so it holds the head (see
     // `a_head_switch_waits_for_a_branchs_tasks_and_their_notices`).
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry("whatever".to_string()),
-            },
-        )
-        .await
-        .expect_err("a running task holds the head");
-    assert!(matches!(err, HostError::Conflict { .. }), "got {err:?}");
-    assert!(
-        running_tasks(&harness.host, &session).await > 0,
-        "a refused switch lets go of nothing",
-    );
     assert_env_edit_refused(&harness, &session).await;
 
     harness.host.shutdown().await;
 }
 
-/// A head switch to an entry that is not in the log is a 404, and one to a
-/// known entry whose role cannot be a head is a malformed request. The
-/// underlying log refuses both with one error, so the host tells them apart:
-/// a 404 for the first, a 400 for the second.
 #[tokio::test]
-async fn a_head_switch_to_an_unknown_entry_is_refused() {
+async fn invalid_fork_points_create_no_branch() {
     let harness = Harness::new(sub_agent_turn());
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
-
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry("no-such-entry".to_string()),
-            },
-        )
-        .await
-        .expect_err("unknown entries are refused");
-    assert!(matches!(err, HostError::UnknownEntry(_)), "got {err:?}");
-
-    // A sub-agent entry exists but cannot be a head.
     harness.prompt(&session, "delegate it").await;
     client.pump_until_idle().await;
-    let sub_entry = {
-        let handles = harness
-            .host
-            .local_handles(&session)
-            .await
-            .expect("live session");
-        let log = handles.log.lock().await;
-        log.all()
-            .entries_in_order()
-            .into_iter()
-            .find(|entry| entry.agent_id == Some(1))
-            .expect("the sub-agent run wrote entries")
-            .id
-            .clone()
-    };
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(sub_entry),
-            },
-        )
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let sub_entry = handles
+        .log
+        .lock()
         .await
-        .expect_err("a sub-agent entry cannot be a head");
-    assert!(matches!(err, HostError::Invalid(_)), "got {err:?}");
+        .all()
+        .entries_in_order()
+        .into_iter()
+        .find(|entry| entry.agent_id == Some(1))
+        .unwrap()
+        .id
+        .clone();
+    let before = harness.persistence.branches(&session).unwrap();
+    for (at, unknown) in [
+        (ForkPoint::Entry("no-such-entry".into()), true),
+        (ForkPoint::Entry(sub_entry), false),
+    ] {
+        let error = harness
+            .host
+            .fork(
+                &source,
+                ForkRequest {
+                    at,
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .expect_err("invalid point");
+        if unknown {
+            assert!(matches!(error, HostError::UnknownEntry(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
+        }
+        assert_eq!(harness.persistence.branches(&session).unwrap(), before);
+    }
     harness.host.shutdown().await;
 }
 
-/// A `before` target moves the head to the named entry's parent, which is
-/// what makes branching from a transcript message replace that message
-/// rather than continue after it.
-///
-/// The resolution is the host's, so an unknown entry is a 404 and an entry
-/// with no parent is refused rather than silently branching from nothing.
 #[tokio::test]
-async fn a_head_switch_before_an_entry_lands_on_its_parent() {
+async fn forking_before_a_message_uses_its_parent() {
     let harness = Harness::new(vec![
         finalized_text_message("the first answer"),
         finalized_text_message("the second answer"),
@@ -3189,63 +3266,69 @@ async fn a_head_switch_before_an_entry_lands_on_its_parent() {
         )
     };
 
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Before(second_user.clone()),
-            },
-        )
-        .await
-        .expect("branching before a user message is accepted");
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Before(second_user.clone()),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
     let landed = harness
         .host
-        .tree(&session)
+        .thread_local_handles(&fork)
         .await
-        .expect("tree read")
-        .head
-        .expect("a head");
-    assert_eq!(
-        landed, its_parent,
-        "the head is the message's parent, so the branch replaces it",
-    );
-
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Before("no-such-entry".to_string()),
-            },
-        )
+        .unwrap()
+        .journal
+        .lock()
         .await
-        .expect_err("an unknown entry is refused");
-    assert!(matches!(err, HostError::UnknownEntry(_)), "got {err:?}");
-
-    let err = harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Before(root),
-            },
-        )
-        .await
-        .expect_err("there is nothing before the first entry");
-    assert!(matches!(err, HostError::Invalid(_)), "got {err:?}");
+        .head()
+        .cloned()
+        .unwrap();
+    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let log = handles.journal.lock().await;
+    let thread = log.branch().branch(AgentId::Main).unwrap();
+    let ids: Vec<_> = thread
+        .entries_in_order()
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert!(ids.contains(&its_parent));
+    assert!(!ids.contains(&second_user));
+    assert_ne!(landed, second_user);
+    drop(log);
+    for (at, unknown) in [
+        (ForkPoint::Before("no-such-entry".into()), true),
+        (ForkPoint::Before(root), false),
+    ] {
+        let error = harness
+            .host
+            .fork(
+                &source,
+                ForkRequest {
+                    at,
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .expect_err("invalid point");
+        if unknown {
+            assert!(matches!(error, HostError::UnknownEntry(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
+        }
+    }
     harness.host.shutdown().await;
 }
 
-/// Every head refusal quotes the entry the request named. A `before` target
-/// moves the head somewhere else, so a refusal that quoted the entry the
-/// switch actually rejected would name an id the client never sent, which it
-/// cannot act on or even recognize.
 #[tokio::test]
-async fn a_head_refusal_names_the_entry_the_request_sent() {
+async fn a_fork_refusal_names_the_entry_the_request_sent() {
     let harness = Harness::new(sub_agent_turn());
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
@@ -3285,13 +3368,19 @@ async fn a_head_refusal_names_the_entry_the_request_sent() {
         )
     };
     assert_ne!(sub_entry, its_parent);
+    let source = branch_address(&harness.host, &session).await;
     let err = harness
         .host
-        .command(
-            &session,
-            Command::Head {
+        .fork(
+            &source,
+            ForkRequest {
+                at: ForkPoint::Before(sub_entry.clone()),
                 changes: Default::default(),
-                target: HeadTarget::Before(sub_entry.clone()),
+                start: aj_wire::ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text {
+                        text: "create alternative".into(),
+                    },
+                },
             },
         )
         .await
@@ -3311,7 +3400,7 @@ async fn a_head_refusal_names_the_entry_the_request_sent() {
 }
 
 #[tokio::test]
-async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() {
+async fn a_fork_inherits_committed_code_mode_values_without_moving_the_source_store() {
     fn script(source: &str) -> Vec<AssistantMessage> {
         let mut call = finalized_text_message("");
         call.stop_reason = StopReason::ToolUse;
@@ -3339,6 +3428,7 @@ async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() 
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -3369,20 +3459,20 @@ async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() 
         assert_eq!(store["value"], "abandoned");
         assert_eq!(store["sibling_only"], true);
     }
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(base),
-            },
-        )
-        .await
-        .unwrap();
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(base),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: Some(fork.thread),
             session: session.clone(),
             cursor: None,
         }])
@@ -3393,18 +3483,24 @@ async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() 
     })
     .await;
     harness
-        .install_script(
-            &session,
+        .install_branch_script(
+            &fork,
             script(r#"text(load("value") + ":" + String(load("sibling_only")));"#),
         )
         .await;
-    harness.prompt(&session, "read selected branch").await;
+    branch_prompt(&harness.host, &fork, "read selected thread").await;
     settle(&harness, &session, &mut stream).await;
     {
-        let log = handles.log.lock().await;
-        let messages = log
-            .all()
-            .linearize(log.head().unwrap(), AgentId::Main)
+        let snapshot = fork_handles
+            .journal
+            .lock()
+            .await
+            .branch_read(AgentId::Main)
+            .read()
+            .unwrap();
+        let messages = snapshot
+            .agent_branch(AgentId::Main)
+            .unwrap()
             .messages(aj_tools::present_notification);
         let result = messages
             .iter()
@@ -3423,97 +3519,78 @@ async fn a_head_switch_restores_code_mode_values_not_the_abandoned_live_store() 
                 .contains("base:undefined")
         );
     }
+    let original = handles
+        .journal
+        .lock()
+        .await
+        .branch_read(AgentId::Main)
+        .read()
+        .unwrap();
+    assert_eq!(
+        original
+            .agent_branch(AgentId::Main)
+            .unwrap()
+            .code_mode_store()["value"],
+        "abandoned"
+    );
     harness.host.shutdown().await;
 }
 
-/// A head switch forgets what belonged to the branch it left: the live
-/// agents of its sub-agents are dropped and its background tasks leave the
-/// table. A sub-agent the new branch does not show cannot be prompted.
-///
-/// Without that, a prompt to a sub-agent of the abandoned branch is
-/// accepted and grows that branch, published as durable frames under the
-/// new epoch, which every attached client folds into the new branch's
-/// transcript.
 #[tokio::test]
-async fn a_head_switch_forgets_the_abandoned_branch() {
+async fn forking_preserves_source_children_and_grants_no_inherited_controls() {
     let harness = Harness::new(background_sub_turn());
     let session = harness.create().await;
     let mut stream = harness
         .host
-        .attach(&[AttachRequest {
-            session: session.clone(),
-            cursor: None,
-        }])
+        .attach(&[attach_request(&session)])
         .await
-        .expect("attach");
+        .unwrap();
     frames_until(&mut stream, "caught_up", |frame| {
         matches!(frame, Frame::CaughtUp { .. })
     })
     .await;
     harness.prompt(&session, "kick it off").await;
     settle(&harness, &session, &mut stream).await;
-
-    let handles = harness
-        .host
-        .local_handles(&session)
-        .await
-        .expect("live session");
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    assert_eq!(handles.registry.ids(), vec![1]);
+    let retained = handles.task_registry.snapshot().len();
+    assert!(retained > 0);
+    let root = handles.log.lock().await.system_prompt_id().unwrap().clone();
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    assert!(fork_handles.registry.ids().is_empty());
+    assert!(fork_handles.task_registry.snapshot().is_empty());
     assert_eq!(
         handles.registry.ids(),
         vec![1],
-        "the background sub-agent is retained and promptable",
+        "opening a fork does not drop the owner"
     );
-    assert!(
-        !handles.task_registry.snapshot().is_empty(),
-        "and its run is in the task table",
-    );
-    // The system prompt, which is before the sub-agent was spawned.
-    let (head, entries_before) = {
-        let log = handles.log.lock().await;
-        let head = log.system_prompt_id().cloned().expect("a root");
-        (head, log.all().entries_in_order().len())
-    };
-
-    harness
+    assert_eq!(handles.task_registry.snapshot().len(), retained);
+    let before = harness.stored(&session);
+    let error = harness
         .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(head),
-            },
-        )
-        .await
-        .expect("head switch on an idle session");
-
-    assert!(
-        handles.registry.ids().is_empty(),
-        "the abandoned branch's live sub-agents are dropped",
-    );
-    assert!(
-        handles.task_registry.snapshot().is_empty(),
-        "and its finished tasks left the table",
-    );
-    let err = harness
-        .host
-        .command(
-            &session,
+        .thread_command(
+            &fork,
             Command::Prompt {
                 agent: AgentId::Sub(1),
                 content: vec![UserContent::text("keep going")],
             },
         )
         .await
-        .expect_err("a sub-agent of the abandoned branch cannot be prompted");
-    assert!(
-        matches!(&err, HostError::Conflict { reason } if reason.contains("no run on this branch")),
-        "got {err:?}"
-    );
-    assert!(handles.registry.ids().is_empty());
+        .expect_err("no ownership");
+    assert!(matches!(error, HostError::Conflict { .. }), "{error:?}");
     assert_eq!(
-        handles.log.lock().await.all().entries_in_order().len(),
-        entries_before,
-        "and the refused prompt grew no thread",
+        harness.stored(&session),
+        before,
+        "a refused control appends nothing"
     );
     harness.host.shutdown().await;
 }
@@ -3701,6 +3778,7 @@ async fn requests_after_shutdown_are_refused() {
         harness
             .host
             .attach(&[AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }])
@@ -3725,7 +3803,7 @@ async fn requests_after_shutdown_are_refused() {
             .to_string(),
         harness
             .host
-            .tree(&session)
+            .session_info(&session)
             .await
             .err()
             .expect("tree")
@@ -3941,6 +4019,7 @@ async fn a_sessions_activity_is_its_stored_commit_timestamp() {
         vec![
             finalized_text_message("on the record"),
             finalized_text_message("and again"),
+            finalized_text_message("fork recorded"),
         ],
         IDLE_GRACE,
     );
@@ -3991,22 +4070,31 @@ async fn a_sessions_activity_is_its_stored_commit_timestamp() {
         .last_activity;
     assert!(after > live, "another commit moves activity");
     assert_eq!(after, stored().modified_at);
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(first_head),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let mut created = Client::attach_branch(&harness.host, &fork).await;
+    if created.client.working() {
+        created.pump_until_idle().await;
+    }
+    drop(created);
     let before_switch = stored();
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(first_head),
-                changes: Default::default(),
-            },
-        )
-        .await
-        .unwrap();
+    assert!(
+        before_switch.modified_at > after,
+        "the fork's first prompt changes activity"
+    );
+    let after = before_switch.modified_at;
+    let fork_view = Client::attach_branch(&harness.host, &fork).await;
     assert_eq!(
         stored().modified_at,
         after,
-        "viewing another branch writes no activity"
+        "viewing another thread writes no activity"
     );
     assert_eq!(
         stored().last_seq,
@@ -4020,7 +4108,7 @@ async fn a_sessions_activity_is_its_stored_commit_timestamp() {
             .last_activity,
         after
     );
-    drop(client);
+    drop((client, fork_view));
     harness.host.shutdown().await;
     let revived = harness.revive_with_idle_grace(Vec::new(), Some(IDLE_GRACE));
     assert_eq!(
@@ -4177,6 +4265,7 @@ async fn a_release_publishes_the_directory() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: watching.clone(),
             cursor: None,
         }])
@@ -4379,7 +4468,7 @@ async fn attaching_after_a_release_rebuilds_the_same_state() {
 /// twice: it either reaches the driver first, and the driver then declines to
 /// go, or it waits out the teardown and re-materializes.
 ///
-/// The commands are spaced across the sweeper's tick, so both branches are
+/// The commands are spaced across the sweeper's tick, so both threads are
 /// actually taken: the test asserts that at least one of them found the session
 /// already cold, which is the re-materializing half. A grace of nothing means
 /// the sweeper takes every session it finds idle.
@@ -4764,6 +4853,7 @@ async fn a_released_session_keeps_its_stamp_label_and_archived_bit() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: watching.clone(),
             cursor: None,
         }])
@@ -5047,6 +5137,7 @@ async fn every_queue_mutation_publishes_an_update() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -5570,6 +5661,7 @@ async fn a_settings_change_that_did_not_apply_is_refused() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -5609,7 +5701,7 @@ async fn a_settings_change_that_did_not_apply_is_refused() {
             }),
         )
         .await
-        .expect_err("a settings change for an agent the branch does not show is refused");
+        .expect_err("a settings change for an agent the thread does not show is refused");
     assert!(matches!(err, HostError::Conflict { .. }), "got {err:?}");
 
     let handles = harness
@@ -6646,7 +6738,7 @@ fn assert_unsuccessful_summary_frames(
 }
 
 /// A no-op compaction must not manufacture accounting while reporting that the
-/// current branch already fits.
+/// current thread already fits.
 #[tokio::test]
 async fn nothing_to_compact_leaves_every_usage_surface_unchanged() {
     let (harness, session, mut client, before) =
@@ -6783,6 +6875,7 @@ async fn info_overlay_usage_includes_blocking_and_background_sub_agents() {
         );
         let rows = aj_app::session_info::digest(
             &aj_app::session_info::to_wire(&log.stats().unwrap()),
+            None,
             None,
         );
         let input = rows.iter().find_map(|row| match row {
@@ -7109,6 +7202,7 @@ async fn compaction_usage_crosses_the_real_attach_hold_and_release_boundary() {
     let opening = bounded("the attach opening state", stream.recv())
         .await
         .expect("the block opens");
+    let thread = opening.thread();
     let epoch = match &opening {
         Frame::State { epoch, .. } => epoch.clone(),
         other => panic!("attach block opened with {other:?}"),
@@ -7123,6 +7217,7 @@ async fn compaction_usage_crosses_the_real_attach_hold_and_release_boundary() {
         .host
         .publish_live_frame_for_test(checkpoint_end.clone());
     harness.host.publish_live_frame_for_test(Frame::Event {
+        thread,
         session: session.clone(),
         epoch,
         event: AgentEvent::Notice {
@@ -7353,7 +7448,7 @@ async fn failed_checkpoint_append_leaves_every_usage_surface_unchanged() {
     assert_eq!(original_durable, before_total);
 
     // Gate only the summarizer so the write fault hits the checkpoint, not
-    // the branch used to prepare it.
+    // the thread used to prepare it.
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     handles
@@ -7491,6 +7586,7 @@ async fn a_panicked_turn_leaves_the_session_idle() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -7887,6 +7983,7 @@ async fn the_attach_block_is_contiguous_and_filters_the_boundary() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -7966,6 +8063,7 @@ async fn a_commit_that_lands_while_a_block_is_served_reaches_the_client_once() {
     let end = watching.client.cursor().expect("a position").seq;
 
     let mut joined = Client {
+        host: Some(harness.host.clone()),
         client: SessionClient::new(session.clone()),
         chat: ChatState::new(aj_agent::events::AgentSettings {
             context_window: 200_000,
@@ -8067,6 +8165,7 @@ async fn an_entry_committed_before_a_block_is_read_reaches_the_client_once() {
     drop(log);
 
     let mut joined = Client {
+        host: Some(harness.host.clone()),
         client: SessionClient::new(session.clone()),
         chat: ChatState::new(aj_agent::events::AgentSettings {
             context_window: 200_000,
@@ -8365,6 +8464,7 @@ async fn an_attach_refreshes_state_that_moved_while_its_block_was_read() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -8607,6 +8707,7 @@ async fn attaching_as_a_sub_agent_spawns_never_concludes_it() {
     let mut warm = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -8649,6 +8750,7 @@ async fn attaching_as_a_sub_agent_spawns_never_concludes_it() {
         let mut joiner = harness
             .host
             .attach(&[AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }])
@@ -9082,6 +9184,7 @@ async fn list_frames_carry_the_directory_and_not_one_per_event() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9145,6 +9248,7 @@ async fn streaming_deltas_alone_do_not_wake_the_list_publisher() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9434,6 +9538,7 @@ async fn a_turns_refreshes_never_read_the_directory() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9477,6 +9582,7 @@ async fn a_siblings_session_appears_at_the_next_enumeration_point() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9535,6 +9641,7 @@ async fn a_siblings_session_is_attachable_before_it_is_listed() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: sibling.clone(),
             cursor: None,
         }])
@@ -9573,6 +9680,7 @@ async fn a_fresh_stream_enumerates_the_store() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9599,6 +9707,7 @@ async fn a_stream_without_list_frames_does_not_enumerate_the_store() {
         .host
         .attach_with(
             &[AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }],
@@ -9651,6 +9760,7 @@ async fn a_create_reads_no_listing_and_a_release_reads_one() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: first.clone(),
             cursor: None,
         }])
@@ -9859,6 +9969,7 @@ async fn attach_serves_its_initial_directory_without_waiting_for_a_refresh() {
     let mut resumed = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9918,6 +10029,7 @@ async fn a_new_subscriber_is_served_a_directory_the_others_already_have() {
     let mut settled = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9937,6 +10049,7 @@ async fn a_new_subscriber_is_served_a_directory_the_others_already_have() {
     let mut fresh = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -9974,6 +10087,7 @@ async fn list_frames_report_a_working_session() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -10041,6 +10155,7 @@ async fn a_materialization_publishes_the_directory() {
     let mut stream = revived
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: watching.clone(),
             cursor: None,
         }])
@@ -10082,6 +10197,7 @@ async fn a_materialization_publishes_the_directory() {
     let attached = revived
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: dormant.clone(),
             cursor: None,
         }])
@@ -10136,6 +10252,7 @@ async fn a_tag_and_an_archive_reach_the_row_and_the_directory() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -10432,11 +10549,10 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
     revived.host.shutdown().await;
 }
 
-/// A tag and the archived bit are session-scoped, deliberately not
-/// branch-scoped, so a head switch cannot move them. A switch rewrites history
-/// without changing the row's label, its bit or their stored metadata.
+/// Session-group annotations and thread annotations have distinct owners.
+/// Naming or archiving one thread changes neither its group nor siblings.
 #[tokio::test]
-async fn a_head_switch_moves_neither_the_tag_nor_the_archived_bit() {
+async fn forking_and_branch_metadata_leave_session_group_annotations_unchanged() {
     let harness = Harness::new(vec![
         finalized_text_message("first"),
         finalized_text_message("second"),
@@ -10464,42 +10580,49 @@ async fn a_head_switch_moves_neither_the_tag_nor_the_archived_bit() {
         Some("fix-auth"),
     );
 
-    // Branch back to an earlier head, which mints a fresh epoch and replaces
-    // the session's projection wholesale.
-    let head = {
-        let handles = harness
-            .host
-            .local_handles(&session)
-            .await
-            .expect("live session");
-        let log = handles.log.lock().await;
-        let head = log.head().cloned().expect("a head");
-        let branch = log.all().linearize(&head, AgentId::Main);
-        branch
-            .entries()
-            .iter()
-            .rev()
-            .nth(2)
-            .expect("an earlier entry")
-            .id
-            .clone()
-    };
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let root = handles.log.lock().await.system_prompt_id().unwrap().clone();
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(root),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
     harness
         .host
-        .command(
-            &session,
-            Command::Head {
-                changes: Default::default(),
-                target: HeadTarget::Entry(head),
+        .thread_command(
+            &fork,
+            Command::Tag {
+                tag: Some("experiment".into()),
             },
         )
         .await
-        .expect("head switch on an idle session");
-
+        .unwrap();
+    harness
+        .host
+        .thread_command(&fork, Command::Archive { archived: true })
+        .await
+        .unwrap();
+    let threads = harness.persistence.branches(&session).unwrap();
+    let original = threads
+        .iter()
+        .find(|thread| thread.id == source.thread)
+        .unwrap();
+    let alternative = threads
+        .iter()
+        .find(|thread| thread.id == fork.thread)
+        .unwrap();
+    assert!(original.tag.is_none());
+    assert!(!original.archived);
+    assert_eq!(alternative.tag.as_deref(), Some("experiment"));
+    assert!(alternative.archived);
     assert_eq!(
         tag_of(&harness.host, &session).await.as_deref(),
         Some("fix-auth"),
-        "the label is the session's, not the branch's",
+        "the label is the session's, not the thread's",
     );
     assert_eq!(
         harness
@@ -10512,7 +10635,7 @@ async fn a_head_switch_moves_neither_the_tag_nor_the_archived_bit() {
     assert_eq!(
         archived_of(&harness.host, &session).await,
         Some(true),
-        "the bit is the session's, not the branch's",
+        "the bit is the session's, not the thread's",
     );
     assert!(
         harness
@@ -10635,7 +10758,7 @@ async fn a_prompt_does_not_un_archive_a_session() {
 // ---------------------------------------------------------------------------
 
 /// An attach's `caught_up` answers the task table (with wall-clock
-/// timestamps), and the reads answer the branch tree and hello with a
+/// timestamps), and the reads answer the thread tree and hello with a
 /// `host_id` that survives a restart.
 #[tokio::test]
 async fn caught_up_answers_tasks_and_the_reads_answer_tree_and_hello() {
@@ -10686,33 +10809,6 @@ async fn caught_up_answers_tasks_and_the_reads_answer_tree_and_hello() {
     // queue state can be built through commands, in
     // `clearing_the_queue_empties_every_agent`.
     assert!(queues.queues.is_empty());
-
-    let tree = harness.host.tree(&session).await.expect("tree read");
-    assert!(
-        !tree.segments.is_empty(),
-        "the session has at least one branch segment",
-    );
-    assert!(
-        tree.segments.iter().any(|segment| segment.on_active_path),
-        "the active path is marked",
-    );
-    // The head travels with the read. It is not derivable from the
-    // segments, and a client that renders the tree needs the exact entry.
-    let head = tree.head.clone().expect("a session with a turn has a head");
-    assert_eq!(
-        head,
-        harness
-            .host
-            .local_handles(&session)
-            .await
-            .expect("live")
-            .log
-            .lock()
-            .await
-            .head()
-            .cloned()
-            .expect("a persisted head"),
-    );
 
     let hello = harness.host.hello();
     assert_eq!(hello.protocol, aj_wire::PROTOCOL_VERSION);
@@ -10805,13 +10901,13 @@ async fn reads_do_not_materialize_a_cold_session() {
 
     // The tree read is answered from the store.
     assert!(
-        !revived
+        revived
             .host
-            .tree(&session)
+            .session_info(&session)
             .await
-            .expect("tree")
-            .segments
-            .is_empty(),
+            .expect("session info")
+            .user_messages
+            > 0
     );
     assert!(
         !is_live().await.live,
@@ -10973,6 +11069,7 @@ async fn shutdown_stops_a_turn_without_writing_its_end() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -12361,6 +12458,7 @@ async fn shutdown_of_idle_sessions_is_fast_and_releases_every_lock() {
     let mut subscriber = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: sessions[0].clone(),
             cursor: None,
         }])
@@ -12411,6 +12509,7 @@ async fn every_published_frame_round_trips_through_the_wire_codec() {
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -12453,6 +12552,7 @@ async fn every_published_frame_round_trips_through_the_wire_codec() {
     let mut second = harness
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -12503,7 +12603,7 @@ async fn every_published_frame_round_trips_through_the_wire_codec() {
 }
 
 /// A real registry-backed restore path, with different recorded axes on the
-/// historical and active branches. No inference request is needed to restore it.
+/// historical and active threads. No inference request is needed to restore it.
 async fn branch_restore_harness() -> (Harness, String, String, String) {
     let (harness, session, mut heads) = branch_restore_store("openai").await;
     harness.host.local_handles(&session).await.unwrap();
@@ -12511,7 +12611,7 @@ async fn branch_restore_harness() -> (Harness, String, String, String) {
 }
 
 /// The stored session of [`branch_restore_harness`] and a host that has
-/// not opened it, with the heads of its two branches. The host's default
+/// not opened it, with the heads of its two threads. The host's default
 /// model is of `default_provider`, which the registry holds only for
 /// `openai`.
 async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<String>) {
@@ -12534,7 +12634,48 @@ async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<S
     let mut model = scripted_model_info();
     model.provider = "openai".into();
     model.api = "openai-responses".into();
-    model.base_url = "http://127.0.0.1:1".into();
+    // Exercise restore through a real provider without retrying an unreachable
+    // endpoint. Inference is outside these settings tests and fails promptly.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    model.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0; 8192];
+                loop {
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = r#"{"error":{"message":"settings fixture does not serve inference","type":"invalid_request_error"}}"#;
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
     model.reasoning = true;
     model.reasoning_options = vec![ReasoningOption::Effort {
         values: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High],
@@ -12691,8 +12832,16 @@ async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<S
     (harness, session, heads)
 }
 
+fn non_message_entries(log: &SessionLog) -> usize {
+    log.all()
+        .entries_in_order()
+        .iter()
+        .filter(|entry| !matches!(entry.entry, aj_session::LogEntryKind::Message { .. }))
+        .count()
+}
+
 #[tokio::test]
-async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path() {
+async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
     let (harness, session, historical, original) = branch_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     assert_eq!(
@@ -12708,7 +12857,7 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
-    let changes = aj_wire::BranchChanges {
+    let changes = aj_wire::ThreadChanges {
         settings: SessionSettings {
             model: Some(ModelSelection {
                 api: "openai".into(),
@@ -12720,17 +12869,20 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
         },
         accounts: BTreeMap::from([("openai".into(), None)]),
     };
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(historical.clone()),
-                changes,
-            },
-        )
-        .await
-        .unwrap();
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(historical.clone()),
+        changes,
+        "create alternative",
+    )
+    .await;
+    let mut created = Client::attach_branch(&harness.host, &fork).await;
+    if created.client.working() {
+        created.pump_until_idle().await;
+    }
+    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
     let settings = handles.run_config.lock().unwrap().settings();
     assert_eq!(settings.model_id, "active");
     assert_eq!(
@@ -12749,14 +12901,14 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
             .snapshot()
             .is_empty()
     );
-    let new_head = handles.log.lock().await.head().unwrap().clone();
-    // A switch lands on the environment at its target and changes none of it.
+    let new_head = handles.journal.lock().await.head().unwrap().clone();
+    // A fork inherits the environment at its target and changes none of it.
     let expected_env = BTreeMap::from([
         ("KEEP".into(), "historical".into()),
         ("REMOVE".into(), "historical".into()),
     ]);
     assert_eq!(
-        harness.host.environment(&session).await.unwrap(),
+        harness.host.thread_environment(&fork).await.unwrap(),
         expected_env
     );
     {
@@ -12769,25 +12921,27 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
         assert_eq!(old.thinking.as_deref(), Some("low"));
         assert_eq!(old.accounts["openai"], "active");
         assert_eq!(
-            log.len() - before.len(),
+            log.all().entries_in_order()[before.len()..]
+                .iter()
+                .filter(|entry| !matches!(entry.entry, aj_session::LogEntryKind::Message { .. }))
+                .count(),
             3,
             "only explicit model, verbosity and account entries"
         );
     }
-    // The entries wait in the branch's draft. The branch's first message
-    // stores them with it.
     assert!(
-        !harness.stored(&session).to_string().contains(&new_head),
-        "the switch stored its entries"
+        harness.stored(&session).to_string().contains(&new_head),
+        "the first prompt commits the fork and its overrides"
     );
-    let first = {
-        let mut log = handles.log.lock().await;
-        let message = aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
-            aj_models::types::UserMessage::text("on the fork"),
-        ));
-        let entry = aj_session::LogEntryKind::Message { message };
-        log.append(AgentId::Main, entry).unwrap().id
-    };
+    let message = aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+        aj_models::types::UserMessage::text("on the fork"),
+    ));
+    let first = handles
+        .journal
+        .record(|log| log.append(AgentId::Main, aj_session::LogEntryKind::Message { message }))
+        .await
+        .unwrap()
+        .id;
     harness.host.shutdown().await;
     let reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
     assert_eq!(reopened.head(), Some(&first));
@@ -12807,6 +12961,7 @@ async fn branch_draft_restores_then_overrides_and_replays_only_on_the_new_path()
 async fn attached_epoch(host: &SessionHost, session: &str) -> String {
     let mut stream = host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.into(),
             cursor: None,
         }])
@@ -12821,7 +12976,7 @@ async fn attached_epoch(host: &SessionHost, session: &str) -> String {
 }
 
 #[tokio::test]
-async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
+async fn fork_refusals_leave_live_and_durable_state_unchanged() {
     let (harness, session, historical, original) = branch_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     queue_follow_up(&handles.journal, AgentId::Main, "keep queued draft").await;
@@ -12870,29 +13025,40 @@ async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
     ];
     let mut changes: Vec<_> = bad_settings
         .into_iter()
-        .map(|settings| aj_wire::BranchChanges {
+        .map(|settings| aj_wire::ThreadChanges {
             settings,
             accounts: BTreeMap::from([("openai".into(), None)]),
             ..Default::default()
         })
         .collect();
-    changes.push(aj_wire::BranchChanges {
+    changes.push(aj_wire::ThreadChanges {
         accounts: BTreeMap::from([("openai".into(), Some("missing".into()))]),
         ..Default::default()
     });
+    let source = branch_address(&harness.host, &session).await;
+    let branches_before = harness.persistence.branches(&session).unwrap();
     for changes in changes {
         assert!(
             harness
                 .host
-                .command(
-                    &session,
-                    Command::Head {
-                        target: HeadTarget::Entry(historical.clone()),
-                        changes
+                .fork(
+                    &source,
+                    ForkRequest {
+                        at: ForkPoint::Entry(historical.clone()),
+                        changes,
+                        start: aj_wire::ForkStart::Prompt {
+                            input: aj_wire::PromptInput::Text {
+                                text: "create alternative".into()
+                            }
+                        },
                     }
                 )
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            harness.persistence.branches(&session).unwrap(),
+            branches_before
         );
         let run = handles.run_config.lock().unwrap().clone();
         assert_eq!(run.settings(), live.settings());
@@ -12903,7 +13069,7 @@ async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
         assert_eq!(
             run.main.stream_options.resolve_api_key().await.unwrap().key,
             "synthetic-active",
-            "installed resolver still follows the live branch"
+            "installed resolver still follows the live thread"
         );
         assert_eq!(
             live.main
@@ -12937,32 +13103,29 @@ async fn branch_draft_refusals_leave_live_and_durable_state_unchanged() {
 }
 
 #[tokio::test]
-async fn branch_draft_can_override_effort_speed_and_account_without_changing_other_axes() {
+async fn named_forks_override_effort_speed_and_account_without_changing_other_axes() {
     let (harness, session, historical, _) = branch_restore_harness().await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
     let baseline_env = BTreeMap::from([
         ("KEEP".into(), "historical".into()),
         ("REMOVE".into(), "historical".into()),
     ]);
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(historical.clone()),
-                changes: aj_wire::BranchChanges {
-                    settings: SessionSettings {
-                        thinking: Some("low".into()),
-                        speed: Some("standard".into()),
-                        ..Default::default()
-                    },
-                    accounts: BTreeMap::from([("openai".into(), Some("active".into()))]),
-                    ..Default::default()
-                },
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(historical.clone()),
+        ThreadChanges {
+            settings: SessionSettings {
+                thinking: Some("low".into()),
+                speed: Some("standard".into()),
+                ..Default::default()
             },
-        )
-        .await
-        .unwrap();
+            accounts: BTreeMap::from([("openai".into(), Some("active".into()))]),
+        },
+        "create alternative",
+    )
+    .await;
+    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     let settings = run.settings();
     assert_eq!(settings.model_id, "historical");
@@ -12979,23 +13142,19 @@ async fn branch_draft_can_override_effort_speed_and_account_without_changing_oth
         "synthetic-active"
     );
     assert_eq!(
-        harness.host.environment(&session).await.unwrap(),
+        harness.host.thread_environment(&fork).await.unwrap(),
         baseline_env
     );
-    // The overrides wait in the branch's draft, which the next switch leaves.
-    let count = usize::try_from(handles.log.lock().await.last_seq()).unwrap();
-    assert_eq!(handles.log.lock().await.len(), count + 3);
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(historical),
-                changes: Default::default(),
-            },
-        )
-        .await
-        .unwrap();
+    let count = non_message_entries(&*handles.log.lock().await);
+    let baseline = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(historical),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let handles = harness.host.thread_local_handles(&baseline).await.unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     assert_eq!(run.settings().model_id, "historical");
     assert_eq!(run.settings().thinking, "high");
@@ -13008,32 +13167,30 @@ async fn branch_draft_can_override_effort_speed_and_account_without_changing_oth
         "synthetic-historical"
     );
     assert_eq!(
-        handles.log.lock().await.len(),
+        non_message_entries(&*handles.log.lock().await),
         count,
-        "an empty draft appends no overrides"
+        "a baseline fork appends no overrides"
     );
+    let edited = harness.host.thread_local_handles(&fork).await.unwrap();
+    assert_eq!(edited.run_config.lock().unwrap().settings().thinking, "low");
     harness.host.shutdown().await;
 }
 
 #[tokio::test]
-async fn branch_empty_commit_keeps_unavailable_model_fallback() {
-    let (harness, session, historical, original) = branch_restore_harness().await;
+async fn fork_with_unavailable_recorded_model_keeps_prepared_fallback() {
+    let (harness, session, historical, _original) = branch_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
-    let unavailable = {
-        let mut log = handles.log.lock().await;
-        log.set_head(historical).unwrap();
-        log.append(
-            AgentId::Main,
-            aj_session::LogEntryKind::ModelChange {
-                provider: "openai".into(),
-                model_id: "unavailable".into(),
-                context_window: 0,
-            },
-        )
-        .unwrap();
-        let head = log
-            .append(
-                AgentId::Main,
+    let source = branch_address(&harness.host, &session).await;
+    let unavailable = handles
+        .journal
+        .fork_branch(
+            &historical,
+            vec![
+                aj_session::LogEntryKind::ModelChange {
+                    provider: "openai".into(),
+                    model_id: "unavailable".into(),
+                    context_window: 0,
+                },
                 aj_session::LogEntryKind::Message {
                     message: aj_agent::message::AgentMessage::wire(
                         aj_models::types::Message::User(aj_models::types::UserMessage::text(
@@ -13041,34 +13198,32 @@ async fn branch_empty_commit_keeps_unavailable_model_fallback() {
                         )),
                     ),
                 },
-            )
-            .unwrap()
-            .id;
-        log.set_head(original).unwrap();
-        head
-    };
-    let count = handles.log.lock().await.len();
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(unavailable),
-                changes: Default::default(),
-            },
+            ],
+            None,
         )
         .await
         .unwrap();
+    let point = unavailable.lock().await.head().unwrap().clone();
+    let count = non_message_entries(&*handles.log.lock().await);
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(point),
+        Default::default(),
+        "create alternative",
+    )
+    .await;
+    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     assert_eq!(
         run.settings().model_id,
         "active",
-        "unavailable recorded model keeps the live bundle"
+        "unavailable recorded model keeps the prepared source bundle"
     );
     assert_eq!(run.settings().thinking, "high");
     assert_eq!(run.accounts.get("openai").as_deref(), Some("historical"));
-    assert_eq!(handles.log.lock().await.len(), count);
-    let client = Client::attach(&harness.host, &session).await;
+    assert_eq!(non_message_entries(&*handles.log.lock().await), count);
+    let client = Client::attach_branch(&harness.host, &fork).await;
     let users = user_branch_settings(&client.chat);
     let recorded = users["unavailable"].as_ref().unwrap();
     assert_eq!(recorded.model.as_ref().unwrap().name, "unavailable");
@@ -13076,7 +13231,7 @@ async fn branch_empty_commit_keeps_unavailable_model_fallback() {
     harness.host.shutdown().await;
 }
 
-fn user_branch_settings(chat: &ChatState) -> BTreeMap<String, Option<aj_wire::BranchSettings>> {
+fn user_branch_settings(chat: &ChatState) -> BTreeMap<String, Option<aj_wire::ThreadSettings>> {
     chat.transcript(AgentId::Main)
         .unwrap()
         .entries()
@@ -13113,7 +13268,7 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
     scripts[1].model = "sub-model".into();
     handles.run_config.lock().unwrap().main.provider = scripted(scripts, 1, Duration::ZERO);
     // What each of the main agent's prompt rows keeps, in order.
-    let prompt_rows = |chat: &ChatState| -> Vec<Option<aj_wire::BranchSettings>> {
+    let prompt_rows = |chat: &ChatState| -> Vec<Option<aj_wire::ThreadSettings>> {
         let rows = chat.transcript(AgentId::Main).unwrap().entries().iter();
         rows.filter_map(|row| match &row.kind {
             aj_app::chat::EntryKind::User(user) => Some(user.branch_settings.clone()),
@@ -13129,7 +13284,7 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
             .iter()
             .any(|(agent, _)| matches!(agent, AgentId::Sub(_)))
     );
-    // The one prompt's row keeps what the branch recorded and nothing
+    // The one prompt's row keeps what the thread recorded and nothing
     // else: no environment, no display preference, no capacity.
     let recorded: Vec<_> = prompt_rows(&client.chat)
         .split_off(prompts_before)
@@ -13159,34 +13314,30 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
         "later runtime and sub-agent settings cannot rewrite message context"
     );
 
-    let cursor = client.client.cursor().unwrap();
-    harness
-        .host
-        .command(
-            &session,
-            Command::Head {
-                target: HeadTarget::Entry(historical),
-                changes: aj_wire::BranchChanges {
-                    settings: SessionSettings {
-                        thinking: Some("low".into()),
-                        ..Default::default()
-                    },
-                    accounts: BTreeMap::from([("openai".into(), None)]),
-                },
+    let source = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(historical),
+        ThreadChanges {
+            settings: SessionSettings {
+                thinking: Some("low".into()),
+                ..Default::default()
             },
-        )
-        .await
-        .unwrap();
-    client.reattach(&harness.host, cursor).await;
-    handles.run_config.lock().unwrap().main.provider =
-        scripted(vec![finalized_text_message("replaced")], 1, Duration::ZERO);
-    harness.prompt(&session, "replacement").await;
-    client.pump_until_idle().await;
+            accounts: BTreeMap::from([("openai".into(), None)]),
+        },
+        "replacement",
+    )
+    .await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    if client.client.working() {
+        client.pump_until_idle().await;
+    }
     let branched = user_branch_settings(&client.chat);
     assert_eq!(
         branched.len(),
         2,
-        "epoch reset drops abandoned messages and their metadata"
+        "the independent fork excludes later sibling messages"
     );
     assert_eq!(branched["historical"], users["historical"]);
     let settings = branched["replacement"].as_ref().unwrap();
@@ -13195,8 +13346,10 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
     assert_eq!(settings.speed.as_deref(), Some("fast"));
     assert_eq!(settings.verbosity.as_deref(), Some("high"));
     assert!(settings.accounts.is_empty());
-    let replay = Client::attach(&harness.host, &session).await;
+    let replay = Client::attach_branch(&harness.host, &fork).await;
     assert_eq!(user_branch_settings(&replay.chat), branched);
+    let original = Client::attach_branch(&harness.host, &source).await;
+    assert_eq!(user_branch_settings(&original.chat), live);
     harness.host.shutdown().await;
 }
 
@@ -13219,7 +13372,7 @@ async fn transcript_settings_keep_unrecorded_axes_unknown_after_materialization(
     let client = Client::attach(&harness.host, &session).await;
     assert_eq!(
         user_branch_settings(&client.chat)["old prompt"],
-        Some(aj_wire::BranchSettings::default())
+        Some(aj_wire::ThreadSettings::default())
     );
     let handles = harness.host.local_handles(&session).await.unwrap();
     assert_eq!(
@@ -13359,7 +13512,14 @@ async fn thread_speed_override_reaches_the_provider_and_stays_thread_local() {
 
 #[tokio::test]
 async fn branch_speed_fallback_is_reported_after_the_new_state() {
-    let mut run = snapshot(scripted(Vec::new(), 0, Duration::ZERO));
+    let mut run = snapshot(scripted(
+        vec![
+            finalized_text_message("source ready"),
+            finalized_text_message("fork ready"),
+        ],
+        0,
+        Duration::ZERO,
+    ));
     for model in [&mut run.main, &mut run.oracle] {
         let mut info = (*model.model_info).clone();
         info.api = "openai-responses".into();
@@ -13371,38 +13531,55 @@ async fn branch_speed_fallback_is_reported_after_the_new_state() {
     }
     let harness = Harness::with_run_config(run, Vec::new(), None, None);
     let session = harness.create().await;
-    let mut client = Client::attach(&harness.host, &session).await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    let head = handles.log.lock().await.head().unwrap().clone();
     harness
         .host
         .command(
             &session,
-            Command::Head {
-                target: HeadTarget::Entry(head),
-                changes: aj_wire::BranchChanges {
-                    settings: SessionSettings {
-                        speed: Some("ultrafast".into()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
+            Command::Tag {
+                tag: Some("source".into()),
             },
         )
         .await
         .unwrap();
-    let frames = frames_until(&mut client.stream, "branch speed fallback", |frame| {
-        matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
-            Some(AgentEvent::Notice { text, .. }) if text.contains("Oracle:") && text.contains("Using standard")))
-    }).await;
+    harness.prompt(&session, "source prompt").await;
+    let mut prepared = Client::attach(&harness.host, &session).await;
+    if prepared.client.working() {
+        prepared.pump_until_idle().await;
+    }
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let head = handles.log.lock().await.head().unwrap().clone();
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Entry(head),
+        ThreadChanges {
+            settings: SessionSettings {
+                speed: Some("ultrafast".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        "create alternative",
+    )
+    .await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
+    let mut frames = client.applied.clone();
+    frames.extend(client.drain_into_fold());
     assert!(
-        frames
+        !frames
             .iter()
             .any(|frame| matches!(frame, Frame::Reset { .. }))
     );
-    assert!(frames.iter().any(
-        |frame| matches!(frame, Frame::State { settings, .. } if settings.speed == "ultrafast")
-    ));
+    let state = frames
+        .iter()
+        .position(
+            |frame| matches!(frame, Frame::State { settings, .. } if settings.speed == "ultrafast"),
+        )
+        .expect("requested speed is shown");
+    let notice = frames.iter().position(|frame| matches!(frame, Frame::Event { event, .. } if matches!(event.known(),
+        Some(AgentEvent::Notice { text, .. }) if text.contains("Oracle:") && text.contains("Using standard")))).expect("fallback notice reaches thread client");
+    assert!(state < notice, "state precedes the fallback explanation");
     harness.host.shutdown().await;
 }
 
@@ -13488,14 +13665,14 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
             log.append(AgentId::Sub(1), entry).unwrap();
         }
     }
-    // A second branch forks off turn 20 and is written last but one, so its
+    // A second thread forks off turn 20 and is written last but one, so its
     // tip sits at the end of the log, far from the turns before it.
     let main_tip = log.head().cloned().unwrap();
     let mut branch_tip = String::new();
     for (head, message) in [
         (
             early_head,
-            Message::User(UserMessage::text("branch prompt")),
+            Message::User(UserMessage::text("thread prompt")),
         ),
         (main_tip, Message::Assistant(finalized_text_message("on"))),
     ] {
@@ -13586,16 +13763,25 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
     assert!(at("step 10") < at("step 100") && at("step 100") < at("step 190"));
     assert_eq!(steps.matches("step 1").count(), 3);
 
-    // A switch to the other branch shows that branch's own recent turns,
-    // wherever in the log they are, not the entries nearest its tip.
-    let head = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(branch_tip),
-    };
-    harness.host.command(&session, head).await.expect("switch");
-    let branch = Client::attach(&harness.host, &session).await;
-    assert_eq!(users(&branch), 22, "turns 0 to 20 and the branch prompt");
-    assert_eq!(branch.chat.history_start(AgentId::Main), 1);
+    // Selecting an existing thread shows its own tail without changing others.
+    let branch_id = harness
+        .persistence
+        .branches(&session)
+        .unwrap()
+        .into_iter()
+        .find(|thread| thread.head.as_ref() == Some(&branch_tip))
+        .unwrap()
+        .id;
+    let thread = Client::attach_branch(
+        &harness.host,
+        &ThreadAddress {
+            session: session.clone(),
+            thread: branch_id,
+        },
+    )
+    .await;
+    assert_eq!(users(&thread), 22, "turns 0 to 20 and the thread prompt");
+    assert_eq!(thread.chat.history_start(AgentId::Main), 1);
 }
 
 /// What the provider is asked after a session is reopened is the session's

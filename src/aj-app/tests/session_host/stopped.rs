@@ -212,17 +212,17 @@ fn entry_with(harness: &Harness, session: &str, text: &str) -> String {
     id.expect("its id").to_string()
 }
 
-/// Which turns wait for `continue` is read for the branch the session is
-/// on. An open finds a sub-agent's turn interrupted. On a branch from
+/// Which turns wait for `continue` is read for the thread the session is
+/// on. An open finds a sub-agent's turn interrupted. On a thread from
 /// before the sub-agent was spawned, the first `continue` continues the
-/// main agent and names no sub-agent. Back on the first branch the
+/// main agent and names no sub-agent. Back on the first thread the
 /// sub-agent's turn still waits, and `continue` resumes it.
 #[tokio::test]
 async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     let (harness, mut requests) = held();
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
-    // A cancelled turn, which a branch that ends here can continue.
+    // A cancelled turn, which a thread that ends here can continue.
     harness.prompt(&session, "first thought").await;
     let _cancelled = next(&mut requests).await;
     let cancel = Command::Cancel {
@@ -250,14 +250,23 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     let sub = AgentId::Sub(1);
     assert_eq!(handles.journal.interrupted(), [sub], "what the open found");
 
-    let before_spawn = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Before(entry_with(&revived, &session, "delegate it")),
-    };
-    command(&revived, &session, before_spawn).await;
-    assert_eq!(handles.journal.interrupted(), []);
-    let mut client = Client::attach(&revived.host, &session).await;
-    command(&revived, &session, Command::Continue).await;
+    let source = branch_address(&revived.host, &session).await;
+    let fork = fork_with_prompt(
+        &revived.host,
+        &source,
+        ForkPoint::Before(entry_with(&revived, &session, "delegate it")),
+        Default::default(),
+        "reconsider the first thought",
+    )
+    .await;
+    assert_eq!(
+        handles.journal.interrupted(),
+        [sub],
+        "source interruption stays owned by source"
+    );
+    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    assert!(alternative.journal.interrupted().is_empty());
+    let mut client = Client::attach_branch(&revived.host, &fork).await;
     let inference = next(&mut requests).await;
     let told = said(&inference);
     assert_eq!(told.first().map(String::as_str), Some("first thought"));
@@ -265,14 +274,14 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     inference.answer(finalized_text_message("thought through"));
     client.pump_until_idle().await;
 
-    let back = Command::Head {
-        changes: Default::default(),
-        target: HeadTarget::Entry(tip),
-    };
-    command(&revived, &session, back).await;
+    assert_eq!(handles.journal.lock().await.head(), Some(&tip));
     assert_eq!(handles.journal.interrupted(), [sub]);
-    let _client = Client::attach(&revived.host, &session).await;
-    command(&revived, &session, Command::Continue).await;
+    let _client = Client::attach_branch(&revived.host, &source).await;
+    revived
+        .host
+        .thread_command(&source, Command::Continue)
+        .await
+        .unwrap();
     let inference = next(&mut requests).await;
     let told = said(&inference);
     assert_eq!(told.first().map(String::as_str), Some("first thought"));
@@ -283,14 +292,14 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     revived.host.shutdown().await;
 }
 
-/// Leave the branch on which a task notification waits for `owner`, run a
-/// turn on another branch and come back.
+/// Leave the thread on which a task notification waits for `owner`, run a
+/// turn on another thread and come back.
 ///
-/// The other branch starts before the entry that holds `before`, so it
+/// The other thread starts before the entry that holds `before`, so it
 /// shows neither the task nor a sub-agent spawned after that entry. The
 /// notification must stay where it is: the turn there is told nothing of
 /// it, the `state` a client is sent there counts none, and the stored row
-/// is untouched. Back on the first branch a client is told of it again.
+/// is untouched. Back on the first thread a client is told of it again.
 async fn away_and_back(
     harness: &Harness,
     session: &str,
@@ -300,43 +309,38 @@ async fn away_and_back(
 ) {
     let waiting = rows(harness, session, "pending");
     assert_eq!(waiting.len(), 1, "one notification waits: {waiting:?}");
-    let tip = {
-        let handles = harness.host.local_handles(session).await.unwrap();
-        let log = handles.log.lock().await;
-        log.head().cloned().expect("a head")
-    };
-    let head = |target| Command::Head {
-        changes: Default::default(),
-        target,
-    };
-    let fork = HeadTarget::Before(entry_with(harness, session, before));
-    let switched = harness.host.command(session, head(fork)).await;
-    switched.expect("a waiting notification does not hold the branch");
+    let source = branch_address(&harness.host, session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &source,
+        ForkPoint::Before(entry_with(harness, session, before)),
+        Default::default(),
+        "another way",
+    )
+    .await;
 
-    let mut client = Client::attach(&harness.host, session).await;
+    let mut client = Client::attach_branch(&harness.host, &fork).await;
     let counted =
         |client: &Client| [AgentId::Main, owner].map(|agent| client.chat.task_notifications(agent));
-    assert_eq!(counted(&client), [0, 0], "none waits on this branch");
-    harness.prompt(session, "another way").await;
+    assert_eq!(counted(&client), [0, 0], "none waits on this thread");
     let inference = next(requests).await;
     let told = said(&inference);
-    assert_eq!(told, ["another way"], "the other branch's turn");
+    assert_eq!(told, ["another way"], "the other thread's turn");
     inference.answer(finalized_text_message("gone another way"));
     client.pump_until_idle().await;
-    assert_eq!(counted(&client), [0, 0], "none waits on this branch");
+    assert_eq!(counted(&client), [0, 0], "none waits on this thread");
     assert!(delivered(harness, session).await.is_empty());
     assert_eq!(rows(harness, session, "pending"), waiting);
 
-    command(harness, session, head(HeadTarget::Entry(tip))).await;
-    let client = Client::attach(&harness.host, session).await;
+    let client = Client::attach_branch(&harness.host, &source).await;
     assert_eq!(client.chat.task_notifications(owner), 1, "it waits here");
 }
 
 /// A task notification that waits for a stopped agent does not hold the
-/// branch. The user cancels a turn, the background command it started
-/// ends, and the session moves to another branch and back. The
+/// thread. The user cancels a turn, the background command it started
+/// ends, and the session moves to another thread and back. The
 /// notification is delivered once, by the user's next prompt on the
-/// branch it waits on.
+/// thread it waits on.
 #[tokio::test]
 async fn a_waiting_task_notification_stays_on_its_branch_across_a_head_switch() {
     let scratch = TempDir::new().unwrap();
@@ -379,7 +383,7 @@ async fn a_waiting_task_notification_stays_on_its_branch_across_a_head_switch() 
 /// A sub-agent whose turn the user cancelled is stopped as the main agent
 /// is: the end of a command it started wakes nobody, and a message to the
 /// sub-agent runs a turn that takes the notification. The notification stays
-/// on its branch, including across a switch away and back.
+/// on its thread, including across a switch away and back.
 #[tokio::test]
 async fn a_stopped_sub_agent_is_not_woken_by_its_task_and_runs_on_a_message() {
     for switch_branch in [false, true] {

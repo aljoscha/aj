@@ -864,6 +864,7 @@ pub(crate) enum AccountAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthPickerTarget {
     pub(crate) session: String,
+    pub(crate) thread: Option<i64>,
     pub(crate) host: String,
 }
 
@@ -1856,6 +1857,7 @@ mod tests {
             "Log in",
             sample_rows(),
             AuthPickerTarget {
+                thread: None,
                 session: "session".into(),
                 host: "host".into(),
             },
@@ -1872,6 +1874,7 @@ mod tests {
             "Log out",
             sample_rows(),
             AuthPickerTarget {
+                thread: None,
                 session: "session".into(),
                 host: "host".into(),
             },

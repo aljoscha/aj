@@ -31,8 +31,8 @@ use crate::transcript::TranscriptStyles;
 /// `[keybindings]` override. Cached on first render, which is after the
 /// overrides are installed at startup.
 static AGENT_PICKER_KEY_LABEL: LazyLock<String> = LazyLock::new(|| {
-    aj_app::keybindings::action_shortcut(aj_app::keybindings::ACTION_AGENT_PICKER)
-        .expect("aj.agent.open has a default chord")
+    aj_app::keybindings::action_shortcut(aj_app::keybindings::ACTION_AGENT_VIEW)
+        .expect("aj.agent.view has a default chord")
 });
 
 /// The footer row widget.

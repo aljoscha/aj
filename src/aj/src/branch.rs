@@ -1,24 +1,24 @@
-//! Client-owned branch choices, based on the selected message's recorded settings.
-//! The host resolves and validates their runtime effect when the branch is submitted.
+//! Client-owned thread choices, based on the selected message's recorded settings.
+//! The host resolves and validates their runtime effect when the thread is submitted.
 
 use aj_agent::events::AgentId;
 use aj_app::host::{SettingsAxis, SettingsChange};
 use aj_app::settings::PersistAction;
-use aj_wire::{BranchChanges, BranchSettings};
+use aj_wire::{ThreadChanges, ThreadSettings};
 
 #[derive(Clone, Debug)]
 pub(crate) struct BranchDraft {
     pub(crate) message: String,
-    pub(crate) inherited: Option<BranchSettings>,
-    pub(crate) changes: BranchChanges,
+    pub(crate) inherited: Option<ThreadSettings>,
+    pub(crate) changes: ThreadChanges,
 }
 
 impl BranchDraft {
-    pub(crate) fn new(message: String, inherited: Option<BranchSettings>) -> Self {
+    pub(crate) fn new(message: String, inherited: Option<ThreadSettings>) -> Self {
         Self {
             message,
             inherited,
-            changes: BranchChanges::default(),
+            changes: ThreadChanges::default(),
         }
     }
 
@@ -56,8 +56,8 @@ impl BranchDraft {
     }
 
     /// Recorded choices plus explicit edits. Unrecorded axes stay unknown rather
-    /// than borrowing values from the unrelated live branch.
-    pub(crate) fn settings(&self) -> BranchSettings {
+    /// than borrowing values from the unrelated live thread.
+    pub(crate) fn settings(&self) -> ThreadSettings {
         let mut state = self.inherited.clone().unwrap_or_default();
         let changes = &self.changes.settings;
         if let Some(model) = &changes.oracle_model {

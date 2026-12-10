@@ -1,12 +1,12 @@
-//! The one object a hosted session is written through: its entries, the
-//! input that waits for its agents, its task records, the state of its
-//! turns and its label.
+//! Branch-bound handles to a session's shared writer: its entries, pending
+//! inputs, task records, turn state and labels. Runtime ownership never
+//! follows a client's selection.
 //!
 //! A write of the log goes through [`JournalGuard::record`], under the log
 //! lock: it appends, then sends the entries it committed to the journal's
 //! [`Journal::stream`], still under that lock. The stream's order is
-//! therefore the order of commits, and whoever reads the stream learns of
-//! every entry from it, with its position and thread.
+//! therefore the order of commits. Each branch subscriber is given the
+//! entries its branch displays, with their session-wide positions and threads.
 //!
 //! Two kinds of write do not take the log lock, because their callers
 //! cannot wait for whoever holds it. A task record
@@ -18,7 +18,7 @@
 //! append no entry, so they publish nothing, and they write on the same
 //! connection as the log does, one write at a time.
 //!
-//! A session hands its [`Journal`] to its agents as their
+//! A branch hands its [`Journal`] to its agents as their
 //! [`SessionStore`]. An agent calls it for each thing it wants stored, and
 //! holds the thing only once the call has returned. So a message is in the
 //! store before the agent holds it and before any client is given it, and
@@ -42,7 +42,7 @@
 //!
 //! The entries of a draft are not stored, so nothing is published for them
 //! until the draft is created: by the first input
-//! ([`Journal::edit_input`]) or by the first write of work. That write
+//! ([`Journal::edit_input`]), a name, or the first write of work. That write
 //! publishes them with its own.
 //!
 //! # A busy database
@@ -55,7 +55,6 @@
 //! stays writable.
 
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aj_agent::bus::{EventSubscriptions, SubscriptionHandle, listener_from_sync};
@@ -66,7 +65,7 @@ use aj_agent::store::{RunEnd, SessionStore, StoreFuture, SubAgentStart, TurnEnd}
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 
-use crate::log::{AgentLog, Entries, EntryRef, LogEntryKind, SessionError, SessionLog};
+use crate::log::{Entries, EntryRef, LogEntryKind, SessionError, SessionLog};
 use crate::tasks::TaskRecord;
 use crate::turn::TurnState;
 
@@ -80,85 +79,270 @@ pub enum Committed {
     /// Something announced and not stored. It names no entry: what an
     /// entry shows, a client shows from the entry.
     Event { event: AgentEvent },
+    /// An announcement from a permanently bound branch runtime.
+    BranchEvent { branch: i64, event: AgentEvent },
 }
 
-/// Writes a session's log and streams what each write publishes.
-///
-/// Clones share one journal.
+/// A permanently bound runtime store over the session's one writer.
+/// Clones share both ownership identity and the session's commit stream.
 #[derive(Clone)]
-pub struct Journal(Arc<JournalInner>);
+pub struct Journal {
+    inner: Arc<JournalInner>,
+    binding: Arc<Binding>,
+}
 
-struct JournalInner {
-    log: Arc<TokioMutex<SessionLog>>,
-    /// Where every write's items go once it is committed. Unbounded: the
-    /// send happens under the log guard, where a blocking send would stall
-    /// every append of the session. Flow control belongs downstream.
-    stream: StdMutex<Option<UnboundedSender<Committed>>>,
-    /// The log's write connection, for the writes that do not wait for
-    /// the log lock (see the [module docs](self)). It also holds the mark
-    /// [`Journal::close`] sets.
-    writer: crate::log::SharedStore,
-    /// What waits for the session's agents, read without waiting for a
-    /// write on that connection.
-    held: crate::log::SharedHeld,
-    /// Keeps the listener of [`Journal::forward`] subscribed.
+struct Binding {
+    /// Empty only until an initial draft's first durable action creates its
+    /// thread. It is set once, never changed by navigation or a sibling write.
+    id: Arc<std::sync::OnceLock<i64>>,
     forwarding: StdMutex<Option<SubscriptionHandle>>,
 }
 
-/// The log lock of a journal's session, taken through the journal.
-///
-/// Reads go through `Deref`. Appends go through [`Self::record`], which is
-/// what publishes them.
+struct JournalInner {
+    log: Arc<TokioMutex<SessionLog>>,
+    stream: StdMutex<Vec<Subscription>>,
+    writer: crate::log::SharedStore,
+    held: crate::log::SharedHeld,
+}
+
+struct Subscription {
+    branch: Arc<std::sync::OnceLock<i64>>,
+    sink: UnboundedSender<Committed>,
+}
+
 pub struct JournalGuard<'a> {
     journal: &'a Journal,
     log: TokioMutexGuard<'a, SessionLog>,
 }
 
 impl Journal {
-    /// The journal of `log`, which nothing holds locked yet.
     pub fn new(log: Arc<TokioMutex<SessionLog>>) -> Self {
-        let (writer, held) = {
-            let mut log = log
-                .try_lock()
-                .expect("a journal is made for a log nothing holds yet");
-            // What was committed before there was a journal has no reader
-            // of its stream.
+        let (writer, held, binding) = {
+            let mut log = log.try_lock().expect("a new journal's log is not held");
             log.take_committed();
-            (log.share_writer(), log.share_held())
+            let id = log.current_branch_id();
+            if let Some(id) = id {
+                log.bind_branch(id)
+                    .expect("the current branch is already open");
+            }
+            (log.share_writer(), log.share_held(), log.runtime_binding())
         };
-        Self(Arc::new(JournalInner {
-            log,
-            stream: StdMutex::new(None),
-            writer,
-            held,
-            forwarding: StdMutex::new(None),
-        }))
+        Self {
+            inner: Arc::new(JournalInner {
+                log,
+                stream: StdMutex::new(Vec::new()),
+                writer,
+                held,
+            }),
+            binding: Arc::new(Binding {
+                id: binding,
+                forwarding: StdMutex::new(None),
+            }),
+        }
     }
 
-    /// This journal as the store of a session's agents.
+    /// The owning Main thread, absent only before an initial draft is saved.
+    pub fn id(&self) -> Option<i64> {
+        self.binding.id.get().copied()
+    }
+
+    pub async fn branch(&self, id: i64) -> Result<Self, SessionError> {
+        self.inner.log.lock().await.bind_branch(id)?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            binding: Arc::new(Binding {
+                id: Arc::new(std::sync::OnceLock::from(id)),
+                forwarding: StdMutex::new(None),
+            }),
+        })
+    }
+
+    /// Fork and its first durable action commit together. A fork at a tip is
+    /// still a new owner, not an alias for the source runtime.
+    pub async fn fork_branch(
+        &self,
+        at: &crate::EntryId,
+        entries: Vec<LogEntryKind>,
+        input: Option<aj_agent::queue::Waiting>,
+    ) -> Result<Self, SessionError> {
+        let mut log = self.inner.log.lock().await;
+        let result = log.fork_branch(at, entries, input);
+        self.publish(&mut log);
+        let id = result?;
+        // Creation installed the new thread and ownership caches in the same
+        // critical section. Returning its binding cannot fail after acceptance.
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            binding: Arc::new(Binding {
+                id: Arc::new(std::sync::OnceLock::from(id)),
+                forwarding: StdMutex::new(None),
+            }),
+        })
+    }
+
     pub fn store(&self) -> Arc<dyn SessionStore> {
         Arc::new(self.clone())
     }
 
-    /// Send what the agents of `bus` announce to the stream, in the order
-    /// they announce it, for as long as the bus lives. A later call
-    /// replaces an earlier one. A bus carries what is in flight only, so
-    /// nothing an agent stored comes this way.
+    /// Keep this branch's bus subscribed for this binding's lifetime.
     pub fn forward(&self, bus: &EventSubscriptions) {
-        let journal = self.clone();
-        let handle = bus.subscribe(listener_from_sync(move |event| {
-            journal.announce(event.clone());
+        // The listener must not retain its own subscription through Binding.
+        let inner = Arc::downgrade(&self.inner);
+        let binding = Arc::downgrade(&self.binding);
+        let listener = bus.subscribe(listener_from_sync(move |event| {
+            if let (Some(inner), Some(binding)) = (inner.upgrade(), binding.upgrade()) {
+                Journal { inner, binding }.announce(event.clone());
+            }
         }));
-        *self.0.forwarding.lock().expect("journal mutex poisoned") = Some(handle);
+        *self
+            .binding
+            .forwarding
+            .lock()
+            .expect("journal subscription mutex poisoned") = Some(listener);
     }
 
-    /// Announce `event` on the stream. Nothing is stored for it.
     pub fn announce(&self, event: AgentEvent) {
-        self.send(Committed::Event { event });
+        self.send(match self.id() {
+            Some(branch) => Committed::BranchEvent { branch, event },
+            None => Committed::Event { event },
+        });
     }
 
-    /// Store that a compaction of `agent`'s thread failed, as a record the
-    /// transcript shows and the model never reads.
+    /// Subscribe to the session's ordered commit/event stream. Every receiver
+    /// sees the same publication order. Opening another branch never steals
+    /// an existing runtime's receiver.
+    pub fn subscribe(&self) -> UnboundedReceiver<Committed> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.inner
+            .stream
+            .lock()
+            .expect("journal stream mutex poisoned")
+            .push(Subscription {
+                branch: Arc::clone(&self.binding.id),
+                sink: tx,
+            });
+        rx
+    }
+
+    pub fn stream(&self) -> UnboundedReceiver<Committed> {
+        self.subscribe()
+    }
+
+    /// Close the whole session for writing before releasing its host lock.
+    /// Ending or hiding one branch must not call this.
+    pub fn close(&self) {
+        self.writer().close();
+    }
+    pub fn is_closed(&self) -> bool {
+        self.writer().is_closed()
+    }
+    fn writer(&self) -> std::sync::MutexGuard<'_, crate::log::StoreHandle> {
+        self.inner.writer.lock().expect("SQLite mutex poisoned")
+    }
+    fn held(&self) -> std::sync::MutexGuard<'_, crate::log::Held> {
+        self.inner.held.lock().expect("held state mutex poisoned")
+    }
+
+    /// Whether this branch owns the child's execution, not merely its history.
+    pub fn owns_sub_agent(&self, n: usize) -> bool {
+        self.id()
+            .is_some_and(|id| self.held().bound_owner(id, AgentId::Sub(n)).is_ok())
+    }
+    pub fn turn(&self, agent: AgentId) -> TurnState {
+        self.id()
+            .map(|id| self.held().bound_turn(id, agent))
+            .unwrap_or_default()
+    }
+    pub fn waiting(&self, agent: AgentId) -> WaitingList {
+        self.id()
+            .map(|id| self.held().bound_waiting(id, agent))
+            .unwrap_or_default()
+    }
+    pub fn all_waiting(&self) -> Vec<(AgentId, WaitingList)> {
+        let Some(id) = self.id() else {
+            return Vec::new();
+        };
+        let held = self.held();
+        held.bound_agents(id)
+            .into_iter()
+            .map(|agent| (agent, held.bound_waiting(id, agent)))
+            .filter(|(_, waiting)| !waiting.is_empty())
+            .collect()
+    }
+    pub fn working_subs(&self) -> Vec<usize> {
+        let Some(id) = self.id() else {
+            return Vec::new();
+        };
+        let held = self.held();
+        held.bound_agents(id)
+            .into_iter()
+            .filter_map(|agent| match agent {
+                AgentId::Sub(n) if held.bound_turn(id, agent) == TurnState::Working => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn interrupted(&self) -> Vec<AgentId> {
+        let Some(id) = self.id() else {
+            return Vec::new();
+        };
+        let held = self.held();
+        held.bound_agents(id)
+            .into_iter()
+            .filter(|&agent| held.bound_turn(id, agent) == TurnState::Interrupted)
+            .collect()
+    }
+    fn owner(&self, agent: AgentId) -> Result<(AgentId, i64), SessionError> {
+        let id = self.id().ok_or_else(|| {
+            crate::sqlite::SqliteError::NoThread("an unsaved initial draft".into())
+        })?;
+        Ok(self.held().bound_owner(id, agent)?)
+    }
+    pub fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
+        self.writer().set_turn_for(self.owner(agent)?.1, turn)
+    }
+    pub fn allocate_task(&self) -> Result<usize, SessionError> {
+        self.writer().allocate_task()
+    }
+    pub fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
+        self.writer().start_task_for(self.owner(task.owner)?, task)
+    }
+    pub fn finish_task(
+        &self,
+        id: usize,
+        owner: AgentId,
+        notification: &AgentMessage,
+    ) -> Result<(), SessionError> {
+        // A recorded task carries its owner even if this handle is still a
+        // draft. Only an unrecorded completion needs the bound fallback.
+        self.writer()
+            .finish_task_for(id, self.owner(owner).ok(), notification)
+    }
+    pub async fn lock(&self) -> JournalGuard<'_> {
+        JournalGuard {
+            journal: self,
+            log: self.inner.log.lock().await,
+        }
+    }
+    pub async fn record<T>(
+        &self,
+        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.lock().await.record(write)
+    }
+    pub async fn record_with<T, E: From<SessionError>>(
+        &self,
+        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.lock().await.record_with(write)
+    }
+    pub async fn edit_input(
+        &self,
+        agent: AgentId,
+        edit: QueueEdit<'_>,
+    ) -> Result<Option<String>, SessionError> {
+        self.record(|log| log.edit_input(agent, edit)).await
+    }
     pub async fn compaction_failed(
         &self,
         agent: AgentId,
@@ -167,217 +351,195 @@ impl Journal {
         error: &str,
     ) -> Result<EntryRef, SessionError> {
         self.record(|log| {
-            let failed = LogEntryKind::CompactionFailed {
-                reason,
-                tokens_before,
-                error: error.to_owned(),
-            };
-            log.append(agent, failed)
+            log.append(
+                agent,
+                LogEntryKind::CompactionFailed {
+                    reason,
+                    tokens_before,
+                    error: error.to_owned(),
+                },
+            )
         })
         .await
     }
-
-    /// Send what every write from now on publishes to the returned stream.
-    /// The entries the receiver gets are already stored. Writes arrive in
-    /// commit order, so the entries each one appended have higher positions
-    /// than those of the write before.
-    ///
-    /// A dropped receiver is ignored, so an absent consumer never fails a
-    /// write.
-    pub fn stream(&self) -> UnboundedReceiver<Committed> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self.0.stream.lock().expect("journal stream mutex poisoned") = Some(tx);
-        rx
-    }
-
-    /// Close the session for writing. Every later write is refused,
-    /// whatever it writes: an entry, pending work, a task record, a turn
-    /// state, a label. Returns with no write to the store in progress, so
-    /// the store then holds exactly what it will hold when the session is
-    /// next opened. It does not wait for the log lock: a write that waits
-    /// for the log has written nothing.
-    ///
-    /// This is how a host lets go of a session. Whatever still runs for
-    /// the session is stopped afterwards and can write nothing, so the
-    /// host leaves what a host that died at this moment leaves. It also
-    /// keeps a task that outlives the session from writing after another
-    /// host has taken the session.
-    ///
-    /// A refused write is an error to its caller, which was therefore
-    /// told nothing was saved.
-    pub fn close(&self) {
-        // Every write holds this lock, so none is mid-write now.
-        self.writer().close();
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.writer().is_closed()
-    }
-
-    /// The session's write connection, locked for one write.
-    fn writer(&self) -> std::sync::MutexGuard<'_, crate::log::StoreHandle> {
-        self.0.writer.lock().expect("SQLite mutex poisoned")
-    }
-
-    /// What the host holds of its threads, locked for a memory access.
-    fn held(&self) -> std::sync::MutexGuard<'_, crate::log::Held> {
-        self.0.held.lock().expect("held state mutex poisoned")
-    }
-
-    /// The state of `agent`'s turn. A sub-agent's is that of its run on
-    /// the selected branch as this process stored or picked it up, and
-    /// idle before either. Reads no database, takes no log lock and waits
-    /// for no write.
-    pub fn turn(&self, agent: AgentId) -> TurnState {
-        self.held().turn_of(agent)
-    }
-
-    /// The sub-agents of the selected branch whose turn this process
-    /// started and has not ended, in ascending order. Reads no database,
-    /// takes no log lock and waits for no write.
-    pub fn working_subs(&self) -> Vec<usize> {
-        self.held().working_subs()
-    }
-
-    /// The agents of the selected branch whose turn reads as interrupted
-    /// and waits for the user's `continue`: the main agent first, then
-    /// sub-agents by number. A sub-agent is among them once its turn was
-    /// read, which an open does for each one its last host left work for.
-    /// Reads no database, takes no log lock and waits for no write.
-    pub fn interrupted(&self) -> Vec<AgentId> {
-        self.held().interrupted()
-    }
-
-    /// Store `turn` for `agent`. An append stores the state its entry
-    /// leaves, so this is for a turn that ends without an entry that says
-    /// so. A refused save leaves the state as it was, and the caller does
-    /// not go on. A busy database is waited out (see the
-    /// [module docs](self)). Takes no log lock.
-    pub fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
-        self.writer().set_turn(agent, turn)
-    }
-
-    /// Allocate a task id that no later process can reuse. A draft cannot
-    /// allocate one.
-    ///
-    /// This and the two writes after it are for a caller that cannot
-    /// await: a busy database is waited out on the calling thread.
-    pub fn allocate_task(&self) -> Result<usize, SessionError> {
-        self.writer().allocate_task()
-    }
-
-    /// Record a running task that outlives this process. `Ok` means a
-    /// later process will find it. An owner without a thread is an error.
-    pub fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
-        self.writer().start_task(task)
-    }
-
-    /// End task `id` of `owner`: remove its record, if it has one, and
-    /// save its notification in one transaction, then hold the
-    /// notification as waiting for the owner's agent. On an error nothing
-    /// happened. A task without a record, a sub-agent run for example,
-    /// only has its notification saved.
-    pub fn finish_task(
-        &self,
-        id: usize,
-        owner: AgentId,
-        notification: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        self.writer().finish_task(id, owner, notification)
-    }
-
-    /// Every agent of the selected branch that something waits for, with
-    /// what waits: the main agent first, then sub-agents by number. Reads
-    /// no database, takes no log lock and waits for no write.
-    pub fn all_waiting(&self) -> Vec<(AgentId, WaitingList)> {
-        self.held().all_waiting()
-    }
-
-    /// Change `agent`'s pending input (see [`SessionLog::edit_input`]),
-    /// and publish what that stored when it created a draft. Returns the
-    /// text a withdrawal removed. `Ok` means the change is committed, and
-    /// what waits for the agent reflects it. Written as [`Self::record`]
-    /// writes.
-    pub async fn edit_input(
-        &self,
-        agent: AgentId,
-        edit: QueueEdit<'_>,
-    ) -> Result<Option<String>, SessionError> {
-        self.record(|log| log.edit_input(agent, edit)).await
-    }
-
-    /// Take the session's log lock. For a caller whose write spans awaits
-    /// or needs to read first. Anything else calls [`Self::record`].
-    pub async fn lock(&self) -> JournalGuard<'_> {
-        JournalGuard {
-            journal: self,
-            log: self.0.log.lock().await,
-        }
-    }
-
-    /// Take the log lock and [`JournalGuard::record`] one write.
-    pub async fn record<T>(
-        &self,
-        write: impl FnOnce(&mut SessionLog) -> Result<T, SessionError>,
-    ) -> Result<T, SessionError> {
-        self.lock().await.record(write)
-    }
-
-    /// Publish what `log` committed since it was last published.
     fn publish(&self, log: &mut SessionLog) {
         if let Some((committed, at)) = log.take_committed() {
-            self.send(Committed::Entries(committed, at));
+            let mut subscriptions = self
+                .inner
+                .stream
+                .lock()
+                .expect("journal stream mutex poisoned");
+            subscriptions.retain(|subscription| {
+                if subscription.sink.is_closed() {
+                    return false;
+                }
+                let view = crate::log::BranchAccess {
+                    log: &*log,
+                    id: subscription.branch.get().copied(),
+                };
+                let visible = view.visible_entries(&committed);
+                visible.entries.is_empty()
+                    || subscription
+                        .sink
+                        .send(Committed::Entries(visible, at))
+                        .is_ok()
+            });
         }
     }
-
-    /// Send one item to the stream, if there is one.
     fn send(&self, item: Committed) {
-        let stream = self.0.stream.lock().expect("journal stream mutex poisoned");
-        if let Some(sink) = stream.as_ref() {
-            let _ = sink.send(item);
-        }
+        let mut subscriptions = self
+            .inner
+            .stream
+            .lock()
+            .expect("journal stream mutex poisoned");
+        subscriptions.retain(|subscription| {
+            if subscription.sink.is_closed() {
+                return false;
+            }
+            let matches = match &item {
+                Committed::BranchEvent { branch, .. } => subscription.branch.get() == Some(branch),
+                Committed::Event { .. } => Arc::ptr_eq(&subscription.branch, &self.binding.id),
+                Committed::Entries(..) => unreachable!("commits are filtered under the log lock"),
+            };
+            !matches || subscription.sink.send(item.clone()).is_ok()
+        });
     }
 }
 
 impl JournalGuard<'_> {
-    /// Run `write` on the log and publish what it committed, before the
-    /// log lock can be released.
-    ///
-    /// A closed journal refuses, and `write` does not run. When `write`
-    /// fails, what it had committed before the failure is still published.
-    ///
-    /// A busy database is waited out inside the write (see the
-    /// [module docs](self)).
+    /// Read this branch without permitting an unpublished write.
+    pub fn branch(&self) -> crate::log::BranchReadLog<'_> {
+        self.view()
+    }
+    fn view(&self) -> crate::log::BranchReadLog<'_> {
+        crate::log::BranchAccess {
+            log: &*self.log,
+            id: self.journal.id(),
+        }
+    }
     pub fn record<T>(
         &mut self,
-        write: impl FnOnce(&mut SessionLog) -> Result<T, SessionError>,
+        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
-        // A write that reaches the store is refused there once the
-        // session is closed. This refuses the ones that would not: an
-        // entry that joins a draft, for example.
+        self.record_with(write)
+    }
+
+    /// Record a composed operation whose caller propagates a wider error.
+    /// Its committed entries are published even if a later step fails.
+    pub fn record_with<T, E: From<SessionError>>(
+        &mut self,
+        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.journal.writer().ensure_writable()?;
-        let value = write(&mut self.log);
+        if self.journal.id().is_none() && !self.log.owns_draft_binding(&self.journal.binding.id) {
+            return Err(
+                SessionError::InvalidAppend("the initial draft was abandoned".into()).into(),
+            );
+        }
+        let result = write(&mut crate::log::BranchAccess {
+            log: &mut *self.log,
+            id: self.journal.id(),
+        });
         self.journal.publish(&mut self.log);
-        value
+        result
+    }
+    pub fn visible_entries(&self, entries: &Entries) -> Entries {
+        self.view().visible_entries(entries)
+    }
+    pub fn id(&self) -> Option<i64> {
+        self.journal.id()
+    }
+    pub fn head(&self) -> Option<&crate::EntryId> {
+        self.log.bound_head(self.journal.id())
+    }
+    pub fn branch_read(&self, agent: AgentId) -> crate::BranchRead {
+        self.view().branch_read(agent)
+    }
+    pub fn client_read(&self) -> crate::BranchRead {
+        self.view().client_read()
+    }
+    pub fn state(&self) -> Result<crate::LogSnapshot, SessionError> {
+        self.view().state()
+    }
+    pub fn goal_usage(&self) -> Result<crate::GoalUsage, SessionError> {
+        self.view().goal_usage()
+    }
+    pub fn latest_leaf(&self, agent: AgentId) -> Option<crate::EntryId> {
+        self.view().latest_leaf(agent)
+    }
+    pub fn owns_sub_agent(&self, n: usize) -> bool {
+        self.view().owns_sub_agent(n)
+    }
+    pub fn find(&self, id: &crate::EntryId) -> Result<Option<crate::log::Found>, SessionError> {
+        self.log.find(id)
+    }
+    pub fn whole(&self) -> crate::BranchRead {
+        self.log.whole()
+    }
+    pub fn last_seq(&self) -> u64 {
+        self.log.last_seq()
+    }
+    pub fn is_draft(&self) -> bool {
+        self.journal.id().is_none()
+    }
+    pub fn is_durable(&self) -> bool {
+        self.log.is_durable()
+    }
+    pub fn len(&self) -> usize {
+        self.log.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.log.is_empty()
+    }
+    pub fn session_id(&self) -> &str {
+        self.log.session_id()
+    }
+    pub fn system_prompt(&self) -> Result<Option<String>, SessionError> {
+        self.log.system_prompt()
+    }
+    pub fn draft_context(&self) -> Option<String> {
+        if self.journal.id().is_none() {
+            self.log.draft_context()
+        } else {
+            None
+        }
+    }
+    pub fn turn(&self, agent: AgentId) -> TurnState {
+        self.journal.turn(agent)
+    }
+    pub fn waiting(&self, agent: AgentId) -> WaitingList {
+        self.journal.waiting(agent)
+    }
+    pub fn branch_read_at(
+        &self,
+        id: &crate::EntryId,
+    ) -> Result<Option<crate::BranchRead>, SessionError> {
+        self.log.branch_read_at(id)
+    }
+    pub fn storage_metadata(&self) -> Result<Option<crate::SessionMetadata>, SessionError> {
+        self.log.storage_metadata()
+    }
+    pub fn max_agent_id(&self) -> Option<usize> {
+        self.log.max_agent_id()
+    }
+    pub fn sub_agents_with_work(&self) -> Result<Vec<crate::log::LeftSubAgent>, SessionError> {
+        self.view().sub_agents_with_work()
     }
 }
 
-impl Deref for JournalGuard<'_> {
-    type Target = SessionLog;
-
-    fn deref(&self) -> &SessionLog {
-        &self.log
-    }
-}
-
-/// Append `message` to `agent`'s thread and return its position.
 fn append_message(
-    log: &mut SessionLog,
+    log: &mut crate::log::BranchLog<'_>,
     agent: AgentId,
     message: &AgentMessage,
 ) -> Result<u64, SessionError> {
-    let entry = AgentLog::of(log, agent)?.add_message(message.clone())?;
-    Ok(entry.seq)
+    Ok(log
+        .append(
+            agent,
+            LogEntryKind::Message {
+                message: message.clone(),
+            },
+        )?
+        .seq)
 }
 
 impl SessionStore for Journal {
@@ -410,7 +572,7 @@ impl SessionStore for Journal {
                 TurnEnd::Cancelled => TurnState::Stopped,
             };
             let mut writer = self.writer();
-            let ended = writer.set_turn(agent, turn);
+            let ended = writer.set_turn_for(self.owner(agent)?.1, turn);
             if let Err(error) = &ended {
                 writer.fail(format!("the end of a turn could not be stored ({error})"));
             }
@@ -429,7 +591,7 @@ impl SessionStore for Journal {
 
     /// Reads no database, takes no log lock and waits for no write.
     fn waiting(&self, agent: AgentId) -> WaitingList {
-        self.held().waiting(agent)
+        self.waiting(agent)
     }
 
     /// The item is read and its message appended under one hold of the
@@ -537,7 +699,12 @@ impl SessionStore for Journal {
         Box::pin(async move {
             let seq = self
                 .record(|log| {
-                    let entry = AgentLog::of(log, agent)?.add_code_mode_store(writes.clone())?;
+                    let entry = log.append(
+                        agent,
+                        LogEntryKind::CodeModeStore {
+                            writes: writes.clone(),
+                        },
+                    )?;
                     Ok(entry.seq)
                 })
                 .await?;
@@ -631,6 +798,454 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_branches_interleave_without_moving_ownership() {
+        use aj_agent::message::{TaskNotificationKind, TaskOutcome};
+        use aj_agent::queue::{PendingKind, QueueEdit, WaitingKind};
+        use aj_models::types::UserContent;
+        let (_dir, log) = fresh_log();
+        let journal = Journal::new(Arc::clone(&log));
+        journal
+            .message(AgentId::Main, &user_msg("shared history"))
+            .await
+            .unwrap();
+        let (original_id, fork_point) = {
+            let log = log.lock().await;
+            (
+                log.current_branch_id().unwrap(),
+                log.head().cloned().unwrap(),
+            )
+        };
+        let original = journal.branch(original_id).await.unwrap();
+        let fork = journal
+            .fork_branch(
+                &fork_point,
+                vec![LogEntryKind::Message {
+                    message: user_msg("fork prompt"),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            original.id(),
+            fork.id(),
+            "forking at the tip creates a new owner"
+        );
+        let mut stream = journal.stream();
+        let mut fork_stream = fork.stream();
+        let original_message = user_msg("only original");
+        let fork_message = user_msg("only fork");
+        let (a, b) = tokio::join!(
+            original.message(AgentId::Main, &original_message),
+            fork.message(AgentId::Main, &fork_message)
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_ne!(a, b);
+        let published = [
+            stream.recv().await.unwrap(),
+            fork_stream.recv().await.unwrap(),
+        ];
+        for (expected, item) in [a, b].into_iter().zip(published) {
+            let Committed::Entries(entries, _) = item else {
+                panic!("stored entries")
+            };
+            let original_visible = original.lock().await.visible_entries(&entries);
+            let fork_visible = fork.lock().await.visible_entries(&entries);
+            assert_eq!(
+                original_visible.entries.len() + fork_visible.entries.len(),
+                entries.entries.len()
+            );
+            for visible in original_visible.entries {
+                assert_eq!(visible.thread, original_id);
+            }
+            for visible in fork_visible.entries {
+                assert_eq!(Some(visible.thread), fork.id());
+            }
+            assert_eq!(entries.last_seq(), Some(expected));
+        }
+        assert_eq!(log.lock().await.last_seq(), a.max(b));
+        original
+            .set_turn(AgentId::Main, crate::TurnState::Stopped)
+            .unwrap();
+        assert_eq!(fork.turn(AgentId::Main), crate::TurnState::Working);
+        assert_eq!(original.turn(AgentId::Main), crate::TurnState::Stopped);
+        fork.set_turn(AgentId::Main, crate::TurnState::Idle)
+            .unwrap();
+        assert_eq!(original.turn(AgentId::Main), crate::TurnState::Stopped);
+        assert_eq!(fork.turn(AgentId::Main), crate::TurnState::Idle);
+        let notice = AgentMessage::task_notification(TaskNotification::new(
+            "original task".into(),
+            TaskNotificationKind::Bash,
+            TaskOutcome::Succeeded,
+            "original completion".into(),
+        ));
+        original.finish_task(999, AgentId::Main, &notice).unwrap();
+        assert_eq!(original.waiting(AgentId::Main).notifications(), 1);
+        assert!(fork.waiting(AgentId::Main).is_empty());
+        let prompt = [UserContent::text("fork queued")];
+        fork.edit_input(AgentId::Main, QueueEdit::FollowUp(&prompt))
+            .await
+            .unwrap();
+        assert!(original.waiting(AgentId::Main).input().is_none());
+        let taken = fork
+            .take_waiting(AgentId::Main, WaitingKind::Input(PendingKind::FollowUp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(format!("{taken:?}").contains("fork queued"));
+        let original_view = original
+            .record(|branch| branch.branch(AgentId::Main))
+            .await
+            .unwrap();
+        let fork_view = fork
+            .record(|branch| branch.branch(AgentId::Main))
+            .await
+            .unwrap();
+        let original_json = serde_json::to_string(&original_view.entries_in_order()).unwrap();
+        let fork_json = serde_json::to_string(&fork_view.entries_in_order()).unwrap();
+        assert!(original_json.contains("only original"));
+        assert!(!original_json.contains("only fork"));
+        assert!(fork_json.contains("only fork"));
+        assert!(!fork_json.contains("only original"));
+        assert_eq!(log.lock().await.current_branch_id(), Some(original_id));
+    }
+
+    #[tokio::test]
+    async fn bound_child_reports_reach_only_the_spawning_branch() {
+        use aj_agent::message::{TaskNotificationKind, TaskOutcome};
+        let (_dir, log) = fresh_log();
+        let journal = Journal::new(Arc::clone(&log));
+        journal
+            .message(AgentId::Main, &user_msg("original"))
+            .await
+            .unwrap();
+        let (id, point) = {
+            let log = log.lock().await;
+            (
+                log.current_branch_id().unwrap(),
+                log.head().cloned().unwrap(),
+            )
+        };
+        let original = journal.branch(id).await.unwrap();
+        original
+            .sub_agent_start(&SubAgentStart {
+                parent_context: None,
+                child: 1,
+                task: "owned child".into(),
+                tool_name: "agent".into(),
+                call_id: None,
+                background: true,
+                settings: sub_start(1, "child").settings,
+            })
+            .await
+            .unwrap();
+        let fork = journal
+            .fork_branch(
+                &point,
+                vec![LogEntryKind::Message {
+                    message: user_msg("independent fork"),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            fork.message(AgentId::Sub(1), &user_msg("not my child"))
+                .await
+                .is_err()
+        );
+        let notification = AgentMessage::task_notification(TaskNotification::new(
+            "child".into(),
+            TaskNotificationKind::Agent,
+            TaskOutcome::Succeeded,
+            "owned result".into(),
+        ));
+        let mut stream = journal.stream();
+        original
+            .sub_agent_end(
+                1,
+                aj_agent::store::RunEnd::Failed("child failed"),
+                Some(&notification),
+            )
+            .await
+            .unwrap();
+        assert_eq!(original.waiting(AgentId::Main).notifications(), 1);
+        assert!(fork.waiting(AgentId::Main).is_empty());
+        let Committed::Entries(entries, _) = stream.recv().await.unwrap() else {
+            panic!("child conclusion is committed");
+        };
+        assert!(
+            !original
+                .lock()
+                .await
+                .visible_entries(&entries)
+                .entries
+                .is_empty()
+        );
+        assert!(
+            !fork
+                .lock()
+                .await
+                .visible_entries(&entries)
+                .entries
+                .is_empty(),
+            "inherited child history stays visible without transferring its notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_draft_names_wait_for_the_first_prompt() {
+        let (dir, log) = fresh_log();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let journal = Journal::new(Arc::clone(&log));
+        assert!(
+            journal
+                .record(|branch| branch.set_tag(Some("not a branch yet")))
+                .await
+                .is_err()
+        );
+        journal
+            .record(|branch| branch.set_session_tag(Some("group")))
+            .await
+            .unwrap();
+        assert_eq!(journal.id(), None);
+        assert!(!log.lock().await.is_durable());
+        journal
+            .message(AgentId::Main, &user_msg("first prompt"))
+            .await
+            .unwrap();
+        let session = journal.lock().await.session_id().to_owned();
+        assert_eq!(
+            persistence.read_tag(&session).unwrap().as_deref(),
+            Some("group")
+        );
+        assert_eq!(
+            persistence
+                .read_branch_tag(&session, journal.id().unwrap())
+                .unwrap(),
+            None
+        );
+    }
+
+    fn fork_prompt() -> Option<aj_agent::queue::Waiting> {
+        Some(aj_agent::queue::Waiting::Input(
+            aj_agent::queue::PendingKind::FollowUp,
+            aj_agent::queue::PendingInput::new(vec![aj_models::types::UserContent::text(
+                "fork prompt",
+            )]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn cold_reads_address_queued_branches_without_recovering_them() {
+        let (dir, log) = fresh_log();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let journal = Journal::new(Arc::clone(&log));
+        journal
+            .record(|log| log.set_session_tag(Some("group")))
+            .await
+            .unwrap();
+        assert_eq!(journal.id(), None);
+        journal
+            .message(AgentId::Main, &user_msg("first prompt"))
+            .await
+            .unwrap();
+        let root = journal.id().unwrap();
+        let session = journal.lock().await.session_id().to_owned();
+        assert_eq!(
+            persistence.read_tag(&session).unwrap().as_deref(),
+            Some("group")
+        );
+        assert_eq!(persistence.read_branch_tag(&session, root).unwrap(), None);
+        journal
+            .message(AgentId::Main, &user_msg("shared"))
+            .await
+            .unwrap();
+        let at = journal.lock().await.head().cloned().unwrap();
+        let fork = journal
+            .fork_branch(&at, vec![], fork_prompt())
+            .await
+            .unwrap();
+        journal
+            .message(AgentId::Main, &user_msg("source only"))
+            .await
+            .unwrap();
+        journal.close();
+        let before = persistence.committed_writes();
+        let read = crate::BranchRead::of_stored_branch(&persistence, &session, fork.id().unwrap())
+            .unwrap()
+            .read()
+            .unwrap();
+        let shown = serde_json::to_string(&read.entries_in_order()).unwrap();
+        assert!(shown.contains("shared"));
+        assert!(!shown.contains("source only"));
+        assert!(crate::BranchRead::of_stored_branch(&persistence, &session, i64::MAX).is_err());
+        assert_eq!(
+            persistence.committed_writes(),
+            before,
+            "cold planning and reading write nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_requires_an_action_and_can_be_named_after_creation() {
+        let (_dir, log) = fresh_log();
+        let journal = Journal::new(Arc::clone(&log));
+        journal
+            .message(AgentId::Main, &user_msg("original"))
+            .await
+            .unwrap();
+        let (point, count) = {
+            let log = log.lock().await;
+            (log.head().cloned().unwrap(), log.last_seq())
+        };
+        let branches = log.lock().await.branch_ids();
+        assert!(journal.fork_branch(&point, vec![], None).await.is_err());
+        assert_eq!(log.lock().await.branch_ids(), branches);
+        let fork = journal
+            .fork_branch(&point, vec![], fork_prompt())
+            .await
+            .unwrap();
+        fork.record(|branch| branch.set_tag(Some("alternative")))
+            .await
+            .unwrap();
+        assert_eq!(log.lock().await.last_seq(), count);
+        let snapshot = fork
+            .record(|branch| branch.branch(AgentId::Main))
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(&snapshot.entries_in_order())
+                .unwrap()
+                .contains("original")
+        );
+        fork.message(AgentId::Main, &user_msg("first fork prompt"))
+            .await
+            .unwrap();
+        assert!(fork.turn(AgentId::Main) == crate::TurnState::Working);
+        let before = log.lock().await.branch_ids();
+        assert!(
+            fork.record(|branch| branch.set_tag(Some("bad\nname")))
+                .await
+                .is_err()
+        );
+        assert_eq!(log.lock().await.branch_ids(), before);
+    }
+
+    #[tokio::test]
+    async fn branch_subscribers_receive_only_their_commits_before_writes_return() {
+        let (_dir, log) = fresh_log();
+        let original = Journal::new(Arc::clone(&log));
+        let mut a = original.stream();
+        let mut another_a = original.subscribe();
+        original
+            .message(AgentId::Main, &user_msg("root"))
+            .await
+            .unwrap();
+        let first = a.try_recv().unwrap();
+        let Committed::Entries(first, _) = first else {
+            panic!("root commit");
+        };
+        let Committed::Entries(copy, _) = another_a.try_recv().unwrap() else {
+            panic!("same root commit");
+        };
+        assert_eq!(first.last_seq(), copy.last_seq());
+        let point = original.lock().await.head().cloned().unwrap();
+        let fork = original
+            .fork_branch(&point, vec![], fork_prompt())
+            .await
+            .unwrap();
+        let mut b = fork.stream();
+        let notice = || AgentEvent::Notice {
+            agent_id: AgentId::Main,
+            text: "notice".into(),
+        };
+        original.announce(notice());
+        assert!(
+            matches!(a.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == original.id())
+        );
+        assert!(
+            matches!(another_a.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == original.id())
+        );
+        assert!(b.try_recv().is_err());
+        fork.announce(notice());
+        assert!(
+            matches!(b.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == fork.id())
+        );
+        assert!(a.try_recv().is_err());
+        assert!(another_a.try_recv().is_err());
+        let seq = fork
+            .message(AgentId::Main, &user_msg("fork work"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(b.try_recv().unwrap(), Committed::Entries(entries, _) if entries.last_seq() == Some(seq))
+        );
+        assert!(a.try_recv().is_err());
+        assert!(another_a.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn refused_fork_first_action_leaves_no_thread_or_publication() {
+        let (_dir, log) = fresh_log();
+        let journal = Journal::new(Arc::clone(&log));
+        let prompt = user_msg("source");
+        journal.message(AgentId::Main, &prompt).await.unwrap();
+        let (at, count, branches, session) = {
+            let log = log.lock().await;
+            (
+                log.head().cloned().unwrap(),
+                log.last_seq(),
+                log.branch_ids(),
+                log.session_id().to_owned(),
+            )
+        };
+        let mut stream = journal.stream();
+        for entry in [
+            LogEntryKind::EnvChange {
+                env: [("".to_owned(), "invalid".to_owned())].into(),
+            },
+            LogEntryKind::Message { message: prompt },
+        ] {
+            assert!(matches!(
+                journal.fork_branch(&at, vec![entry], None).await,
+                Err(crate::SessionError::InvalidAppend(_))
+            ));
+        }
+        crate::log::test_support::fail_sqlite_commits(&mut *log.lock().await);
+        assert!(
+            journal
+                .fork_branch(
+                    &at,
+                    vec![LogEntryKind::Message {
+                        message: user_msg("refused fork")
+                    }],
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(log.lock().await.last_seq(), count);
+        assert_eq!(log.lock().await.branch_ids(), branches);
+        assert_eq!(
+            journal
+                .writer()
+                .writable()
+                .unwrap()
+                .branches(&session)
+                .unwrap()
+                .len(),
+            branches.len()
+        );
+        assert!(stream.try_recv().is_err());
+        assert!(
+            !journal.is_closed(),
+            "a refused draft action does not fuse the source writer"
+        );
+    }
+
+    #[tokio::test]
     async fn a_closed_journal_refuses_a_commit_that_was_waiting_for_the_log() {
         let (_dir, log) = fresh_log();
         let journal = Journal::new(Arc::clone(&log));
@@ -672,6 +1287,8 @@ mod tests {
         fail_sqlite_commits(&mut *log.lock().await);
         let (failure_signal, mut failures) = tokio::sync::oneshot::channel();
         log.lock().await.install_failure_signal(failure_signal);
+        let (sibling_signal, mut sibling_failures) = tokio::sync::oneshot::channel();
+        log.lock().await.install_failure_signal(sibling_signal);
         let journal = Journal::new(Arc::clone(&log));
         let _events = journal.stream();
         let message = user_msg("fails partially");
@@ -681,6 +1298,10 @@ mod tests {
             .await
             .expect_err("first append fails");
         let reported = failures.try_recv().expect("first failure signal");
+        assert_eq!(
+            sibling_failures.try_recv().expect("every branch is told"),
+            reported
+        );
         let fused = log
             .lock()
             .await
@@ -718,7 +1339,7 @@ mod tests {
         let edit = aj_agent::queue::QueueEdit::FollowUp(&text);
         journal.edit_input(AgentId::Main, edit).await.expect("save");
 
-        let writing = journal.0.writer.lock().expect("the connection");
+        let writing = journal.inner.writer.lock().expect("the connection");
         let (answer, answered) = std::sync::mpsc::channel();
         let reader = journal.clone();
         std::thread::spawn(move || {
@@ -954,7 +1575,7 @@ mod tests {
         for (n, conclusion, expected) in cases {
             agent.start(sub_start(n, "task")).await.expect("start");
             assert_eq!(turns.turn(AgentId::Sub(n)), crate::TurnState::Working);
-            let ended = |log: &mut SessionLog| {
+            let ended = |log: &mut crate::log::BranchLog<'_>| {
                 let ended = log.append_subagent_end(n, conclusion, "report", None)?;
                 Ok(ended.map(drop))
             };
@@ -1367,11 +1988,20 @@ mod tests {
         let (_dir, log) = fresh_log();
         let agent = TestAgent::new(&log);
 
+        let before = log.lock().await.len();
         let err = agent
             .message(AgentId::Sub(2), assistant_text("done"))
             .await
             .expect_err("emit should fail when sub-agent thread is empty");
-        assert!(err.to_string().contains("no head entry"));
+        assert!(matches!(
+            err.downcast_ref::<crate::SessionError>(),
+            Some(crate::SessionError::InvalidAppend(_))
+        ));
+        assert_eq!(
+            log.lock().await.len(),
+            before,
+            "no orphan child entry was stored"
+        );
     }
 
     /// One thing a journal's stream sent: a committed entry at its
@@ -1393,7 +2023,9 @@ mod tests {
                     let entries = entries.entries.into_iter();
                     out.extend(entries.map(|placed| Sent::Entry(placed.seq, placed.entry)));
                 }
-                Committed::Event { event, .. } => out.push(Sent::Event(event)),
+                Committed::Event { event, .. } | Committed::BranchEvent { event, .. } => {
+                    out.push(Sent::Event(event))
+                }
             }
         }
         out
@@ -1430,7 +2062,7 @@ mod tests {
                     let ids = ids.collect();
                     (entries.entries.iter().map(|e| e.seq).collect(), ids)
                 }
-                Committed::Event { .. } => (Vec::new(), Vec::new()),
+                Committed::Event { .. } | Committed::BranchEvent { .. } => (Vec::new(), Vec::new()),
             });
         }
         out
@@ -1990,7 +2622,7 @@ mod tests {
                 Committed::Entries(entries, _) => {
                     ("entries", entries.entries.iter().map(|e| e.seq).collect())
                 }
-                Committed::Event { .. } => ("event", Vec::new()),
+                Committed::Event { .. } | Committed::BranchEvent { .. } => ("event", Vec::new()),
             });
         }
         assert_eq!(entry.seq, 3);
@@ -2049,7 +2681,7 @@ mod tests {
                         )?;
                     }
                     if fail {
-                        crate::log::test_support::fail_sqlite_commits(log);
+                        crate::log::test_support::fail_sqlite_commits(&mut *log.log);
                         log.append(
                             AgentId::Main,
                             LogEntryKind::Message {

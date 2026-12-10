@@ -277,29 +277,35 @@ impl<T> Queue<T> {
 /// key, so newer peers' one-shot frames cannot be silently lost.
 #[derive(PartialEq, Eq)]
 enum LossyKey {
-    Message(String, AgentId),
-    Tool(String, String),
-    State(String),
+    Message(String, Option<i64>, AgentId),
+    Tool(String, Option<i64>, String),
+    State(String, Option<i64>),
     List,
 }
 
 fn lossy_key(frame: &impl OutboundFrame) -> Option<LossyKey> {
     match frame.known_frame()? {
-        Frame::Event { session, event, .. } => match event.known()? {
+        Frame::Event {
+            session,
+            thread,
+            event,
+            ..
+        } => match event.known()? {
             AgentEvent::MessageUpdate { agent_id, .. } => {
-                Some(LossyKey::Message(session.clone(), *agent_id))
+                Some(LossyKey::Message(session.clone(), *thread, *agent_id))
             }
             AgentEvent::ToolExecutionUpdate { call_id, .. } => {
-                Some(LossyKey::Tool(session.clone(), call_id.clone()))
+                Some(LossyKey::Tool(session.clone(), *thread, call_id.clone()))
             }
             _ => None,
         },
         // An opening `state` belongs to its block and is never superseded.
         Frame::State {
             session,
+            thread,
             opens_block: false,
             ..
-        } => Some(LossyKey::State(session.clone())),
+        } => Some(LossyKey::State(session.clone(), *thread)),
         Frame::State {
             opens_block: true, ..
         } => None,

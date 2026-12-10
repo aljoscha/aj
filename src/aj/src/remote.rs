@@ -28,7 +28,9 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) use client::SILENCE;
-pub(crate) use client::{RemoteClient, RemoteCommand, RemoteError, RemoteEvents};
+pub(crate) use client::{
+    RemoteClient, RemoteCommand, RemoteError, RemoteEvents, parse_attachments,
+};
 pub(crate) use identity::{IdentityError, IdentityGate, IdentityMode, TailscaleWhois};
 pub(crate) use server::RemoteServer;
 

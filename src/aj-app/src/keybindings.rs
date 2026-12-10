@@ -79,7 +79,7 @@ pub const ACTION_HISTORY_OPEN: &str = "aj.history.open";
 /// keystroke globally and opens the agent-picker overlay, which
 /// switches the chat view between the main agent and any sub-agent.
 /// Inert while a capturing overlay is already up.
-pub const ACTION_AGENT_PICKER: &str = "aj.agent.open";
+pub const ACTION_AGENT_VIEW: &str = "aj.agent.view";
 
 /// Shows or hides the session sidebar. Default binding: `alt+s`.
 ///
@@ -111,11 +111,11 @@ pub const ACTION_SIDEBAR_FOLD: &str = "aj.sidebar.fold";
 /// group's held-back rows are reached by unfolding it or through the session
 /// selector. Wraps at the end, and showing the sidebar is not a precondition:
 /// the switch is the point, the strip only says where you are.
-pub const ACTION_SESSION_NEXT: &str = "aj.session.next";
+pub const ACTION_THREAD_NEXT: &str = "aj.thread.next";
 
 /// Moves focus to the previous session in the sidebar's order. Default
 /// binding: `alt+k`.
-pub const ACTION_SESSION_PREV: &str = "aj.session.prev";
+pub const ACTION_THREAD_PREV: &str = "aj.thread.prev";
 
 /// Creates a session on whatever peer this client is driving and focuses it.
 /// Default binding: `alt+n`.
@@ -135,7 +135,7 @@ pub const ACTION_SESSION_NEW: &str = "aj.session.new";
 /// Submitting an empty label clears the tag, which is the same "blank clears"
 /// rule the wire and the launch flag follow, so there is no second gesture for
 /// removing one.
-pub const ACTION_SESSION_TAG: &str = "aj.session.tag";
+pub const ACTION_THREAD_TAG: &str = "aj.thread.tag";
 
 /// Archives the focused session, or unarchives one already archived. Default
 /// binding: `alt+h`.
@@ -152,7 +152,7 @@ pub const ACTION_SESSION_TAG: &str = "aj.session.tag";
 /// leaves the default views once the user is elsewhere, and leaving is also
 /// when the client stops holding the session open, so the host can let it go.
 /// Explicit in both directions, since nothing else ever sets or clears it.
-pub const ACTION_SESSION_ARCHIVE: &str = "aj.session.archive";
+pub const ACTION_THREAD_ARCHIVE: &str = "aj.thread.archive";
 
 /// Shows the archived sessions in the sidebar, or hides them again. Default
 /// binding: `alt+u`.
@@ -172,7 +172,7 @@ pub const ACTION_SIDEBAR_ARCHIVED: &str = "aj.sidebar.archived";
 /// The selector's own control rather than the sidebar's reveal reaching into
 /// it: the overlay is a picker over this machine's store and it answers for
 /// what it lists, so the toggle is part of it and its chord is on its footer.
-pub const ACTION_SESSION_TOGGLE_ARCHIVED: &str = "aj.session.toggle_archived";
+pub const ACTION_THREAD_TOGGLE_ARCHIVED: &str = "aj.thread.toggle_archived";
 
 /// Toggles the agent picker between showing only running sub-agents
 /// and all sub-agents in the session. Default binding: `ctrl+t`.
@@ -272,14 +272,14 @@ pub const ACTION_TRANSCRIPT_FOCUS: &str = "aj.transcript.focus";
 /// uses.
 pub const ACTION_COPY_MESSAGE: &str = "aj.transcript.copy_message";
 
-/// Action ID for the "branch from the focused message" chord.
+/// Action ID for the "fork from the focused message" chord.
 ///
 /// Bound by default to `b`. Live only in transcript-focus mode, like
 /// [`ACTION_COPY_MESSAGE`]: the frontend gates it on the transcript being
 /// focused, so with the editor focused `b` types normally. Pressing it
-/// prefills the editor with the focused user message and arms a branch
-/// anchor; submitting rebuilds the session at that message's parent.
-pub const ACTION_BRANCH_MESSAGE: &str = "aj.transcript.branch_message";
+/// prefills the editor with the focused user message and arms a fork
+/// anchor. Submitting creates a thread at that message's parent.
+pub const ACTION_FORK_MESSAGE: &str = "aj.transcript.fork_message";
 
 /// Action ID for the "clear the selected project override" chord in
 /// the project settings window.
@@ -337,39 +337,35 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
         "Switch prompt history between this project and all",
     ),
     (ACTION_HISTORY_OPEN, "ctrl+r", "Open prompt-history search"),
-    (ACTION_AGENT_PICKER, "alt+a", "Open agent picker"),
-    (
-        ACTION_SIDEBAR_TOGGLE,
-        "alt+s",
-        "Show or hide the session sidebar",
-    ),
+    (ACTION_AGENT_VIEW, "alt+a", "Open agent view"),
+    (ACTION_SIDEBAR_TOGGLE, "alt+s", "Show or hide the sidebar"),
     (
         ACTION_SIDEBAR_FOLD,
         "alt+m",
         "Fold or unfold the focused session's host",
     ),
-    (ACTION_SESSION_NEXT, "alt+j", "Focus the next session"),
-    (ACTION_SESSION_PREV, "alt+k", "Focus the previous session"),
+    (ACTION_THREAD_NEXT, "alt+j", "Focus the next thread"),
+    (ACTION_THREAD_PREV, "alt+k", "Focus the previous thread"),
     (
         ACTION_SESSION_NEW,
         "alt+n",
         "Create and focus a new session",
     ),
-    (ACTION_SESSION_TAG, "alt+r", "Tag the focused session"),
+    (ACTION_THREAD_TAG, "alt+r", "Tag the focused thread"),
     (
-        ACTION_SESSION_ARCHIVE,
+        ACTION_THREAD_ARCHIVE,
         "alt+h",
-        "Archive or unarchive the focused session",
+        "Archive or unarchive the focused thread",
     ),
     (
         ACTION_SIDEBAR_ARCHIVED,
         "alt+u",
-        "Show or hide archived sessions in the sidebar",
+        "Show or hide archived sessions and threads in the sidebar",
     ),
     (
-        ACTION_SESSION_TOGGLE_ARCHIVED,
+        ACTION_THREAD_TOGGLE_ARCHIVED,
         "ctrl+t",
-        "Show or hide archived sessions in the session list",
+        "Show or hide archived sessions and threads in the thread list",
     ),
     (
         ACTION_AGENT_TOGGLE_SCOPE,
@@ -417,11 +413,7 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
         "Focus the transcript to step through past messages",
     ),
     (ACTION_COPY_MESSAGE, "y", "Copy the focused message"),
-    (
-        ACTION_BRANCH_MESSAGE,
-        "b",
-        "Branch from the focused message",
-    ),
+    (ACTION_FORK_MESSAGE, "b", "Fork from the focused message"),
     (
         ACTION_SETTINGS_CLEAR,
         "ctrl+x",

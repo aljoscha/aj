@@ -139,7 +139,7 @@ fn a_mixed_model_session_totals_the_sum_of_its_per_response_costs() {
 
     let (_dir, log) = log_with(vec![on_dear, on_cheap]);
     let stats = log.stats().unwrap();
-    let rows = digest(&to_wire(&stats), None);
+    let rows = digest(&to_wire(&stats), None, None);
 
     assert_eq!(
         row(&rows, "cost"),
@@ -192,7 +192,7 @@ fn a_session_that_burned_tokens_never_reports_zero_cost() {
         ),
     ]);
     let stats = log.stats().unwrap();
-    let rows = digest(&to_wire(&stats), None);
+    let rows = digest(&to_wire(&stats), None, None);
 
     let tokens = row(&rows, "total tokens");
     assert_ne!(

@@ -129,8 +129,17 @@ impl crate::log::StoreHandle {
     /// [`crate::SessionLog::edit_input`]), which is what keeps an edit
     /// from landing between a drain's read of the input and its commit.
     pub(crate) fn save_pending(&self, owner: AgentId, item: Waiting) -> Result<(), SessionError> {
+        let owner = self.held().owner(owner)?;
+        self.save_pending_for(owner, item)
+    }
+
+    pub(crate) fn save_pending_for(
+        &self,
+        owner: (AgentId, i64),
+        item: Waiting,
+    ) -> Result<(), SessionError> {
         let row = row(&item)?;
-        let (id, owner) = (&self.session_id, self.held().owner(owner)?);
+        let id = &self.session_id;
         let saved = self.writable()?.save_pending(id, owner, &row)?;
         if let Some(thread) = saved {
             self.held().hold(thread, item);

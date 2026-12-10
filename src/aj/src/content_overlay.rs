@@ -26,12 +26,12 @@ use std::rc::Rc;
 
 use aj_app::commands::COMMANDS;
 use aj_app::keybindings::{
-    ACTION_AGENT_PICKER, ACTION_BRANCH_MESSAGE, ACTION_CHAT_PAGE_DOWN, ACTION_CHAT_PAGE_UP,
-    ACTION_CHAT_SCROLL_BOTTOM, ACTION_CHAT_SCROLL_TOP, ACTION_CLIPBOARD_PASTE_IMAGE,
-    ACTION_COPY_MESSAGE, ACTION_DEQUEUE, ACTION_HISTORY_OPEN, ACTION_PALETTE_OPEN,
-    ACTION_SESSION_NEW, ACTION_SESSION_NEXT, ACTION_SESSION_PREV, ACTION_SIDEBAR_ARCHIVED,
-    ACTION_SIDEBAR_FOLD, ACTION_SIDEBAR_TOGGLE, ACTION_SUBMIT_STEERING, ACTION_THINKING_TOGGLE,
-    ACTION_TOOLS_EXPAND, ACTION_TRANSCRIPT_FOCUS, AJ_KEYBINDINGS, action_shortcut,
+    ACTION_AGENT_VIEW, ACTION_CHAT_PAGE_DOWN, ACTION_CHAT_PAGE_UP, ACTION_CHAT_SCROLL_BOTTOM,
+    ACTION_CHAT_SCROLL_TOP, ACTION_CLIPBOARD_PASTE_IMAGE, ACTION_COPY_MESSAGE, ACTION_DEQUEUE,
+    ACTION_FORK_MESSAGE, ACTION_HISTORY_OPEN, ACTION_PALETTE_OPEN, ACTION_SESSION_NEW,
+    ACTION_SIDEBAR_ARCHIVED, ACTION_SIDEBAR_FOLD, ACTION_SIDEBAR_TOGGLE, ACTION_SUBMIT_STEERING,
+    ACTION_THINKING_TOGGLE, ACTION_THREAD_NEXT, ACTION_THREAD_PREV, ACTION_TOOLS_EXPAND,
+    ACTION_TRANSCRIPT_FOCUS, AJ_KEYBINDINGS, action_shortcut,
 };
 use aj_app::theme::{Theme, ThemeColor};
 use aj_app::usage::{ProviderUsageStatus, UsageOutcome, format_window_status, now_unix_ms};
@@ -286,20 +286,20 @@ const COMPOSE_GLOBAL_ACTIONS: &[&str] = &[
     ACTION_THINKING_TOGGLE,
     ACTION_TOOLS_EXPAND,
     ACTION_HISTORY_OPEN,
-    ACTION_AGENT_PICKER,
+    ACTION_AGENT_VIEW,
     ACTION_SUBMIT_STEERING,
     ACTION_DEQUEUE,
     ACTION_SIDEBAR_TOGGLE,
     ACTION_SIDEBAR_FOLD,
-    ACTION_SESSION_NEXT,
-    ACTION_SESSION_PREV,
+    ACTION_THREAD_NEXT,
+    ACTION_THREAD_PREV,
     ACTION_SESSION_NEW,
     ACTION_SIDEBAR_ARCHIVED,
 ];
 
 /// The chat-scroll and transcript-navigation chords listed under the help
 /// page's second section.
-/// `ACTION_COPY_MESSAGE` and `ACTION_BRANCH_MESSAGE` live in transcript-focus
+/// `ACTION_COPY_MESSAGE` and `ACTION_FORK_MESSAGE` live in transcript-focus
 /// mode, so they belong with the transcript keys rather than the compose-time
 /// chords.
 ///
@@ -315,7 +315,7 @@ const SCROLL_NAV_ACTIONS: &[&str] = &[
     ACTION_CHAT_SCROLL_BOTTOM,
     ACTION_TRANSCRIPT_FOCUS,
     ACTION_COPY_MESSAGE,
-    ACTION_BRANCH_MESSAGE,
+    ACTION_FORK_MESSAGE,
 ];
 
 /// One line of the help page before layout: a colored section heading, a
@@ -766,9 +766,15 @@ pub(crate) fn usage_rows(
 /// are split into numbered continuation rows before they reach [`RichText`](vaxis::vxfw::RichText).
 /// This keeps every valid pair distinguishable and terminal-inert while
 /// bounding the work and height of each unbounded [`ListView`] child.
-pub(crate) fn session_info_rows(stats: &SessionInfo, tag: Option<&str>) -> Vec<Row> {
+pub(crate) fn session_info_rows(
+    stats: &SessionInfo,
+    tag: Option<&str>,
+    thread: Option<(i64, Option<&str>)>,
+) -> Vec<Row> {
     let tag = tag.map(one_line);
-    let rows = aj_app::session_info::digest(stats, tag.as_deref());
+    let thread_tag = thread.and_then(|(_, tag)| tag).map(one_line);
+    let thread = thread.map(|(id, _)| (id, thread_tag.as_deref()));
+    let rows = aj_app::session_info::digest(stats, tag.as_deref(), thread);
     let key_width = rows
         .iter()
         .filter_map(|row| match row {
@@ -862,7 +868,7 @@ mod tests {
     use aj_app::keybindings::ACTION_PALETTE_OPEN;
     use aj_app::theme::ColorMode;
     use aj_models::types::{Usage, UsageCost};
-    use aj_wire::{BranchSettings, RecordedModel, UsageBucket};
+    use aj_wire::{RecordedModel, ThreadSettings, UsageBucket};
     use vaxis::cell::Color;
     use vaxis::gwidth::Method;
 
@@ -1069,8 +1075,8 @@ mod tests {
         for id in [
             ACTION_SIDEBAR_TOGGLE,
             ACTION_SIDEBAR_FOLD,
-            ACTION_SESSION_NEXT,
-            ACTION_SESSION_PREV,
+            ACTION_THREAD_NEXT,
+            ACTION_THREAD_PREV,
             ACTION_SESSION_NEW,
             ACTION_SIDEBAR_ARCHIVED,
         ] {
@@ -1101,10 +1107,10 @@ mod tests {
             "wheel row present"
         );
         let (key, desc) =
-            global_chord(ACTION_BRANCH_MESSAGE).expect("branch action in the keybinding table");
+            global_chord(ACTION_FORK_MESSAGE).expect("thread action in the keybinding table");
         assert!(
             row_containing(&rows, desc).contains(&key),
-            "branch action must carry the resolved label {key:?}"
+            "thread action must carry the resolved label {key:?}"
         );
     }
 
@@ -1706,15 +1712,15 @@ mod tests {
                 unpriced_responses: 0,
             }],
             compaction_usage: Usage::default(),
-            settings: BranchSettings {
+            settings: ThreadSettings {
                 model: Some(RecordedModel {
                     api: "anthropic".to_string(),
                     name: "claude-sonnet-4-5".to_string(),
                 }),
                 thinking: Some("medium".to_string()),
-                ..BranchSettings::default()
+                ..ThreadSettings::default()
             },
-            session_env: None,
+            thread_env: None,
         }
     }
 
@@ -1723,7 +1729,7 @@ mod tests {
     /// untagged session keeps the same shape and says so.
     #[test]
     fn the_tag_row_sits_beside_the_id_row_without_replacing_it() {
-        let rows = session_info_rows(&sample_stats(), Some("fix-auth"));
+        let rows = session_info_rows(&sample_stats(), Some("fix-auth"), None);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         let id_at = texts
             .iter()
@@ -1735,7 +1741,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a tag row: {texts:?}"));
         assert_eq!(tag_at, id_at + 1, "the tag row follows the id: {texts:?}");
 
-        let untagged: Vec<String> = session_info_rows(&sample_stats(), None)
+        let untagged: Vec<String> = session_info_rows(&sample_stats(), None, None)
             .iter()
             .map(row_text)
             .collect();
@@ -1748,15 +1754,39 @@ mod tests {
     }
 
     #[test]
+    fn thread_info_label_is_terminal_inert() {
+        let rows = session_info_rows(
+            &sample_stats(),
+            Some("group"),
+            Some((19, Some("retry\rhandling"))),
+        );
+        let text = rows_text(&rows);
+        assert!(text.contains("#19"));
+        assert!(text.contains("retryhandling"), "{text}");
+        assert!(!text.contains('\r'));
+        let mut overlay = ContentOverlay::new(rows);
+        let surface = overlay.draw(&draw_ctx(120, 100));
+        let painted = crate::test_support::rows(&surface).join("\n");
+        assert!(
+            painted.contains("Thread settings") && painted.contains("Session usage"),
+            "{painted}"
+        );
+        assert!(
+            painted.contains("#19") && painted.contains("retryhandling"),
+            "{painted}"
+        );
+    }
+
+    #[test]
     fn session_info_rows_render_identity_counts_and_tools() {
-        let rows = session_info_rows(&sample_stats(), Some("fix-auth"));
+        let rows = session_info_rows(&sample_stats(), Some("fix-auth"), None);
         let blob = rows_text(&rows);
         assert!(blob.contains("2026-06-19-14-22-03-512"), "{blob}");
         assert!(blob.contains("home-u-proj"), "{blob}");
         assert!(blob.contains("anthropic / claude-sonnet-4-5"), "{blob}");
         assert!(blob.contains("48 KB"), "{blob}");
         assert!(blob.contains("read_file"), "{blob}");
-        assert!(blob.contains("Tool calls (31)"), "{blob}");
+        assert!(blob.contains("Session tool calls (31)"), "{blob}");
         assert!(blob.contains("total tokens"), "{blob}");
         assert!(blob.contains("$0.3300"), "{blob}");
         let breakdown = row_containing(&rows, "3750 tokens · $0.3300");
@@ -1778,12 +1808,12 @@ mod tests {
         );
 
         // The blank spacer between sections occupies a real line: the row
-        // before the "Settings" header is a single space, not the empty
+        // before the "Thread settings" header is a single space, not the empty
         // string. An empty `RichText` collapses to zero height in the
         // `ListView`, so a single-space line is what keeps the gap visible.
         let settings = texts
             .iter()
-            .position(|t| t == "Settings")
+            .position(|t| t == "Thread settings")
             .expect("Settings header present");
         assert!(settings >= 1, "Settings not first: {texts:?}");
         assert_eq!(
@@ -1799,9 +1829,11 @@ mod tests {
     /// key cannot push the neighboring identity value behind unbounded padding.
     #[test]
     fn session_info_rows_render_only_the_recorded_environment() {
-        let without_env = session_info_rows(&sample_stats(), None);
+        let without_env = session_info_rows(&sample_stats(), None, None);
         assert!(
-            !without_env.iter().any(|row| row_text(row) == "Env"),
+            !without_env
+                .iter()
+                .any(|row| row_text(row) == "Thread environment"),
             "an absent environment rendered a section: {:?}",
             without_env.iter().map(row_text).collect::<Vec<_>>(),
         );
@@ -1811,7 +1843,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\u{200d}");
         let long_key = "Z".repeat(2_048);
-        stats.session_env = Some(std::collections::BTreeMap::from([
+        stats.thread_env = Some(std::collections::BTreeMap::from([
             ("BEADS_ACTOR".to_string(), "azurite ".to_string()),
             ("COMBINED_e\u{301}".to_string(), "plain".to_string()),
             ("DISTINCT_NEWLINE".to_string(), "A\nB".to_string()),
@@ -1826,19 +1858,19 @@ mod tests {
             ("ZWJ".to_string(), long_zwj_grapheme),
             (long_key.clone(), "long-key-value".to_string()),
         ]));
-        let rows = session_info_rows(&stats, None);
+        let rows = session_info_rows(&stats, None, None);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         let settings = texts
             .iter()
-            .position(|row| row == "Settings")
+            .position(|row| row == "Thread settings")
             .expect("Settings section");
         let env = texts
             .iter()
-            .position(|row| row == "Env")
+            .position(|row| row == "Thread environment")
             .expect("Env section");
         let activity = texts
             .iter()
-            .position(|row| row == "Activity")
+            .position(|row| row == "Session activity")
             .expect("Activity section");
 
         assert!(settings < env && env < activity, "section order: {texts:?}");
@@ -1987,17 +2019,17 @@ mod tests {
             );
         }
         let mut stats = sample_stats();
-        stats.session_env = Some(env);
+        stats.thread_env = Some(env);
 
-        let rows = session_info_rows(&stats, None);
+        let rows = session_info_rows(&stats, None, None);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         let env = texts
             .iter()
-            .position(|row| row == "Env")
+            .position(|row| row == "Thread environment")
             .expect("Env section");
         let activity = texts
             .iter()
-            .position(|row| row == "Activity")
+            .position(|row| row == "Session activity")
             .expect("Activity section");
         let env_rows = &rows[env + 1..activity - 1];
         let env_texts = &texts[env + 1..activity - 1];
@@ -2259,7 +2291,8 @@ mod tests {
             &test_styles(),
         );
         let stats = sample_stats();
-        let session = session_info_rows(&stats, Some("VALUE continues inside its own column"));
+        let session =
+            session_info_rows(&stats, Some("VALUE continues inside its own column"), None);
         let session_row = session
             .into_iter()
             .find(|row| row.spans().any(|span| span.text.starts_with("VALUE")))
@@ -2313,7 +2346,7 @@ mod tests {
     fn a_control_character_in_a_peer_tag_never_reaches_a_row() {
         use vaxis::vxfw::Widget;
 
-        let rows = session_info_rows(&sample_stats(), Some("ab\rcd"));
+        let rows = session_info_rows(&sample_stats(), Some("ab\rcd"), None);
         let blob = rows_text(&rows);
         assert!(!blob.contains('\r'), "the label is folded: {blob:?}");
         assert!(blob.contains("abcd"), "and it is still the label: {blob:?}");

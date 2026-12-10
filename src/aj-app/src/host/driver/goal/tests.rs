@@ -181,7 +181,17 @@ async fn queued_goal_mutations_cannot_undo_the_users_clear_or_cancel() {
         }
         let host = host(&dir, responses);
         let id = host.create().await.unwrap();
-        let session = Arc::clone(&host.inner.sessions.lock().await.get(&id).unwrap().session);
+        let session = Arc::clone(
+            &host
+                .inner
+                .sessions
+                .lock()
+                .await
+                .get(&id)
+                .unwrap()
+                .initial
+                .session,
+        );
         let weak = Arc::downgrade(&session);
         let inference_session = std::sync::Weak::clone(&weak);
         let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));

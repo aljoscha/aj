@@ -132,7 +132,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "CREATE INDEX entries_run_end ON entries(thread) WHERE type = 'sub_agent_end';",
     ),
     ("003-entry-text", ENTRY_TEXT_003),
+    ("004-branch-annotations", BRANCH_ANNOTATIONS_004),
 ];
+
+const BRANCH_ANNOTATIONS_004: &str = r#"
+ALTER TABLE threads ADD COLUMN label TEXT
+    CHECK (label IS NULL OR length(CAST(label AS BLOB)) BETWEEN 1 AND 80);
+ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0
+    CHECK (archived IN (0, 1));
+CREATE INDEX entries_directory ON entries(
+    session, seq, entry_id, CASE WHEN json_valid(entry) THEN json_extract(entry, '$.timestamp') END
+);
+"#;
 
 /// A full-text index over what users and assistants said: the text blocks
 /// of each `user` and `assistant` entry, joined by a blank line, in one row
@@ -608,9 +619,146 @@ impl SqliteStore {
         })
     }
 
+    /// Capture annotations, topology and entries in one SQLite read snapshot.
+    pub(crate) fn export_interchange(
+        &self,
+        id: &str,
+    ) -> Result<crate::jsonl::Interchange, SqliteError> {
+        use crate::jsonl::{ExportThread, Header, Interchange, OwnedEntry};
+        let _snapshot = self.connection.unchecked_transaction()?;
+        let session = self
+            .session(id)?
+            .ok_or_else(|| SqliteError::SessionNotFound(id.into()))?;
+        let annotations = self.connection.query_row(
+            "SELECT label, archived FROM sessions WHERE id = ?1",
+            [session],
+            |r| {
+                Ok(SessionAnnotations {
+                    tag: r.get(0)?,
+                    archived: r.get(1)?,
+                })
+            },
+        )?;
+        let mut threads = Vec::new();
+        let rows = self.threads(id)?;
+        let local: std::collections::HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                (
+                    row.id,
+                    i64::try_from(index).expect("thread count fits SQLite") + 1,
+                )
+            })
+            .collect();
+        for row in rows {
+            let (kind, agent) = thread_kind(row.owner);
+            let (tag, archived) = self.connection.query_row(
+                "SELECT label, archived FROM threads WHERE id = ?1",
+                [row.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            threads.push(ExportThread {
+                id: local[&row.id],
+                kind: kind.into(),
+                agent,
+                parent: row.parent.map(|(parent, at)| (local[&parent], at)),
+                tag,
+                archived,
+            });
+        }
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT thread, entry FROM entries WHERE session = ?1 ORDER BY seq")?;
+        let mut rows = statement.query([session])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(OwnedEntry {
+                thread: local[&row.get::<_, i64>(0)?],
+                entry: parse_entry(&row.get::<_, String>(1)?)?,
+            });
+        }
+        Ok(Interchange {
+            header: Header {
+                format: "aj-session".into(),
+                version: 1,
+                entry_count: entries.len(),
+                annotations,
+                threads,
+            },
+            entries,
+        })
+    }
+
+    /// Import validated owned history without live append's turn and pending effects.
+    pub(crate) fn import_interchange(
+        &mut self,
+        id: &str,
+        data: &crate::jsonl::Interchange,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), SqliteError> {
+        validate_session_id(id)?;
+        self.ensure_writable()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if session_row(&tx, &self.project_id, id)?.is_some() {
+            return Err(SqliteError::SessionExists(id.into()));
+        }
+        tx.execute("INSERT INTO sessions (project, name, label, archived, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.project_id, id, data.header.annotations.tag, data.header.annotations.archived, timestamp(updated_at)])?;
+        let session = tx.last_insert_rowid();
+        let mut remap = std::collections::HashMap::new();
+        for thread in &data.header.threads {
+            let parent = thread.parent.map(|(parent, _)| remap[&parent]);
+            let at = thread.parent.map(|(_, at)| integer(at)).transpose()?;
+            tx.execute("INSERT INTO threads (session, kind, agent, parent, forked_at, last_seq, label, archived) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![session, thread.kind, thread.agent.map(limit_integer).transpose()?, parent, at, at.unwrap_or(0), thread.tag, thread.archived])?;
+            remap.insert(thread.id, tx.last_insert_rowid());
+        }
+        let mut metadata = SessionMetadata {
+            id: id.into(),
+            last_seq: 0,
+            updated_at,
+        };
+        {
+            let mut statement = tx.prepare_cached(INSERT_ENTRY)?;
+            for owned in &data.entries {
+                let entry = &owned.entry;
+                let seq = next_seq(&metadata, entry)?;
+                let thread = remap[&owned.thread];
+                let text = serde_json::to_string(entry)?;
+                insert(
+                    &mut statement,
+                    params![
+                        session,
+                        integer(seq)?,
+                        thread,
+                        entry.id,
+                        row_type(entry)?,
+                        text
+                    ],
+                    &metadata,
+                    entry,
+                )?;
+                if threads::ends_thread(entry.thread, seq) {
+                    tx.execute(
+                        "UPDATE threads SET last_seq = ?2 WHERE id = ?1",
+                        params![thread, integer(seq)?],
+                    )?;
+                }
+                metadata.last_seq = seq;
+            }
+        }
+        touch_session(&tx, session, &metadata)?;
+        tx.commit()?;
+        *self.resolved.borrow_mut() = Some((id.into(), session));
+        Ok(())
+    }
+
     /// Atomically import a whole session with its label and archive
     /// marker, or change nothing. The entries are filed by their parent
-    /// links (see [`place`]), which is all an exported file says of its
+    /// links (see [`place`]), which is all a legacy file says of its
     /// threads. Every thread starts idle and no pending row is retired.
     ///
     /// A session identity that exists is refused even when its entries
@@ -819,6 +967,112 @@ impl SqliteStore {
         if changed == 0 {
             return Err(SqliteError::SessionNotFound(session_id.to_owned()));
         }
+        Ok(())
+    }
+
+    /// Main threads only, including named branches without messages. This
+    /// reads each tip's timestamp, not the transcript or sibling activity.
+    pub(crate) fn branches(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::BranchSummary>, SqliteError> {
+        let Some(session) = self.session(session_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.connection.prepare_cached(
+            "WITH child_activity AS (
+                 SELECT parent, MAX(last_seq) AS tip FROM threads
+                 WHERE session = ?1 AND kind = 'sub' GROUP BY parent
+             )
+             SELECT th.id, th.parent, th.forked_at, head.entry_id,
+                    th.label, th.archived, COALESCE(e.seq, th.last_seq),
+                    COALESCE(CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END,
+                        (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first INDEXED BY entries_directory
+                         WHERE first.session = th.session ORDER BY first.seq LIMIT 1),
+                        CASE WHEN s.last_seq = 0 THEN s.updated_at
+                             ELSE '1970-01-01T00:00:00Z' END)
+             FROM threads th INDEXED BY threads_session
+             JOIN sessions s ON s.id = th.session
+             LEFT JOIN child_activity child ON child.parent = th.id
+             LEFT JOIN entries head INDEXED BY entries_directory ON head.session = th.session AND head.seq = th.last_seq
+             LEFT JOIN entries e INDEXED BY entries_directory ON e.session = th.session
+                 AND e.seq = MAX(th.last_seq, COALESCE(child.tip, 0))
+             WHERE th.session = ?1 AND th.kind = 'main' ORDER BY th.id",
+        )?;
+        let mut rows = stmt.query([session])?;
+        let mut branches = Vec::new();
+        while let Some(row) = rows.next()? {
+            let parent = row
+                .get::<_, Option<ThreadId>>(1)?
+                .map(|parent| unsigned_column(row, 2).map(|at| (parent, at)))
+                .transpose()?;
+            let tag: Option<String> = row.get(4)?;
+            validate_tag(tag.as_deref())?;
+            branches.push(crate::BranchSummary {
+                id: row.get(0)?,
+                parent,
+                head: row.get(3)?,
+                tag,
+                archived: row.get(5)?,
+                last_seq: unsigned_column(row, 6)?,
+                last_activity: time_column(row, 7)?,
+            });
+        }
+        Ok(branches)
+    }
+
+    /// Read one Main thread's metadata, refusing foreign or sub-agent threads.
+    pub(crate) fn branch_annotations(
+        &self,
+        session_id: &str,
+        branch: ThreadId,
+    ) -> Result<SessionAnnotations, SqliteError> {
+        let session = self
+            .session(session_id)?
+            .ok_or_else(|| SqliteError::SessionNotFound(session_id.into()))?;
+        let annotations = self
+            .connection
+            .query_row(
+                "SELECT label, archived FROM threads
+             WHERE session = ?1 AND id = ?2 AND kind = 'main'",
+                params![session, branch],
+                |row| {
+                    Ok(SessionAnnotations {
+                        tag: row.get(0)?,
+                        archived: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                SqliteError::Invalid(format!("session {session_id:?} has no branch {branch}"))
+            })?;
+        validate_tag(annotations.tag.as_deref())?;
+        Ok(annotations)
+    }
+
+    /// Set branch metadata without changing its activity or the session tag.
+    pub(crate) fn set_branch_tag(
+        &self,
+        session: &str,
+        branch: ThreadId,
+        tag: Option<&str>,
+    ) -> Result<(), SqliteError> {
+        let write = self.begin(session, Utc::now())?;
+        write.set_branch_tag(branch, tag)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn set_branch_archived(
+        &self,
+        session: &str,
+        branch: ThreadId,
+        archived: bool,
+    ) -> Result<(), SqliteError> {
+        let write = self.begin(session, Utc::now())?;
+        write.set_branch_archived(branch, archived)?;
+        write.commit()?;
         Ok(())
     }
 
@@ -2192,6 +2446,47 @@ fn serialize(entries: &[&LogEntry]) -> Result<Vec<String>, SqliteError> {
 }
 
 impl Write<'_> {
+    /// Name a Main thread, including one created by this transaction.
+    pub(crate) fn set_branch_tag(
+        &self,
+        branch: ThreadId,
+        tag: Option<&str>,
+    ) -> Result<(), SqliteError> {
+        validate_tag(tag)?;
+        self.annotate_branch(branch, "label", &tag)
+    }
+
+    /// Archive a Main thread, including one created by this transaction.
+    pub(crate) fn set_branch_archived(
+        &self,
+        branch: ThreadId,
+        archived: bool,
+    ) -> Result<(), SqliteError> {
+        self.annotate_branch(branch, "archived", &archived)
+    }
+
+    fn annotate_branch(
+        &self,
+        branch: ThreadId,
+        column: &str,
+        value: &dyn rusqlite::ToSql,
+    ) -> Result<(), SqliteError> {
+        let changed = self.tx.execute(
+            &format!(
+                "UPDATE threads SET {column} = ?3
+                      WHERE session = ?1 AND id = ?2 AND kind = 'main'"
+            ),
+            params![self.session, branch, value],
+        )?;
+        if changed == 0 {
+            return Err(SqliteError::Invalid(format!(
+                "session {:?} has no branch {branch}",
+                self.metadata.id
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a main thread that continues from no entry: the first
     /// thread of a session. It holds no entry yet.
     pub(crate) fn root(&self) -> Result<ThreadId, SqliteError> {
@@ -2428,7 +2723,7 @@ struct Parent {
 }
 
 /// Decide where an imported `entry` goes, inside the import's
-/// transaction. An exported file names no threads, so an import derives
+/// transaction. A legacy file names no threads, so its import derives
 /// them from the parent links. No live write does.
 ///
 /// `first` says the session holds no entry yet. Only then may an entry
@@ -2872,6 +3167,227 @@ mod tests {
             Err(SqliteError::ReadOnly)
         ));
         assert_eq!(reader.annotations("s").unwrap(), expected);
+    }
+
+    #[test]
+    fn branch_annotations_are_isolated_and_empty_branches_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "p");
+        let main = create(&mut store, &plain("root", None));
+        store.set_tag("s", Some("session group")).unwrap();
+        let write = store.begin("s", time()).unwrap();
+        let branch = write.fork(main, 1).unwrap();
+        write.set_branch_tag(branch, Some("alternative")).unwrap();
+        write.set_branch_archived(branch, true).unwrap();
+        let child = write.start_run(1, main, 1).unwrap();
+        write.commit().unwrap();
+        let original_metadata = store.session_metadata("s").unwrap();
+        let branches = store.branches("s").unwrap();
+        assert_eq!(branches.len(), 2, "children are not sidebar branches");
+        assert_eq!(branches[0].id, main);
+        assert_eq!(branches[0].tag, None);
+        assert!(!branches[0].archived);
+        assert_eq!(branches[1].id, branch);
+        assert_eq!(branches[1].parent, Some((main, 1)));
+        assert_eq!(branches[1].head.as_deref(), Some("root"));
+        assert_eq!(branches[1].tag.as_deref(), Some("alternative"));
+        assert!(branches[1].archived);
+        assert_eq!(branches[1].last_activity, time());
+        assert_eq!(branches[1].last_seq, 1);
+        assert_eq!(ids(&store, "s"), ["root"], "naming adds no entry");
+
+        store.set_branch_tag("s", main, Some("original")).unwrap();
+        store.set_branch_tag("s", branch, None).unwrap();
+        store.set_branch_archived("s", branch, false).unwrap();
+        assert_eq!(store.session_metadata("s").unwrap(), original_metadata);
+        assert_eq!(
+            store.annotations("s").unwrap().tag.as_deref(),
+            Some("session group")
+        );
+        let after = store.branches("s").unwrap();
+        assert_eq!(after[0].tag.as_deref(), Some("original"));
+        assert_eq!(after[1].tag, None);
+        assert!(!after[1].archived);
+
+        store
+            .import_session(
+                "other",
+                &[&plain("other-root", None)],
+                time(),
+                &Default::default(),
+            )
+            .unwrap();
+        for invalid in [child, i64::MAX] {
+            assert!(store.branch_annotations("s", invalid).is_err());
+            assert!(store.set_branch_tag("s", invalid, Some("wrong")).is_err());
+            assert!(store.set_branch_archived("s", invalid, true).is_err());
+        }
+        assert!(
+            store
+                .set_branch_tag("other", main, Some("wrong session"))
+                .is_err()
+        );
+        assert!(store.branch_annotations("other", main).is_err());
+        assert!(store.set_branch_archived("other", main, true).is_err());
+        assert!(
+            store
+                .set_branch_tag("s", main, Some(" not normalized "))
+                .is_err()
+        );
+        assert_eq!(store.branches("s").unwrap(), after);
+
+        let reader =
+            SqliteStore::open_project_read_only(&dir.path().join("sessions.sqlite3"), "p").unwrap();
+        assert_eq!(reader.branches("s").unwrap(), after);
+        assert!(matches!(
+            reader.set_branch_tag("s", main, None),
+            Err(SqliteError::ReadOnly)
+        ));
+        assert!(matches!(
+            reader.set_branch_archived("s", main, true),
+            Err(SqliteError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn branch_activity_includes_owned_children_without_moving_the_main_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "p");
+        let main = create(&mut store, &plain("root", None));
+        let write = store.begin("s", time()).unwrap();
+        let sibling = write.fork(main, 1).unwrap();
+        let child = write.start_run(1, main, 1).unwrap();
+        write.commit().unwrap();
+        let mut report = plain("child-output", Some("root"));
+        report.thread = ThreadKind::Sub;
+        report.agent_id = Some(1);
+        report.timestamp = Some(time() + chrono::Duration::seconds(1));
+        append(&store, child, &[&report]).unwrap();
+        let rows = store.branches("s").unwrap();
+        let owner = rows.iter().find(|row| row.id == main).unwrap();
+        let sibling = rows.iter().find(|row| row.id == sibling).unwrap();
+        assert_eq!(owner.head.as_deref(), Some("root"));
+        assert_eq!(owner.last_seq, 2);
+        assert_eq!(owner.last_activity, report.timestamp.unwrap());
+        assert_eq!(sibling.last_seq, 1);
+        assert_eq!(sibling.last_activity, time());
+    }
+
+    #[test]
+    fn branch_creation_and_annotations_commit_or_roll_back_together() {
+        let store = SqliteStore::in_memory("p").unwrap();
+        let write = store
+            .begin_session("s", &Default::default(), time())
+            .unwrap();
+        let root = write.root().unwrap();
+        write
+            .set_branch_tag(root, Some("named without a prompt"))
+            .unwrap();
+        write.commit().unwrap();
+        let branches = store.branches("s").unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].id, root);
+        assert_eq!(branches[0].tag.as_deref(), Some("named without a prompt"));
+        assert_eq!(branches[0].head, None);
+        assert_eq!(branches[0].last_seq, 0);
+        assert_eq!(branches[0].last_activity, time());
+        assert!(store.full_entries("s").unwrap().is_empty());
+
+        let mut write = store.begin("s", time()).unwrap();
+        write.append(root, &[&plain("root", None)]).unwrap();
+        write.commit().unwrap();
+        let before = store.branches("s").unwrap();
+        let write = store.begin("s", time()).unwrap();
+        let fork = write.fork(root, 1).unwrap();
+        assert!(write.set_branch_tag(fork, Some("\ninvalid\n")).is_err());
+        drop(write);
+        assert_eq!(store.branches("s").unwrap(), before);
+        assert_eq!(store.threads("s").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn branch_listing_does_not_follow_sibling_activity_or_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = crate::ProjectSessions::for_project(
+            dir.path().join("sessions.sqlite3"),
+            dir.path().join("legacy"),
+            "p".into(),
+        );
+        assert!(persistence.branches("s").unwrap().is_empty());
+        assert!(!persistence.sqlite_path().exists());
+        let mut store = open(dir.path(), "p");
+        let mut root = plain("root", None);
+        root.timestamp = None;
+        let main = create(&mut store, &root);
+        let write = store.begin("s", time()).unwrap();
+        let fork = write.fork(main, 1).unwrap();
+        write.set_branch_tag(fork, Some("fork")).unwrap();
+        write.commit().unwrap();
+        let original = persistence.branches("s").unwrap()[0].clone();
+        assert_eq!(original.last_activity, DateTime::<Utc>::UNIX_EPOCH);
+        let mut later = plain("later", Some("root"));
+        later.timestamp = Some(time() + chrono::Duration::hours(1));
+        append(&store, fork, &[&later]).unwrap();
+        let before = std::fs::read(persistence.sqlite_path()).unwrap();
+        let metadata = store.session_metadata("s").unwrap();
+        let branches = persistence.branches("s").unwrap();
+        assert_eq!(
+            persistence.read_branch_tag("s", fork).unwrap().as_deref(),
+            Some("fork")
+        );
+        assert!(!persistence.read_branch_archived("s", fork).unwrap());
+        assert_eq!(branches[0], original);
+        assert_eq!(branches[1].last_activity, later.timestamp.unwrap());
+        assert_eq!(branches[1].head.as_deref(), Some("later"));
+        assert_eq!(branches[1].last_seq, 2);
+        assert_eq!(store.session_metadata("s").unwrap(), metadata);
+        assert_eq!(std::fs::read(persistence.sqlite_path()).unwrap(), before);
+        assert!(!persistence.sessions_dir().exists());
+        assert!(persistence.branches("../bad").is_err());
+    }
+
+    #[test]
+    fn branch_annotation_migration_preserves_existing_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        let previous = &MIGRATIONS[..3];
+        for (_, sql) in previous {
+            connection.execute_batch(sql).unwrap();
+        }
+        connection
+            .pragma_update(None, "user_version", i64::try_from(previous.len()).unwrap())
+            .unwrap();
+        connection
+            .pragma_update(None, "application_id", fingerprint(previous))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO sessions (project, name, updated_at) VALUES ('p', 's', ?1)",
+                [timestamp(time())],
+            )
+            .unwrap();
+        let session = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO threads (session, kind, last_seq) VALUES (?1, 'main', 0)",
+                [session],
+            )
+            .unwrap();
+        let main = connection.last_insert_rowid();
+        drop(connection);
+        let store = SqliteStore::open_project(&path, "p").unwrap();
+        let branches = store.branches("s").unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].id, main);
+        assert_eq!(branches[0].tag, None);
+        assert!(!branches[0].archived);
+        assert_eq!(branches[0].head, None);
+        store.set_branch_tag("s", main, Some("migrated")).unwrap();
+        assert_eq!(
+            store.branches("s").unwrap()[0].tag.as_deref(),
+            Some("migrated")
+        );
     }
 
     fn owned(
@@ -3596,7 +4112,10 @@ mod tests {
             .connection
             .execute_batch(
                 "DROP TRIGGER entry_text_insert; DROP TRIGGER entry_text_delete;
-                 DROP TABLE entry_text;",
+                 DROP TABLE entry_text;
+                 DROP INDEX entries_directory;
+                 ALTER TABLE threads DROP COLUMN label;
+                 ALTER TABLE threads DROP COLUMN archived;",
             )
             .unwrap();
         let before = &MIGRATIONS[..2];
@@ -3630,6 +4149,7 @@ mod tests {
             ("001-initial", 300_317_207),
             ("002-run-end-index", 1983080975),
             ("003-entry-text", 1061672697),
+            ("004-branch-annotations", 1321727795),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

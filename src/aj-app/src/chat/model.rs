@@ -67,13 +67,13 @@ pub enum EntryKind {
 #[derive(Debug)]
 pub struct UserEntry {
     /// Id of the originating user `AgentMessage`, which is also its log
-    /// entry id, used to anchor branch operations. `Some` for a row
+    /// entry id, used to anchor thread operations. `Some` for a row
     /// shown from an entry, which every stored message is.
     pub message_id: Option<String>,
     /// The authoritative wire content blocks.
     pub content: Vec<UserContent>,
-    /// Recorded branch context carried by this message, absent on older hosts.
-    pub branch_settings: Option<aj_wire::BranchSettings>,
+    /// Recorded thread context carried by this message, absent on older hosts.
+    pub branch_settings: Option<aj_wire::ThreadSettings>,
 }
 
 impl UserEntry {
@@ -496,7 +496,10 @@ pub struct AgentEntry {
 /// The chat view's data model. Mutated only by [`crate::chat::reduce`]
 /// and the explicit setters here. Views read it at draw time.
 pub struct ChatState {
-    /// Authoritative branch-local Main goal from the host state snapshot.
+    /// Permanent thread identity assigned by the client. Unlike reconstructible
+    /// history, it survives detachment so a retained view can keep its editor.
+    pub(crate) bound_thread: Option<i64>,
+    /// Authoritative thread-local Main goal from the host state snapshot.
     pub goal: Option<Goal>,
     /// Presentation-only origin for extrapolating an active Main goal between
     /// host snapshots. Never written back to the goal or its persisted usage.
@@ -562,6 +565,7 @@ impl ChatState {
         let mut transcripts = HashMap::new();
         transcripts.insert(AgentId::Main, Transcript::default());
         Self {
+            bound_thread: None,
             goal: None,
             goal_clock: None,
             transcripts,
@@ -1114,10 +1118,15 @@ impl ChatState {
         }
     }
 
-    /// Drop everything the frame stream built.
+    /// The permanent thread assigned to this view, retained across history resets.
+    pub fn bound_thread(&self) -> Option<i64> {
+        self.bound_thread
+    }
+
+    /// Drop the history and transient activity the frame stream built.
     ///
     /// A client calls this when it adopts a different epoch for the session
-    /// (a head switch to another branch, a host restart).
+    /// after a host restart, or discards detached history.
     /// Nothing it derived from the old epoch's entries describes the
     /// history it is about to be served, so the fold restarts from the full
     /// backfill.

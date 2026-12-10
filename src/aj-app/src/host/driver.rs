@@ -1,30 +1,19 @@
-//! The per-session driver: one task per live session, owning what the
-//! interactive drive loop owns today.
+//! One driver per live thread. Its agent, turns, goal and registries stay
+//! bound to that Main thread for their lifetime. Client navigation never
+//! mutates them.
 //!
-//! It is the session's single writer. The turn set and the published
-//! status are plain fields here rather than shared state, and every mutation arrives as a [`Request`], so a command can
-//! never race a turn's own bookkeeping. Reads that need none of that (an
-//! attach, a session list) go straight to [`LiveSession::status`] instead
-//! of round-tripping through this task, which matters because the task can
-//! be busy for the length of a head switch.
-//!
-//! It is also the session's single publisher. Frames leave here in one
-//! order, which is what makes "live `entries` frames reach a stream in
-//! strictly increasing seq order" true by construction. Every append to a
-//! hosted log goes through the session's journal, which sends what the
-//! append publishes under the lock that appended. This task learns of an
-//! entry only from that stream, in [`Driver::on_committed`], so it
-//! publishes positions in the order they were committed. A write this task
-//! makes itself (a settings change, a goal record) takes the same path.
+//! The session's shared journal serializes writes and synchronously delivers
+//! each thread's visible commits before returning to the writer. This driver
+//! publishes them in order for its thread address. Sibling drivers progress
+//! independently. Network delivery never holds a store lock.
 //!
 //! **Request ordering.** Requests are answered one at a time in arrival
 //! order: the loop awaits a command's completion before taking the next.
 //! A caller that got its acceptance therefore knows every command accepted
 //! before it has already taken effect, which is what lets a client sequence
 //! gestures (a settings change and then the prompt that should run under it)
-//! without a barrier of its own. The cost is that a slow command (a head
-//! switch) delays every other client's, which is why refusals are cheap and
-//! independent reads bypass this task entirely.
+//! without a barrier of its own. A slow command delays commands to this
+//! thread, not its siblings. Independent reads bypass the driver.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,68 +30,16 @@ use tokio::sync::oneshot;
 
 use crate::host::live::{self, LiveSession, ReleaseOutcome, Request, settings_of};
 use crate::host::{
-    Command, CommandOutcome, HeadTarget, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp,
-    SettingsAxis, SettingsChange, mint_epoch, persistence_failure_message,
+    Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp, SettingsAxis,
+    SettingsChange, persistence_failure_message,
 };
 use crate::settings::{ConfirmOutcome, PersistAction};
 use crate::turn::{Joined, TurnStart, Turns, running_work_counts};
 
-mod goal;
+pub(super) mod goal;
 
 #[cfg(test)]
 mod compaction_tests;
-
-/// Resolve a head target against `log` to the entry the head moves to.
-///
-/// A `before` target answers its entry's parent, which is what makes a branch
-/// replace the message it was taken from rather than continue after it. An
-/// entry the session does not have is a 404, and one with no parent is refused:
-/// branching before a root would leave the session with no history at all,
-/// and no transcript gesture can legitimately ask for it.
-pub(super) fn resolve_head_target(
-    log: &aj_session::SessionLog,
-    target: &HeadTarget,
-) -> Result<String, HostError> {
-    let known = |id: &String| Ok::<_, HostError>(log.find(id).map_err(internal)?.is_some());
-    let entry = match target {
-        HeadTarget::Entry(entry) => Ok(entry.clone()),
-        // Each lookup is a point read of the store.
-        HeadTarget::Before(entry) => match log.find(entry).map_err(internal)? {
-            Some(found) => match found.parent_id {
-                Some(parent) if known(&parent)? => Ok(parent),
-                // The client named a real entry, so a parent id the session does
-                // not hold is a torn log rather than a bad request.
-                Some(parent) => Err(HostError::Internal(
-                    format!("entry {entry} names parent {parent}, which the log does not hold")
-                        .into(),
-                )),
-                None => Err(HostError::Invalid(format!(
-                    "entry {entry} starts the session, so there is nothing before it"
-                ))),
-            },
-            None => Err(HostError::UnknownEntry(entry.clone())),
-        },
-    }?;
-    let named = known(&entry)?;
-    log.validate_head(&entry).map_err(|err| match err {
-        aj_session::SessionError::InvalidHead(_) if named => {
-            // A before request names the child, not the rejected parent.
-            HostError::Invalid(match target {
-                HeadTarget::Entry(entry) => {
-                    format!("entry {entry} is not on the main thread and cannot be a head")
-                }
-                HeadTarget::Before(entry) => format!(
-                    "cannot branch before entry {entry}: its parent is not on the main thread"
-                ),
-            })
-        }
-        aj_session::SessionError::InvalidHead(_) => {
-            HostError::UnknownEntry(target.named().to_string())
-        }
-        other => internal(other),
-    })?;
-    Ok(entry)
-}
 
 pub(crate) struct Driver {
     session: Arc<LiveSession>,
@@ -251,9 +188,7 @@ impl Driver {
                                 let _ = reply.send(ReleaseOutcome::Declined);
                                 continue;
                             }
-                            self.wind_down().await;
                             let _ = reply.send(ReleaseOutcome::Released);
-                            return;
                         }
                         Some(Request::Shutdown) | None => unreachable!("handled above"),
                     }
@@ -305,20 +240,38 @@ impl Driver {
     /// Fold one item of the journal's stream. This is the only place the
     /// driver learns that the log grew.
     fn on_committed(&mut self, committed: Committed) {
+        self.session.publish_binding(&self.shared.fanout);
         match committed {
             Committed::Entries(entries, at) => self.on_entries(entries, at),
             Committed::Event { event } => self.on_event(event),
+            Committed::BranchEvent {
+                branch: thread,
+                event,
+            } => {
+                if self.session.status().thread == Some(thread) {
+                    self.on_event(event);
+                }
+            }
         }
     }
 
     /// Fold what one write committed: account it, move the published
     /// position, and give the entries to the clients.
     fn on_entries(&mut self, entries: aj_session::Entries, at: chrono::DateTime<chrono::Utc>) {
+        let mut last_owned = None;
         for placed in &entries.entries {
-            self.observe_goal_entry(&placed.entry);
+            let owned = match placed.entry.agent() {
+                Some(AgentId::Main) => Some(placed.thread) == self.session.core.journal.id(),
+                Some(AgentId::Sub(n)) => self.session.core.journal.owns_sub_agent(n),
+                None => false,
+            };
+            if owned {
+                last_owned = Some((placed.seq, placed.entry.timestamp));
+                self.observe_goal_entry(&placed.entry);
+            }
         }
-        if let Some(seq) = entries.last_seq() {
-            self.advance(seq, at);
+        if let Some((seq, entry_at)) = last_owned {
+            self.advance(seq, at, entry_at.unwrap_or(at));
         }
         // A commit stores the session, so it is no draft from here on and
         // its `Context` entry shows what the `state` said of it.
@@ -333,6 +286,7 @@ impl Driver {
         self.refresh_state();
         let epoch = self.session.status().epoch.clone();
         self.shared.fanout.publish(Frame::Entries {
+            thread: self.session.thread(),
             session: self.session.id().to_string(),
             epoch,
             start: None,
@@ -541,8 +495,9 @@ impl Driver {
             // and its stored run is ended as an open ends one.
             None => {
                 let report = aj_agent::failure_report(reason);
-                let failed = |log: &mut _| crate::recovery::fail_restored_run(log, n, &report);
-                journal.record(failed).await?;
+                journal
+                    .record(|log| crate::recovery::fail_restored_run(log, n, &report))
+                    .await?;
                 if self.may_start_unasked(AgentId::Main) {
                     self.wake(AgentId::Main);
                 }
@@ -566,14 +521,14 @@ impl Driver {
         let read = self
             .session
             .core
-            .log
+            .journal
             .lock()
             .await
             .branch_read(AgentId::Sub(n));
         let read = tokio::task::spawn_blocking(move || read.read()).await??;
         Ok(read
             .agent_branch(AgentId::Sub(n))
-            .and_then(|branch| crate::recovery::pending_run(&branch, turn)))
+            .and_then(|thread| crate::recovery::pending_run(&thread, turn)))
     }
 
     async fn kill_restored(&mut self, n: usize) -> Result<(), HostError> {
@@ -604,7 +559,7 @@ impl Driver {
     /// of the wait (see [`Self::goal_action`]).
     ///
     /// The state is the one the session's store holds for the agent's
-    /// thread on the selected branch, so a head switch and a reopen
+    /// thread on this branch, so a reopen
     /// change the answer with it.
     fn may_start_unasked(&self, agent: AgentId) -> bool {
         !self.session.is_draining() && !self.session.core.journal.turn(agent).waits_for_user()
@@ -694,8 +649,10 @@ impl Driver {
     /// Publish something in flight to the clients. Nothing is stored for
     /// it.
     fn publish_event(&self, event: AgentEvent) {
+        self.session.publish_binding(&self.shared.fanout);
         let epoch = self.session.status().epoch.clone();
         self.shared.fanout.publish(Frame::Event {
+            thread: self.session.thread(),
             session: self.session.id().to_string(),
             epoch,
             event: event.into(),
@@ -707,12 +664,18 @@ impl Driver {
     ///
     /// The stream is in commit order and is the only source of positions,
     /// so `seq` is above every position published before it.
-    fn advance(&self, seq: u64, at: chrono::DateTime<chrono::Utc>) {
+    fn advance(
+        &self,
+        seq: u64,
+        at: chrono::DateTime<chrono::Utc>,
+        entry_at: chrono::DateTime<chrono::Utc>,
+    ) {
         let last_seq = {
             let mut status = self.session.status();
             let last_seq = status.last_seq;
             status.last_seq = seq;
             status.last_activity = at;
+            status.branch_activity = entry_at;
             status.last_work = std::time::Instant::now();
             last_seq
         };
@@ -789,7 +752,7 @@ impl Driver {
     ///
     /// The prompt is never pending, so a prompt and its answer are two
     /// commits. The main agent's first prompt in a session that is not
-    /// stored, or at a fork point, creates the session or branch in the
+    /// stored, or at a fork point, creates the session or thread in the
     /// transaction that stores it.
     ///
     /// A message already pending for the agent, one a reopened session
@@ -946,9 +909,9 @@ impl Driver {
             Command::Settings(change) => self.settings(change).await,
             Command::Account { provider, account } => self.account(provider, account).await,
             Command::Env { key, value } => self.environment(key, value).await,
-            Command::Tag { tag } => self.tag(tag).await,
-            Command::Archive { archived } => self.archive(archived).await,
-            Command::Head { target, changes } => self.head_switch(target, changes).await,
+            Command::Tag { .. } | Command::Archive { .. } => Err(HostError::Invalid(
+                "metadata commands are handled by the session host".into(),
+            )),
             Command::KillTask { task } => self.kill_task(task),
             Command::Continue => self.continue_turn().await,
         }
@@ -956,14 +919,14 @@ impl Driver {
 
     async fn require_owned_agent(&self, agent: AgentId) -> Result<(), HostError> {
         if let AgentId::Sub(n) = agent {
-            let log = self.session.core.log.lock().await;
+            let log = self.session.core.journal.lock().await;
             if !log.owns_sub_agent(n) {
                 let reason = if log.latest_leaf(AgentId::Sub(n)).is_some() {
                     format!(
-                        "Sub-agent {n} is not owned by this branch. Switch to its owning branch to control it."
+                        "Sub-agent {n} is not owned by this thread. Switch to its owning thread to control it."
                     )
                 } else {
-                    format!("Sub-agent {n} has no run on this branch")
+                    format!("Sub-agent {n} has no run on this thread")
                 };
                 return Err(HostError::Conflict { reason });
             }
@@ -973,8 +936,8 @@ impl Driver {
 
     /// Make `agent` one this process can drive. The main agent always is.
     /// A sub-agent it holds no live agent for, one spawned by an earlier
-    /// process or dropped at a head switch, is built from its stored run.
-    /// One the selected branch shows no run of is refused.
+    /// process is built from its stored run.
+    /// One the selected thread shows no run of is refused.
     async fn pick_up(&self, agent: AgentId) -> Result<(), HostError> {
         self.require_owned_agent(agent).await?;
         let AgentId::Sub(n) = agent else {
@@ -990,10 +953,10 @@ impl Driver {
         };
         // The run is read from the store off the async threads, with the
         // log lock released. This task is the one that moves the head and
-        // builds agents, so the branch is still the one the read was
+        // builds agents, so the thread is still the one the read was
         // planned for.
         let (read, system_prompt) = {
-            let log = core.log.lock().await;
+            let log = core.journal.lock().await;
             (log.branch_read(agent), log.system_prompt())
         };
         let system_prompt = system_prompt.map_err(internal)?.unwrap_or_default();
@@ -1005,7 +968,7 @@ impl Driver {
         match core.rebuild_sub_agent(&runs, &system_prompt, n, &config, restore) {
             Some(_) => Ok(()),
             None => Err(HostError::Conflict {
-                reason: format!("{} has no run on this branch", agent_label(agent)),
+                reason: format!("{} has no run on this thread", agent_label(agent)),
             }),
         }
     }
@@ -1181,10 +1144,10 @@ impl Driver {
         })
     }
 
-    /// Continue every interrupted turn of the selected branch, for the
+    /// Continue every interrupted turn of the selected thread, for the
     /// main agent and for sub-agents alike. Which those are is read from
-    /// the turn states the session's store holds, so a head switch
-    /// changes the answer with the branch. Returns whether any turn
+    /// the turn states this thread's store holds, so a reopen
+    /// changes the answer with the thread. Returns whether any turn
     /// started.
     async fn resume_interrupted(&mut self) -> Result<bool, HostError> {
         let mut resumed = false;
@@ -1203,55 +1166,15 @@ impl Driver {
         Ok(resumed)
     }
 
-    /// Rebuild the selected branch's outstanding work while it is quiesced.
-    async fn restore_branch_runs(&self) -> Result<Vec<String>, HostError> {
-        let left = self
-            .session
-            .core
-            .log
-            .lock()
-            .await
-            .sub_agents_with_work()
-            .map_err(internal)?;
-        let mut notices = Vec::new();
-        for sub in left {
-            if self.session.core.registry.get(sub.agent_id).is_some() {
-                continue;
-            }
-            let restored = self
-                .session
-                .core
-                .journal
-                .record(|log| crate::recovery::restore_sub_agent(log, sub.agent_id))
-                .await
-                .map_err(anyhow::Error::from);
-            let restored = match restored {
-                Ok(_) => self
-                    .pick_up(AgentId::Sub(sub.agent_id))
-                    .await
-                    .map_err(anyhow::Error::from),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = restored {
-                crate::recovery::skip_or_fail(sub.agent_id, error)
-                    .map_err(|error| HostError::Internal(error.into_boxed_dyn_error()))?;
-                notices.push(crate::recovery::skipped_notice(sub.agent_id));
-            }
-        }
-        Ok(notices)
-    }
-
-    /// Whether the main thread leaves input the model never
-    /// answered.
     async fn main_turn_unanswered(&self) -> bool {
         let read = self
             .session
             .core
-            .log
+            .journal
             .lock()
             .await
             .branch_read(AgentId::Main);
-        let branch = match tokio::task::spawn_blocking(move || read.read()).await {
+        let thread = match tokio::task::spawn_blocking(move || read.read()).await {
             Ok(Ok(read)) => read.agent_branch(AgentId::Main),
             Ok(Err(error)) => {
                 tracing::warn!("could not read the main thread: {error}");
@@ -1262,7 +1185,7 @@ impl Driver {
                 None
             }
         };
-        branch.is_some_and(|branch| turn_unanswered(&branch))
+        thread.is_some_and(|thread| turn_unanswered(&thread))
     }
 
     /// The Continue gesture: resume the interrupted turns, of the main
@@ -1281,8 +1204,8 @@ impl Driver {
                 }),
             };
         }
-        // A turn can be cut short on a branch the session only came to by
-        // a head switch, which the open did not see.
+        // A turn can be cut short on a thread the session only came to by
+        // fork preparation, before this runtime was constructed.
         if self.main_turn_unanswered().await {
             return self.spawn(AgentId::Main, TurnStart::Continue);
         }
@@ -1325,39 +1248,6 @@ impl Driver {
     /// A tag is display metadata and nothing else, so it appends no log entry
     /// and publishes no `state` frame. The session list is where it surfaces,
     /// which is why it requests an immediate directory publish.
-    async fn tag(&self, tag: Option<String>) -> Result<CommandOutcome, HostError> {
-        let journal = &self.session.core.journal;
-        let set = journal.record(|log| log.set_tag(tag.as_deref())).await;
-        set.map_err(|error| not_saved("the label", error))?;
-        // After the write, so a label that would not be written leaves the
-        // row saying what the store still says.
-        self.session.status().tag = tag;
-        self.shared.fanout.request_list_publish();
-        Ok(CommandOutcome::Accepted)
-    }
-
-    /// Set the session's archived bit and put it on its row.
-    ///
-    /// Here and through the log for the reasons [`Self::tag`] gives: this
-    /// task holds the session's advisory lock, which is what orders two
-    /// writers of one store on a session's bit.
-    ///
-    /// The bit is display metadata and nothing else, so this appends no log
-    /// entry, publishes no `state` frame, and touches nothing about the
-    /// session's life: a session working through a turn goes on working,
-    /// archived. Nothing else in this driver writes it either, so a prompt to
-    /// an archived session leaves it archived.
-    async fn archive(&self, archived: bool) -> Result<CommandOutcome, HostError> {
-        let journal = &self.session.core.journal;
-        let set = journal.record(|log| log.set_archived(archived)).await;
-        set.map_err(|error| not_saved("the archive marker", error))?;
-        // After the write, so a bit that would not be written leaves the
-        // row saying what the store still says.
-        self.session.status().archived = archived;
-        self.shared.fanout.request_list_publish();
-        Ok(CommandOutcome::Accepted)
-    }
-
     fn kill_task(&self, task: TaskId) -> Result<CommandOutcome, HostError> {
         if !self.session.core.task_registry.kill(task) {
             return Err(HostError::UnknownTask(task));
@@ -1646,7 +1536,7 @@ impl Driver {
             .core
             .journal
             .record(|log| {
-                // The branch's state entries, which are few.
+                // The thread's state entries, which are few.
                 let current = log.state()?.session_env().cloned().unwrap_or_default();
                 let mut env = current.clone();
                 match &value {
@@ -1681,7 +1571,7 @@ impl Driver {
     /// lock, which may be held for a running turn. Staged overrides take
     /// precedence when applying a setting to that child.
     async fn sub_settings(&self, n: usize) -> aj_session::SessionSettings {
-        let read = self.session.core.log.lock().await;
+        let read = self.session.core.journal.lock().await;
         let read = read.branch_read(AgentId::Sub(n));
         let settings = match tokio::task::spawn_blocking(move || read.read()).await {
             Ok(Ok(read)) => read.agent_branch(AgentId::Sub(n)).map(|run| run.settings()),
@@ -1716,315 +1606,7 @@ impl Driver {
         )
     }
 
-    /// Refuse a head switch unless the session is quiesced: nothing
-    /// runs for any agent, and no queued message waits to be delivered.
-    ///
-    /// Live work therefore exists only on the thread the session is
-    /// on, and a switch has nothing to carry over, let go of or take up.
-    /// The refusal names what is in the way and how to clear it.
-    ///
-    /// A task notification that waits is no reason to refuse. An agent
-    /// that waits for the user takes none by itself, so a refusal would
-    /// make the user run the model before they could leave the branch.
-    /// The notification stays stored with the thread it was filed on, as
-    /// it does when the session is opened on another branch, and a turn
-    /// on that thread takes it.
-    fn require_quiesced(&self) -> Result<(), HostError> {
-        let core = &self.session.core;
-        let (agents, tasks) = self.running_work();
-        let mut blocking = Vec::new();
-        if agents + tasks > 0 {
-            blocking.push(format!(
-                "{agents} agents and {tasks} background tasks are still running: \
-                 wait for them or stop them"
-            ));
-        }
-        // Continue delivers the main agent's waiting work. A sub-agent's is
-        // delivered by its next turn, which a message to it starts.
-        let waiting = core.journal.all_waiting();
-        if waiting.iter().any(|(_, waiting)| waiting.input().is_some()) {
-            blocking.push(
-                "a queued message is waiting: withdraw it, or deliver it with Continue \
-                 (for a sub-agent, by sending it a message)"
-                    .into(),
-            );
-        }
-        if blocking.is_empty() {
-            return Ok(());
-        }
-        Err(HostError::Conflict {
-            reason: format!("the branch was not switched. {}", blocking.join(". ")),
-        })
-    }
-
-    /// `target` is a read of the branch the head is to move to.
-    async fn prepare_head(
-        &self,
-        target: &aj_session::LogSnapshot,
-        changes: &aj_wire::BranchChanges,
-    ) -> Result<
-        (
-            crate::session_setup::RunConfigSnapshot,
-            std::collections::BTreeMap<String, String>,
-        ),
-        HostError,
-    > {
-        let env = target.session_env().cloned().unwrap_or_default();
-        aj_session::validate_session_env(&env)
-            .map_err(|err| HostError::Invalid(err.to_string()))?;
-        let settings = target.agent_branch(AgentId::Main);
-        let settings = settings.map(|branch| branch.settings()).unwrap_or_default();
-        let run = self
-            .session
-            .core
-            .run_config
-            .lock()
-            .expect("run config mutex poisoned")
-            .clone();
-        let run = super::head::prepare(run, &settings, &self.shared, changes).await?;
-        Ok((run, env))
-    }
-
-    /// Switch the session's head to `target`, in place.
-    ///
-    /// Refused unless the session is quiesced (see
-    /// [`Self::require_quiesced`]): a mid-turn switch would let the running
-    /// turn persist onto the wrong branch, and a queued message is not left
-    /// behind on a branch the session is no longer on. On success the state
-    /// that belonged to the branch being left is reset, the agent is
-    /// reseeded from the new branch, a fresh epoch is minted and `reset`
-    /// published.
-    ///
-    /// The switch happens whole or not at all. Everything that can be
-    /// refused comes before the head moves, and a refusal there leaves the
-    /// session as it was. Moving the head is the point of no return. The
-    /// one fallible step after it is the write of what the switch appends
-    /// to the branch it lands on, which needs the head there. If that
-    /// fails, the log is on the new branch and nothing else is, so the
-    /// session is ended as after a storage failure ([`Self::stop_with`])
-    /// and clients open it again from what is stored. Every later step
-    /// only changes memory and cannot fail.
-    async fn head_switch(
-        &mut self,
-        target: HeadTarget,
-        changes: aj_wire::BranchChanges,
-    ) -> Result<CommandOutcome, HostError> {
-        // Everything already on the event stream belongs to the epoch this
-        // switch is about to replace. Published afterwards it would carry
-        // the new epoch, which no client's epoch filter can reject, and it
-        // would name positions in the history the switch just left.
-        //
-        // Before the check, because a drained event can start a turn (a
-        // task's end wakes its owner). From the check to the head move only
-        // this task could start work, and it does not: it takes no request
-        // and folds no event until the switch returns.
-        self.drain_events();
-        self.require_quiesced()?;
-
-        // Cloned so the guard does not borrow `self`.
-        let journal = self.session.core.journal.clone();
-        let switched = {
-            let mut log = journal.lock().await;
-            // Resolved here rather than at the caller, under the same lock
-            // that moves the head: a parent read outside it could be
-            // superseded by an append before the switch lands.
-            let entry = resolve_head_target(&log, &target)?;
-            // What the agent continues from on the target branch is read
-            // from the store before the head moves, off the async threads:
-            // its model context, with the settings, goal and environment
-            // there. The log lock is held, so nothing is appended
-            // meanwhile. An entry of the draft the agent is on has no
-            // branch of its own. The head can only stay at its end.
-            let read = match log.branch_read_at(&entry).map_err(internal)? {
-                Some(read) => read,
-                None => log.branch_read(AgentId::Main),
-            };
-            let landing = tokio::task::spawn_blocking(move || read.read())
-                .await
-                .map_err(internal)?
-                .map_err(internal)?;
-            let moved = match self.prepare_head(&landing, &changes).await {
-                // The live evaluator belongs to the branch being left. It
-                // is shut down while the switch can still be refused. Its
-                // values stay, and an evaluator is built again when needed.
-                Ok(prepared) => match self.shutdown_evaluator().await {
-                    // Moving to a thread whose turn a host left open
-                    // stores it idle.
-                    Ok(()) => log
-                        .record(|log| log.set_head(entry.clone()))
-                        .map(|()| prepared)
-                        .map_err(|error| not_saved("the branch switch", error)),
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
-            };
-            let (prepared, env) = moved?;
-            // The head has moved. What the switch appends to the branch it
-            // lands on, in one write. At a fork point all of it joins the
-            // branch's draft and is stored with the branch's first input. The
-            // `reset` below makes every client read the new branch again.
-            let appended = log.record(|log| {
-                log.in_draft(|log| {
-                    let goal = crate::recovery::goal_of(&landing);
-                    let goal = crate::recovery::pause_goal(log, goal)?;
-                    // A fork point can sit between a tool call and its result.
-                    // No task launch is left unanswered on the target: those are
-                    // answered when a session opens, and none runs across a switch.
-                    let main = AgentId::Main;
-                    let branch = landing.agent_branch(main);
-                    let mut branch = branch.expect("the head was just set");
-                    if aj_session::repair_interrupted_tool_uses(log, main, &branch)? {
-                        // The answers are part of the agent's context. They
-                        // are few, and so is a read that follows them.
-                        let answered = log.branch(main)?.agent_branch(main);
-                        branch = answered.expect("repair keeps a head");
-                    }
-                    super::head::append_changes(log, &changes, &prepared)?;
-                    Ok((goal, branch))
-                })
-            });
-            // What the switch appended reports no usage.
-            let usage = landing.usage_reported(AgentId::Main);
-            match appended {
-                Ok((goal, branch)) => Ok((log, goal, branch, usage, prepared, env)),
-                Err(error) => Err(error),
-            }
-        };
-        let (log, goal, branch, usage, prepared, env) = match switched {
-            Ok(switched) => switched,
-            Err(error) => {
-                // The log guard is released, as the teardown needs.
-                let reason = format!(
-                    "Switching branches failed after the session had moved: {error}. AJ \
-                     stopped the session so that it is read again from what is stored. \
-                     Check which branch it is on, then switch again if needed."
-                );
-                self.stop_with(reason.clone()).await;
-                return Err(HostError::Internal(reason.into()));
-            }
-        };
-        {
-            self.goal = goal::GoalRun::new(goal);
-            self.session.core.context.set(None);
-            *self
-                .session
-                .core
-                .run_config
-                .lock()
-                .expect("run config mutex poisoned") = prepared;
-            self.reset_branch_state();
-            // Nothing is driven, so reseeding cannot race an inference request.
-            {
-                let mut agent = self.session.core.agent.lock().await;
-                agent.reseed_transcript(branch.agent_messages());
-                agent.seed_usage(usage);
-                agent.set_session_env(env);
-                agent.set_code_mode_store(branch.code_mode_store());
-            }
-            // The epoch moves under the log lock, so an attach that reads
-            // the log cannot pair the new branch with the old epoch. It
-            // moves before the drain below, which publishes what the
-            // switch appended under the epoch it finds. A client of the
-            // epoch being left drops those entries, which are rows of the
-            // new branch, and reads them after the `reset`.
-            self.session.status().epoch = mint_epoch();
-            // The position of what the switch appended belongs to the row
-            // of the branch it landed on. Nothing else is on the stream:
-            // the session is quiesced and this task holds the log.
-            self.drain_events();
-            let mut status = self.session.status();
-            status.goal = self.goal.current.clone();
-            (status.settings, status.oracle_settings) = settings_of(&self.session.core.run_config);
-            // The turn state is the new branch's thread's.
-            status.turn_interrupted =
-                self.session.core.journal.turn(AgentId::Main) == TurnState::Interrupted;
-            status.last_work = std::time::Instant::now();
-        }
-        drop(log);
-        let restored_notices = match self.restore_branch_runs().await {
-            Ok(notices) => notices,
-            Err(error) => {
-                self.stop_with(format!("Could not restore the selected branch: {error}"))
-                    .await;
-                return Err(error);
-            }
-        };
-        self.drain_events();
-
-        // The position each live stream filters against, the last one
-        // its attach block covered, is left alone. The store is
-        // append-only and `set_head` renumbers nothing in it, so every
-        // position the new epoch publishes is above every one a block
-        // covered. A draft has no positions, so one the switch gives up
-        // leaves none for a later entry to take. Each client attaches
-        // again on the `reset` below and reads the new branch.
-        self.shared.fanout.publish(Frame::Reset {
-            session: self.session.id().to_string(),
-        });
-        self.publish_state();
-        let notices = crate::settings::speed_fallback_notices(
-            &self
-                .session
-                .core
-                .run_config
-                .lock()
-                .expect("run config mutex poisoned"),
-        );
-        for text in restored_notices.into_iter().chain(notices) {
-            self.publish_event(AgentEvent::Notice {
-                agent_id: AgentId::Main,
-                text,
-            });
-        }
-        self.shared.fanout.mark_list_dirty();
-        Ok(CommandOutcome::Accepted)
-    }
-
-    /// Drop the per-branch state a head switch leaves behind.
-    ///
-    /// A session switch in the local frontend replaces the whole
-    /// `SessionCore`, so it cannot carry state across a branch. A head
-    /// switch keeps the core (its handles are held by an in-process
-    /// client), so what would otherwise leak is dropped here. Only valid on a quiesced session, which the refusal in
-    /// [`Self::head_switch`] establishes.
-    ///
-    /// What deliberately survives: the agent's sub-agent counter, so ids
-    /// stay unique across the switch, and its accumulated usage, which
-    /// records tokens this process really spent.
-    fn reset_branch_state(&self) {
-        self.session.status().turn_outcome = None;
-        // A sub-agent the new branch does not show must not be prompted:
-        // its run would grow under the new epoch, and every attached
-        // client would fold it into the new branch's transcript. Dropping
-        // every handle is enough, because a prompt builds the agent again
-        // from its stored run, which only a branch that shows the run
-        // allows (see `Self::pick_up`).
-        self.session.core.registry.clear();
-        // A staged override is recorded on its sub-agent's thread,
-        // which is where an agent built again reads it from.
-        self.session
-            .core
-            .sub_overrides
-            .lock()
-            .expect("sub overrides mutex poisoned")
-            .clear();
-        // The terminal entries of the branch being left. The re-attach's
-        // `caught_up` carries the table and would otherwise hand a client
-        // the other branch's tasks.
-        self.session.core.task_registry.clear();
-    }
-
     // -- teardown --------------------------------------------------------
-
-    /// Shut down the main agent's live Code Mode evaluator ahead of a head
-    /// switch. Nothing is driven, so the agent is free.
-    async fn shutdown_evaluator(&self) -> Result<(), HostError> {
-        let mut agent = self.session.core.agent.lock().await;
-        agent
-            .shutdown_code_mode()
-            .await
-            .map_err(HostError::Internal)
-    }
 
     /// End this materialization after its log fused.
     async fn stop_for_persistence(&mut self, failure: PersistenceFailure) {
@@ -2043,6 +1625,7 @@ impl Driver {
     async fn stop_with(&mut self, message: String) {
         self.session.start_draining();
         self.shared.fanout.publish(Frame::Error {
+            thread: None,
             session: self.session.id().to_string(),
             code: PERSISTENCE_FAILED_CODE.to_string(),
             message,

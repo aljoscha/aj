@@ -47,7 +47,7 @@
 //!
 //! ## Windows
 //!
-//! A view holds a window of one branch. Entries before the position it
+//! A view holds a window of one thread. Entries before the position it
 //! shows from are walked for their effect on the walk's state and show
 //! nothing. A run that opened among them and continues after them has its
 //! box opened at its first shown entry.
@@ -88,7 +88,7 @@ use crate::chat::reducer::{
 };
 use crate::session::AgentLifecycle;
 
-/// The entries a client was given of one branch and has not shown yet,
+/// The entries a client was given of one thread and has not shown yet,
 /// and how far it has shown them.
 ///
 /// The walk that shows them keeps its state between calls, so a commit
@@ -327,7 +327,7 @@ impl Fold {
         }
     }
 
-    /// Walk the entries of `log`'s branch at the positions in `range`.
+    /// Walk the entries of `log`'s thread at the positions in `range`.
     /// Those after `shown_after` show in `out`.
     fn walk(
         &mut self,
@@ -343,7 +343,7 @@ impl Fold {
         }
     }
 
-    /// Check that every sub-agent's entry of `log`'s branch from position
+    /// Check that every sub-agent's entry of `log`'s thread from position
     /// `from` on belongs to a run this walk has met, or follows the spawn
     /// entry that starts its run.
     fn knows_runs(&self, log: &LogSnapshot, from: u64) -> Result<(), UnknownRun> {
@@ -918,8 +918,8 @@ fn subagent_task(entry: &LogEntry) -> String {
 }
 
 /// The settings an entry recorded, as a user message's row keeps them.
-fn branch_settings(settings: SessionSettings) -> aj_wire::BranchSettings {
-    aj_wire::BranchSettings {
+fn branch_settings(settings: SessionSettings) -> aj_wire::ThreadSettings {
+    aj_wire::ThreadSettings {
         oracle_model: settings
             .oracle_model
             .map(|(api, name)| aj_wire::RecordedModel { api, name }),
@@ -951,7 +951,7 @@ fn show_message(
     state: &mut ChatState,
     agent_id: AgentId,
     message: AgentMessage,
-    branch_settings: Option<aj_wire::BranchSettings>,
+    branch_settings: Option<aj_wire::ThreadSettings>,
 ) {
     // A message's id is its entry's.
     let message_id = durable_id(message.id());
@@ -1095,7 +1095,7 @@ fn show_user(
     agent_id: AgentId,
     user: UserMessage,
     message_id: Option<String>,
-    branch_settings: Option<aj_wire::BranchSettings>,
+    branch_settings: Option<aj_wire::ThreadSettings>,
 ) {
     let text = joined_user_text(&user.content);
     if text.is_empty() {

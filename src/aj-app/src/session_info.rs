@@ -40,7 +40,7 @@ pub fn to_wire(stats: &SessionStats) -> aj_wire::SessionInfo {
             })
             .collect(),
         compaction_usage: stats.compaction_usage.clone(),
-        settings: aj_wire::BranchSettings {
+        settings: aj_wire::ThreadSettings {
             oracle_model: stats
                 .settings
                 .oracle_model
@@ -62,7 +62,7 @@ pub fn to_wire(stats: &SessionStats) -> aj_wire::SessionInfo {
             speed: stats.settings.speed.clone(),
             verbosity: stats.settings.verbosity.clone(),
         },
-        session_env: stats.session_env.clone(),
+        thread_env: stats.session_env.clone(),
     }
 }
 
@@ -93,8 +93,14 @@ fn kv(key: &str, value: &str) -> InfoRow {
 /// grouped into labelled sections separated by blank rows.
 ///
 /// `tag` is the label the session carries, which lives beside the log rather
-/// than in it, so the caller supplies it.
-pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
+/// than in it, so the caller supplies it. `thread` identifies the viewed
+/// thread and its own optional label. The main thread has no separate label:
+/// its session label is already shown above. Totals remain session-wide.
+pub fn digest(
+    stats: &SessionInfo,
+    tag: Option<&str>,
+    thread: Option<(i64, Option<&str>)>,
+) -> Vec<InfoRow> {
     let total_messages = stats.user_messages + stats.assistant_messages + stats.tool_results;
 
     let mut rows: Vec<InfoRow> = vec![
@@ -103,8 +109,20 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
         kv("tag", tag.unwrap_or("(none)")),
         kv("project", project_name(stats)),
         kv("file", &stats.path.display().to_string()),
+    ];
+    if let Some((id, tag)) = thread {
+        rows.extend([
+            InfoRow::Blank,
+            InfoRow::Header("Thread".to_string()),
+            kv("id", &format!("#{id}")),
+        ]);
+        if let Some(tag) = tag {
+            rows.push(kv("tag", tag));
+        }
+    }
+    rows.extend([
         InfoRow::Blank,
-        InfoRow::Header("Settings".to_string()),
+        InfoRow::Header("Thread settings".to_string()),
         kv("model", &model_label(stats)),
         kv(
             "thinking",
@@ -119,7 +137,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
             stats.settings.verbosity.as_deref().unwrap_or("(default)"),
         ),
         InfoRow::Blank,
-        InfoRow::Header("Oracle settings".to_string()),
+        InfoRow::Header("Thread Oracle settings".to_string()),
         kv(
             "model",
             &stats
@@ -145,11 +163,11 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
                 .as_deref()
                 .unwrap_or("(default)"),
         ),
-    ];
+    ]);
 
-    if let Some(env) = &stats.session_env {
+    if let Some(env) = &stats.thread_env {
         rows.push(InfoRow::Blank);
-        rows.push(InfoRow::Header("Env".to_string()));
+        rows.push(InfoRow::Header("Thread environment".to_string()));
         for (key, value) in env {
             rows.push(InfoRow::Env {
                 key: key.clone(),
@@ -160,12 +178,12 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
 
     rows.extend([
         InfoRow::Blank,
-        InfoRow::Header("Activity".to_string()),
+        InfoRow::Header("Session activity".to_string()),
         kv("created", &timestamp(stats.created_at, "(unknown)")),
         kv("last activity", &timestamp(stats.last_activity, "(none)")),
         kv("transcript size", &size_label(stats.size_bytes)),
         InfoRow::Blank,
-        InfoRow::Header("Messages".to_string()),
+        InfoRow::Header("Session messages".to_string()),
         kv("total", &total_messages.to_string()),
         kv("user", &stats.user_messages.to_string()),
         kv("assistant", &stats.assistant_messages.to_string()),
@@ -173,7 +191,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
         kv("sub-agents", &stats.subagents.to_string()),
         kv("compactions", &stats.compactions.to_string()),
         InfoRow::Blank,
-        InfoRow::Header("Usage".to_string()),
+        InfoRow::Header("Session usage".to_string()),
         kv("input", &stats.usage.input.to_string()),
         kv("output", &stats.usage.output.to_string()),
         kv("cache read", &stats.usage.cache_read.to_string()),
@@ -189,7 +207,7 @@ pub fn digest(stats: &SessionInfo, tag: Option<&str>) -> Vec<InfoRow> {
 
     rows.push(InfoRow::Blank);
     rows.push(InfoRow::Header(format!(
-        "Tool calls ({})",
+        "Session tool calls ({})",
         stats.tool_calls
     )));
 
@@ -433,8 +451,32 @@ mod tests {
     }
 
     #[test]
+    fn thread_identity_and_settings_are_separate_from_session_totals() {
+        let stats = to_wire(&sample_stats());
+        let rows = view(&digest(
+            &stats,
+            Some("session label"),
+            Some((19, Some("retry"))),
+        ));
+        assert!(rows.contains(&RowView::Header("Thread".into())));
+        assert!(rows.contains(&RowView::Kv("id".into(), "#19".into())));
+        assert!(rows.contains(&RowView::Kv("tag".into(), "retry".into())));
+        assert!(rows.contains(&RowView::Header("Thread settings".into())));
+        assert!(rows.contains(&RowView::Header("Session messages".into())));
+        assert!(rows.contains(&RowView::Header("Session usage".into())));
+        let main = view(&digest(&stats, Some("session label"), Some((12, None))));
+        assert_eq!(
+            main.iter()
+                .filter(|row| matches!(row, RowView::Kv(key, _) if key == "tag"))
+                .count(),
+            1,
+            "the main thread does not acquire a second name"
+        );
+    }
+
+    #[test]
     fn digest_sections_values_and_spacers_in_order() {
-        let rows = view(&digest(&to_wire(&sample_stats()), Some("fix-auth")));
+        let rows = view(&digest(&to_wire(&sample_stats()), Some("fix-auth"), None));
 
         // The section headers appear in order, each preceded by a blank
         // spacer once the first section is done.
@@ -448,7 +490,7 @@ mod tests {
                 "/home/u/.aj/sessions.sqlite3".to_string(),
             ),
             RowView::Blank,
-            RowView::Header("Settings".to_string()),
+            RowView::Header("Thread settings".to_string()),
             RowView::Kv(
                 "model".to_string(),
                 "anthropic / claude-sonnet-4-5".to_string(),
@@ -457,17 +499,17 @@ mod tests {
             RowView::Kv("speed".to_string(), "(default)".to_string()),
             RowView::Kv("verbosity".to_string(), "(default)".to_string()),
             RowView::Blank,
-            RowView::Header("Oracle settings".to_string()),
+            RowView::Header("Thread Oracle settings".to_string()),
             RowView::Kv("model".to_string(), "(default)".to_string()),
             RowView::Kv("thinking".to_string(), "(default)".to_string()),
             RowView::Kv("verbosity".to_string(), "(default)".to_string()),
             RowView::Blank,
-            RowView::Header("Activity".to_string()),
+            RowView::Header("Session activity".to_string()),
             RowView::Kv("created".to_string(), "(unknown)".to_string()),
             RowView::Kv("last activity".to_string(), "(none)".to_string()),
             RowView::Kv("transcript size".to_string(), "48 KB".to_string()),
             RowView::Blank,
-            RowView::Header("Messages".to_string()),
+            RowView::Header("Session messages".to_string()),
             RowView::Kv("total".to_string(), "63".to_string()),
             RowView::Kv("user".to_string(), "15".to_string()),
             RowView::Kv("assistant".to_string(), "18".to_string()),
@@ -475,7 +517,7 @@ mod tests {
             RowView::Kv("sub-agents".to_string(), "2".to_string()),
             RowView::Kv("compactions".to_string(), "1".to_string()),
             RowView::Blank,
-            RowView::Header("Usage".to_string()),
+            RowView::Header("Session usage".to_string()),
             RowView::Kv("input".to_string(), "1000".to_string()),
             RowView::Kv("output".to_string(), "2000".to_string()),
             RowView::Kv("cache read".to_string(), "500".to_string()),
@@ -495,7 +537,7 @@ mod tests {
                 "1500 tokens · $0.0300".to_string(),
             ),
             RowView::Blank,
-            RowView::Header("Tool calls (31)".to_string()),
+            RowView::Header("Session tool calls (31)".to_string()),
             RowView::Kv("read_file".to_string(), "12".to_string()),
             RowView::Kv("Bash".to_string(), "8".to_string()),
         ];
@@ -528,7 +570,7 @@ mod tests {
             wire.usage_breakdown[5].usage.served_speed.as_deref(),
             Some("custom\n\u{7}tier\r")
         );
-        let rows = digest(&wire, None);
+        let rows = digest(&wire, None, None);
         assert_eq!(value_of(&rows, "speed"), "fast");
         let actual: Vec<_> = rows
             .iter()
@@ -578,11 +620,11 @@ mod tests {
         stats.settings.oracle_speed = Some("fast".into());
         stats.settings.oracle_verbosity = Some("default".into());
 
-        let rows = view(&digest(&to_wire(&stats), None));
+        let rows = view(&digest(&to_wire(&stats), None, None));
         let oracle = rows
             .iter()
-            .position(|row| row == &RowView::Header("Oracle settings".into()))
-            .expect("Oracle settings section");
+            .position(|row| row == &RowView::Header("Thread Oracle settings".into()))
+            .expect("Thread Oracle settings section");
         assert_eq!(
             &rows[oracle + 1..oracle + 4],
             &[
@@ -598,24 +640,27 @@ mod tests {
     /// with no environment record keeps the prior digest shape.
     #[test]
     fn digest_lists_the_recorded_environment_only_when_it_exists() {
-        let without_env = view(&digest(&to_wire(&sample_stats()), None));
+        let without_env = view(&digest(&to_wire(&sample_stats()), None, None));
         assert!(
             !without_env
                 .iter()
-                .any(|row| row == &RowView::Header("Env".to_string())),
+                .any(|row| row == &RowView::Header("Thread environment".to_string())),
             "an absent environment grew a section: {without_env:?}",
         );
 
         let mut stats = sample_stats();
         stats.session_env = Some(std::collections::BTreeMap::new());
-        let empty = view(&digest(&to_wire(&stats), None));
+        let empty = view(&digest(&to_wire(&stats), None, None));
         let env = empty
             .iter()
-            .position(|row| row == &RowView::Header("Env".to_string()))
+            .position(|row| row == &RowView::Header("Thread environment".to_string()))
             .expect("a recorded empty environment keeps its section");
         assert_eq!(
             &empty[env..env + 2],
-            &[RowView::Header("Env".to_string()), RowView::Blank],
+            &[
+                RowView::Header("Thread environment".to_string()),
+                RowView::Blank
+            ],
             "Some(empty) stays distinct from an unrecorded environment",
         );
 
@@ -623,25 +668,25 @@ mod tests {
             ("BEADS_ACTOR".to_string(), "azurite".to_string()),
             ("WORKTREE".to_string(), "/home/ubuntu/work/aj-1".to_string()),
         ]));
-        let rows = view(&digest(&to_wire(&stats), None));
+        let rows = view(&digest(&to_wire(&stats), None, None));
         let settings = rows
             .iter()
-            .position(|row| row == &RowView::Header("Settings".to_string()))
-            .expect("Settings section");
+            .position(|row| row == &RowView::Header("Thread settings".to_string()))
+            .expect("Thread settings section");
         let env = rows
             .iter()
-            .position(|row| row == &RowView::Header("Env".to_string()))
-            .expect("Env section");
+            .position(|row| row == &RowView::Header("Thread environment".to_string()))
+            .expect("Thread environment section");
         let activity = rows
             .iter()
-            .position(|row| row == &RowView::Header("Activity".to_string()))
-            .expect("Activity section");
+            .position(|row| row == &RowView::Header("Session activity".to_string()))
+            .expect("Session activity section");
 
         assert!(settings < env && env < activity, "section order: {rows:?}");
         assert_eq!(
             &rows[env..activity],
             &[
-                RowView::Header("Env".to_string()),
+                RowView::Header("Thread environment".to_string()),
                 RowView::Env("BEADS_ACTOR".to_string(), "azurite".to_string()),
                 RowView::Env("WORKTREE".to_string(), "/home/ubuntu/work/aj-1".to_string(),),
                 RowView::Blank,
@@ -663,13 +708,13 @@ mod tests {
             ..Usage::default()
         };
         assert_eq!(
-            value_of(&digest(&to_wire(&stats), None), "of which compaction"),
+            value_of(&digest(&to_wire(&stats), None, None), "of which compaction"),
             "3 runs, 40900 tokens, $0.2500"
         );
 
         stats.compactions = 0;
         assert_eq!(
-            value_of(&digest(&to_wire(&stats), None), "of which compaction"),
+            value_of(&digest(&to_wire(&stats), None, None), "of which compaction"),
             "(none)"
         );
     }
@@ -682,7 +727,7 @@ mod tests {
         stats.usage_breakdown[1].usage.cost = UsageCost::default();
         stats.usage_breakdown[1].unpriced_responses = 6;
 
-        let rows = digest(&to_wire(&stats), None);
+        let rows = digest(&to_wire(&stats), None, None);
 
         assert_eq!(
             value_of(&rows, "cost"),
@@ -711,7 +756,7 @@ mod tests {
     /// shape does not depend on whether a label happens to be set.
     #[test]
     fn an_untagged_session_reads_as_none() {
-        let rows = view(&digest(&to_wire(&sample_stats()), None));
+        let rows = view(&digest(&to_wire(&sample_stats()), None, None));
         assert!(
             rows.contains(&RowView::Kv("tag".to_string(), "(none)".to_string())),
             "{rows:?}",

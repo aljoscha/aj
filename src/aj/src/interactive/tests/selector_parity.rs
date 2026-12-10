@@ -259,7 +259,7 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
         if mode == "local" {
             for disposition in ["stage", "rearm", "switch"] {
                 let anchor = Rc::clone(&shell.borrow().view().branch_anchor);
-                arm_branch(&anchor, "opening-branch".into());
+                arm_branch(&anchor, "opening-thread".into());
                 let fetch = open(&world, &shell, CommandAction::OpenModelSelector);
                 fill_host_selector(fetch).await;
                 focus_overlay(&mut app, &root);
@@ -268,7 +268,7 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
                 let edits = shell.borrow().take_activity();
                 assert_eq!(edits.len(), 1);
                 if disposition == "rearm" {
-                    arm_branch(&anchor, "different-branch".into());
+                    arm_branch(&anchor, "different-thread".into());
                 }
                 if disposition == "switch" {
                     focus(&mut world, &shell, &mut app, &other).await;

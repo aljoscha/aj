@@ -76,7 +76,7 @@ pub(super) async fn next(receiver: &mut mpsc::UnboundedReceiver<Inference>) -> I
 }
 
 pub(super) async fn command(h: &Harness, session: &str, command: Command) {
-    bounded("host command", h.host.command(session, command))
+    bounded("host command", initial_command(&h.host, session, command))
         .await
         .unwrap();
 }

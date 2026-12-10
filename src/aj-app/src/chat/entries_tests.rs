@@ -36,7 +36,7 @@ impl<'a> AgentLog<'a> {
     }
 
     /// Sub-agent `agent_id`'s handle. Its next entry continues the run on
-    /// the selected branch when `after` is the run's last entry, and
+    /// the selected thread when `after` is the run's last entry, and
     /// starts a run at `after` otherwise.
     fn sub(log: &'a mut SessionLog, after: aj_session::EntryId, agent_id: usize) -> Self {
         let agent = AgentId::Sub(agent_id);
@@ -257,7 +257,7 @@ impl Walked {
 
     /// The main agent's prompts that keep the settings recorded before
     /// them, by the id of their entry.
-    fn prompts(&self) -> Vec<(String, aj_wire::BranchSettings)> {
+    fn prompts(&self) -> Vec<(String, aj_wire::ThreadSettings)> {
         let rows = self.rows(AgentId::Main).iter();
         rows.filter_map(|row| match &row.kind {
             EntryKind::User(user) => {
@@ -496,7 +496,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
             Some("low"),
         ),
     ] {
-        // Settings are read off any branch. Selecting one takes holding it.
+        // Settings are read off any thread. Selecting one takes holding it.
         let settings = log.all().linearize(head, AgentId::Main).settings();
         log.set_head(head.clone()).unwrap();
         assert_eq!(
@@ -757,7 +757,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     let projected = collect_suffix(&log, Some(sibling.seq), &BTreeSet::new());
     assert_eq!(
         projected.prompts(),
-        vec![(fresh.id.clone(), aj_wire::BranchSettings::default())],
+        vec![(fresh.id.clone(), aj_wire::ThreadSettings::default())],
         "sibling seeds are not inherited"
     );
 }
@@ -826,7 +826,7 @@ fn shown_tool_details(details: Value) -> ToolDetails {
 /// The context a session was created with opens its replay: once, on the
 /// main agent, ahead of the first message, tagged with its own entry so a
 /// re-attach dedups it, and rendered by the entry's one renderer. It
-/// survives a reopen and stays on every branch, being a fact about the
+/// survives a reopen and stays on every thread, being a fact about the
 /// session rather than about any head.
 #[test]
 fn the_recorded_context_opens_every_view_of_the_session() {
@@ -859,7 +859,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
             .id;
         let first = {
             let mut view = AgentLog::main(&mut log);
-            view.add_message(user_msg("first branch"))
+            view.add_message(user_msg("first thread"))
                 .expect("user message");
             view.add_message(assistant_msg(vec![AssistantContent::Text(
                 TextContent::new("ok"),
@@ -896,21 +896,21 @@ fn the_recorded_context_opens_every_view_of_the_session() {
         context.notice(),
     );
 
-    // A branch off the root leaves the first branch's messages behind, and
+    // A thread off the root leaves the first thread's messages behind, and
     // the context with neither: it is the session's, not a head's.
     resumed
         .set_head(resumed.system_prompt_id().cloned().expect("root"))
-        .expect("branch from the root");
+        .expect("thread from the root");
     {
         let mut view = AgentLog::main(&mut resumed);
-        view.add_message(user_msg("second branch"))
+        view.add_message(user_msg("second thread"))
             .expect("user message");
     }
     let branched = collect_suffix(&resumed, None, &BTreeSet::new());
     assert_eq!(opening(&branched).0, Some(context_id));
     assert!(
         !branched.entry_ids(AgentId::Main).contains(&first),
-        "the abandoned branch leaked into the transcript",
+        "the abandoned thread leaked into the transcript",
     );
 }
 
@@ -2002,7 +2002,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             },
         )
         .expect("sibling");
-    log.set_head(fork.id.clone()).expect("branch");
+    log.set_head(fork.id.clone()).expect("thread");
     let mut expected = Vec::new();
     for (provider, account, label) in [
         ("openai", Some("work <&界>"), "work <&界>"),
@@ -2023,7 +2023,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
     AgentLog::main(&mut log)
         .add_message(user_msg("publish"))
         .expect("message");
-    // The changes waited in the branch's draft and were stored with
+    // The changes waited in the thread's draft and were stored with
     // the message, which is when they got their positions.
     let stored = log.all();
     let stored = stored.entries_in_order();
@@ -2614,8 +2614,8 @@ fn user_texts(shown: &Walked) -> Vec<String> {
 
 #[test]
 fn a_sibling_branch_does_not_show() {
-    // Two main-thread branches off a common parent. Replay must
-    // project only the branch the head is on, not the sibling. This
+    // Two main-thread threads off a common parent. Replay must
+    // project only the thread the head is on, not the sibling. This
     // pins the concurrent-writer interleaving fix.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
@@ -2634,7 +2634,7 @@ fn a_sibling_branch_does_not_show() {
     }
     let alpha = log.head().cloned().expect("alpha head");
 
-    // Rewind and grow branch B off the same parent (a sibling on disk).
+    // Rewind and grow thread B off the same parent (a sibling on disk).
     log.set_head(common).expect("rewind to common");
     {
         let mut view = AgentLog::main(&mut log);
@@ -2642,7 +2642,7 @@ fn a_sibling_branch_does_not_show() {
     }
     let beta = log.head().cloned().expect("beta head");
 
-    // Head on branch A: only A's user messages replay.
+    // Head on thread A: only A's user messages replay.
     log.set_head(alpha).expect("head to alpha");
     let events = whole(&log.all());
     assert_eq!(
@@ -2650,7 +2650,7 @@ fn a_sibling_branch_does_not_show() {
         vec!["common".to_string(), "alpha".to_string()]
     );
 
-    // Head on branch B: only B's user messages replay.
+    // Head on thread B: only B's user messages replay.
     log.set_head(beta).expect("head to beta");
     let events = whole(&log.all());
     assert_eq!(
@@ -2675,7 +2675,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
     let a_a = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "branch A".into(),
+            text: "thread A".into(),
             text_signature: None,
         })]))
         .expect("a")
@@ -2709,7 +2709,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
     let a_b = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "branch B".into(),
+            text: "thread B".into(),
             text_signature: None,
         })]))
         .expect("b")
@@ -2738,15 +2738,15 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
         .expect("sub b a");
     }
 
-    // Active path is branch A: sub 1 replays, sub 2 does not.
-    log.set_head(a_a).expect("head to branch A");
+    // Active path is thread A: sub 1 replays, sub 2 does not.
+    log.set_head(a_a).expect("head to thread A");
     let events = whole(&log.all());
 
     let started = |n: usize| events.boxes().iter().any(|sub| sub.child == n);
     assert!(started(1), "sub anchored on the active path is included");
     assert!(
         !started(2),
-        "sub anchored on an abandoned branch is excluded"
+        "sub anchored on an abandoned thread is excluded"
     );
     assert!(
         events.rows(AgentId::Sub(2)).is_empty(),
@@ -2757,10 +2757,10 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
 #[test]
 fn two_runs_of_one_number_on_two_branches_are_told_apart() {
     // Two concurrent writers that both resume before spawning can
-    // mint the SAME `Sub(1)` id on different branches (the counter is
+    // mint the SAME `Sub(1)` id on different threads (the counter is
     // seeded from `max_agent_id` at resume). Inclusion must key on
     // the sub's parent chain, not its id: only the run anchored on
-    // the active branch may replay, even though the abandoned run
+    // the active thread may replay, even though the abandoned run
     // carries the same id.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
@@ -2776,7 +2776,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
     let a_a = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "branch A".into(),
+            text: "thread A".into(),
             text_signature: None,
         })]))
         .expect("a")
@@ -2811,7 +2811,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
     let a_b = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "branch B".into(),
+            text: "thread B".into(),
             text_signature: None,
         })]))
         .expect("b")
@@ -2840,29 +2840,29 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
         .expect("sub b a");
     }
 
-    // Head on branch A: only branch A's sub run replays, even though
-    // the abandoned branch B run shares the id `Sub(1)`.
-    log.set_head(a_a).expect("head to branch A");
+    // Head on thread A: only thread A's sub run replays, even though
+    // the abandoned thread B run shares the id `Sub(1)`.
+    log.set_head(a_a).expect("head to thread A");
     let events = whole(&log.all());
 
-    // Exactly one box, with branch A's task.
+    // Exactly one box, with thread A's task.
     let boxes = events.boxes();
     let starts: Vec<&str> = boxes.iter().map(|sub| sub.task.as_str()).collect();
-    assert_eq!(starts, vec!["sub A task"], "only branch A's sub starts");
+    assert_eq!(starts, vec!["sub A task"], "only thread A's sub starts");
 
-    // Every Sub(1) message comes from branch A, none from branch B.
+    // Every Sub(1) message comes from thread A, none from thread B.
     let sub_text = agent_texts(&events, AgentId::Sub(1));
     assert!(
         sub_text.iter().any(|t| t == "sub A prompt"),
-        "branch A sub prompt replays: {sub_text:?}"
+        "thread A sub prompt replays: {sub_text:?}"
     );
     assert!(
         sub_text.iter().any(|t| t == "sub A report"),
-        "branch A sub report replays: {sub_text:?}"
+        "thread A sub report replays: {sub_text:?}"
     );
     assert!(
         !sub_text.iter().any(|t| t.contains("sub B")),
-        "colliding-id sub on the abandoned branch must not leak: {sub_text:?}"
+        "colliding-id sub on the abandoned thread must not leak: {sub_text:?}"
     );
 }
 
@@ -3198,8 +3198,8 @@ fn log_with_legacy_sub() -> (TempDir, SessionLog) {
     (dir, log)
 }
 
-/// A main-thread branch point with an abandoned sibling, head left on
-/// the active branch.
+/// A main-thread thread point with an abandoned sibling, head left on
+/// the active thread.
 ///
 /// Positions: 1 system prompt, 2 user "common", 3 active
 /// assistant, 4 abandoned user, 5 abandoned assistant, 6 active user,
@@ -3226,7 +3226,7 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
         .id
     };
 
-    log.set_head(common).expect("rewind to the branch point");
+    log.set_head(common).expect("rewind to the thread point");
     {
         let mut view = AgentLog::main(&mut log);
         view.add_message(user_msg("abandoned"))
@@ -3239,7 +3239,7 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
     }
 
     log.set_head(active)
-        .expect("head back on the active branch");
+        .expect("head back on the active thread");
     {
         let mut view = AgentLog::main(&mut log);
         view.add_message(user_msg("more")).expect("more");
@@ -3477,7 +3477,7 @@ fn a_block_with_no_live_runs_shows_like_the_whole_session() {
         ("two background subs", log_with_two_background_subs()),
         ("legacy sub", log_with_legacy_sub()),
         (
-            "abandoned sibling branch",
+            "abandoned sibling thread",
             log_with_abandoned_sibling_branch(),
         ),
         ("sub-thread settings change", log_with_sub_settings_change()),
@@ -3766,7 +3766,7 @@ fn a_view_from_inside_a_run_without_a_spawn_entry_opens_its_box() {
 
 /// The runs a backfill reports are the ones it walked, so a caller
 /// concluding what the projection left open never touches an abandoned
-/// branch's sub-agent.
+/// thread's sub-agent.
 #[test]
 fn a_view_reports_only_the_runs_on_its_branch() {
     let dir = fresh_sessions_dir();
@@ -3778,7 +3778,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
         view.add_message(user_msg("common")).expect("common").id
     };
 
-    // The active branch delegates to sub 1.
+    // The active thread delegates to sub 1.
     let active = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -3812,7 +3812,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
     }
 
     // An abandoned sibling delegates to sub 2.
-    log.set_head(common).expect("rewind to the branch point");
+    log.set_head(common).expect("rewind to the thread point");
     let abandoned = {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -3845,7 +3845,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
     assert_eq!(
         log.sub_agent_ids(),
         live([1, 2]),
-        "the log names both runs, on either branch",
+        "the log names both runs, on either thread",
     );
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
     assert_eq!(
@@ -4192,7 +4192,7 @@ fn a_tool_batch_has_one_cell_per_call_in_call_order() {
     assert_eq!(backfill.results(AgentId::Main), [call(1), call(2), call(3)]);
 }
 
-/// An abandoned branch's entries occupy interior positions that
+/// An abandoned thread's entries occupy interior positions that
 /// project nothing, so a client cannot do gap detection on seq at
 /// all, not even "the gaps are all at the front".
 #[test]
@@ -4201,7 +4201,7 @@ fn an_abandoned_branchs_entries_do_not_show() {
     let snapshot = log.all();
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
 
-    // Positions 4 and 5 are the abandoned branch.
+    // Positions 4 and 5 are the abandoned thread.
     assert_eq!(
         backfill.entry_ids(AgentId::Main),
         ids_at(&snapshot, &[2, 3, 6, 7])
@@ -4209,7 +4209,7 @@ fn an_abandoned_branchs_entries_do_not_show() {
     assert_eq!(
         user_texts(&backfill),
         vec!["common".to_string(), "more".to_string()],
-        "the abandoned branch's messages do not show"
+        "the abandoned thread's messages do not show"
     );
 }
 
