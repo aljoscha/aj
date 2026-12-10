@@ -224,10 +224,12 @@ fn migration_preserves_history_and_makes_sqlite_authoritative() {
     let branch = restored.branch(AgentId::Main).unwrap();
     let run = restored.branch(AgentId::Sub(7)).unwrap();
     assert_eq!((restored.len(), branch.held(), run.held()), (4, 2, 1));
-    // An export of the imported branch and sub-agent thread is the source
-    // file again, byte for byte.
+    // The exported history contains the original entries in order.
     let exported = store.export_jsonl(&id, &root.path().join("out")).unwrap();
-    assert_eq!(std::fs::read(exported).unwrap(), source);
+    assert_eq!(
+        serde_json::to_value(aj_session::read_jsonl(&exported).unwrap()).unwrap(),
+        entries
+    );
 
     // Later work and label edits land in SQLite and survive a retry. The
     // retained source and its sidecars no longer supply any state, also
@@ -412,6 +414,7 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
     let model = follows(&log.append(AgentId::Main, model).unwrap().id, Some(&prompt));
     let u1 = follows(&append(&mut log, "one"), Some(&model));
     let a1 = follows(&add(&mut log, call("c1")), Some(&u1));
+    let original_branch = log.current_branch_id().unwrap();
     // A sub-agent's run names the entry it started at, and goes on beside
     // the main agent's entries.
     let spawn = log.start_run(1, a1.clone(), message("look")).unwrap().id;
@@ -443,7 +446,13 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
     // branch's entry.
     switch(&mut log, &r1);
     let b1 = follows(&append(&mut log, "instead"), Some(&r1));
-    follows(&sub(&mut log, 1, "more"), Some(&s1));
+    let more = log
+        .bind_branch(original_branch)
+        .unwrap()
+        .append(AgentId::Sub(1), message("more"))
+        .unwrap()
+        .id;
+    follows(&more, Some(&s1));
     let other = log.start_run(2, b1.clone(), message("check")).unwrap().id;
     follows(&other, Some(&b1));
     // The first thread goes on, and a branch starts over at the prompt.
@@ -2225,18 +2234,12 @@ fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
         ("main".to_owned(), Some((0, 3)), Vec::new())
     );
     assert_eq!(log.head(), Some(&hello));
-    assert_eq!(
-        log.all().session_tree().segments.len(),
-        1,
-        "no branch shows"
-    );
     drop(log);
     // The reopen lands on the branch, which holds no entry of its own, and
     // the next message is its first.
     let mut log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&hello));
     assert_eq!(restored(&log), ["at the fork"]);
-    assert_eq!(log.all().session_tree().segments.len(), 1);
     assert_eq!(log.latest_leaf(AgentId::Main), Some(tip.clone()));
     let saved = input_id(&log);
     let forked = add_as(&mut log, &saved, "at the fork");
@@ -2257,11 +2260,10 @@ fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     assert!(restored(&log).is_empty());
     // Every reader of the whole session passes over it.
     assert_eq!(log.len(), 5);
-    assert_eq!(log.all().session_tree().segments.len(), 3);
     let exported = store.export_jsonl(&id, &root.path().join("out")).unwrap();
     let copy = project(root.path(), "copy");
     assert_eq!(copy.import_jsonl(&exported).unwrap(), id);
-    assert_eq!(threads(&copy, &id).len(), 2);
+    assert_eq!(threads(&copy, &id), threads(&store, &id));
     // Another branch at the same entry is its own thread.
     switch(&mut log, &hello);
     let again = append(&mut log, "again");
@@ -2284,8 +2286,8 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     let (log, prompt, _) = a_prompted_session(&store);
-    let (journal, log) = journaled(log);
-    let mut log = log.try_lock().unwrap();
+    let (_original, shared_log) = journaled(log);
+    let mut log = shared_log.try_lock().unwrap();
     let tip = append(&mut log, "first");
     let id = log.session_id().to_owned();
     let restored = |log: &SessionLog| input_texts(log, Main);
@@ -2309,9 +2311,12 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     ));
 
     log.set_head(prompt.clone()).unwrap();
+    drop(log);
+    let draft_journal = aj_session::Journal::new(std::sync::Arc::clone(&shared_log));
+    let mut log = shared_log.try_lock().unwrap();
     let before = selection(&store, &id);
     let refusals = [
-        ("task start", journal.start_task(&task).err()),
+        ("task start", draft_journal.start_task(&task).err()),
         ("task end", log.finish_task(9, Main, &notice).err()),
         ("notice", log.save_task_notification(Main, &notice).err()),
     ];
@@ -2329,8 +2334,15 @@ fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_there() {
     // The first message at the entry starts the branch, and work accepted
     // from then on is the branch's.
     switch(&mut log, &prompt);
+    drop(log);
+    let journal = aj_session::Journal::new(std::sync::Arc::clone(&shared_log));
+    let mut log = shared_log.try_lock().unwrap();
     let started = append(&mut log, "start over");
     follow_up(&mut log, Main, "on the branch");
+    assert!(
+        draft_journal.start_task(&task).is_err(),
+        "an abandoned draft never acquires another draft's thread"
+    );
     journal.start_task(&task).unwrap();
     assert_eq!(restored(&log), ["on the branch"]);
     assert_eq!(recorded(&log), std::slice::from_ref(&task));
@@ -2429,7 +2441,12 @@ fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
     let file = live
         .export_jsonl(&id, &root.path().join("exported"))
         .unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), appended);
+    let exported: String = aj_session::read_jsonl(&file)
+        .unwrap()
+        .iter()
+        .map(|entry| serde_json::to_string(entry).unwrap() + "\n")
+        .collect();
+    assert_eq!(exported, appended);
     assert_eq!(copy.import_jsonl(&file).unwrap(), id);
     let filed = threads(&live, &id);
     assert_eq!(filed.len(), 2);
@@ -2690,16 +2707,16 @@ fn sub_agent_rows(
     rows.collect()
 }
 
-/// Two branches can each have a sub-agent 1, as in an imported session.
-/// Everything written for sub-agent 1 goes to its run on the selected
-/// branch: its entries, its turn state, its pending input and its
-/// task record. After a switch it all goes to the other branch's run.
-#[test]
-fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
-    use aj_agent::events::AgentId::Sub;
-    use aj_agent::events::SubAgentConclusion;
-    use aj_session::{TaskRecord, TurnState};
-
+/// Imported history can reuse a child number on different branches. Every
+/// write must use the run owned by the journal's immutable Main thread.
+#[tokio::test]
+async fn a_sub_agents_writes_go_to_its_bound_branch() {
+    use aj_agent::events::{
+        AgentId::{Main, Sub},
+        SubAgentConclusion,
+    };
+    use aj_agent::store::SessionStore;
+    use aj_session::{Journal, TaskRecord, TurnState};
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     let settings = aj_agent::events::AgentSettings {
@@ -2711,120 +2728,115 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
-    let mut log = log.try_lock().unwrap();
-    let id = log.session_id().to_owned();
-    let fork = append(&mut log, "prompt");
-    let first = append(&mut log, "the first branch");
-    log.append_subagent_spawn(
-        1,
-        first.clone(),
-        "task",
-        "agent",
-        None,
-        true,
-        &settings,
-        false,
-    )
-    .unwrap();
-    switch(&mut log, &fork);
-    let second = append(&mut log, "the second branch");
-    log.append_subagent_spawn(
-        1,
-        second.clone(),
-        "task",
-        "agent",
-        None,
-        true,
-        &settings,
-        false,
-    )
-    .unwrap();
-    // The spawn records left both runs working. Idle is the state a
-    // switch finds.
-    log.set_turn(Sub(1), TurnState::Idle).unwrap();
-    switch(&mut log, &first);
-    log.pick_up_turn(1).unwrap();
-    log.set_turn(Sub(1), TurnState::Idle).unwrap();
-    let nothing = ("idle".to_string(), vec![], vec![], 1);
+    let mut initial = SessionLog::create(&store).unwrap();
+    let id = initial.session_id().to_owned();
+    let fork = append(&mut initial, "prompt");
+    let first = append(&mut initial, "the first branch");
+    let first_id = initial.current_branch_id().unwrap();
+    initial
+        .append_subagent_spawn(1, first, "task", "agent", None, true, &settings, false)
+        .unwrap();
+    initial.set_turn(Sub(1), TurnState::Idle).unwrap();
+    switch(&mut initial, &fork);
+    let second = append(&mut initial, "the second branch");
+    let second_id = initial.current_branch_id().unwrap();
+    initial
+        .append_subagent_spawn(1, second, "task", "agent", None, true, &settings, false)
+        .unwrap();
+    initial.set_turn(Sub(1), TurnState::Idle).unwrap();
+    let (journal, _) = journaled(initial);
+    let first = journal.branch(first_id).await.unwrap();
+    let second = journal.branch(second_id).await.unwrap();
+    let nothing = ("idle".to_owned(), vec![], vec![], 1);
     assert_eq!(
         sub_agent_rows(&store, &id),
         [nothing.clone(), nothing.clone()]
     );
 
-    // Each round writes one of everything for sub-agent 1, then withdraws
-    // the pending input and ends and reports the command, as a switch
-    // needs.
-    let notice = || {
-        AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
+    async fn round(
+        journal: &Journal,
+        store: &ProjectSessions,
+        session: &str,
+        task_id: usize,
+        name: &str,
+    ) -> Vec<(String, Vec<String>, Vec<String>, usize)> {
+        let content = [aj_models::types::UserContent::text(name)];
+        journal
+            .edit_input(Sub(1), aj_agent::queue::QueueEdit::FollowUp(&content))
+            .await
+            .unwrap();
+        journal
+            .start_task(&TaskRecord {
+                id: task_id,
+                owner: Sub(1),
+                call_id: name.into(),
+                command: "make".into(),
+                pid: 4242,
+                process_start: 99,
+                output_path: "/tmp/out.log".into(),
+                exit_path: "/tmp/out.exit".into(),
+                started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            })
+            .unwrap();
+        let result = AgentMessage::wire(Message::ToolResult(ToolResultMessage::text(
+            name, "read", "output", false,
+        )));
+        journal.message(Sub(1), &result).await.unwrap();
+        journal
+            .record(|log| {
+                log.append(
+                    Sub(1),
+                    LogEntryKind::ThinkingChange {
+                        level: "low".into(),
+                    },
+                )?;
+                assert!(
+                    log.append_subagent_end(1, SubAgentConclusion::Completed, "done", None)?
+                        .is_some()
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        journal.set_turn(Sub(1), TurnState::Working).unwrap();
+        let rows = sub_agent_rows(store, session);
+        journal
+            .edit_input(Sub(1), aj_agent::queue::QueueEdit::Withdraw)
+            .await
+            .unwrap();
+        let notice = AgentMessage::task_notification(aj_agent::message::TaskNotification::new(
             "make".into(),
             aj_agent::message::TaskNotificationKind::Bash,
             aj_agent::message::TaskOutcome::Succeeded,
             "exit 0".into(),
-        ))
-    };
-    let round = |log: &mut SessionLog, branch: &String, task_id: usize, name: &str| {
-        switch(log, branch);
-        follow_up(log, Sub(1), name);
-        let task = TaskRecord {
-            id: task_id,
-            owner: Sub(1),
-            call_id: name.into(),
-            command: "make".into(),
-            pid: 4242,
-            process_start: 99,
-            output_path: "/tmp/out.log".into(),
-            exit_path: "/tmp/out.exit".into(),
-            started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-        };
-        journal.start_task(&task).unwrap();
-        // A message, a state entry and the run's end, which find the
-        // run's last entry in three ways.
-        let answer = ToolResultMessage::text(name, "read", "output", false);
-        aj_session::answer_tool_call(log, Sub(1), answer).unwrap();
-        log.append(
-            AgentId::Sub(1),
-            LogEntryKind::ThinkingChange {
-                level: "low".into(),
-            },
-        )
-        .unwrap();
-        let end = log.append_subagent_end(1, SubAgentConclusion::Completed, "done", None);
-        assert!(end.unwrap().is_some());
-        // The end record stored the run's turn idle. A later turn of the
-        // sub-agent is stored on the same run.
-        log.set_turn(Sub(1), TurnState::Working).unwrap();
-        let rows = sub_agent_rows(&store, &id);
-        let withdraw = aj_agent::queue::QueueEdit::Withdraw;
-        log.edit_input(Sub(1), withdraw).unwrap();
-        let notice = notice();
-        log.finish_task(task_id, Sub(1), &notice).unwrap();
-        let delivered = LogEntryKind::Message { message: notice };
-        log.append(AgentId::Sub(1), delivered).unwrap();
-        assert!(log.waiting(Sub(1)).is_empty());
-        log.set_turn(Sub(1), TurnState::Idle).unwrap();
+        ));
+        journal.finish_task(task_id, Sub(1), &notice).unwrap();
+        journal.message(Sub(1), &notice).await.unwrap();
+        assert!(journal.waiting(Sub(1)).is_empty());
+        journal.set_turn(Sub(1), TurnState::Idle).unwrap();
         rows
-    };
+    }
     let wrote = |name: &str, records| {
         (
-            "working".to_string(),
-            vec![name.to_string()],
-            vec![name.to_string()],
+            "working".to_owned(),
+            vec![name.to_owned()],
+            vec![name.to_owned()],
             records,
         )
     };
     assert_eq!(
-        round(&mut log, &second, 1, "second"),
+        round(&second, &store, &id, 1, "second").await,
         [nothing.clone(), wrote("second", 4)]
     );
     assert_eq!(
-        round(&mut log, &first, 2, "first"),
-        [wrote("first", 4), ("idle".to_string(), vec![], vec![], 5)]
+        round(&first, &store, &id, 2, "first").await,
+        [wrote("first", 4), ("idle".to_owned(), vec![], vec![], 5)]
     );
-    // What the log reads back for sub-agent 1 is the selected branch's too.
-    let run = log.branch(Sub(1)).unwrap().agent_branch(Sub(1));
-    let run = run.expect("a run");
-    assert_eq!(run.entries().len(), 5);
+    let first_view = first.record(|log| log.branch(Sub(1))).await.unwrap();
+    let second_view = second.record(|log| log.branch(Sub(1))).await.unwrap();
+    for view in [first_view, second_view] {
+        assert_eq!(view.agent_branch(Sub(1)).unwrap().entries().len(), 5);
+    }
     assert_eq!(
         sub_agent_rows(&store, &id)
             .iter()
@@ -2832,6 +2844,8 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
             .sum::<usize>(),
         10
     );
+    assert!(first.waiting(Main).is_empty());
+    assert!(second.waiting(Main).is_empty());
 }
 
 /// Inherited history is not execution ownership. Both a run's report and a
@@ -2850,6 +2864,7 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
         let (journal, log) = journaled(SessionLog::create(&store).unwrap());
         let mut log = log.try_lock().unwrap();
         let fork_at = append(&mut log, "delegate here");
+        let original_branch = log.current_branch_id().unwrap();
         let settings = AgentSettings {
             context_window: 0,
             provider: "p".into(),
@@ -2901,13 +2916,15 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
             TaskOutcome::Succeeded,
             "original report".into(),
         ));
-        log.append_subagent_end(
-            1,
-            SubAgentConclusion::Completed,
-            "original report",
-            Some(&report),
-        )
-        .unwrap();
+        log.bind_branch(original_branch)
+            .unwrap()
+            .append_subagent_end(
+                1,
+                SubAgentConclusion::Completed,
+                "original report",
+                Some(&report),
+            )
+            .unwrap();
         let command = AgentMessage::task_notification(TaskNotification::new(
             "make".into(),
             TaskNotificationKind::Bash,
@@ -2977,18 +2994,20 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
             .await
             .unwrap();
         let original_tip = journal
-            .record(|log| {
-                let tip = append(log, "original parent");
-                if matches!(case, "draft" | "fork") {
-                    log.set_head(fork_at.clone()).unwrap();
-                    if case == "fork" {
-                        append(log, "other branch");
-                    }
-                }
-                Ok(tip)
-            })
+            .record(|log| Ok(log.append(Main, sessions::message("original parent"))?.id))
             .await
             .unwrap();
+        if matches!(case, "draft" | "fork") {
+            // A legacy view can move without redirecting the bound writer.
+            let mut log = log.lock().await;
+            log.set_head(fork_at.clone()).unwrap();
+            if case == "fork" {
+                append(&mut log, "other branch");
+            }
+        }
+        // Setup wrote through the raw log. Publish that setup before the
+        // receiver measures the completion transaction below.
+        journal.record(|_| Ok(())).await.unwrap();
         let mut response = AssistantMessage::empty();
         response
             .content
@@ -3088,7 +3107,12 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
             let mut log = log.lock().await;
             assert_eq!(log.is_draft(), case == "draft");
             if matches!(case, "draft" | "fork") {
-                assert!(journal.waiting(Main).is_empty());
+                assert!(log.waiting(Main).is_empty());
+                assert_eq!(
+                    journal.waiting(Main).notifications(),
+                    1,
+                    "the bound owner does not follow a legacy view"
+                );
                 log.set_head(original_tip).unwrap();
             }
             assert_eq!(journal.turn(Sub(1)), TurnState::Idle);
@@ -3136,4 +3160,297 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
         assert_eq!(pending(), 1);
         assert_eq!(journal.turn(Sub(1)), TurnState::Idle);
     }
+}
+
+#[test]
+fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() {
+    use aj_agent::message::{TaskNotificationKind, TaskOutcome};
+    use aj_agent::queue::{PendingInput, PendingKind, Waiting};
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    // Both projects share a database, so all source thread IDs already exist.
+    let mut log = SessionLog::create(&source).unwrap();
+    let tip = append(&mut log, "root");
+    let branch = log
+        .fork_branch(&tip, vec![message("tip fork")], None)
+        .unwrap();
+    let empty = log
+        .fork_branch(
+            &tip,
+            Vec::new(),
+            Some(Waiting::Input(
+                PendingKind::FollowUp,
+                PendingInput::new(vec![UserContent::text("omit this input")]),
+            )),
+        )
+        .unwrap();
+    log.start_run(1, tip.clone(), message("child")).unwrap();
+    log.append(AgentId::Sub(1), message("child continues"))
+        .unwrap();
+    follow_up(&mut log, AgentId::Main, "omit root input");
+    let notice = AgentMessage::task_notification(TaskNotification::new(
+        "make".into(),
+        TaskNotificationKind::Bash,
+        TaskOutcome::Succeeded,
+        "omit notice".into(),
+    ));
+    log.finish_task(1, AgentId::Main, &notice).unwrap();
+    let id = log.session_id().to_owned();
+    source.write_tag(&id, Some("session")).unwrap();
+    source.write_archived(&id, true).unwrap();
+    source.write_branch_tag(&id, branch, Some("tip")).unwrap();
+    source.write_branch_tag(&id, empty, Some("empty")).unwrap();
+    source.write_branch_archived(&id, empty, true).unwrap();
+    assert_eq!(threads(&source, &id).len(), 4);
+    assert!(threads(&source, &id)[2].2.is_empty());
+    assert!(stored_turns(&source, &id).iter().any(|s| s != "idle"));
+    // A recorded task is deliberately inert: exporting history must neither
+    // inspect its process nor transfer a record for the importer to watch.
+    let raw = rusqlite::Connection::open(source.sqlite_path()).unwrap();
+    let inserted = raw
+        .execute(
+            "INSERT INTO tasks (session, id, thread, call_id, command, pid, process_start,
+                            output_path, exit_path, started_at)
+         SELECT s.id, 9, min(t.id), 'call', 'omit command', 999999, 1,
+                'omit output', 'omit exit', '2026-01-01T00:00:00Z'
+         FROM sessions s JOIN threads t ON t.session = s.id
+         WHERE s.project = ?1 AND s.name = ?2 GROUP BY s.id",
+            [source.project_id(), &id],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
+    let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    assert!(!file.parent().unwrap().join("meta").exists());
+    let bytes = std::fs::read_to_string(&file).unwrap();
+    assert!(!bytes.contains("omit"));
+    assert_eq!(target.import_jsonl(&file).unwrap(), id);
+    assert_eq!(threads(&source, &id), threads(&target, &id));
+    assert_eq!(stored_turns(&target, &id), vec!["idle"; 4]);
+    let before = source.branches(&id).unwrap();
+    let after = target.branches(&id).unwrap();
+    for (a, b) in before.iter().zip(&after) {
+        assert_ne!(a.id, b.id);
+        assert_eq!((&a.tag, a.archived, &a.head), (&b.tag, b.archived, &b.head));
+    }
+    let raw = rusqlite::Connection::open(target.sqlite_path()).unwrap();
+    for table in ["pending", "tasks"] {
+        let count: i64 = raw.query_row(&format!(
+            "SELECT count(*) FROM {table} p JOIN sessions s ON s.id = p.session WHERE s.project = ?1 AND s.name = ?2"
+        ), [target.project_id(), &id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+    assert_eq!(target.read_tag(&id).unwrap().as_deref(), Some("session"));
+    assert!(target.read_archived(&id).unwrap());
+    let again = target
+        .export_jsonl(&id, &root.path().join("again"))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(again).unwrap(), bytes);
+}
+
+#[test]
+fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    let mut log = SessionLog::create(&source).unwrap();
+    follow_up(&mut log, AgentId::Main, "not history yet");
+    let id = log.session_id().to_owned();
+    assert!(source.read_entries(&id).unwrap().is_empty());
+    assert_eq!(threads(&source, &id).len(), 1);
+    let root_id = source.branches(&id).unwrap()[0].id;
+    source
+        .write_branch_tag(&id, root_id, Some("empty root"))
+        .unwrap();
+    source.write_branch_archived(&id, root_id, true).unwrap();
+    let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    assert!(aj_session::read_jsonl(&file).unwrap().is_empty());
+    target.import_jsonl(&file).unwrap();
+    assert_eq!(threads(&target, &id), threads(&source, &id));
+    let restored = SessionLog::resume(&target, &id).unwrap();
+    assert!(waiting(&restored, AgentId::Main).is_empty());
+    let lazy = project(root.path(), "lazy");
+    std::fs::create_dir_all(lazy.sessions_dir()).unwrap();
+    std::fs::copy(&file, lazy.sessions_dir().join(format!("{id}.jsonl"))).unwrap();
+    drop(SessionLog::resume(&lazy, &id).unwrap());
+    assert!(
+        lazy.in_database(&id).unwrap(),
+        "explicit empty structure is not an unsaved draft"
+    );
+    for store in [&target, &lazy] {
+        let branches = store.branches(&id).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].tag.as_deref(), Some("empty root"));
+        assert!(branches[0].archived);
+    }
+}
+
+#[test]
+fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    let mut log = SessionLog::create(&source).unwrap();
+    let tip = append(&mut log, "root");
+    log.fork_branch(&tip, vec![message("fork")], None).unwrap();
+    let id = log.session_id().to_owned();
+    let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    let original = std::fs::read_to_string(&file).unwrap();
+    let records: Vec<serde_json::Value> = original
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for case in [
+        "version",
+        "owner",
+        "kind",
+        "parent",
+        "cycle",
+        "tag",
+        "thread_tag",
+        "duplicate",
+        "entry_parent",
+        "late_sql_failure",
+    ] {
+        let mut bad = records.clone();
+        match case {
+            "version" => bad[0]["version"] = 2.into(),
+            "owner" => bad[1]["thread"] = 999.into(),
+            "kind" => bad[0]["threads"][1]["kind"] = "sub".into(),
+            "parent" => bad[0]["threads"][1]["parent"][1] = 999.into(),
+            "cycle" => bad[0]["threads"][1]["parent"][0] = 2.into(),
+            "tag" => bad[0]["annotations"]["tag"] = " unnormalized ".into(),
+            "thread_tag" => bad[0]["threads"][1]["tag"] = " unnormalized ".into(),
+            "duplicate" => bad[2]["entry"]["id"] = bad[1]["entry"]["id"].clone(),
+            "entry_parent" => bad[2]["entry"]["parent_id"] = "missing".into(),
+            // Valid codec shape, but outside SQLite's numeric range. Earlier
+            // thread inserts and the session insert must roll back too.
+            "late_sql_failure" => {
+                bad[0]["threads"][1]["kind"] = "sub".into();
+                bad[0]["threads"][1]["agent"] = u64::MAX.into();
+                bad[2]["entry"]["thread"] = "subagent".into();
+                bad[2]["entry"]["agent_id"] = u64::MAX.into();
+            }
+            _ => unreachable!(),
+        }
+        let text: String = bad
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect();
+        std::fs::write(&file, text).unwrap();
+        let error = target.import_jsonl(&file).unwrap_err();
+        if case == "late_sql_failure" {
+            assert!(matches!(error, SessionError::Sqlite(_)), "{error}");
+        }
+        assert!(!target.in_database(&id).unwrap(), "{case}");
+        assert!(target.branches(&id).unwrap().is_empty(), "{case}");
+    }
+    // The failed imports did not reserve the identity or leave any structure.
+    std::fs::write(&file, original).unwrap();
+    target.import_jsonl(&file).unwrap();
+    assert_eq!(threads(&target, &id), threads(&source, &id));
+}
+
+#[test]
+fn plain_jsonl_and_annotation_sidecars_still_import() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    let (id, file) = legacy_session(&source, "legacy prompt");
+    let meta = file.parent().unwrap().join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(meta.join(format!("{id}.tag")), "legacy label\n").unwrap();
+    std::fs::write(meta.join(format!("{id}.archived")), "").unwrap();
+    let entries = aj_session::read_jsonl(&file).unwrap();
+    target.import_jsonl(&file).unwrap();
+    assert_eq!(
+        serde_json::to_value(target.read_entries(&id).unwrap()).unwrap(),
+        serde_json::to_value(entries).unwrap()
+    );
+    assert_eq!(
+        target.read_tag(&id).unwrap().as_deref(),
+        Some("legacy label")
+    );
+    assert!(target.read_archived(&id).unwrap());
+}
+
+#[test]
+fn truncated_versioned_files_are_not_repaired_as_legacy_drafts() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    let mut log = SessionLog::create(&source).unwrap();
+    append(&mut log, "first");
+    append(&mut log, "second");
+    let id = log.session_id().to_owned();
+    let file = source.export_jsonl(&id, target.sessions_dir()).unwrap();
+    let complete = std::fs::read_to_string(&file).unwrap();
+    let prefix = complete
+        .lines()
+        .take(2)
+        .map(|line| line.to_string() + "\n")
+        .collect::<String>();
+    for damaged in [
+        r#"{"format":"aj-session","version":"#.to_string(),
+        r#"{"\u0066ormat":"aj-session","version":"#.to_string(),
+        prefix,
+    ] {
+        std::fs::write(&file, &damaged).unwrap();
+        assert!(target.import_jsonl(&file).is_err());
+        assert!(
+            SessionLog::resume(&target, &id).is_err(),
+            "damaged export became a draft: {damaged}"
+        );
+        assert!(!target.in_database(&id).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn interchange_preserves_accepted_legacy_subagent_roots_and_root_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "source");
+    let target = project(root.path(), "target");
+    let entry = aj_session::LogEntry {
+        id: "sub-root".into(),
+        parent_id: None,
+        timestamp: None,
+        thread: aj_session::ThreadKind::Sub,
+        agent_id: Some(1),
+        entry: message("legacy child"),
+    };
+    let meta = aj_session::LogEntry {
+        id: "meta".into(),
+        parent_id: Some(entry.id.clone()),
+        timestamp: None,
+        thread: aj_session::ThreadKind::Meta,
+        agent_id: None,
+        entry: LogEntryKind::Context {
+            context: aj_session::SessionContext {
+                system_prompt: None,
+                files: Vec::new(),
+                skills: Vec::new(),
+            },
+        },
+    };
+    let file = root.path().join("legacy-sub.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&entry).unwrap(),
+            serde_json::to_string(&meta).unwrap()
+        ),
+    )
+    .unwrap();
+    let id = source
+        .import_jsonl(&file)
+        .expect("the legacy importer accepts this topology");
+    let exported = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    target.import_jsonl(&exported).unwrap();
+    assert_eq!(threads(&source, &id), threads(&target, &id));
+    assert_eq!(
+        serde_json::to_value(source.read_entries(&id).unwrap()).unwrap(),
+        serde_json::to_value(target.read_entries(&id).unwrap()).unwrap()
+    );
 }

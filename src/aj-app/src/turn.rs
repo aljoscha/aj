@@ -1113,19 +1113,15 @@ mod tests {
         );
     }
 
-    /// Compaction planned after a branch switch summarizes the ACTIVE
-    /// branch's path, not the abandoned one. This pins `run_compaction`'s
-    /// planning read onto `head()`: the head is on branch A, but the most
-    /// recently appended entries are on branch B, so a `latest_leaf`-based
-    /// read would summarize and reseed the wrong branch.
+    /// Compaction follows its immutable branch binding even when a sibling
+    /// contains the session's newest entries.
     #[tokio::test]
-    async fn compaction_after_branch_switch_summarizes_active_path() {
+    async fn compaction_of_a_bound_branch_excludes_newer_sibling_entries() {
         let dir = TempDir::new().expect("tempdir");
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let run_config = scripted_run_config(vec![
             finalized_text_message(&"shared answer ".repeat(400)),
             finalized_text_message("active answer"),
-            finalized_text_message("abandoned answer"),
             finalized_text_message("SUMMARY of shared work"),
         ]);
         let (mut agent, log, journal) = build_test_agent(&persistence, &run_config);
@@ -1151,31 +1147,39 @@ mod tests {
             guard.head().cloned().expect("active head")
         };
 
-        // Rewind to the divergence point and grow branch B (abandoned).
-        // It is the most recently appended branch, so `latest_leaf`
-        // points here while `head` still needs to be moved back.
-        {
-            let mut guard = log.lock().await;
-            guard.set_head(common.clone()).expect("rewind to common");
-        }
-        agent
-            .prompt("abandoned question".to_string(), CancellationToken::new())
+        let abandoned = journal
+            .fork_branch(
+                &common,
+                vec![
+                    LogEntryKind::Message {
+                        message: aj_agent::queue::PendingInput::new(vec![
+                            aj_models::types::UserContent::text("abandoned question"),
+                        ])
+                        .into_message(),
+                    },
+                    LogEntryKind::Message {
+                        message: aj_agent::message::AgentMessage::wire(
+                            aj_models::types::Message::Assistant(finalized_text_message(
+                                "abandoned answer",
+                            )),
+                        ),
+                    },
+                ],
+                None,
+            )
             .await
-            .expect("abandoned turn completes");
-        let abandoned_head = {
-            let guard = log.lock().await;
-            guard.head().cloned().expect("abandoned head")
-        };
+            .expect("independent sibling");
+        let abandoned_head = abandoned.lock().await.head().cloned().unwrap();
         assert_ne!(active_head, abandoned_head, "branches must diverge");
+        assert_eq!(journal.lock().await.head(), Some(&active_head));
 
-        // Head back on branch A: `head` is the active branch, but
-        // `latest_leaf` is still the abandoned branch. Capture each
-        // branch's linearized entry ids to check the plan's scope.
         let (active_ids, abandoned_ids) = {
-            let mut guard = log.lock().await;
-            guard
-                .set_head(active_head.clone())
-                .expect("head to branch A");
+            let guard = log.lock().await;
+            assert_eq!(
+                guard.latest_leaf(AgentId::Main),
+                Some(abandoned_head.clone()),
+                "the newest branch differs from the compaction target"
+            );
             let active_ids: HashSet<String> = guard
                 .all()
                 .linearize(&active_head, AgentId::Main)

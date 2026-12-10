@@ -42,6 +42,7 @@ use chrono::{DateTime, Utc};
 /// a position seen in a list is never a cursor.
 #[derive(Clone)]
 pub(crate) struct ColdSession {
+    pub(crate) threads: Vec<aj_wire::ThreadSummary>,
     pub(crate) id: String,
     pub(crate) last_activity: DateTime<Utc>,
     /// The session's label, `None` when it has none.
@@ -63,6 +64,7 @@ pub(crate) struct ColdSessions {
 
 /// What the host holds of one session.
 struct Row {
+    threads: Vec<aj_wire::ThreadSummary>,
     last_activity: DateTime<Utc>,
     tag: Option<String>,
     archived: bool,
@@ -87,6 +89,7 @@ impl ColdSessions {
         let rows = self.cache();
         rows.iter()
             .map(|(id, row)| ColdSession {
+                threads: row.threads.clone(),
                 id: id.clone(),
                 last_activity: row.last_activity,
                 tag: row.tag.clone(),
@@ -123,14 +126,30 @@ impl ColdSessions {
         let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
         self.listings.fetch_add(1, Ordering::Relaxed);
         let rows = self.store.listing()?.into_iter().map(|session| {
+            let threads = self
+                .store
+                .branches(&session.metadata.session_id)?
+                .into_iter()
+                .map(|thread| aj_wire::ThreadSummary {
+                    id: thread.id,
+                    parent: thread.parent,
+                    tag: thread.tag,
+                    archived: thread.archived,
+                    live: false,
+                    working: false,
+                    last_seq: None,
+                    last_activity: thread.last_activity,
+                })
+                .collect();
             let row = Row {
+                threads,
                 last_activity: session.metadata.modified_at,
                 tag: session.tag,
                 archived: session.archived,
             };
-            (session.metadata.session_id, row)
+            Ok::<_, SessionError>((session.metadata.session_id, row))
         });
-        *self.cache() = rows.collect();
+        *self.cache() = rows.collect::<Result<_, _>>()?;
         Ok(())
     }
 

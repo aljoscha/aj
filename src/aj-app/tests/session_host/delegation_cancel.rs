@@ -14,7 +14,6 @@ use super::recovery::stored_state;
 use super::tasks::{eventually, gated};
 use super::*;
 use aj_agent::events::SubAgentConclusion;
-use aj_agent::store::SessionStore;
 use aj_models::types::{AssistantContent, Message, StopReason, ToolCall};
 use aj_session::{LogEntry, LogEntryKind};
 use aj_tools::testing::Reaper;

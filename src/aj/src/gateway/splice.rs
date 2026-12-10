@@ -240,8 +240,8 @@ async fn attend(
     );
     // Continuity is broken for exactly this host's sessions, and this gateway
     // does not resume them itself (see the module docs).
-    for session in &sessions {
-        if queue.offer(reset(session)) == Offered::Evicted {
+    for (session, thread) in &sessions {
+        if queue.offer(reset(session, *thread)) == Offered::Evicted {
             return;
         }
     }
@@ -260,16 +260,11 @@ async fn follow(
     let reason = match &group.dial {
         Some(address) => match dial(address, &group.attach, answer_within, http).await {
             Ok(events) => {
-                let sessions: Vec<String> = group
-                    .attach
-                    .iter()
-                    .map(|request| request.session.clone())
-                    .collect();
                 // A link that dropped and came back while this upstream stayed
                 // open is a return all the same: the host may have restarted
                 // behind it.
                 return tokio::select! {
-                    ended = carry(&group.host_id, &sessions, events, queue) => ended,
+                    ended = carry(&group.host_id, &group.attach, events, queue) => ended,
                     () = returned(&mut reachable, &group.host_id, true) => {
                         Some("its host's link came back".to_string())
                     }
@@ -282,8 +277,9 @@ async fn follow(
         },
         None => not_reachable,
     };
-    for session in group.namespaced() {
+    for (session, thread) in group.namespaced() {
         let unreachable = DecodedFrame::from(Frame::Error {
+            thread,
             session,
             code: HOST_UNREACHABLE_CODE.to_string(),
             message: reason.clone(),
@@ -350,21 +346,25 @@ async fn dial(
 /// the client this was for is gone.
 async fn carry(
     host_id: &str,
-    sessions: &[String],
+    requests: &[aj_app::host::AttachRequest],
     mut events: RemoteEvents,
     queue: &Sender<DecodedFrame>,
 ) -> Option<String> {
     // The sessions whose attach block is still being written. Their frames are
     // paced rather than measured against the client's bound, see
     // [`Sender::send_paced`].
-    let mut attaching: HashSet<String> = sessions.iter().cloned().collect();
+    let mut requested: HashSet<(String, Option<i64>)> = requests
+        .iter()
+        .map(|request| (request.session.clone(), request.thread))
+        .collect();
+    let mut attaching = requested.clone();
     loop {
         let frame = match events.recv_decoded().await {
             None => return Some("the host closed the stream".to_string()),
             Some(Err(err)) => return Some(err.to_string()),
             Some(Ok(frame)) => frame,
         };
-        if !forward(host_id, frame, &mut attaching, queue).await {
+        if !forward(host_id, frame, &mut requested, &mut attaching, queue).await {
             return None;
         }
     }
@@ -376,7 +376,8 @@ async fn carry(
 async fn forward(
     host_id: &str,
     mut frame: DecodedFrame,
-    attaching: &mut HashSet<String>,
+    requested: &mut HashSet<(String, Option<i64>)>,
+    attaching: &mut HashSet<(String, Option<i64>)>,
     queue: &Sender<DecodedFrame>,
 ) -> bool {
     let session = match frame.session() {
@@ -408,6 +409,31 @@ async fn forward(
         }
         return queue.offer(frame) != Offered::Evicted;
     };
+    let thread = match frame.thread() {
+        Ok(thread) => thread,
+        Err(error) => {
+            tracing::debug!("dropping a frame whose thread cannot be read: {error}");
+            return true;
+        }
+    };
+    let target = (session.clone(), thread);
+    let legacy = (session.clone(), None);
+    // The host resolves a default/draft attachment once. Retain that address
+    // so later sibling traffic cannot borrow the original unqualified request.
+    if thread.is_some() && requested.remove(&legacy) {
+        requested.insert(target.clone());
+        if attaching.remove(&legacy) {
+            attaching.insert(target.clone());
+        }
+    }
+    let session_notice = thread.is_none()
+        && matches!(&frame, DecodedFrame::Known(known) if matches!(known.value(), Frame::Reset { .. } | Frame::Error { .. }));
+    if !requested.contains(&target)
+        && !requested.contains(&legacy)
+        && !(session_notice && requested.iter().any(|(id, _)| id == &session))
+    {
+        return true;
+    }
     let namespaced = SessionAddress::new(host_id, &session).to_string();
     // `false` would say the frame has no top-level `session`, which the read
     // above already answered for: the two decide on the same field, so neither
@@ -420,9 +446,16 @@ async fn forward(
             return true;
         }
     }
-    let paced = attaching.contains(&session);
+    let paced = attaching.contains(&target)
+        || attaching.contains(&legacy)
+        || (session_notice && attaching.iter().any(|(id, _)| id == &session));
     if paced && ends_a_block(&frame) {
-        attaching.remove(&session);
+        if session_notice {
+            attaching.retain(|(id, _)| id != &session);
+        } else {
+            attaching.remove(&target);
+            attaching.remove(&legacy);
+        }
     }
     if paced {
         queue.send_paced(frame).await
@@ -442,8 +475,9 @@ fn ends_a_block(frame: &DecodedFrame) -> bool {
 }
 
 /// A `reset` for one namespaced session.
-fn reset(session: &str) -> DecodedFrame {
+fn reset(session: &str, thread: Option<i64>) -> DecodedFrame {
     DecodedFrame::from(Frame::Reset {
+        thread,
         session: session.to_string(),
     })
 }
@@ -456,6 +490,7 @@ fn reset(session: &str) -> DecodedFrame {
 /// the client asked about is the only one it can match the refusal to.
 fn refusal(unresolvable: Unresolvable) -> Frame {
     Frame::Error {
+        thread: unresolvable.thread,
         session: unresolvable.session,
         code: UNKNOWN_SESSION.to_string(),
         message: unresolvable.message,
@@ -483,6 +518,7 @@ mod tests {
         let (sender, frames) =
             outbound::channel(NonZeroUsize::new(4).expect("non-zero"), cancel.clone());
         let refusal = DecodedFrame::from(Frame::Error {
+            thread: None,
             session: "left:s-1".to_string(),
             code: "locked".to_string(),
             message: "held".to_string(),
@@ -529,9 +565,18 @@ mod tests {
         let cancel = CancellationToken::new();
         let (sender, mut receiver) =
             outbound::channel(NonZeroUsize::new(4).expect("non-zero"), cancel);
-        let mut attaching = HashSet::from(["s-1".to_string()]);
+        let mut attaching = HashSet::from([("s-1".to_string(), None)]);
 
-        assert!(forward("left", frame, &mut attaching, &sender).await);
+        assert!(
+            forward(
+                "left",
+                frame,
+                &mut attaching.clone(),
+                &mut attaching,
+                &sender
+            )
+            .await
+        );
         let forwarded = receiver.recv().await.expect("the forwarded refusal");
         let DecodedFrame::Known(known) = forwarded else {
             panic!("the known refusal changed kind");
@@ -556,6 +601,61 @@ mod tests {
             raw.get().contains(r#""added_later":{"kept":true}"#),
             "the raw rewrite re-encoded away an additive field: {}",
             raw.get(),
+        );
+    }
+    #[tokio::test]
+    async fn sibling_attach_blocks_and_upstream_validation_are_independent() {
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = outbound::channel(NonZeroUsize::new(4).unwrap(), cancel);
+        let mut requested = HashSet::from([("s".to_owned(), Some(1)), ("s".to_owned(), Some(2))]);
+        let mut attaching = requested.clone();
+        let frame = |thread| {
+            DecodedFrame::from(Frame::Error {
+                session: "s".into(),
+                thread: Some(thread),
+                code: "locked".into(),
+                message: "held".into(),
+            })
+        };
+        assert!(forward("host", frame(3), &mut requested, &mut attaching, &sender).await);
+        assert!(
+            receiver.try_recv().is_none(),
+            "an unrequested sibling must not reach this client"
+        );
+        assert!(forward("host", frame(1), &mut requested, &mut attaching, &sender).await);
+        assert!(!attaching.contains(&("s".into(), Some(1))));
+        assert!(
+            attaching.contains(&("s".into(), Some(2))),
+            "A's refusal cannot end B's paced block"
+        );
+        let forwarded = receiver.try_recv().unwrap();
+        assert_eq!(forwarded.session().unwrap().as_deref(), Some("host:s"));
+        assert_eq!(forwarded.thread().unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn default_attachment_resolves_once_and_rejects_later_siblings() {
+        let (sender, mut receiver) =
+            outbound::channel(NonZeroUsize::new(4).unwrap(), CancellationToken::new());
+        let mut requested = HashSet::from([("s".to_owned(), None)]);
+        let mut attaching = requested.clone();
+        let frame = |thread| {
+            DecodedFrame::from(Frame::CaughtUp {
+                session: "s".into(),
+                thread: Some(thread),
+                epoch: "runtime".into(),
+                last_seq: 0,
+                tasks: Default::default(),
+                queues: Default::default(),
+            })
+        };
+        assert!(forward("host", frame(1), &mut requested, &mut attaching, &sender).await);
+        assert_eq!(receiver.try_recv().unwrap().thread().unwrap(), Some(1));
+        assert!(attaching.is_empty());
+        assert!(forward("host", frame(2), &mut requested, &mut attaching, &sender).await);
+        assert!(
+            receiver.try_recv().is_none(),
+            "a sibling cannot take over a resolved default attachment"
         );
     }
 }

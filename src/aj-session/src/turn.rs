@@ -131,110 +131,32 @@ pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
 }
 
 impl crate::log::Held {
-    /// The state of `agent`'s turn. A sub-agent's is that of its run on
-    /// the selected branch as this process stored or picked it up, and
-    /// idle before either.
     pub(crate) fn turn_of(&self, agent: AgentId) -> TurnState {
-        match agent {
-            AgentId::Main => self.turn,
-            AgentId::Sub(n) => self.sub_turn(n),
-        }
-    }
-
-    /// The sub-agents of the selected branch whose turn this process
-    /// started and has not ended, in ascending order.
-    pub(crate) fn working_subs(&self) -> Vec<usize> {
-        self.subs_in(TurnState::Working)
-    }
-
-    /// The agents of the selected branch whose turn reads as
-    /// interrupted: the main agent first, then sub-agents by number.
-    pub(crate) fn interrupted(&self) -> Vec<AgentId> {
-        let main = (self.turn == TurnState::Interrupted).then_some(AgentId::Main);
-        let subs = self.subs_in(TurnState::Interrupted);
-        main.into_iter()
-            .chain(subs.into_iter().map(AgentId::Sub))
-            .collect()
-    }
-
-    /// The sub-agents of the selected branch whose turn is in `state`,
-    /// in ascending order.
-    fn subs_in(&self, state: TurnState) -> Vec<usize> {
-        let mut found: Vec<usize> = self
-            .sub_runs
-            .keys()
+        self.thread(agent)
+            .and_then(|thread| self.turns.get(&thread))
             .copied()
-            .filter(|n| self.sub_turn(*n) == state)
-            .collect();
-        found.sort_unstable();
-        found
+            .unwrap_or_default()
     }
 }
 
 impl crate::log::StoreHandle {
-    /// Store `turn` for `agent`. An append stores the state its entry
-    /// leaves (see [`after`]), so this is for a turn that ends without an
-    /// entry that says so. A refused save leaves the state as it was, and
-    /// the caller does not go on. One the database was too
-    /// busy to take reports [`SessionError::is_busy`].
-    ///
-    /// The write is skipped only when this writer knows the store holds
-    /// `turn` already: it stored or read that state itself. A sub-agent's
-    /// state it has not read is unknown, not idle, so it is written.
-    ///
-    /// An agent without a thread has stored nothing, so it holds no turn
-    /// to end and nothing to wait with. Storing it as working is an
-    /// error.
     pub(crate) fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
-        // The connection's lock, which the caller holds, keeps another
-        // write from coming between the read of what is held and the
-        // change of it. What is held is locked for each of the two only,
-        // not across the write.
         self.ensure_writable()?;
-        let id = &self.session_id;
-        match agent {
-            AgentId::Main => {
-                let (known, main) = {
-                    let held = self.held();
-                    (held.turn, held.main)
-                };
-                // The main agent's state is read whenever the log comes to
-                // be on a thread, so this is what the store holds.
-                let Some(thread_id) = main else {
-                    if turn != TurnState::Working {
-                        return Ok(());
-                    }
-                    let agent = "the main agent".to_owned();
-                    return Err(crate::sqlite::SqliteError::NoThread(agent).into());
-                };
-                if known.stored() != turn.stored() {
-                    self.writable()?.set_turn(id, thread_id, turn)?;
-                }
-                self.held().turn = turn;
-            }
-            AgentId::Sub(n) => {
-                let (run, known) = {
-                    let held = self.held();
-                    let run = held.sub_runs.get(&n).copied();
-                    let known = run.and_then(|run| held.sub_turns.get(&run).copied());
-                    (run, known)
-                };
-                let Some(thread_id) = run else {
-                    if turn != TurnState::Working {
-                        // No run on this branch, so no turn to end.
-                        return Ok(());
-                    }
-                    return Err(crate::sqlite::SqliteError::Invalid(format!(
-                        "sub-agent {n} has no run on this branch to hold a turn"
-                    ))
-                    .into());
-                };
-                if known.is_none_or(|known| known.stored() != turn.stored()) {
-                    self.writable()?.set_turn(id, thread_id, turn)?;
-                }
-                self.held().sub_turns.insert(thread_id, turn);
-            }
+        let thread = self.held().thread(agent);
+        match thread {
+            Some(thread) => self.set_turn_for(thread, turn),
+            None if turn != TurnState::Working => Ok(()),
+            None => Err(crate::sqlite::SqliteError::NoThread(format!("{agent:?}")).into()),
         }
+    }
+
+    pub(crate) fn set_turn_for(&self, thread: i64, turn: TurnState) -> Result<(), SessionError> {
+        self.ensure_writable()?;
+        let known = self.held().turns.get(&thread).copied();
+        if known.is_none_or(|known| known.stored() != turn.stored()) {
+            self.writable()?.set_turn(&self.session_id, thread, turn)?;
+        }
+        self.held().turns.insert(thread, turn);
         Ok(())
     }
 }

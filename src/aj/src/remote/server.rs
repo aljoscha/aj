@@ -18,21 +18,23 @@ use std::time::Duration;
 use aj_agent::events::AgentId;
 use aj_agent::tool::TaskId;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HeadTarget, HostError,
-    ListFrames, QueueOp, SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, ListFrames,
+    QueueOp, SessionHost, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::thinking_display_from_name;
 use aj_conf::ConfigVerbosity;
 use aj_models::{speed_from_name, thinking_config_from_name};
 use aj_session::normalize_tag;
 use aj_wire::{
-    AccountRequest, ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest, Cursor,
-    EmptyRequest, EnvRequest, ErrorResponse, Frame, HeadRequest, KillAgentRequest, PromptRequest,
+    AccountRequest, ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest,
+    EmptyRequest, EnvRequest, ErrorResponse, Frame, KillAgentRequest, PromptRequest,
     QueueOperation, QueueOutcome, QueueRequest, RequestBody, SessionCreated, SessionSettings,
     SettingsRequest, SteerRequest, TagRequest, decode_request,
 };
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
+use axum::extract::{
+    ConnectInfo, FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State,
+};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
@@ -208,7 +210,6 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/tasks/{task_id}/kill", post(kill_task))
         .route("/v1/sessions/{id}/goal", post(goal_command))
         .route("/v1/sessions/{id}/queue", post(queue_command))
-        .route("/v1/sessions/{id}/tree", get(tree))
         .route("/v1/sessions/{id}/info", get(session_info))
         .route("/v1/sessions/{id}/export", get(export_html))
         .route("/v1/sessions/{id}/history", get(history))
@@ -233,7 +234,54 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/skills", get(skills).post(toggle_skill))
         .route("/v1/sessions/{id}/tag", post(tag))
         .route("/v1/sessions/{id}/archive", post(archive))
-        .route("/v1/sessions/{id}/head", post(head))
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/goal",
+            post(goal_command),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/queue",
+            post(queue_command),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/env",
+            get(thread_environment).post(env_command),
+        )
+        .route("/v1/sessions/{id}/threads/{thread}/account", post(account))
+        .route("/v1/sessions/{id}/threads/{thread}/prompt", post(prompt))
+        .route("/v1/sessions/{id}/threads/{thread}/steer", post(steer))
+        .route("/v1/sessions/{id}/threads/{thread}/cancel", post(cancel))
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/kill-agent",
+            post(kill_agent),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/continue",
+            post(continue_turn),
+        )
+        .route("/v1/sessions/{id}/threads/{thread}/compact", post(compact))
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/settings",
+            post(settings),
+        )
+        .route("/v1/sessions/{id}/threads/{thread}/tag", post(tag))
+        .route("/v1/sessions/{id}/threads/{thread}/archive", post(archive))
+        .route("/v1/sessions/{id}/threads/{thread}/fork", post(fork_thread))
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/tasks/{task_id}/kill",
+            post(thread_kill_task),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/history",
+            get(thread_history),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/accounts",
+            get(thread_accounts),
+        )
+        .route(
+            "/v1/sessions/{id}/threads/{thread}/info",
+            get(thread_session_info),
+        )
         .fallback(unknown_endpoint)
         .layer(axum::extract::DefaultBodyLimit::max(
             super::REQUEST_BODY_LIMIT,
@@ -349,10 +397,10 @@ async fn kill_task(
 
 async fn goal_command(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<aj_wire::GoalRequest>,
 ) -> Result<Response, ApiError> {
-    match state.host.command(&session, Command::Goal(request)).await? {
+    match session.command(&state.host, Command::Goal(request)).await? {
         CommandOutcome::Goal(goal) => Ok(Json(aj_wire::GoalOutcome { goal }).into_response()),
         outcome => accepted(outcome),
     }
@@ -365,7 +413,7 @@ async fn goal_command(
 /// mutation.
 async fn queue_command(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<QueueRequest>,
 ) -> Result<Response, ApiError> {
     let op = match request.op {
@@ -374,7 +422,7 @@ async fn queue_command(
         },
         QueueOperation::Clear => QueueOp::Clear,
     };
-    let outcome = state.host.command(&session, Command::Queue(op)).await?;
+    let outcome = session.command(&state.host, Command::Queue(op)).await?;
     match outcome {
         CommandOutcome::Withdrawn(text) => Ok(Json(QueueOutcome { text }).into_response()),
         outcome => accepted(outcome),
@@ -492,14 +540,13 @@ async fn environment(
 
 async fn env_command(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<EnvRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Env {
                     key: request.key,
                     value: request.value,
@@ -507,13 +554,6 @@ async fn env_command(
             )
             .await?,
     )
-}
-
-async fn tree(
-    State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
-) -> Result<Response, ApiError> {
-    Ok(Json(state.host.tree(&session).await?).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -553,14 +593,13 @@ async fn accounts(
 
 async fn account(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<AccountRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Account {
                     provider: request.provider,
                     account: request.account,
@@ -570,17 +609,176 @@ async fn account(
     )
 }
 
+/// The matched route decides the scope. A malformed explicit thread target
+/// must never fall back to a session command.
+struct CommandTarget {
+    id: String,
+    thread: Option<i64>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for CommandTarget {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let invalid = || ApiError::invalid("invalid thread target").into_response();
+        let explicit = parts
+            .extensions
+            .get::<MatchedPath>()
+            .ok_or_else(invalid)?
+            .as_str()
+            .contains("/threads/");
+        let Path(params) =
+            Path::<std::collections::HashMap<String, String>>::from_request_parts(parts, state)
+                .await
+                .map_err(IntoResponse::into_response)?;
+        let id = params.get("id").cloned().ok_or_else(invalid)?;
+        let thread = if explicit {
+            let thread = params
+                .get("thread")
+                .ok_or_else(invalid)?
+                .parse::<i64>()
+                .map_err(|_| invalid())?;
+            if thread <= 0 {
+                return Err(invalid());
+            }
+            Some(thread)
+        } else {
+            None
+        };
+        Ok(Self { id, thread })
+    }
+}
+
+impl CommandTarget {
+    async fn command(
+        &self,
+        host: &SessionHost,
+        command: Command,
+    ) -> Result<CommandOutcome, HostError> {
+        match self.thread {
+            Some(thread) => {
+                host.thread_command(
+                    &aj_wire::ThreadAddress {
+                        session: self.id.clone(),
+                        thread,
+                    },
+                    command,
+                )
+                .await
+            }
+            None => host.command(&self.id, command).await,
+        }
+    }
+}
+
+async fn fork_thread(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread)): Path<(String, i64)>,
+    Body(request): Body<aj_wire::ForkRequest>,
+) -> Result<Response, ApiError> {
+    Ok(Json(
+        state
+            .host
+            .fork(&aj_wire::ThreadAddress { session, thread }, request)
+            .await?,
+    )
+    .into_response())
+}
+
+async fn thread_environment(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread)): Path<(String, i64)>,
+) -> Result<Response, ApiError> {
+    Ok(Json(
+        state
+            .host
+            .thread_environment(&aj_wire::ThreadAddress { session, thread })
+            .await?,
+    )
+    .into_response())
+}
+
+async fn thread_accounts(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread)): Path<(String, i64)>,
+    query: Result<Query<AccountsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::invalid("invalid accounts query"))?;
+    Ok(Json(
+        state
+            .host
+            .thread_accounts(
+                &aj_wire::ThreadAddress { session, thread },
+                query.provider.as_deref(),
+            )
+            .await?,
+    )
+    .into_response())
+}
+
+async fn thread_session_info(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread)): Path<(String, i64)>,
+) -> Result<Response, ApiError> {
+    let stats = state
+        .host
+        .thread_session_info(&aj_wire::ThreadAddress { session, thread })
+        .await?;
+    Ok(Json(aj_app::session_info::to_wire(&stats)).into_response())
+}
+
+async fn thread_history(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread)): Path<(String, i64)>,
+    query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::invalid("invalid history query"))?;
+    let address = aj_wire::ThreadAddress { session, thread };
+    Ok(Json(
+        state
+            .host
+            .thread_history(
+                &address,
+                query.agent.map_or(AgentId::Main, AgentId::Sub),
+                query.before,
+                query.limit,
+            )
+            .await?,
+    )
+    .into_response())
+}
+
+async fn thread_kill_task(
+    State(state): State<Arc<ServerState>>,
+    Path((session, thread, task)): Path<(String, i64, String)>,
+    Body(_request): Body<EmptyRequest>,
+) -> Result<Response, ApiError> {
+    accepted(
+        state
+            .host
+            .thread_command(
+                &aj_wire::ThreadAddress { session, thread },
+                Command::KillTask {
+                    task: task_id(&task)?,
+                },
+            )
+            .await?,
+    )
+}
+
 async fn prompt(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<PromptRequest>,
 ) -> Result<Response, ApiError> {
     let PromptRequest { agent, input } = request;
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Prompt {
                     agent: agent.unwrap_or(AgentId::Main),
                     content: input.into_content(),
@@ -592,15 +790,14 @@ async fn prompt(
 
 async fn steer(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<SteerRequest>,
 ) -> Result<Response, ApiError> {
     let SteerRequest { text, agent } = request;
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Steer {
                     agent: agent.unwrap_or(AgentId::Main),
                     text,
@@ -612,14 +809,13 @@ async fn steer(
 
 async fn cancel(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<CancelRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Cancel {
                     agent: request.agent.unwrap_or(AgentId::Main),
                 },
@@ -630,14 +826,13 @@ async fn cancel(
 
 async fn kill_agent(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<KillAgentRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::KillAgent {
                     agent: request.agent,
                 },
@@ -648,22 +843,21 @@ async fn kill_agent(
 
 async fn continue_turn(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(_request): Body<EmptyRequest>,
 ) -> Result<Response, ApiError> {
-    accepted(state.host.command(&session, Command::Continue).await?)
+    accepted(session.command(&state.host, Command::Continue).await?)
 }
 
 async fn compact(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<CompactRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Compact {
                     instructions: request.instructions,
                 },
@@ -713,29 +907,13 @@ async fn toggle_skill(
 
 async fn settings(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<SettingsRequest>,
 ) -> Result<Response, ApiError> {
     let change = settings_change(&state.host, request)?;
     accepted(
-        state
-            .host
-            .command(&session, Command::Settings(change))
-            .await?,
-    )
-}
-
-async fn head(
-    State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
-    Body(mut request): Body<HeadRequest>,
-) -> Result<Response, ApiError> {
-    let changes = std::mem::take(&mut request.changes);
-    let target = head_target(request)?;
-    accepted(
-        state
-            .host
-            .command(&session, Command::Head { target, changes })
+        session
+            .command(&state.host, Command::Settings(change))
             .await?,
     )
 }
@@ -743,11 +921,11 @@ async fn head(
 /// Set or clear the session's tag.
 async fn tag(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<TagRequest>,
 ) -> Result<Response, ApiError> {
     let tag = normalized_tag(&request.tag)?;
-    accepted(state.host.command(&session, Command::Tag { tag }).await?)
+    accepted(session.command(&state.host, Command::Tag { tag }).await?)
 }
 
 /// Set or clear the session's archived bit.
@@ -757,14 +935,13 @@ async fn tag(
 /// allowed to have.
 async fn archive(
     State(state): State<Arc<ServerState>>,
-    Path(session): Path<String>,
+    session: CommandTarget,
     Body(request): Body<ArchiveRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
-        state
-            .host
+        session
             .command(
-                &session,
+                &state.host,
                 Command::Archive {
                     archived: request.archived,
                 },
@@ -780,21 +957,6 @@ async fn archive(
 /// at this layer costs the session neither a materialization nor its lock.
 fn normalized_tag(tag: &str) -> Result<Option<String>, ApiError> {
     normalize_tag(tag).map_err(|err| ApiError::invalid(format!("tag: {err}")))
-}
-
-/// Resolve a head request into the single target the host switches to.
-///
-/// Exactly one, for the same reason a settings change names one axis: the
-/// host applies one switch, and a body naming two would leave a client
-/// guessing which one a refusal referred to.
-fn head_target(request: HeadRequest) -> Result<HeadTarget, ApiError> {
-    match (request.entry, request.before) {
-        (Some(entry), None) => Ok(HeadTarget::Entry(entry)),
-        (None, Some(entry)) => Ok(HeadTarget::Before(entry)),
-        _ => Err(ApiError::invalid(
-            "a head switch names exactly one target: entry or before",
-        )),
-    }
 }
 
 /// Open the unified event stream, attaching every named session.
@@ -870,29 +1032,7 @@ fn accepted(outcome: CommandOutcome) -> Result<Response, ApiError> {
 /// the stream, so an empty or malformed id is answered rather than failing
 /// the request.
 fn attach_requests(params: &[(String, String)]) -> Result<Vec<AttachRequest>, ApiError> {
-    let mut requests = Vec::new();
-    for (key, value) in params {
-        if key != "session" {
-            continue;
-        }
-        // The session id comes first, so an opaque epoch carrying an `@`
-        // cannot swallow it. Session ids therefore must not contain one,
-        // which the store's grammar guarantees.
-        let (session, cursor) = match value.split_once('@') {
-            Some((session, cursor)) => {
-                let cursor: Cursor = cursor.parse().map_err(|err| {
-                    ApiError::invalid(format!("invalid cursor in session={value:?}: {err}"))
-                })?;
-                (session, Some(cursor))
-            }
-            None => (value.as_str(), None),
-        };
-        requests.push(AttachRequest {
-            session: session.to_string(),
-            cursor,
-        });
-    }
-    Ok(requests)
+    crate::remote::client::parse_attachments(params).map_err(ApiError::invalid)
 }
 
 /// Whether the stream asked to go without `list` frames, with `list=none`.
@@ -1226,6 +1366,7 @@ mod stream_pacing_tests {
         let mut requests = Vec::new();
         for _ in 0..2 {
             requests.push(AttachRequest {
+                thread: None,
                 session: host.create().await.unwrap(),
                 cursor: None,
             });

@@ -11,15 +11,17 @@ project. Listings, previews and resume see the current project only.
 JSONL is the import and export format. A JSONL session under
 `~/.aj/sessions/` that is not imported yet is listed with its ID and the
 file's modification time, and nothing else. It has no preview, size or label,
-it is not searched, and its prompts are in no prompt history. Its tree,
-info, history, environment and export are refused until it is opened. An
+it is not searched, and its prompts are in no prompt history. Its
+info, history and environment are refused until it is opened. Export can read
+it without importing it into the project store. An
 archive marker beside it still hides it. Opening it imports it in one transaction,
 with the label and archive marker of its sidecars. From then on the database
 is the session.
 
-AJ never writes a session file or its sidecars. A session is labelled or
+Outside explicit exports, AJ never writes a session file or its sidecars. A session is labelled or
 archived in the database, so opening comes first. The one exception is
-`aj compact-sessions --write`, which rewrites files before they are imported.
+`aj compact-sessions --write`, which rewrites legacy entry-only files before
+they are imported. It does not rewrite versioned exports.
 Do not continue an imported session's file with an older AJ binary.
 
 ```sh
@@ -32,19 +34,35 @@ aj import-session exported/SESSION_ID.jsonl
 `migrate-session` refuses a session a running host holds. `--all` continues
 past failures and exits nonzero if there was one.
 
-An import keeps a final line without its newline when it is a complete
+A legacy resume or migration keeps a final line without its newline when it is a complete
 entry and drops it when it is not, and a resume says so. Of a duplicated
 entry ID the first is kept. A malformed line, a parent link that names no
 earlier entry or an unreadable sidecar refuses the import. `import-session`
 also refuses an interrupted final line and an ID the project already uses.
 
-Export writes `ID.jsonl` and its `meta/` sidecars. It fails when `ID.jsonl`
-exists, and replaces a label sidecar left under the same ID. It writes every
-entry in append order, as this build reads it, so an
-export need not equal the file the session was imported from. Each entry
-names the entry before it in its thread (`parent_id`). An export keeps the
-values of environment entries. It is history, not a backup: task output
-files are not copied.
+Export writes one self-contained `ID.jsonl` and refuses to replace an existing
+file. It reads a consistent SQLite snapshot. The first line is a JSON header
+with `format: "aj-session"`, `version: 1`, `entry_count`,
+`annotations: {tag, archived}` and `threads`. The entry count detects a file
+cut short between complete records. Threads are listed in creation order, each with a file-local `id`,
+`kind` (`main` or `sub`), optional `agent`, optional `parent` pair
+`[thread_id, entry_position]`, `tag` and `archived`. Entry positions are
+one-based positions in the file's entry records. Each following line is
+`{"thread": thread_id, "entry": LogEntry}` in append order. Every record ends
+with a newline. No sidecars are needed.
+
+Import preserves entry IDs, order, exact thread ownership, ancestry, empty
+threads, labels and archive flags. Numeric thread IDs may be remapped in the
+destination. Invalid or unsupported new-format files fail atomically, without
+falling back to legacy thread reconstruction. Plain entry JSONL files with
+optional `meta/ID.tag` and `meta/ID.archived` sidecars still import.
+
+This is history interchange, not a backup or queue transfer. Pending prompts,
+undelivered notifications, live execution state and task records are silently
+omitted, even when work is waiting. Their threads are retained. Imported
+threads start idle. Import never replays tools. External tool-output files
+are not copied. Entry contents, including recorded environment values, are
+preserved as this build reads them.
 
 ## Search
 
@@ -142,7 +160,7 @@ transaction as the run's end, even if another branch is selected. Recorded
 commands likewise deliver to the thread in their task row. Switching back
 and continuing the original branch delivers what waited there. A draft owns
 no inherited work and is not created by a report belonging to another branch.
-The existing requirement to quiesce work before switching branches remains.
+Selecting a branch is a client operation and requires no runtime quiescence.
 
 A `SubAgentSpawn` with `inherit_context: true` also uses its immutable parent
 anchor as the model-context endpoint. An absent or false flag starts fresh.
@@ -206,7 +224,7 @@ recent tail of the branch, a few hundred entries, with the state in force
 where the tail starts. It fetches history from before the tail in pages
 ([remote control](remote-control-spec.md), section 5).
 
-A request that only reads a session does not open it: the tree, the info,
+A request that only reads a session does not open it: the info,
 a page of history, the environment, the accounts and an export. A session
 the host does not run is read from the store as it is, on the branch an
 open would land on. That takes no lock, so it works for a session another
@@ -220,13 +238,13 @@ with their labels and archive markers, plus the names of the session files
 that were never imported. A change another process made shows at the next of
 those reads.
 
-Nothing stores which branch a session is on. An open lands on the main
-thread last appended to. A task notification that waits on another branch
-does not change that. It is delivered when a turn next runs on its branch.
-A head switch that is followed by no action is not remembered. One case is
-not decided by the last append: a new branch whose first prompt was accepted
-and has not become a message yet holds no entry, so an open lands on it
-while that prompt waits.
+A session has no selected execution branch. A runtime store handle is bound
+to one Main thread and never moves. Clients select the branch they display
+independently. Pending inputs, notifications and turn state are indexed by
+owner thread, so one branch's work cannot change another branch's state.
+A fork is a new Main thread, even at an existing thread's tip. Its first
+prompt or goal is committed with that thread. A fork starts unnamed and can
+be named after creation. Naming a session draft creates nothing in the store.
 
 ## What an open settles
 

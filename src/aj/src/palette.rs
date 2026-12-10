@@ -250,6 +250,41 @@ mod tests {
     }
 
     #[test]
+    fn palette_renders_thread_session_and_agent_scopes() {
+        use aj_app::theme::{ColorMode, Theme};
+        use vaxis::vxfw::Widget;
+
+        let styles = crate::overlay::select_styles_from_theme(&Theme::bundled_dark_with_mode(
+            ColorMode::Truecolor,
+        ));
+        let mut select = FilterableSelect::new(palette_items(), palette_select_styles(&styles));
+        let surface = select.draw(&crate::test_support::draw_ctx(80, Some(40)));
+        let painted = crate::test_support::rows(&surface).join("\n");
+        println!("{painted}");
+        let lines: Vec<_> = painted
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        for caption in [
+            "thread tag",
+            "session tag",
+            "thread switch",
+            "agent view",
+            "session export",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(caption)),
+                "{caption}: {painted}"
+            );
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("session session name") || line.contains("agent switch"))
+        );
+    }
+
+    #[test]
     fn palette_bolds_labels_while_shared_styles_stay_plain() {
         use aj_app::theme::{ColorMode, Theme};
 

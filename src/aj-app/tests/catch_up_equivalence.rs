@@ -67,6 +67,9 @@ fn is_lossy(item: &Committed) -> bool {
         Committed::Event {
             event: AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. },
             ..
+        } | Committed::BranchEvent {
+            event: AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. },
+            ..
         }
     )
 }
@@ -591,6 +594,7 @@ async fn tool_turn_read_mid_call() -> (Recorded, usize, BranchRead) {
                     let started = matches!(
                         &item,
                         Committed::Event { event: AgentEvent::ToolExecutionStart { .. }, .. }
+                        | Committed::BranchEvent { event: AgentEvent::ToolExecutionStart { .. }, .. }
                     );
                     recorded.push(item);
                     if started && mid.is_none() {

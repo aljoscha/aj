@@ -43,7 +43,7 @@ use crate::session::AgentLifecycle;
 pub const HOST_UNREACHABLE_CODE: &str = "host_unreachable";
 
 /// Why a block without `start` cannot be used by a client that holds
-/// nothing of the branch.
+/// nothing of the thread.
 const NO_START: &str = "the host's block does not say where it starts";
 
 /// Why a session is withheld and what can ask for it again.
@@ -105,6 +105,7 @@ struct Block {
 /// remote frontend needs and cannot derive from the transcript.
 pub struct SessionClient {
     session: String,
+    thread: Option<i64>,
     lifecycle: AgentLifecycle,
     /// The entries the client was given under its epoch, and how far it
     /// has shown them. `None` until a block
@@ -117,7 +118,7 @@ pub struct SessionClient {
     block: Block,
     /// The agent the chat showed when it was reset for a block that starts
     /// afresh in the epoch the client is in. Such a block shows the same
-    /// branch again, so the chat views this agent again once the block
+    /// thread again, so the chat views this agent again once the block
     /// commits, when the block shows it. A block of another history drops
     /// it: the view is the main agent's then.
     viewed: Option<AgentId>,
@@ -126,7 +127,7 @@ pub struct SessionClient {
     /// Session-scoped frames from any other epoch are dropped.
     epoch: Option<String>,
     /// Position of the last entry the client was given: every entry of
-    /// its branch up to it is applied. It is what a re-attach offers.
+    /// its thread up to it is applied. It is what a re-attach offers.
     position: Option<u64>,
     attach: Attach,
     settings: Option<AgentSettings>,
@@ -174,6 +175,7 @@ impl SessionClient {
     pub fn new(session: String) -> Self {
         Self {
             session,
+            thread: None,
             lifecycle: AgentLifecycle::default(),
             view: None,
             live_subs: BTreeSet::new(),
@@ -203,6 +205,24 @@ impl SessionClient {
         &self.session
     }
 
+    /// A fold permanently addressed to one stored Main thread.
+    pub fn for_thread(address: aj_wire::ThreadAddress) -> Self {
+        let mut client = Self::new(address.session);
+        client.thread = Some(address.thread);
+        client
+    }
+
+    pub fn thread(&self) -> Option<i64> {
+        self.thread
+    }
+
+    pub fn address(&self) -> Option<aj_wire::ThreadAddress> {
+        self.thread.map(|thread| aj_wire::ThreadAddress {
+            session: self.session.clone(),
+            thread,
+        })
+    }
+
     /// Record that a stream naming this session was opened.
     ///
     /// Satisfies [`Self::needs_reattach`] and ends a withheld state, since this
@@ -221,12 +241,52 @@ impl SessionClient {
     /// from another epoch are dropped. After a successful CaughtUp, present
     /// [`Self::take_attach_interruption_notice`] after any frontend startup
     /// rows and before applying the next frame.
+    /// A creation-only view can learn its thread from the runtime epoch it
+    /// already follows. It never follows another epoch or changes a bound ID.
+    pub fn accepts_initial_binding(&self, frame: &Frame) -> bool {
+        if self.thread.is_some()
+            || frame.thread().is_none()
+            || frame.session() != Some(self.session.as_str())
+        {
+            return false;
+        }
+        match frame {
+            Frame::State {
+                opens_block: true, ..
+            } => true,
+            Frame::Event { epoch, .. }
+            | Frame::Entries { epoch, .. }
+            | Frame::State { epoch, .. }
+            | Frame::CaughtUp { epoch, .. } => !self.needs_reattach && self.epoch_matches(epoch),
+            _ => false,
+        }
+    }
+
     pub fn apply(&mut self, chat: &mut ChatState, frame: Frame) -> Redraw {
+        if frame
+            .session()
+            .is_some_and(|session| session != self.session)
+        {
+            return Redraw(false);
+        }
+        match (self.thread, frame.thread()) {
+            (Some(expected), Some(actual)) if expected != actual => return Redraw(false),
+            (Some(_), None) if !matches!(frame, Frame::Reset { .. } | Frame::Error { .. }) => {
+                return Redraw(false);
+            }
+            (None, Some(thread)) if self.accepts_initial_binding(&frame) => {
+                self.thread = Some(thread);
+            }
+            (None, Some(_)) => return Redraw(false),
+            _ => {}
+        }
+        chat.bound_thread = self.thread;
         match frame {
             Frame::Event {
                 session,
                 epoch,
                 event,
+                ..
             } => {
                 if !self.is_ours(&session) || !self.epoch_matches(&epoch) {
                     return Redraw(false);
@@ -275,6 +335,7 @@ impl SessionClient {
                 epoch,
                 start,
                 entries,
+                ..
             } => {
                 if !self.is_ours(&session) || !self.epoch_matches(&epoch) {
                     return Redraw(false);
@@ -355,6 +416,7 @@ impl SessionClient {
                 sub_agents,
                 task_notifications,
                 draft_context,
+                ..
             } => {
                 if !self.is_ours(&session) {
                     return Redraw(false);
@@ -425,6 +487,7 @@ impl SessionClient {
                 last_seq,
                 tasks,
                 queues,
+                ..
             } => {
                 // Only an opened block ends here. A `caught_up` outside one
                 // names a position whose entries the client never applied, and
@@ -448,7 +511,7 @@ impl SessionClient {
                     return Redraw(true);
                 }
                 // The block was applied whole, so the client holds every
-                // entry of its branch up to the block's position.
+                // entry of its thread up to the block's position.
                 self.position = Some(last_seq);
                 self.attach = Attach::Live;
                 // The first attach's presentation belongs to the first block
@@ -469,7 +532,7 @@ impl SessionClient {
                     chat.set_history_start(start);
                 }
                 chat.note_log_end(last_seq);
-                // The block shows the branch the chat showed before it was
+                // The block shows the thread the chat showed before it was
                 // reset, so the view returns to the agent it was on. An
                 // agent the block does not show leaves the view on Main.
                 if let Some(viewed) = self.viewed.take()
@@ -538,7 +601,7 @@ impl SessionClient {
                     },
                 )
             }
-            Frame::Reset { session } => {
+            Frame::Reset { session, .. } => {
                 if !self.is_ours(&session) {
                     return Redraw(false);
                 }
@@ -818,7 +881,7 @@ impl SessionClient {
         let mut fresh = true;
         if let Some(error) = self.refusal_error.take() {
             // Refusal deliberately keeps the last-known transcript visible but
-            // clears its epoch. The next full block can name another branch, so
+            // clears its epoch. The next full block can name another thread, so
             // first-attach append semantics would merge two authoritative
             // histories. Replace the cache before applying the new block.
             chat.reset(&mut self.lifecycle);
@@ -1072,6 +1135,38 @@ mod tests {
         assert_eq!(client.turn_outcome(), Some(aj_wire::TurnOutcome::Waiting));
     }
 
+    #[test]
+    fn initial_branch_binding_preserves_the_live_turn_and_never_moves_again() {
+        let (mut client, mut chat) = attached();
+        let _ = client.apply(&mut chat, state(EPOCH, true));
+        let mut stale = state("another-runtime", false);
+        stale.set_thread(99);
+        let _ = client.apply(&mut chat, stale);
+        assert_eq!(client.thread(), None);
+        assert!(client.working());
+
+        let mut bound = state(EPOCH, true);
+        bound.set_thread(7);
+        let _ = client.apply(&mut chat, bound);
+        assert_eq!(client.thread(), Some(7));
+        assert!(!client.needs_reattach());
+        let mut finished = state(EPOCH, false);
+        finished.set_thread(7);
+        if let Frame::State { turn_outcome, .. } = &mut finished {
+            *turn_outcome = Some(aj_wire::TurnOutcome::Completed);
+        }
+        let _ = client.apply(&mut chat, finished);
+        assert_eq!(client.turn_outcome(), Some(aj_wire::TurnOutcome::Completed));
+        let mut sibling = state(EPOCH, true);
+        sibling.set_thread(8);
+        let _ = client.apply(&mut chat, sibling);
+        assert_eq!(client.thread(), Some(7));
+        assert!(
+            !client.working(),
+            "another thread cannot steal the initial binding"
+        );
+    }
+
     fn state_with(epoch: &str, working: bool, settings: AgentSettings) -> Frame {
         state_frame(epoch, false, working, settings, None)
     }
@@ -1102,6 +1197,7 @@ mod tests {
         credential_warning: Option<&str>,
     ) -> Frame {
         Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: SESSION.to_string(),
             epoch: epoch.to_string(),
@@ -1124,6 +1220,7 @@ mod tests {
 
     fn caught_up_with(epoch: &str, last_seq: u64, tasks: TaskTable, queues: QueueState) -> Frame {
         Frame::CaughtUp {
+            thread: None,
             session: SESSION.to_string(),
             epoch: epoch.to_string(),
             last_seq,
@@ -1333,6 +1430,7 @@ mod tests {
         oracle.model_id = "oracle-model".into();
         oracle.thinking = "high".into();
         let frame = |session: &str, epoch: &str, opens_block, oracle_settings| Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: session.into(),
             epoch: epoch.into(),
@@ -1391,6 +1489,7 @@ mod tests {
 
     fn live(epoch: &str, event: AgentEvent) -> Frame {
         Frame::Event {
+            thread: None,
             session: SESSION.to_string(),
             epoch: epoch.to_string(),
             event: event.into(),
@@ -1500,6 +1599,7 @@ mod tests {
 
     fn refusal(session: &str, code: &str, message: &str) -> Frame {
         Frame::Error {
+            thread: None,
             session: session.to_string(),
             code: code.to_string(),
             message: message.to_string(),
@@ -1560,6 +1660,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::Reset {
+                thread: None,
                 session: SESSION.to_string(),
             },
         );
@@ -1755,33 +1856,33 @@ mod tests {
     }
 
     /// A refusal leaves last-known chat visible, but clears the epoch. The next
-    /// full block may represent a branch another writer selected, so it replaces
+    /// full block may represent a thread another writer selected, so it replaces
     /// that cache and restores only the local refusal ahead of new history.
     #[test]
     fn a_refused_cached_session_replaces_old_branch_rows_on_rejoin() {
         let (mut client, mut chat) = attached();
         let _ = client.apply(
             &mut chat,
-            durable(EPOCH, 1, "old-branch", notice("old branch only")),
+            durable(EPOCH, 1, "old-thread", notice("old thread only")),
         );
         let reason = "another writer held this session";
         let _ = client.apply(&mut chat, refusal(SESSION, "locked", reason));
-        assert_eq!(notices(&chat), vec!["old branch only"]);
+        assert_eq!(notices(&chat), vec!["old thread only"]);
         assert_eq!(errors(&chat), vec![reason]);
 
         client.owe_reattach();
-        let _ = client.apply(&mut chat, opening("new-branch", false));
-        let _ = client.apply(&mut chat, fresh("new-branch"));
+        let _ = client.apply(&mut chat, opening("new-thread", false));
+        let _ = client.apply(&mut chat, fresh("new-thread"));
         let _ = client.apply(
             &mut chat,
-            durable("new-branch", 1, "new-branch", notice("new branch only")),
+            durable("new-thread", 1, "new-thread", notice("new thread only")),
         );
-        let _ = client.apply(&mut chat, caught_up("new-branch", 1));
+        let _ = client.apply(&mut chat, caught_up("new-thread", 1));
 
         assert_eq!(
             notices(&chat),
-            vec!["new branch only"],
-            "the old branch survived the authoritative full backfill",
+            vec!["new thread only"],
+            "the old thread survived the authoritative full backfill",
         );
         assert_eq!(
             errors(&chat),
@@ -1791,7 +1892,7 @@ mod tests {
         assert_eq!(
             client.cursor(),
             Some(Cursor {
-                epoch: "new-branch".to_string(),
+                epoch: "new-thread".to_string(),
                 seq: 1,
             }),
         );
@@ -1833,10 +1934,10 @@ mod tests {
         let cursor = client.cursor();
 
         let mut abandoned = settings();
-        abandoned.model_id = "abandoned-branch".to_string();
+        abandoned.model_id = "abandoned-thread".to_string();
         let _ = client.apply(
             &mut chat,
-            durable("epoch-0", 9, "entry-9", notice("from an abandoned branch")),
+            durable("epoch-0", 9, "entry-9", notice("from an abandoned thread")),
         );
         let _ = client.apply(&mut chat, state_with("epoch-0", true, abandoned));
         let _ = client.apply(
@@ -1897,7 +1998,7 @@ mod tests {
     /// A block for a client that holds nothing has to say where it starts.
     /// One that does not is not followed: its entries are not shown, its
     /// position is not taken as a cursor, and the attach ends there. Taking
-    /// it for the whole branch would show a tail as the session's start.
+    /// it for the whole thread would show a tail as the session's start.
     /// The client does not ask again by itself, as a host that sent one
     /// such block sends another. A later block that starts afresh is
     /// followed.
@@ -2375,6 +2476,7 @@ mod tests {
         };
         response.stop_reason = StopReason::Error;
         let failed = Frame::Entries {
+            thread: None,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             start: None,
@@ -2412,6 +2514,7 @@ mod tests {
             parent: Some((1, seq - 1)),
         };
         Frame::Entries {
+            thread: None,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             start: None,
@@ -2453,6 +2556,7 @@ mod tests {
             all.entries.extend(entries.entries);
         }
         Frame::Entries {
+            thread: None,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             start: shown_from.map(|shown_from| aj_wire::ViewStart {
@@ -2862,6 +2966,7 @@ mod tests {
         log.append(AgentId::Main, prompt).expect("the prompt");
         let commit = log.client_read().block(Some(0)).expect("read the commit");
         let created = Frame::Entries {
+            thread: None,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             start: None,
@@ -2957,6 +3062,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::Reset {
+                thread: None,
                 session: SESSION.to_string(),
             },
         );

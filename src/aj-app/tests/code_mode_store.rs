@@ -408,30 +408,33 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
     .await
     .unwrap();
     let sibling = log.lock().await.head().unwrap().clone();
-    log.lock().await.set_head(fork.clone()).unwrap();
-    journal
-        .message(
-            AgentId::Main,
-            &AgentMessage::wire(Message::User(UserMessage::text("retained prompt"))),
+    let branch = journal
+        .fork_branch(
+            &fork,
+            vec![aj_session::LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text("retained prompt"))),
+            }],
+            None,
         )
         .await
         .unwrap();
-    let mut guard = log.lock().await;
-    let tail = guard.head().unwrap().clone();
-    guard
-        .append_compaction(
-            AgentId::Main,
-            "summary".into(),
-            tail,
-            vec![],
-            100,
-            None,
-            None,
-            Default::default(),
-        )
+    let tail = branch.lock().await.head().unwrap().clone();
+    branch
+        .record(|log| {
+            log.append_compaction(
+                AgentId::Main,
+                "summary".into(),
+                tail,
+                vec![],
+                100,
+                None,
+                None,
+                Default::default(),
+            )
+        })
+        .await
         .unwrap();
-    drop(guard);
-    commit(&journal, AgentId::Main, json!({"value": null}))
+    commit(&branch, AgentId::Main, json!({"value": null}))
         .await
         .unwrap();
     let guard = log.lock().await;

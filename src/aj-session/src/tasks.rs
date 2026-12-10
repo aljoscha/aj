@@ -68,9 +68,11 @@ impl crate::log::StoreHandle {
             .map_err(|_| crate::sqlite::SqliteError::Invalid("task id exceeds usize".into()).into())
     }
 
-    /// Record a running task. `Ok` means a later process will find it.
-    /// An owner without a thread is an error.
-    pub(crate) fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
+    pub(crate) fn start_task_for(
+        &self,
+        owner: (AgentId, ThreadId),
+        task: &TaskRecord,
+    ) -> Result<(), SessionError> {
         let row = TaskRow {
             id: wide(task.id),
             call_id: task.call_id.clone(),
@@ -81,7 +83,7 @@ impl crate::log::StoreHandle {
             exit_path: path_text(&task.exit_path)?,
             started_at: task.started_at,
         };
-        let (session, owner) = (&self.session_id, self.held().owner(task.owner)?);
+        let session = &self.session_id;
         Ok(self.writable()?.insert_task(session, owner, &row)?)
     }
 
@@ -98,10 +100,19 @@ impl crate::log::StoreHandle {
         owner: AgentId,
         notification: &AgentMessage,
     ) -> Result<(), SessionError> {
+        let thread = self.held().thread(owner);
+        self.finish_task_for(id, thread.map(|thread| (owner, thread)), notification)
+    }
+
+    pub(crate) fn finish_task_for(
+        &self,
+        id: usize,
+        owner: Option<(AgentId, ThreadId)>,
+        notification: &AgentMessage,
+    ) -> Result<(), SessionError> {
         let item = aj_agent::queue::Waiting::TaskNotification(notification.clone());
         let row = crate::pending::row(&item)?;
-        let thread = self.held().thread(owner);
-        let (session, owner) = (&self.session_id, thread.map(|thread| (owner, thread)));
+        let session = &self.session_id;
         let saved = self
             .writable()?
             .finish_task(session, owner, wide(id), &row)?;

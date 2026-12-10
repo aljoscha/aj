@@ -5,10 +5,10 @@ use aj_models::types::Usage;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::BranchSettings;
+use crate::ThreadSettings;
 
 /// Raw session facts returned by `GET /v1/sessions/{id}/info`.
-/// Counts and usage span all recorded threads and branches.
+/// Counts and usage span all recorded threads and their ancestry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
@@ -41,10 +41,10 @@ pub struct SessionInfo {
     pub usage_breakdown: Vec<UsageBucket>,
     /// The compaction-summary share of total usage.
     pub compaction_usage: Usage,
-    /// Recorded settings at the active user branch head, without runtime defaults.
-    pub settings: BranchSettings,
-    /// Complete active-user-branch environment. None differs from a recorded empty map.
-    pub session_env: Option<BTreeMap<String, String>>,
+    /// Recorded settings at the addressed user thread head, without runtime defaults.
+    pub settings: ThreadSettings,
+    /// Complete addressed-thread environment. None differs from a recorded empty map.
+    pub thread_env: Option<BTreeMap<String, String>>,
 }
 
 /// Recorded assistant usage for one provider, model, account, and served speed key.

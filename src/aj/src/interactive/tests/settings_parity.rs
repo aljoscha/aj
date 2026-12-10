@@ -336,7 +336,7 @@ async fn settings_parity_local_and_http_adapters() {
 
 #[tokio::test]
 async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replaying() {
-    for (command, key, endpoint, branch) in [
+    for (command, key, endpoint, thread) in [
         ("settings", "auto_compact", "/config", false),
         ("settings", "thinking", "/settings", false),
         ("skills", "save-skill", "/skills", false),
@@ -346,7 +346,7 @@ async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replay
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         let local_host = world.host().clone();
         let defaults = world.control.config(world.session()).await.unwrap();
-        if branch {
+        if thread {
             arm_branch(&shell.borrow().view().branch_anchor, "m1".into());
             assert!(branch_settings(&shell).unwrap().thinking.is_none());
         }
@@ -411,9 +411,9 @@ async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replay
                     .await
                     .is_some()
             );
-            if branch {
+            if thread {
                 assert!(branch_settings(&observed).unwrap().thinking.is_some(),
-                    "the branch choice must not wait for saving its default");
+                    "the thread choice must not wait for saving its default");
             }
             writer.write_all(b"\rtyped-while-saving").unwrap();
             let typed = settled(Duration::from_secs(2), || {
@@ -1484,7 +1484,7 @@ async fn settings_parity_client_project_without_host_project_is_editable() {
     remote.shutdown().await;
 }
 
-/// With a branch draft open, saving an axis from the settings editor writes
+/// With a thread draft open, saving an axis from the settings editor writes
 /// the host's config at once while the session effect waits on the draft,
 /// locally and over a connection alike.
 #[tokio::test]
@@ -1555,7 +1555,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
                 .main
                 .thinking,
             live_before,
-            "the running session waits for the branch"
+            "the running session waits for the thread"
         );
         assert_eq!(
             shell
@@ -1571,7 +1571,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
             Some(level),
             "the draft carries the choice"
         );
-        // A refused default save does not discard the independent branch choice
+        // A refused default save does not discard the independent thread choice
         // or require reopening the editor before correcting that choice.
         assert!(world.config_layers.lock().unwrap().project_path.is_none());
         shell.borrow().overlays.borrow_mut().close_all();

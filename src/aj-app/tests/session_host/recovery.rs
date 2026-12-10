@@ -381,100 +381,71 @@ async fn a_shutdown_mid_turn_leaves_what_a_dead_host_leaves() {
     revived_died.host.shutdown().await;
 }
 
-/// A head switch happens whole or not at all. One that fails after the
-/// log's head has moved, here because the entry it appends to the target
-/// branch is refused, ends the session instead of leaving the host on one
-/// branch and its clients on another. The session opens again on what is
-/// stored, and the switch can be made again.
+/// A failed first-action commit creates no partial fork and does not move,
+/// close or reset its source. Retrying the explicit fork remains safe.
 #[tokio::test]
-async fn a_head_switch_that_fails_after_the_head_moved_ends_the_session() {
+async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
     let harness = Harness::new(vec![
         finalized_text_message("one"),
         finalized_text_message("two"),
         finalized_text_message("three"),
-        finalized_text_message("four"),
     ]);
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
-    let head = || {
-        let (host, session) = (harness.host.clone(), session.clone());
-        async move {
-            let handles = host.local_handles(&session).await.expect("live session");
-            let log = handles.log.lock().await;
-            log.head().cloned().expect("a head")
-        }
-    };
-    let switch = |entry: &str, thinking: Option<&str>| {
-        let mut changes = aj_wire::BranchChanges::default();
-        changes.settings.thinking = thinking.map(str::to_string);
-        let target = HeadTarget::Entry(entry.to_string());
-        harness
-            .host
-            .command(&session, Command::Head { target, changes })
-    };
-
-    // Two branches: one ends on "two", the other forks before it and ends
-    // on "three". The session is on the second.
     harness.prompt(&session, "first").await;
     client.pump_until_idle().await;
-    let fork = head().await;
+    let source = branch_address(&harness.host, &session).await;
+    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let point = handles.journal.lock().await.head().unwrap().clone();
     harness.prompt(&session, "second").await;
     client.pump_until_idle().await;
-    let first_tip = head().await;
-    switch(&fork, None).await.expect("fork");
-    let mut client = Client::attach(&harness.host, &session).await;
-    harness.prompt(&session, "third").await;
-    client.pump_until_idle().await;
-    let second_tip = head().await;
-    let before = stored_state(&harness, &session);
-
-    // Back to the first branch with a change to record there, which the
-    // store refuses. The head has moved by then.
-    harness.persistence.refuse_sqlite_entry_writes(true);
-    let refused = switch(&first_tip, Some("off")).await;
-    harness.persistence.refuse_sqlite_entry_writes(false);
-    let reason = refused.expect_err("the switch failed").to_string();
-    assert!(reason.contains("Switching branches failed"), "{reason}");
-    let frames = frames_until(&mut client.stream, "the session to end", |frame| {
-        matches!(frame, Frame::Error { .. })
-    })
-    .await;
-    let ended =
-        |frame: &Frame| matches!(frame, Frame::Error { code, .. } if code == "persistence_failed");
-    assert_eq!(frames.iter().filter(|frame| ended(frame)).count(), 1);
-    assert!(
-        !frames
-            .iter()
-            .any(|frame| matches!(frame, Frame::Reset { .. })),
-        "no client was moved to the other branch"
-    );
-    bounded("the ended session to release its lock", async {
-        while SessionLock::is_held(&harness.persistence, &session).expect("probe lock") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert_eq!(
-        stored_state(&harness, &session),
-        before,
-        "nothing was stored"
-    );
-
-    // The session opens again where the store has it, for host and client
-    // alike, and the switch goes through.
-    assert_eq!(head().await, second_tip);
-    let mut client = Client::attach(&harness.host, &session).await;
-    let shown = assistant_rows(&client.chat, AgentId::Main);
-    assert_eq!(shown, ["one", "three"], "the stored branch");
-    switch(&first_tip, Some("off")).await.expect("switch");
-    let mut client_again = Client::attach(&harness.host, &session).await;
-    assert_eq!(
-        assistant_rows(&client_again.chat, AgentId::Main),
-        ["one", "two"]
-    );
-    harness.prompt(&session, "fourth").await;
-    client_again.pump_until_idle().await;
     client.drain_into_fold();
+    let before = stored_state(&harness, &session);
+    let threads = harness.persistence.branches(&session).unwrap();
+    let epoch = epoch_of(&client.applied);
+    let request = || ForkRequest {
+        at: ForkPoint::Entry(point.clone()),
+        changes: ThreadChanges {
+            settings: SessionSettings {
+                thinking: Some("off".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        start: aj_wire::ForkStart::Prompt {
+            input: aj_wire::PromptInput::Text {
+                text: "retry worked".into(),
+            },
+        },
+    };
+    harness.persistence.refuse_sqlite_entry_writes(true);
+    let refused = harness.host.fork(&source, request()).await;
+    harness.persistence.refuse_sqlite_entry_writes(false);
+    assert!(refused.is_err());
+    assert_eq!(stored_state(&harness, &session), before);
+    assert_eq!(harness.persistence.branches(&session).unwrap(), threads);
+    assert!(!handles.journal.is_closed());
+    assert!(SessionLock::is_held(&harness.persistence, &session).unwrap());
+    assert!(
+        !client
+            .drain_into_fold()
+            .iter()
+            .any(|frame| matches!(frame, Frame::Reset { .. } | Frame::Error { .. }))
+    );
+    let again = Client::attach_branch(&harness.host, &source).await;
+    assert_eq!(epoch_of(&again.applied), epoch);
+    let created = harness.host.fork(&source, request()).await.unwrap();
+    assert!(created.incomplete.is_none(), "{created:?}");
+    let fork = created.address;
+    let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+    if fork_client.client.working() {
+        fork_client.pump_until_idle().await;
+    }
+    assert_eq!(
+        assistant_rows(&fork_client.chat, AgentId::Main),
+        ["one", "three"]
+    );
+    assert_eq!(assistant_rows(&again.chat, AgentId::Main), ["one", "two"]);
     harness.host.shutdown().await;
 }
 

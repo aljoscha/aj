@@ -243,6 +243,11 @@ pub fn a_generated_session(log: &mut SessionLog, seed: u64) -> Vec<String> {
                 .unwrap();
             }
             9 | 10 if running.len() < 3 && !prompts.is_empty() => {
+                if log.is_draft() {
+                    // A new branch's first assignment needs its own Main
+                    // owner, not the ancestor whose transcript it displays.
+                    append(log, &format!("start branch task {step}"));
+                }
                 spawned += 1;
                 let head = log.head().cloned().unwrap();
                 let task = format!("task {spawned}");

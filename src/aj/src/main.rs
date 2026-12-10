@@ -2,7 +2,7 @@
 //!
 //! Loads `~/.aj/.env`, parses the shared CLI surface
 //! ([`aj_app::cli::args::Args`]), and dispatches. The non-interactive
-//! subcommands reuse `aj-app` directly. The interactive branch
+//! subcommands reuse `aj-app` directly. The interactive thread
 //! is the vaxis frontend (see `interactive`).
 
 use aj_app::cli::args::{Args, Command};
@@ -87,7 +87,6 @@ mod serve;
 mod session_env;
 mod session_selector;
 mod session_tag;
-mod session_tree;
 mod settings_ui;
 mod sidebar;
 mod splash;
@@ -199,6 +198,7 @@ async fn async_main() -> Result<()> {
         Some(Command::Continue {
             session_id: _,
             prompt: _,
+            ..
         }) => interactive::run(args).await,
         Some(Command::Connect { .. }) | None => interactive::run(args).await,
     }

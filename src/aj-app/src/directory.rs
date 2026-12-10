@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_wire::{DirectoryHost, Frame, SessionSummary};
+use aj_wire::{DirectoryHost, Frame, SessionSummary, ThreadAddress, ThreadSummary};
 
 use crate::chat::{ChatState, Redraw};
 use crate::client::{Refusal, SessionClient};
@@ -89,6 +89,22 @@ fn withheld_notice(refusal: Refusal) -> &'static str {
 /// a browse can leave behind at eight live sessions.
 const WORKING_SET: usize = 8;
 
+/// A stored thread or a creation-only draft that has no thread yet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ViewKey {
+    session: String,
+    thread: Option<i64>,
+}
+
+impl ViewKey {
+    fn stored(address: &ThreadAddress) -> Self {
+        Self {
+            session: address.session.clone(),
+            thread: Some(address.thread),
+        }
+    }
+}
+
 /// One session the client folds frames for.
 struct Attached {
     session: String,
@@ -105,6 +121,15 @@ struct Attached {
     /// client offers a host and is let go with the entries it holds (a
     /// reset, a refused attach). What the user has seen stays seen.
     delivered: Option<u64>,
+}
+
+impl Attached {
+    fn key(&self) -> ViewKey {
+        ViewKey {
+            session: self.session.clone(),
+            thread: self.client.thread(),
+        }
+    }
 }
 
 /// Every session a peer offers, plus the fold state for the working set.
@@ -140,7 +165,7 @@ pub struct SessionDirectory {
     /// Kept for sessions dropped from the working set too: being detached does
     /// not make what happened while the user was away seen, and a row outlives
     /// its attachment.
-    viewed: HashMap<String, u64>,
+    viewed: HashMap<ViewKey, u64>,
     /// Sessions derived to have output the user has not looked at.
     ///
     /// Latched rather than recomputed per read, because the evidence is
@@ -149,7 +174,7 @@ pub struct SessionDirectory {
     /// quiet way if each read re-derived from the row. The row was only ever
     /// evidence, the attention is this client's own state, so it is derived
     /// where live evidence arrives and cleared where the user looks.
-    unseen: HashSet<String>,
+    unseen: HashSet<ViewKey>,
 }
 
 impl SessionDirectory {
@@ -172,9 +197,65 @@ impl SessionDirectory {
         }
     }
 
+    /// Start with only the explicitly addressed thread attached.
+    pub fn for_thread(address: ThreadAddress, chat: Rc<RefCell<ChatState>>) -> Self {
+        let mut directory = Self::new(address.session.clone(), chat);
+        directory.attached[0].client = SessionClient::for_thread(address);
+        directory
+    }
+
     /// The session the frontend is rendering.
     pub fn focused(&self) -> &str {
         &self.focused_entry().session
+    }
+
+    pub fn focused_address(&self) -> Option<ThreadAddress> {
+        self.focused_entry().client.address()
+    }
+
+    pub fn thread_client(&self, address: &ThreadAddress) -> Option<&SessionClient> {
+        self.attached
+            .iter()
+            .find(|entry| entry.key() == ViewKey::stored(address))
+            .map(|entry| &entry.client)
+    }
+
+    pub fn thread_chat(&self, address: &ThreadAddress) -> Option<Rc<RefCell<ChatState>>> {
+        self.attached
+            .iter()
+            .find(|entry| entry.key() == ViewKey::stored(address))
+            .map(|entry| Rc::clone(&entry.chat))
+    }
+
+    /// The initial view that this frame will bind, if no explicit view already
+    /// owns its address. Used to move client-local creation presentation once.
+    pub fn initial_binding(&self, frame: &Frame) -> Option<ThreadAddress> {
+        let address = frame.address()?;
+        (self.thread_client(&address).is_none()
+            && self
+                .attached
+                .iter()
+                .any(|entry| entry.client.accepts_initial_binding(frame)))
+        .then_some(address)
+    }
+
+    pub fn is_thread_attached(&self, address: &ThreadAddress) -> bool {
+        self.thread_client(address).is_some()
+    }
+
+    pub fn apply_thread_history(
+        &mut self,
+        address: &ThreadAddress,
+        page: aj_wire::HistoryPage,
+    ) -> bool {
+        self.attached
+            .iter_mut()
+            .find(|entry| entry.key() == ViewKey::stored(address))
+            .is_some_and(|entry| {
+                entry
+                    .client
+                    .apply_history(&mut entry.chat.borrow_mut(), page)
+            })
     }
 
     /// The focused session's stable model cell.
@@ -287,14 +368,38 @@ impl SessionDirectory {
         let Some(session) = frame.session() else {
             return self.apply_host_frame(frame);
         };
+        let thread = frame.thread();
+        if thread.is_none() && matches!(frame, Frame::Reset { .. } | Frame::Error { .. }) {
+            let targets: Vec<_> = self
+                .attached
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| (entry.session == session).then_some(index))
+                .collect();
+            let mut redraw = false;
+            for index in targets {
+                redraw |= self.apply_to(index, frame.clone()).0;
+            }
+            return Redraw(redraw);
+        }
         let Some(index) = self
             .attached
             .iter()
-            .position(|attached| attached.session == session)
+            .position(|attached| attached.session == session && attached.client.thread() == thread)
+            .or_else(|| {
+                self.attached
+                    .iter()
+                    .position(|attached| attached.client.accepts_initial_binding(&frame))
+            })
         else {
             return Redraw(false);
         };
+        self.apply_to(index, frame)
+    }
+
+    fn apply_to(&mut self, index: usize, frame: Frame) -> Redraw {
         let attached = &mut self.attached[index];
+        let previous_key = attached.key();
         // Read off the envelope before the fold consumes the frame.
         let delivered = delivered_seq(&frame);
         // What the client was waiting on before this frame, so the notice below
@@ -336,6 +441,16 @@ impl SessionDirectory {
             redraw = Redraw(redraw.0 || noticed.0);
         }
         drop(chat);
+        let key = attached.key();
+        // Naming a draft's first thread preserves the user's previous visit.
+        if key != previous_key {
+            if let Some(viewed) = self.viewed.remove(&previous_key) {
+                self.viewed.insert(key.clone(), viewed);
+            }
+            if self.unseen.remove(&previous_key) {
+                self.unseen.insert(key);
+            }
+        }
         if let Some(seq) = delivered {
             // Last write wins rather than a maximum. A block re-delivers
             // entries at or below the position already reached and commits the
@@ -386,7 +501,7 @@ impl SessionDirectory {
                 // A session archived from anywhere else lands here, so this is
                 // where it leaves the set. The session on screen stays: it is
                 // the one the user is in, and it goes when they leave it.
-                let focused = self.focused().to_string();
+                let focused = self.focused_entry().key();
                 let retired = self.retire_archived(&focused);
                 Redraw(changed || !retired.is_empty() || rejoined)
             }
@@ -409,41 +524,58 @@ impl SessionDirectory {
     ///
     /// Focusing the already-focused session leaves everything alone.
     pub fn focus(&mut self, session: &str, mint: impl FnOnce() -> Rc<RefCell<ChatState>>) {
-        if session == self.focused() {
-            return;
-        }
-        match self
+        let target = self
             .attached
             .iter()
-            .position(|attached| attached.session == session)
-        {
+            .find(|entry| entry.session == session)
+            .map(Attached::key)
+            .unwrap_or_else(|| ViewKey {
+                session: session.to_owned(),
+                thread: None,
+            });
+        self.focus_key(target, mint);
+    }
+
+    /// Select a thread without changing any runtime or another thread's fold.
+    pub fn focus_thread(
+        &mut self,
+        address: &ThreadAddress,
+        mint: impl FnOnce() -> Rc<RefCell<ChatState>>,
+    ) {
+        self.focus_key(ViewKey::stored(address), mint);
+    }
+
+    fn focus_key(&mut self, target: ViewKey, mint: impl FnOnce() -> Rc<RefCell<ChatState>>) {
+        if target == self.focused_entry().key() {
+            return;
+        }
+        let previous = self.focused_entry().key();
+        self.mark_viewed_key(&previous);
+        match self.attached.iter().position(|entry| entry.key() == target) {
             Some(index) => {
                 let entry = self.attached.remove(index);
                 self.attached.insert(0, entry);
             }
             None => {
-                let chat = mint();
+                let client = match target.thread {
+                    Some(thread) => SessionClient::for_thread(ThreadAddress {
+                        session: target.session.clone(),
+                        thread,
+                    }),
+                    None => SessionClient::new(target.session.clone()),
+                };
                 self.attached.insert(
                     0,
                     Attached {
-                        client: SessionClient::new(session.to_string()),
-                        session: session.to_string(),
-                        chat,
+                        session: target.session.clone(),
+                        client,
+                        chat: mint(),
                         delivered: None,
                     },
                 );
             }
         }
-        let previous = self.attached[1].session.clone();
-        // Everything the session did while it was the focused one was on
-        // screen, so leaving is the moment its output counts as seen.
-        self.mark_viewed(&previous);
-        // Leaving an archived session is leaving it for good: the user said
-        // they were done there, so it goes rather than sitting in the set
-        // holding a lock the host could release.
-        self.retire_archived(session);
-        // The vector is in recency order, so eviction drops only the least
-        // recently focused sessions. Rows and attention state live outside it.
+        self.retire_archived(&target);
         while self.attached.len() > WORKING_SET {
             let evicted = self.attached.pop().expect("working set exceeds its bound");
             Self::clear_detached(&evicted);
@@ -468,36 +600,30 @@ impl SessionDirectory {
     /// Archived is off the rows and nothing else: the bit is the peer's to
     /// publish, so a session the client has seen no row for is one
     /// it keeps holding.
-    fn held(&self, session: &str, keep: &str) -> bool {
-        session == keep
+    fn held(&self, target: &ViewKey, keep: &ViewKey) -> bool {
+        target == keep
             || !self
                 .rows
                 .iter()
-                .find(|row| row.id == session)
-                .is_some_and(|row| row.archived)
+                .find(|row| row.id == target.session)
+                .is_some_and(|row| {
+                    row.archived
+                        || target
+                            .thread
+                            .and_then(|id| row.threads.iter().find(|thread| thread.id == id))
+                            .is_some_and(|thread| thread.archived)
+                })
     }
 
-    /// Drop every archived session but `keep` from the working set, answering
-    /// the ids dropped.
-    ///
-    /// The invariant's one enforcement point, run wherever it can break: a
-    /// focus, which changes who is exempt, and a `list` frame, which is where
-    /// the bit arrives. A dropped session keeps its row and its viewed stamp,
-    /// like any other session that falls out of the set.
-    ///
-    /// Dropping it here is what makes the strip stop drawing it. The peer stops
-    /// serving it when the client next opens a stream, which a focus does at
-    /// once (see [`Self::would_retire`]) and which a bit arriving from
-    /// elsewhere waits for.
-    fn retire_archived(&mut self, keep: &str) -> Vec<String> {
-        let retiring: Vec<String> = self
+    fn retire_archived(&mut self, keep: &ViewKey) -> Vec<ViewKey> {
+        let retiring: Vec<_> = self
             .attached
             .iter()
-            .map(|attached| attached.session.clone())
-            .filter(|session| !self.held(session, keep))
+            .map(Attached::key)
+            .filter(|key| !self.held(key, keep))
             .collect();
         self.attached.retain(|attached| {
-            if retiring.contains(&attached.session) {
+            if retiring.contains(&attached.key()) {
                 Self::clear_detached(attached);
                 false
             } else {
@@ -522,7 +648,7 @@ impl SessionDirectory {
             return;
         };
         row.archived = archived;
-        let focused = self.focused().to_string();
+        let focused = self.focused_entry().key();
         self.retire_archived(&focused);
     }
 
@@ -534,9 +660,45 @@ impl SessionDirectory {
     /// would stay named on that stream, and the host would go on holding it
     /// for a client that has stopped drawing it.
     pub fn would_retire(&self, session: &str) -> bool {
+        let keep = self
+            .attached
+            .iter()
+            .find(|entry| entry.session == session)
+            .map(Attached::key)
+            .unwrap_or_else(|| ViewKey {
+                session: session.to_owned(),
+                thread: None,
+            });
         self.attached
             .iter()
-            .any(|attached| !self.held(&attached.session, session))
+            .any(|attached| !self.held(&attached.key(), &keep))
+    }
+
+    pub fn thread_would_retire(&self, address: &ThreadAddress) -> bool {
+        let keep = ViewKey::stored(address);
+        self.attached
+            .iter()
+            .any(|attached| !self.held(&attached.key(), &keep))
+    }
+
+    pub fn mark_thread_archived(&mut self, address: &ThreadAddress, archived: bool) -> bool {
+        if let Some(thread) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.id == address.session)
+            .and_then(|row| {
+                row.threads
+                    .iter_mut()
+                    .find(|thread| thread.id == address.thread)
+            })
+        {
+            thread.archived = archived;
+        } else {
+            return false;
+        }
+        let focused = self.focused_entry().key();
+        self.retire_archived(&focused);
+        true
     }
 
     /// Note that the user has stopped looking at `session`, so its output up to
@@ -551,21 +713,27 @@ impl SessionDirectory {
     /// row reports. `list` frames are coalesced on a tick, so the
     /// row in hand at this moment predates output the user watched arrive, and
     /// recording it would announce that output as unseen.
+    #[cfg(test)]
     fn mark_viewed(&mut self, session: &str) {
+        if let Some(target) = self
+            .attached
+            .iter()
+            .find(|entry| entry.session == session)
+            .map(Attached::key)
+        {
+            self.mark_viewed_key(&target);
+        }
+    }
+
+    fn mark_viewed_key(&mut self, target: &ViewKey) {
         let delivered = self
             .attached
             .iter()
-            .find(|attached| attached.session == session)
-            .and_then(|attached| attached.delivered)
-            // A session left before its stream delivered anything showed the
-            // user nothing, and position zero is exactly that. Recording
-            // nothing instead would leave the never-viewed rule answering for
-            // a session the user did view, so it could never report unseen
-            // until they had visited it a second time.
+            .find(|entry| entry.key() == *target)
+            .and_then(|entry| entry.delivered)
             .unwrap_or(0);
-        self.viewed.insert(session.to_string(), delivered);
-        // Looking at it is what discharges the mark.
-        self.unseen.remove(session);
+        self.viewed.insert(target.clone(), delivered);
+        self.unseen.remove(target);
     }
 
     /// Derive the unseen mark from whatever live evidence is currently in hand,
@@ -574,7 +742,7 @@ impl SessionDirectory {
     /// Only ever sets. Clearing is [`Self::mark_viewed`]'s job, which is what
     /// makes the mark survive its evidence going away.
     fn latch_unseen(&mut self) {
-        let mut moved: Vec<String> = Vec::new();
+        let mut moved = Vec::new();
         for (session, viewed) in &self.viewed {
             // NOTE: the focused session is not skipped here. It can pick up the
             // mark while the user watches it, which is harmless twice over:
@@ -586,13 +754,20 @@ impl SessionDirectory {
             let applied = self
                 .attached
                 .iter()
-                .find(|attached| attached.session == *session)
+                .find(|attached| attached.key() == *session)
                 .and_then(|attached| attached.delivered);
             let listed = self
                 .rows
                 .iter()
-                .find(|row| row.id == *session)
-                .and_then(|row| row.last_seq);
+                .find(|row| row.id == session.session)
+                .and_then(|row| match session.thread {
+                    Some(id) => row
+                        .threads
+                        .iter()
+                        .find(|thread| thread.id == id)
+                        .and_then(|thread| thread.last_seq),
+                    None => row.last_seq,
+                });
             if [applied, listed]
                 .into_iter()
                 .flatten()
@@ -620,7 +795,15 @@ impl SessionDirectory {
         if row.id == self.focused() || row.working {
             return false;
         }
-        self.unseen.contains(&row.id)
+        self.unseen.iter().any(|key| key.session == row.id)
+    }
+
+    pub fn is_thread_unseen(&self, session: &str, row: &ThreadSummary) -> bool {
+        let key = ViewKey {
+            session: session.to_owned(),
+            thread: Some(row.id),
+        };
+        key != self.focused_entry().key() && !row.working && self.unseen.contains(&key)
     }
 
     /// Whether any session in the working set owes a re-attach.
@@ -629,7 +812,7 @@ impl SessionDirectory {
     /// whole set, so the question a caller has to ask is set-wide.
     /// Asking only about the focused session would leave a background session
     /// that was reset folding nothing: every later frame carries an epoch its
-    /// fold filters out, so its transcript would freeze on the abandoned branch
+    /// fold filters out, so its transcript would freeze on the abandoned thread
     /// and a switch onto it would paint that.
     pub fn needs_reattach(&self) -> bool {
         self.attached
@@ -671,6 +854,7 @@ impl SessionDirectory {
             .filter(|attached| Self::requested(attached))
             .map(|attached| AttachRequest {
                 session: attached.session.clone(),
+                thread: attached.client.thread(),
                 cursor: attached.client.cursor(),
             })
             .collect()
@@ -762,6 +946,7 @@ mod tests {
     /// The `state` an attach block opens with.
     fn opening(session: &str) -> Frame {
         Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: session.to_string(),
             epoch: EPOCH.to_string(),
@@ -780,6 +965,7 @@ mod tests {
 
     fn caught_up(session: &str, last_seq: u64) -> Frame {
         Frame::CaughtUp {
+            thread: None,
             session: session.to_string(),
             epoch: EPOCH.to_string(),
             last_seq,
@@ -799,6 +985,7 @@ mod tests {
     /// is derived from positions, so no test here may turn on the stamp.
     fn row(id: &str, working: bool, last_seq: u64) -> SessionSummary {
         SessionSummary {
+            threads: Vec::new(),
             id: id.to_string(),
             live: true,
             working,
@@ -823,6 +1010,7 @@ mod tests {
 
     fn refusal(session: &str, code: &str) -> Frame {
         Frame::Error {
+            thread: None,
             session: session.to_string(),
             code: code.to_string(),
             message: format!("this peer will not serve {session}: {code}"),
@@ -890,6 +1078,113 @@ mod tests {
         directory
     }
 
+    fn scoped(mut frame: Frame, thread: i64) -> Frame {
+        frame.set_thread(thread);
+        frame
+    }
+
+    #[test]
+    fn a_background_drafts_first_output_preserves_its_unread_identity() {
+        let mut directory = two_sessions();
+        let original = directory.chat_for(OTHER).unwrap();
+        let _ = directory.apply(scoped(durable(OTHER, 1, "first output"), 11));
+        let address = ThreadAddress {
+            session: OTHER.to_owned(),
+            thread: 11,
+        };
+        let thread = ThreadSummary {
+            id: 11,
+            parent: None,
+            tag: None,
+            archived: false,
+            live: true,
+            working: false,
+            last_seq: Some(1),
+            last_activity: DateTime::from_timestamp(0, 0).unwrap(),
+        };
+        assert!(directory.is_thread_unseen(OTHER, &thread));
+        assert!(Rc::ptr_eq(
+            &original,
+            &directory.thread_chat(&address).unwrap()
+        ));
+        directory.focus_thread(&address, || panic!("the draft view is retained"));
+        assert!(!directory.is_thread_unseen(OTHER, &thread));
+        assert_eq!(notices(&directory.chat().borrow()), ["first output"]);
+    }
+
+    fn two_branches() -> (SessionDirectory, ThreadAddress, ThreadAddress) {
+        let a = ThreadAddress {
+            session: FOCUSED.to_owned(),
+            thread: 11,
+        };
+        let b = ThreadAddress {
+            session: FOCUSED.to_owned(),
+            thread: 12,
+        };
+        let mut directory = SessionDirectory::new(FOCUSED.to_owned(), chat());
+        for address in [&a, &b] {
+            if address == &b {
+                directory.focus_thread(address, chat);
+            }
+            let _ = directory.apply(scoped(opening(FOCUSED), address.thread));
+            let _ = directory.apply(scoped(
+                crate::test_support::fresh_block(FOCUSED, EPOCH),
+                address.thread,
+            ));
+            let _ = directory.apply(scoped(caught_up(FOCUSED, 0), address.thread));
+        }
+        directory.focus_thread(&a, || panic!("already attached"));
+        (directory, a, b)
+    }
+
+    #[test]
+    fn sibling_branches_keep_independent_transcripts_and_attachments() {
+        let (mut directory, a, b) = two_branches();
+        let original_a = directory.thread_chat(&a).unwrap();
+        let original_b = directory.thread_chat(&b).unwrap();
+        assert!(!Rc::ptr_eq(&original_a, &original_b));
+        assert!(
+            !directory
+                .apply(scoped(durable(FOCUSED, 1, "only B"), b.thread))
+                .0
+        );
+        assert!(notices(&original_a.borrow()).is_empty());
+        assert_eq!(notices(&original_b.borrow()), ["only B"]);
+        let _ = directory.apply(scoped(durable(FOCUSED, 2, "only A"), a.thread));
+        directory.focus_thread(&b, || panic!("view is retained"));
+        assert!(Rc::ptr_eq(&directory.chat(), &original_b));
+        assert_eq!(notices(&original_a.borrow()), ["only A"]);
+        assert_eq!(notices(&directory.chat().borrow()), ["only B"]);
+        let requests = directory.attach_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].thread, Some(b.thread));
+        assert_eq!(requests[1].thread, Some(a.thread));
+        assert!(requests.iter().all(|request| request.session == FOCUSED));
+    }
+
+    #[test]
+    fn sibling_activity_does_not_mark_the_other_branch_unseen() {
+        let (mut directory, a, b) = two_branches();
+        let thread = |id, last_seq| ThreadSummary {
+            id,
+            parent: None,
+            tag: None,
+            archived: false,
+            live: true,
+            working: false,
+            last_seq: Some(last_seq),
+            last_activity: DateTime::from_timestamp(0, 0).unwrap(),
+        };
+        let mut session = row(FOCUSED, false, 100);
+        session.threads = vec![thread(a.thread, 0), thread(b.thread, 100)];
+        let _ = directory.apply(list(vec![session.clone()]));
+        assert!(directory.is_thread_unseen(FOCUSED, &session.threads[1]));
+        directory.focus_thread(&b, || panic!("already attached"));
+        assert!(!directory.is_thread_unseen(FOCUSED, &session.threads[0]));
+        let _ = directory.apply(scoped(durable(FOCUSED, 101, "A progressed"), a.thread));
+        assert!(directory.is_thread_unseen(FOCUSED, &session.threads[0]));
+    }
+
     /// A background session's frames fold into its own transcript, never into
     /// the one on screen. Without the per-session routing every attached
     /// session's output would pile into the focused transcript, which is the
@@ -933,6 +1228,7 @@ mod tests {
         let _ = directory.apply(crate::test_support::fresh_block(OTHER, EPOCH));
         let _ = directory.apply(caught_up(OTHER, 0));
         let _ = directory.apply(Frame::Event {
+            thread: None,
             session: OTHER.to_string(),
             epoch: EPOCH.to_string(),
             event: AgentEvent::Notice {
@@ -1421,6 +1717,7 @@ mod tests {
                 },
             ] {
                 let _ = directory.apply(Frame::Event {
+                    thread: None,
                     session: FOCUSED.into(),
                     epoch: EPOCH.into(),
                     event: event.into(),
@@ -1751,6 +2048,7 @@ mod tests {
             let _ = directory.apply(list(rows));
             for session in [FOCUSED, OTHER] {
                 let _ = directory.apply(Frame::Reset {
+                    thread: None,
                     session: session.into(),
                 });
             }
@@ -1773,6 +2071,7 @@ mod tests {
         directory.focus(OTHER, chat);
         let _ = directory.apply(refusal(FOCUSED, "locked"));
         let _ = directory.apply(Frame::Reset {
+            thread: None,
             session: OTHER.into(),
         });
         assert!(

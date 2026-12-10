@@ -351,6 +351,7 @@ async fn oracle_credentials_are_checked_before_work_and_login_clears_the_warning
         let mut stream = composed
             .host
             .attach(&[AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }])
@@ -638,6 +639,7 @@ async fn background_oracle_returns_before_completion_and_delivers_its_report_to_
     }
     let mut attachment = host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -1132,6 +1134,7 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
         let session = host.create().await.unwrap();
         let mut attachment = host
             .attach(&[AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }])
@@ -1430,7 +1433,8 @@ async fn shared_speed_survives_resume_and_resolves_independently_on_real_request
                 let log = handles.log.lock().await;
                 assert_eq!(log.all().linearize(log.head().unwrap(), AgentId::Main).settings().speed.as_deref(), Some(expected.as_str()));
             }
-            let mut attachment = host.attach(&[AttachRequest { session: session.clone(), cursor: None }]).await.unwrap();
+            let mut attachment = host.attach(&[AttachRequest {
+ thread: None, session: session.clone(), cursor: None }]).await.unwrap();
             while !matches!(attachment.recv().await.unwrap(), Frame::CaughtUp { .. }) {}
                     host.command(&session, Command::Prompt { agent: AgentId::Main,
                 content: vec![UserContent::text("Consult Oracle about speed")] }).await.unwrap();

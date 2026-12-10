@@ -113,23 +113,23 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let mut resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
     drop(guard);
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
-    let branch = resumed.all().linearize(&head, AgentId::Main);
-    assert_eq!(branch.agent_messages().len(), 4);
-    assert_eq!(branch.messages(aj_tools::present_notification).len(), 1);
+    let thread = resumed.all().linearize(&head, AgentId::Main);
+    assert_eq!(thread.agent_messages().len(), 4);
+    assert_eq!(thread.messages(aj_tools::present_notification).len(), 1);
     assert!(matches!(
-        &branch.messages(aj_tools::present_notification)[0],
+        &thread.messages(aj_tools::present_notification)[0],
         Message::User(_)
     ));
     let model_messages = aj_agent::projection::transcript_to_messages(
-        &branch.agent_messages(),
+        &thread.agent_messages(),
         aj_tools::present_notification,
     );
     assert_eq!(
         serde_json::to_value(model_messages).unwrap(),
-        serde_json::to_value(branch.messages(aj_tools::present_notification)).unwrap(),
+        serde_json::to_value(thread.messages(aj_tools::present_notification)).unwrap(),
         "the agent's inference projection of the resume seed excludes audit data"
     );
-    for audit in branch.agent_messages().iter().skip(1) {
+    for audit in thread.agent_messages().iter().skip(1) {
         assert!(audit.as_stored_wire().is_none());
         assert!(!audit.is_model_input());
     }
@@ -140,6 +140,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     // The session as a client is given it: its entries, over the wire.
     let block = resumed.client_read().block(None).unwrap();
     let frame = Frame::Entries {
+        thread: None,
         session: "session".into(),
         epoch: "epoch".into(),
         start: block.start,
@@ -215,9 +216,9 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
         .unwrap();
     let resumed = SessionLog::resume(&persistence, resumed.session_id()).unwrap();
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
-    let branch = resumed.all().linearize(&head, AgentId::Main);
+    let thread = resumed.all().linearize(&head, AgentId::Main);
     let messages = aj_agent::projection::transcript_to_messages(
-        &branch.agent_messages(),
+        &thread.agent_messages(),
         aj_tools::present_notification,
     );
     assert_eq!(

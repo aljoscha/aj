@@ -1167,7 +1167,7 @@ mod tests {
             other => panic!("unexpected kind: {other:?}"),
         }
         // The notice lands as a typed `TaskNotification` entry, not a
-        // user prompt, so navigation and export can branch on it.
+        // user prompt, so navigation and export can fork on it.
         match &rows[1].kind {
             EntryKind::TaskNotification(n) => {
                 assert_eq!(n.label, "cargo build");
@@ -3788,7 +3788,7 @@ mod tests {
         );
 
         // The same text under different message ids reads as different
-        // states: branch targets resolve through that id.
+        // states: thread targets resolve through that id.
         let mut left = state();
         let mut left_host = Watcher::default();
         apply(&mut left, &mut left_host, prompt("hello"));

@@ -485,6 +485,7 @@ impl Args {
             new,
             host,
             prompt,
+            ..
         }) = &self.command
         else {
             return None;
@@ -506,6 +507,14 @@ impl Args {
                 .chain(prompt.iter().map(String::as_str))
                 .collect(),
         })
+    }
+
+    /// Exact thread requested at startup. Absence preserves host selection.
+    pub fn launch_thread(&self) -> Option<i64> {
+        match &self.command {
+            Some(Command::Continue { thread, .. } | Command::Connect { thread, .. }) => *thread,
+            _ => None,
+        }
     }
 
     /// The launch turn's positionals, in argv order, from whichever slot clap
@@ -704,6 +713,9 @@ pub enum Command {
         /// continued archived or not. `aj list-sessions` also shows archived
         /// sessions, so its first row can differ from the one picked here.
         session_id: Option<String>,
+        /// Open this exact thread. Requires an explicit session ID.
+        #[arg(long, requires = "session_id", value_parser = clap::value_parser!(i64).range(1..))]
+        thread: Option<i64>,
         /// Message to send on start. `@path` arguments attach files or
         /// images.
         prompt: Vec<String>,
@@ -741,6 +753,9 @@ pub enum Command {
         // Clap fills this slot before the prompt slot, and a run that
         // creates its session has no id to name.
         session_id: Option<String>,
+        /// Open this exact thread. Requires an explicit session ID.
+        #[arg(long, requires = "session_id", conflicts_with = "new", value_parser = clap::value_parser!(i64).range(1..))]
+        thread: Option<i64>,
         /// Create a new session instead of attaching an existing one.
         #[arg(long)]
         new: bool,
@@ -783,6 +798,41 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_thread_requires_named_session_and_positive_id() {
+        for prefix in [vec!["aj", "continue"], vec!["aj", "connect", "http://host"]] {
+            for id in ["1", "9223372036854775807"] {
+                let mut argv = prefix.clone();
+                argv.extend(["session", "--thread", id, "startup prompt"]);
+                let args = Args::try_parse_from(argv).unwrap();
+                assert_eq!(args.launch_thread(), Some(id.parse().unwrap()));
+                assert_eq!(args.launch_positionals(), ["startup prompt"]);
+            }
+            for tail in [
+                vec!["--thread", "1"],
+                vec!["session", "--thread", "0"],
+                vec!["session", "--thread=-1"],
+                vec!["session", "--thread", "not-an-id"],
+            ] {
+                let mut argv = prefix.clone();
+                argv.extend(tail);
+                assert!(Args::try_parse_from(argv).is_err());
+            }
+        }
+        assert!(
+            Args::try_parse_from([
+                "aj",
+                "connect",
+                "http://host",
+                "session",
+                "--thread",
+                "1",
+                "--new"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn subcommand_help_and_parsing_scope_shared_options() {

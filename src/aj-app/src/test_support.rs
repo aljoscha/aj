@@ -660,6 +660,7 @@ fn block_frames(
     let mut frames = vec![state_frame(session, epoch, true, settings, host)];
     if block.start.is_some() || !block.entries.entries.is_empty() {
         frames.push(aj_wire::Frame::Entries {
+            thread: None,
             session: session.to_string(),
             epoch: epoch.to_string(),
             start: block.start,
@@ -667,6 +668,7 @@ fn block_frames(
         });
     }
     frames.push(aj_wire::Frame::CaughtUp {
+        thread: None,
         session: session.to_string(),
         epoch: epoch.to_string(),
         last_seq: block.last_seq,
@@ -686,6 +688,7 @@ pub fn state_frame(
     host: &HostState,
 ) -> aj_wire::Frame {
     aj_wire::Frame::State {
+        thread: None,
         turn_interrupted: host.turn_interrupted,
         session: session.to_string(),
         epoch: epoch.to_string(),
@@ -702,20 +705,25 @@ pub fn state_frame(
     }
 }
 
-/// The frame a host publishes for one item of its journal's stream.
+/// Frame one item for the single-thread fixture stream. Branch-addressed
+/// delivery is exercised through SessionHost rather than this adapter.
 pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Frame {
     match item {
         Committed::Entries(entries, _) => aj_wire::Frame::Entries {
+            thread: None,
             session: session.to_string(),
             epoch: epoch.to_string(),
             start: None,
             entries: entries.sent(),
         },
-        Committed::Event { event } => aj_wire::Frame::Event {
-            session: session.to_string(),
-            epoch: epoch.to_string(),
-            event: event.into(),
-        },
+        Committed::Event { event } | Committed::BranchEvent { event, .. } => {
+            aj_wire::Frame::Event {
+                thread: None,
+                session: session.to_string(),
+                epoch: epoch.to_string(),
+                event: event.into(),
+            }
+        }
     }
 }
 
@@ -957,7 +965,7 @@ pub fn delegation(child: AgentId, start: SpawnOf) -> (String, [Sent; 2]) {
 
 /// Store `entry` for `agent` in `log` where an agent stores it: at the
 /// end of the agent's thread, or, for a sub-agent with no run on the
-/// branch, as the start of its run at the main agent's head.
+/// thread, as the start of its run at the main agent's head.
 pub fn store_as_agent(
     log: &mut SessionLog,
     agent: AgentId,
@@ -1054,6 +1062,7 @@ impl Written {
         }
         self.sent = block.last_seq;
         Some(aj_wire::Frame::Entries {
+            thread: None,
             session: session.to_string(),
             epoch: epoch.to_string(),
             start: None,
@@ -1094,7 +1103,7 @@ pub fn commit_frames(session: &str, epoch: &str, entries: Vec<Sent>) -> Vec<aj_w
 ///
 /// This decides nothing a client decides: which runs go on, what an
 /// entry shows and when the model starts afresh are the client's. It
-/// decides two things a host does. A sub-agent with no run on the branch
+/// decides two things a host does. A sub-agent with no run on the thread
 /// starts its run at the main agent's head, which is where an agent
 /// spawns one. And it says which agents run and whether the session is a
 /// draft as a host does, in a `state` frame whenever that changes (see
@@ -1369,6 +1378,7 @@ pub fn stored_messages(
 /// first entry and with no entry of its own.
 pub fn fresh_block(session: &str, epoch: &str) -> aj_wire::Frame {
     aj_wire::Frame::Entries {
+        thread: None,
         session: session.to_string(),
         epoch: epoch.to_string(),
         start: Some(aj_wire::ViewStart {
@@ -1403,6 +1413,7 @@ pub fn message_entry(
         parent: None,
     };
     aj_wire::Frame::Entries {
+        thread: None,
         session: session.to_string(),
         epoch: epoch.to_string(),
         start: None,
@@ -1548,7 +1559,7 @@ pub enum CanonicalEntry {
     User {
         message_id: Option<String>,
         content: Value,
-        branch_settings: Option<aj_wire::BranchSettings>,
+        branch_settings: Option<aj_wire::ThreadSettings>,
     },
     Assistant {
         message_id: Option<String>,
@@ -2220,6 +2231,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::State {
+                thread: None,
                 turn_interrupted: false,
                 session: session.to_string(),
                 epoch: epoch.to_string(),
@@ -2239,6 +2251,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::CaughtUp {
+                thread: None,
                 session: session.to_string(),
                 epoch: epoch.to_string(),
                 last_seq: 0,
@@ -2249,6 +2262,7 @@ mod tests {
         let _ = client.apply(
             &mut chat,
             Frame::Event {
+                thread: None,
                 session: session.to_string(),
                 epoch: epoch.to_string(),
                 event: AgentEvent::QueueUpdate {

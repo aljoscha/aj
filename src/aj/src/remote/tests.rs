@@ -53,9 +53,9 @@ use aj_models::types::{
 use aj_session::ProjectSessions;
 use aj_wire::{
     ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest, Cursor, DecodedFrame,
-    ErrorResponse, Frame, HeadRequest, ModelSelection, PROTOCOL_VERSION, PromptInput,
-    PromptRequest, QueueOperation, QueueRequest, SessionSettings, SessionSummary, SettingsRequest,
-    SteerRequest, TagRequest,
+    ErrorResponse, Frame, ModelSelection, PROTOCOL_VERSION, PromptInput, PromptRequest,
+    QueueOperation, QueueRequest, SessionSettings, SessionSummary, SettingsRequest, SteerRequest,
+    TagRequest,
 };
 use async_trait::async_trait;
 use reqwest::StatusCode;
@@ -125,6 +125,7 @@ pub(crate) fn history_updates() -> tokio::sync::watch::Sender<aj_wire::PromptHis
 /// One session to attach, with no cursor.
 fn attach(session: &str) -> AttachRequest {
     AttachRequest {
+        thread: None,
         session: session.to_string(),
         cursor: None,
     }
@@ -810,6 +811,7 @@ async fn terminal_status_does_not_announce_completion_during_attach() {
     let mut stream = fixture
         .host
         .attach(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -1288,8 +1290,9 @@ enum Transport {
 }
 
 impl Transport {
-    async fn attach(&self, session: &str, cursor: Option<Cursor>) -> Source {
+    async fn attach(&self, session: &str, thread: Option<i64>, cursor: Option<Cursor>) -> Source {
         let requests = vec![AttachRequest {
+            thread,
             session: session.to_string(),
             cursor,
         }];
@@ -1362,7 +1365,11 @@ struct Attached {
 impl Attached {
     /// Attach with no cursor and apply the whole block.
     async fn attach(transport: Transport, session: &str) -> Self {
-        let source = transport.attach(session, None).await;
+        Self::attach_branch(transport, session, None).await
+    }
+
+    async fn attach_branch(transport: Transport, session: &str, thread: Option<i64>) -> Self {
+        let source = transport.attach(session, thread, None).await;
         let mut this = Self {
             transport,
             source,
@@ -1388,7 +1395,10 @@ impl Attached {
         // The old stream goes first, so a client never holds two.
         self.source = Source::Cut;
         let session = self.client.session().to_string();
-        self.source = self.transport.attach(&session, cursor).await;
+        self.source = self
+            .transport
+            .attach(&session, self.client.thread(), cursor)
+            .await;
         // The block that follows re-delivers from the offered cursor, so what
         // was delivered before it says nothing about where this client is now.
         self.delivered = None;
@@ -1516,7 +1526,15 @@ impl Attached {
         let mut waiting_for = "the first sessions read".to_string();
         let caught_up = tokio::time::timeout(DEADLINE, async {
             loop {
-                let row = self.transport.row(&session).await;
+                let mut row = self.transport.row(&session).await;
+                if let Some(thread) = row
+                    .threads
+                    .iter()
+                    .find(|thread| Some(thread.id) == self.client.thread())
+                {
+                    row.working = thread.working;
+                    row.last_seq = thread.last_seq;
+                }
                 // A row with no durable position has none to reach: nothing
                 // the host published is outstanding by definition.
                 let target = row.last_seq.unwrap_or(0);
@@ -2242,15 +2260,19 @@ async fn history_pages_read_the_same_locally_and_remotely_per_agent() {
     not(feature = "slow-tests"),
     ignore = "slow: remote catch-up quiet window"
 )]
-async fn the_tree_read_and_the_queue_withdrawal_answer() {
+async fn the_info_read_and_the_queue_withdrawal_answer() {
     let fixture = Fixture::new(vec![finalized_text_message("answered")]).await;
     let session = fixture.create().await;
     let mut remote = fixture.remote(&session).await;
     fixture.prompt(&session, "hi").await;
     remote.settle().await;
 
-    let tree = fixture.client.tree(&session).await.expect("the tree read");
-    assert!(!tree.segments.is_empty(), "the log has a branch tree");
+    let tree = fixture
+        .client
+        .session_info(&session)
+        .await
+        .expect("the tree read");
+    assert!(tree.user_messages > 0, "the log has a thread tree");
 
     // A withdrawal answers with the text it took, which is what makes the
     // client's dequeue gesture work. Staged through the in-process
@@ -2457,10 +2479,6 @@ async fn every_host_json_command_refuses_unknown_fields_before_dispatch() {
         (
             format!("sessions/{missing}/archive"),
             serde_json::json!({"archived": true, "future": true}),
-        ),
-        (
-            format!("sessions/{missing}/head"),
-            serde_json::json!({"entry": "not-an-entry", "future": true}),
         ),
         (
             format!("sessions/{missing}/tasks/1/kill"),
@@ -3054,7 +3072,7 @@ async fn an_unknown_session_answers_404_on_every_route() {
     let missing = "no-such-session";
 
     let mut refusals = vec![
-        fixture.client.tree(missing).await.err(),
+        fixture.client.session_info(missing).await.err(),
         fixture.client.task_output(missing, 1, 0).await.err(),
     ];
     for command in [
@@ -3082,7 +3100,6 @@ async fn an_unknown_session_answers_404_on_every_route() {
                 ..SessionSettings::default()
             },
         }),
-        RemoteCommand::Head(HeadRequest::entry("whatever".to_string())),
         RemoteCommand::KillTask(1),
     ] {
         refusals.push(fixture.client.command(missing, &command).await.err());
@@ -3091,7 +3108,7 @@ async fn an_unknown_session_answers_404_on_every_route() {
     // request, so its refusal is a frame and lives in
     // `a_stream_refuses_one_session_and_serves_the_rest`.
 
-    assert_eq!(refusals.len(), 10, "every session-scoped route is covered");
+    assert_eq!(refusals.len(), 9, "every session-scoped route is covered");
     for refusal in refusals {
         let err = refusal.expect("an unknown session is refused");
         assert_eq!(err.status(), Some(StatusCode::NOT_FOUND), "got {err}");
@@ -3282,93 +3299,44 @@ async fn a_malformed_settings_body_answers_400() {
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    ignore = "slow: remote catch-up quiet window"
-)]
-async fn a_head_switch_is_refused_with_409_while_a_turn_runs() {
-    // A slow-streaming turn, so the switch lands mid-turn.
-    let fixture = Fixture::with_provider(scripted(
-        vec![finalized_text_message("a fairly long answer to stream")],
-        1,
-        Duration::from_millis(20),
-    ))
-    .await;
-    let session = fixture.create().await;
-    let mut remote = fixture.remote(&session).await;
-    fixture.prompt(&session, "hi").await;
-
-    let err = fixture
-        .client
-        .command(
-            &session,
-            &RemoteCommand::Head(HeadRequest::entry("whatever".to_string())),
-        )
-        .await
-        .expect_err("a mid-turn head switch is refused");
-    assert_eq!(err.status(), Some(StatusCode::CONFLICT));
-    assert_eq!(err.code(), Some("conflict"));
-
-    remote.settle().await;
-    // Idle again, and now the entry id is what is wrong: a 404, not a 409.
-    let err = fixture
-        .client
-        .command(
-            &session,
-            &RemoteCommand::Head(HeadRequest::entry("no-such-entry".to_string())),
-        )
-        .await
-        .expect_err("an unknown entry is refused");
-    assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
-    assert_eq!(err.code(), Some("unknown_entry"));
-    fixture.shutdown().await;
-}
-
-/// A head switch names exactly one target. Both fields optional is what lets
-/// the two shapes share one body, so the rule is the wire boundary's to
-/// enforce, and a blank body decodes to a request naming neither.
 #[tokio::test]
-async fn a_head_switch_naming_no_target_or_two_answers_400() {
-    let http = reqwest::Client::new();
+async fn removed_head_and_tree_endpoints_are_unknown() {
     let fixture = Fixture::new(Vec::new()).await;
     let session = fixture.create().await;
-
-    for body in [
-        serde_json::json!({}),
-        serde_json::json!({"entry": "entry-1", "before": "entry-2"}),
-        // A blank body, which the extractor reads as `{}`.
-        serde_json::json!(null),
-    ] {
-        let mut request = http.post(format!(
+    let http = reqwest::Client::new();
+    for response in [
+        http.get(format!(
+            "{}/v1/sessions/{session}/tree",
+            fixture.server.url()
+        ))
+        .send()
+        .await
+        .unwrap(),
+        http.post(format!(
             "{}/v1/sessions/{session}/head",
             fixture.server.url()
-        ));
-        if !body.is_null() {
-            request = request.json(&body);
-        }
-        let response = request.send().await.expect("the request reaches the host");
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "{body} names no single target",
-        );
-        let error: ErrorResponse = response.json().await.expect("the error shape");
-        assert_eq!(error.code, "invalid_request", "{body}");
+        ))
+        .json(&serde_json::json!({"entry":"old"}))
+        .send()
+        .await
+        .unwrap(),
+    ] {
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let error: ErrorResponse = response.json().await.unwrap();
+        assert_eq!(error.code, "unknown_endpoint");
     }
     fixture.shutdown().await;
 }
 
-/// The `before` shape crosses HTTP and lands on the named entry's parent,
-/// which is what makes a branch replace the message it was taken from. An
+/// Forking before a message excludes it and preserves the source. An
 /// unknown entry is a 404 and the session's first entry is refused,
-/// so a client cannot branch a session into having no history.
+/// so a client cannot fork a session into having no history.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: remote catch-up quiet window"
 )]
-async fn a_head_switch_before_an_entry_resolves_over_http() {
+async fn a_fork_before_an_entry_resolves_over_http() {
     let fixture = Fixture::new(vec![finalized_text_message("answered")]).await;
     let session = fixture.create().await;
     let mut remote = fixture.remote(&session).await;
@@ -3404,41 +3372,58 @@ async fn a_head_switch_before_an_entry_resolves_over_http() {
         )
     };
 
-    fixture
+    let address = aj_wire::ThreadAddress {
+        session: session.clone(),
+        thread: remote.client.thread().unwrap(),
+    };
+    let request = |entry| aj_wire::ForkRequest {
+        at: aj_wire::ForkPoint::Before(entry),
+        changes: Default::default(),
+        start: aj_wire::ForkStart::Prompt {
+            input: aj_wire::PromptInput::Text {
+                text: "create alternative".into(),
+            },
+        },
+    };
+    let source = fixture.host.thread_local_handles(&address).await.unwrap();
+    let source_head = source.journal.lock().await.head().cloned();
+    let fork = fixture
         .client
-        .command(
-            &session,
-            &RemoteCommand::Head(HeadRequest::before(user_message.clone())),
-        )
+        .fork(&address, &request(user_message.clone()))
         .await
-        .expect("branching before a logged message is accepted");
-    assert_eq!(
-        fixture
-            .client
-            .tree(&session)
-            .await
-            .expect("the tree read")
-            .head,
-        Some(its_parent),
-        "the head landed on the message's parent, not on the message",
-    );
+        .unwrap();
+    assert!(fork.incomplete.is_none());
+    let handles = fixture
+        .host
+        .thread_local_handles(&fork.address)
+        .await
+        .unwrap();
+    let history = {
+        let log = handles.journal.lock().await;
+        log.branch()
+            .branch(AgentId::Main)
+            .unwrap()
+            .entries_in_order()
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(history.contains(&its_parent));
+    assert!(!history.contains(&user_message));
+    assert_eq!(source.journal.lock().await.head().cloned(), source_head);
 
     let err = fixture
         .client
-        .command(
-            &session,
-            &RemoteCommand::Head(HeadRequest::before("no-such-entry".to_string())),
-        )
+        .fork(&address, &request("no-such-entry".into()))
         .await
-        .expect_err("an unknown entry is refused");
+        .expect_err("unknown anchor refused");
     assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
     assert_eq!(err.code(), Some("unknown_entry"));
-
     let err = fixture
         .client
-        .command(&session, &RemoteCommand::Head(HeadRequest::before(root)))
+        .fork(&address, &request(root))
         .await
-        .expect_err("there is nothing before the first entry");
+        .expect_err("cannot fork before the root");
     assert_eq!(err.status(), Some(StatusCode::BAD_REQUEST));
     assert_eq!(err.code(), Some("invalid_request"));
     fixture.shutdown().await;
@@ -3508,17 +3493,17 @@ async fn a_session_another_host_holds_answers_409_locked() {
 
     // The tree is read from the store, which the holder's lock does not
     // close, so the rival answers what the holder answers.
-    let tree = rival.tree(&session).await.expect("the tree read");
+    let tree = rival.session_info(&session).await.expect("the tree read");
     let held = fixture
         .client()
-        .tree(&session)
+        .session_info(&session)
         .await
         .expect("the tree read");
     assert_eq!(
         serde_json::to_value(&tree).unwrap(),
         serde_json::to_value(&held).unwrap(),
     );
-    assert!(!tree.segments.is_empty());
+    assert!(tree.user_messages > 0);
 
     // The task-output read does not materialize either, so it answers for a
     // session that is cold as far as this host is concerned. A lock refusal
@@ -3701,10 +3686,12 @@ async fn one_stream_attaches_several_sessions() {
         .client
         .events(&[
             AttachRequest {
+                thread: None,
                 session: first.clone(),
                 cursor: None,
             },
             AttachRequest {
+                thread: None,
                 session: second.clone(),
                 cursor: None,
             },
@@ -3746,6 +3733,7 @@ async fn an_idle_stream_heartbeats_with_a_real_frame() {
     let mut events = fixture
         .client
         .events(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -3949,6 +3937,7 @@ async fn a_silent_stream_is_reported_dead() {
     let client = fixture.client().with_silence(Duration::from_millis(200));
     let mut events = client
         .events(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -4002,6 +3991,7 @@ async fn a_silent_stream_is_reported_dead_to_a_polling_client() {
     let control = Control::remote(fixture.client().with_silence(silence));
     let mut stream = control
         .attach_all(&[AttachRequest {
+            thread: None,
             session: session.clone(),
             cursor: None,
         }])
@@ -4063,6 +4053,7 @@ async fn opening_a_stream_against_a_mute_host_is_abandoned() {
     let Err(err) = bounded(
         "the open to be abandoned",
         client.events(&[AttachRequest {
+            thread: None,
             session: "whatever".to_string(),
             cursor: None,
         }]),
@@ -4568,12 +4559,12 @@ fn a_base_url_has_to_be_absolute_http() {
 // The identity gate over HTTP
 // ---------------------------------------------------------------------------
 
-const PROBED_ROUTES: [&str; 18] = [
+const PROBED_ROUTES: [&str; 17] = [
     "GET /v1/hello",
     "GET /v1/sessions",
     "POST /v1/sessions",
     "GET /v1/sessions/{id}/tasks/1/output",
-    "GET /v1/sessions/{id}/tree",
+    "GET /v1/sessions/{id}/info",
     "GET /v1/sessions/{id}/env",
     "GET /v1/events",
     "POST /v1/sessions/{id}/cancel",
@@ -4582,7 +4573,6 @@ const PROBED_ROUTES: [&str; 18] = [
     "POST /v1/sessions/{id}/env",
     "POST /v1/sessions/{id}/tag",
     "POST /v1/sessions/{id}/archive",
-    "POST /v1/sessions/{id}/head",
     "POST /v1/sessions/{id}/tasks/1/kill",
     "POST /v1/sessions/{id}/compact",
     "POST /v1/sessions/{id}/prompt",
@@ -4700,7 +4690,6 @@ async fn probe_every_route(
             tag: "probe".to_string(),
         }),
         RemoteCommand::Archive(ArchiveRequest { archived: true }),
-        RemoteCommand::Head(HeadRequest::entry("whatever".to_string())),
         RemoteCommand::KillTask(1),
         RemoteCommand::Compact(CompactRequest::default()),
         RemoteCommand::Prompt(PromptRequest {
@@ -4730,7 +4719,7 @@ async fn probe_every_route(
         ))
         .build()
         .expect("build the task-output probe"),
-        http.get(format!("{base}/v1/sessions/{session}/tree"))
+        http.get(format!("{base}/v1/sessions/{session}/info"))
             .build()
             .expect("build the tree probe"),
         http.get(format!("{base}/v1/sessions/{session}/env"))
@@ -4896,9 +4885,8 @@ async fn an_authorized_peer_reaches_every_route() {
     for probe in probes {
         let expected_error = match probe.route.as_str() {
             "GET /v1/sessions/{id}/tasks/1/output" | "POST /v1/sessions/{id}/tasks/1/kill" => {
-                Some("unknown_task")
+                Some((StatusCode::NOT_FOUND, "unknown_task"))
             }
-            "POST /v1/sessions/{id}/head" => Some("unknown_entry"),
             _ => None,
         };
         match expected_error {
@@ -4908,13 +4896,11 @@ async fn an_authorized_peer_reaches_every_route() {
                 probe.route,
                 probe.error,
             ),
-            Some(code) => {
+            Some((status, code)) => {
                 assert_eq!(
-                    probe.status,
-                    StatusCode::NOT_FOUND,
+                    probe.status, status,
                     "{} got {:?}",
-                    probe.route,
-                    probe.error,
+                    probe.route, probe.error,
                 );
                 let error = probe.error.unwrap_or_else(|| {
                     panic!("{} succeeded instead of answering {code}", probe.route)
@@ -5905,16 +5891,13 @@ async fn a_reattach_serves_the_end_of_a_run_that_finished_while_away() {
     fixture.shutdown().await;
 }
 
-/// A head switch mints a fresh epoch, so a client that has not re-attached
-/// drops everything the new branch produces. Once it does
-/// re-attach, the full backfill lands it where a client that only ever saw
-/// the new branch is.
+/// A fork has its own epoch and does not reset, alter, or redirect its source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: remote catch-up quiet window"
 )]
-async fn frames_from_a_stale_epoch_are_dropped_until_a_reattach() {
+async fn fork_output_and_reattachment_leave_the_source_client_unchanged() {
     let fixture = Fixture::new(vec![
         finalized_text_message("first answer"),
         finalized_text_message("second answer"),
@@ -5925,7 +5908,7 @@ async fn frames_from_a_stale_epoch_are_dropped_until_a_reattach() {
     let mut remote = fixture.remote(&session).await;
     fixture.prompt(&session, "one").await;
     remote.settle().await;
-    // Capture the first turn's head before another turn extends the branch.
+    // Capture the first turn's head before another turn extends the thread.
     let target = {
         let handles = fixture
             .host
@@ -5938,45 +5921,76 @@ async fn frames_from_a_stale_epoch_are_dropped_until_a_reattach() {
     fixture.prompt(&session, "two").await;
     remote.settle().await;
 
-    fixture
+    let address = aj_wire::ThreadAddress {
+        session: session.clone(),
+        thread: remote.client.thread().unwrap(),
+    };
+    let before = remote.canonical();
+    let source_epoch = remote.client.cursor().unwrap().epoch;
+    let fork = fixture
         .client
-        .command(
-            &session,
-            &RemoteCommand::Head(HeadRequest::entry(target.clone())),
+        .fork(
+            &address,
+            &aj_wire::ForkRequest {
+                at: aj_wire::ForkPoint::Entry(target),
+                changes: Default::default(),
+                start: aj_wire::ForkStart::Prompt {
+                    input: aj_wire::PromptInput::Text {
+                        text: "create alternative".into(),
+                    },
+                },
+            },
         )
         .await
-        .expect("a head switch on an idle session");
-    remote
-        .pump_until("the reset frame", |frame| {
-            matches!(frame, Frame::Reset { .. })
-        })
-        .await;
-    assert!(
-        remote.client.needs_reattach(),
-        "a reset leaves the client owing a re-attach",
-    );
-    let before = remote.canonical();
-
-    // A whole turn under the new epoch, which this client must not apply.
-    let mut fresh = fixture.remote(&session).await;
-    fixture.prompt(&session, "three").await;
+        .unwrap();
+    assert!(fork.incomplete.is_none());
+    let mut fresh = Attached::attach_branch(
+        Transport::Remote(fixture.client()),
+        &session,
+        Some(fork.address.thread),
+    )
+    .await;
+    let initial_fork = fresh.canonical();
+    fixture
+        .host
+        .thread_command(
+            &fork.address,
+            Command::Prompt {
+                agent: AgentId::Main,
+                content: vec![aj_models::types::UserContent::text("three")],
+            },
+        )
+        .await
+        .unwrap();
     fresh.settle().await;
+    remote.settle().await;
+    assert_ne!(
+        fresh.canonical(),
+        initial_fork,
+        "the sibling actually produced output"
+    );
+    assert!(!remote.client.needs_reattach());
+    assert_eq!(remote.client.cursor().unwrap().epoch, source_epoch);
+    assert_ne!(fresh.client.cursor().unwrap().epoch, source_epoch);
+    assert_canonical_eq(
+        &remote.canonical(),
+        &before,
+        "fork output did not alter the source",
+    );
+    let fork_before = fresh.canonical();
+    fresh.reattach().await;
+    fresh.settle().await;
+    assert_canonical_eq(
+        &fresh.canonical(),
+        &fork_before,
+        "reattachment stayed on the sibling",
+    );
+    remote.reattach().await;
     remote.settle().await;
     assert_canonical_eq(
         &remote.canonical(),
         &before,
-        "every frame of the new epoch was dropped",
-    );
-
-    // The stale cursor is still safe to offer: the server decides what it can
-    // serve from it, and here that is everything.
-    remote.reattach().await;
-    remote.settle().await;
-    assert_converged(&remote, &fresh, "a full backfill under the new epoch");
-    assert_eq!(
-        remote.client.cursor().map(|cursor| cursor.epoch),
-        fresh.client.cursor().map(|cursor| cursor.epoch),
-        "the client adopted the epoch of the block it was served",
+        "source reattachment did not follow the sibling",
     );
     fixture.shutdown().await;
 }
@@ -6454,43 +6468,65 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
         )
         .await
         .unwrap();
-    let before = serde_json::to_value(controls[0].tree(&session).await.unwrap()).unwrap();
+    let before = serde_json::to_value(controls[0].session_info(&session).await.unwrap()).unwrap();
     for control in &controls {
         assert_eq!(
             control.environment(&session).await.unwrap()["BASE"],
             "current"
         );
         assert_eq!(
-            serde_json::to_value(control.tree(&session).await.unwrap()).unwrap(),
+            serde_json::to_value(control.session_info(&session).await.unwrap()).unwrap(),
             before
         );
     }
+    let address = aj_wire::ThreadAddress {
+        session: session.clone(),
+        thread: live.client.thread().unwrap(),
+    };
+    let source_head = fixture
+        .host
+        .thread_local_handles(&address)
+        .await
+        .unwrap()
+        .journal
+        .lock()
+        .await
+        .head()
+        .cloned();
     for (control, verbosity) in controls.iter().zip(["high", "low"]) {
-        control
-            .command(
-                &session,
-                Command::Head {
-                    target: aj_app::host::HeadTarget::Before(message.clone()),
-                    changes: aj_wire::BranchChanges {
+        let fork = control
+            .fork(
+                &address,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Before(message.clone()),
+                    changes: aj_wire::ThreadChanges {
                         settings: SessionSettings {
                             verbosity: Some(verbosity.into()),
                             ..Default::default()
                         },
                         ..Default::default()
                     },
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
                 },
             )
             .await
             .unwrap();
-        // The branch has the environment at its branch point.
+        assert!(fork.incomplete.is_none());
         assert_eq!(
-            control.environment(&session).await.unwrap(),
+            control
+                .environment_at(&fork.address.session, Some(fork.address.thread))
+                .await
+                .unwrap(),
             BTreeMap::from([("BASE".into(), "inherited-secret".into())])
         );
         assert_eq!(
             fixture
                 .host
-                .local_handles(&session)
+                .thread_local_handles(&fork.address)
                 .await
                 .unwrap()
                 .run_config
@@ -6500,14 +6536,34 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
                 .verbosity,
             verbosity
         );
+        assert_eq!(
+            control
+                .environment_at(&address.session, Some(address.thread))
+                .await
+                .unwrap()["BASE"],
+            "current"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .thread_local_handles(&address)
+                .await
+                .unwrap()
+                .journal
+                .lock()
+                .await
+                .head()
+                .cloned(),
+            source_head
+        );
     }
     fixture.shutdown().await;
 }
 
 #[tokio::test]
-async fn head_overrides_reject_non_branch_settings_without_switching() {
+async fn fork_overrides_reject_non_branch_settings_without_creating_a_branch() {
     let http = reqwest::Client::new();
-    let fixture = Fixture::new(Vec::new()).await;
+    let fixture = Fixture::new(vec![finalized_text_message("ready")]).await;
     let session = fixture.create().await;
     let control = Control::remote(fixture.client());
     control
@@ -6520,7 +6576,27 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
         )
         .await
         .unwrap();
-    let target = control.tree(&session).await.unwrap().head.unwrap();
+    control
+        .command(
+            &session,
+            Command::Tag {
+                tag: Some("source".into()),
+            },
+        )
+        .await
+        .unwrap();
+    fixture.prompt(&session, "source prompt").await;
+    let target = fixture
+        .host
+        .local_handles(&session)
+        .await
+        .unwrap()
+        .journal
+        .lock()
+        .await
+        .head()
+        .unwrap()
+        .clone();
     control
         .command(
             &session,
@@ -6531,8 +6607,18 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
         )
         .await
         .unwrap();
-    let before = serde_json::to_value(control.tree(&session).await.unwrap()).unwrap();
+    let before = serde_json::to_value(control.session_info(&session).await.unwrap()).unwrap();
     let env = control.environment(&session).await.unwrap();
+    let threads = control
+        .sessions()
+        .await
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == session)
+        .unwrap()
+        .threads;
+    let thread = threads[0].id;
     for settings in [
         serde_json::json!({"account":{"name":"pin"}}),
         serde_json::json!({"thinking_display":"full"}),
@@ -6541,10 +6627,10 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
     ] {
         let response = http
             .post(format!(
-                "{}/v1/sessions/{session}/head",
+                "{}/v1/sessions/{session}/threads/{thread}/fork",
                 fixture.server.url()
             ))
-            .json(&serde_json::json!({"entry":target, "changes":{"settings":settings}}))
+            .json(&serde_json::json!({"at":{"entry":target}, "changes":{"settings":settings}, "start":{"kind":"prompt", "input":{"text":"first"}}}))
             .send()
             .await
             .unwrap();
@@ -6554,10 +6640,115 @@ async fn head_overrides_reject_non_branch_settings_without_switching() {
             "invalid_request"
         );
         assert_eq!(
-            serde_json::to_value(control.tree(&session).await.unwrap()).unwrap(),
+            serde_json::to_value(control.session_info(&session).await.unwrap()).unwrap(),
             before
         );
         assert_eq!(control.environment(&session).await.unwrap(), env);
+        assert_eq!(
+            control
+                .sessions()
+                .await
+                .unwrap()
+                .sessions
+                .into_iter()
+                .find(|row| row.id == session)
+                .unwrap()
+                .threads
+                .len(),
+            threads.len()
+        );
     }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_thread_targets_never_dispatch_to_the_session_default() {
+    let fixture = Fixture::new(Vec::new()).await;
+    let session = fixture.create().await;
+    let http = reqwest::Client::new();
+    let before = fixture.host.sessions().await.unwrap();
+    let before_env = fixture.client.environment(&session).await.unwrap();
+    let handles = fixture.host.local_handles(&session).await.unwrap();
+    let before_head = handles.journal.lock().await.head().cloned();
+    let before_settings = handles.run_config.lock().unwrap().settings();
+    let commands = [
+        ("prompt", serde_json::json!({"text":"must not run"})),
+        ("steer", serde_json::json!({"text":"must not queue"})),
+        ("cancel", serde_json::json!({})),
+        ("continue", serde_json::json!({})),
+        ("compact", serde_json::json!({})),
+        ("queue", serde_json::json!({"op":"clear"})),
+        ("tag", serde_json::json!({"tag":"must not name"})),
+        ("archive", serde_json::json!({"archived":true})),
+        (
+            "env",
+            serde_json::json!({"key":"MUST_NOT_SET","value":"bad"}),
+        ),
+        ("settings", serde_json::json!({"thinking":"high"})),
+        ("goal", serde_json::json!({"op":"clear"})),
+        (
+            "account",
+            serde_json::json!({"provider":"test","account":null}),
+        ),
+        ("kill-agent", serde_json::json!({"agent":1})),
+        ("tasks/1/kill", serde_json::json!({})),
+        (
+            "fork",
+            serde_json::json!({"at":{"entry":"missing"},"start":{"kind":"prompt","input":{"text":"bad"}}}),
+        ),
+    ];
+    for (suffix, body) in commands {
+        for selector in ["not-a-number", "1.5", "9223372036854775808"] {
+            let response = http
+                .post(format!(
+                    "{}/v1/sessions/{session}/threads/{selector}/{suffix}",
+                    fixture.server.url()
+                ))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{selector}/{suffix}"
+            );
+        }
+        let response = http
+            .post(format!(
+                "{}/v1/sessions/{session}/branches/1/{suffix}",
+                fixture.server.url()
+            ))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "old {suffix}");
+    }
+    for suffix in ["history", "accounts", "env", "info"] {
+        let response = http
+            .get(format!(
+                "{}/v1/sessions/{session}/branches/1/{suffix}",
+                fixture.server.url()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "old {suffix}");
+    }
+    assert_eq!(fixture.host.sessions().await.unwrap(), before);
+    assert_eq!(
+        fixture.client.environment(&session).await.unwrap(),
+        before_env
+    );
+    assert_eq!(
+        handles.journal.lock().await.head().cloned(),
+        before_head,
+        "a rejected explicit command changed the default thread's head"
+    );
+    assert_eq!(
+        handles.run_config.lock().unwrap().settings(),
+        before_settings
+    );
     fixture.shutdown().await;
 }

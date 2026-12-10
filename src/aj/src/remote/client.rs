@@ -22,9 +22,9 @@ use aj_agent::tool::TaskId;
 use aj_app::host::{AttachRequest, CommandOutcome, ListFrames};
 use aj_wire::{
     AccountList, AccountRequest, ArchiveRequest, CancelRequest, CompactRequest,
-    CreateSessionRequest, DecodedFrame, EnvRequest, Frame, HeadRequest, Hello, KillAgentRequest,
+    CreateSessionRequest, DecodedFrame, EnvRequest, Frame, Hello, KillAgentRequest,
     PROTOCOL_VERSION, PromptRequest, QueueOperation, QueueOutcome, QueueRequest, SessionCreated,
-    SessionList, SessionTree, SettingsRequest, SteerRequest, TagRequest,
+    SessionList, SettingsRequest, SteerRequest, TagRequest,
 };
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures::{Stream, StreamExt};
@@ -63,12 +63,12 @@ pub(crate) enum RemoteError {
     #[error("could not reach the host: {0}")]
     Transport(#[source] reqwest::Error),
     /// The host refused. `code` is the protocol's stable token when the body
-    /// carried one, which is what a caller branches on.
+    /// carried one, which is what a caller threads on.
     ///
     /// `body` is that body as it arrived, because a gateway re-emits a refusal it
     /// did not author and every field of it is the host's to keep. `code` and
     /// `message` are the two fields this protocol names inside it, read out for
-    /// callers that branch or display.
+    /// callers that thread or display.
     #[error("the host answered {status}: {message}")]
     Status {
         status: StatusCode,
@@ -138,7 +138,6 @@ pub(crate) enum RemoteCommand {
     Account(AccountRequest),
     Tag(TagRequest),
     Archive(ArchiveRequest),
-    Head(HeadRequest),
     KillTask(TaskId),
     Continue,
 }
@@ -159,7 +158,6 @@ impl RemoteCommand {
             Self::Settings(_) => "settings".to_string(),
             Self::Tag(_) => "tag".to_string(),
             Self::Archive(_) => "archive".to_string(),
-            Self::Head(_) => "head".to_string(),
             Self::KillTask(task) => format!("tasks/{task}/kill"),
             Self::Continue => "continue".to_string(),
         }
@@ -179,7 +177,6 @@ impl RemoteCommand {
             Self::Settings(request) => encode(request),
             Self::Tag(request) => encode(request),
             Self::Archive(request) => encode(request),
-            Self::Head(request) => encode(request),
             Self::KillTask(_) | Self::Continue => Ok(b"{}".to_vec()),
         }
     }
@@ -198,6 +195,54 @@ impl RemoteCommand {
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, RemoteError> {
     serde_json::to_vec(value).map_err(RemoteError::Encode)
+}
+
+/// Parse both explicit thread attachments and legacy session opens. One
+/// parser is shared by host and gateway so neither loses part of an address.
+pub(crate) fn parse_attachments(params: &[(String, String)]) -> Result<Vec<AttachRequest>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Explicit {
+        session: String,
+        thread: i64,
+        #[serde(default)]
+        cursor: Option<aj_wire::Cursor>,
+    }
+    let mut requests = Vec::new();
+    for (key, value) in params {
+        match key.as_str() {
+            "attach" => {
+                let request: Explicit = serde_json::from_str(value)
+                    .map_err(|error| format!("invalid thread attachment: {error}"))?;
+                if request.thread <= 0 {
+                    return Err("thread must name a stored Main thread".into());
+                }
+                requests.push(AttachRequest {
+                    session: request.session,
+                    thread: Some(request.thread),
+                    cursor: request.cursor,
+                });
+            }
+            "session" => {
+                let (session, cursor) = match value.split_once('@') {
+                    Some((session, cursor)) => (
+                        session,
+                        Some(cursor.parse().map_err(|error| {
+                            format!("invalid cursor in session={value:?}: {error}")
+                        })?),
+                    ),
+                    None => (value.as_str(), None),
+                };
+                requests.push(AttachRequest {
+                    session: session.to_owned(),
+                    thread: None,
+                    cursor,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(requests)
 }
 
 /// A client against one host or gateway.
@@ -501,10 +546,6 @@ impl RemoteClient {
         self.get(&format!("/v1/sessions/{session}/info")).await
     }
 
-    pub(crate) async fn tree(&self, session: &str) -> Result<SessionTree, RemoteError> {
-        self.get(&format!("/v1/sessions/{session}/tree")).await
-    }
-
     pub(crate) async fn accounts(
         &self,
         session: &str,
@@ -533,6 +574,13 @@ impl RemoteClient {
     ) -> Result<CommandOutcome, RemoteError> {
         let path = format!("/v1/sessions/{session}/{}", command.route());
         let response = self.post(&path, command.body()?).await?;
+        Self::command_response(command, response).await
+    }
+
+    async fn command_response(
+        command: &RemoteCommand,
+        response: reqwest::Response,
+    ) -> Result<CommandOutcome, RemoteError> {
         if matches!(command, RemoteCommand::Goal(_)) {
             let outcome: aj_wire::GoalOutcome = decode(response).await?;
             return Ok(CommandOutcome::Goal(outcome.goal));
@@ -553,6 +601,95 @@ impl RemoteClient {
         }
         let outcome: QueueOutcome = decode(response).await?;
         Ok(CommandOutcome::Withdrawn(outcome.text))
+    }
+
+    pub(crate) async fn thread_command(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        command: &RemoteCommand,
+    ) -> Result<CommandOutcome, RemoteError> {
+        let path = format!(
+            "/v1/sessions/{}/threads/{}/{}",
+            address.session,
+            address.thread,
+            command.route()
+        );
+        let response = self.post(&path, command.body()?).await?;
+        Self::command_response(command, response).await
+    }
+
+    pub(crate) async fn fork(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        request: &aj_wire::ForkRequest,
+    ) -> Result<aj_wire::ThreadCreated, RemoteError> {
+        let path = format!(
+            "/v1/sessions/{}/threads/{}/fork",
+            address.session, address.thread
+        );
+        decode(self.post(&path, encode(request)?).await?).await
+    }
+
+    pub(crate) async fn thread_environment(
+        &self,
+        address: &aj_wire::ThreadAddress,
+    ) -> Result<std::collections::BTreeMap<String, String>, RemoteError> {
+        self.get(&format!(
+            "/v1/sessions/{}/threads/{}/env",
+            address.session, address.thread
+        ))
+        .await
+    }
+
+    pub(crate) async fn thread_accounts(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        provider: Option<&str>,
+    ) -> Result<AccountList, RemoteError> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/sessions/{}/threads/{}/accounts",
+                self.base, address.session, address.thread
+            ))
+            .query(
+                &provider
+                    .map(|provider| ("provider", provider))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await?;
+        decode(refusal(response).await?).await
+    }
+
+    pub(crate) async fn thread_session_info(
+        &self,
+        address: &aj_wire::ThreadAddress,
+    ) -> Result<aj_wire::SessionInfo, RemoteError> {
+        self.get(&format!(
+            "/v1/sessions/{}/threads/{}/info",
+            address.session, address.thread
+        ))
+        .await
+    }
+
+    pub(crate) async fn thread_history(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        agent: AgentId,
+        before: u64,
+        limit: u64,
+    ) -> Result<aj_wire::HistoryPage, RemoteError> {
+        let mut path = format!(
+            "/v1/sessions/{}/threads/{}/history?before={before}&limit={limit}",
+            address.session, address.thread
+        );
+        if let AgentId::Sub(n) = agent {
+            path.push_str(&format!("&agent={n}"));
+        }
+        self.get(&path).await
     }
 
     /// Open the event stream, attaching every session in `attach` with the
@@ -576,6 +713,9 @@ impl RemoteClient {
         let mut query: Vec<(&str, String)> = attach
             .iter()
             .map(|request| {
+                if let Some(thread) = request.thread {
+                    return ("attach", serde_json::json!({ "session": request.session, "thread": thread, "cursor": request.cursor }).to_string());
+                }
                 let value = match &request.cursor {
                     Some(cursor) => format!("{}@{cursor}", request.session),
                     None => request.session.clone(),
@@ -883,6 +1023,43 @@ mod tests {
                 carried, body,
                 "the body travels whole, because a gateway re-emits a refusal it \
                  did not author",
+            );
+        }
+    }
+    #[test]
+    fn explicit_attach_keeps_sibling_ids_and_cursors_together() {
+        let params = vec![
+            (
+                "attach".into(),
+                serde_json::json!({"session":"host:s", "thread":11, "cursor":null}).to_string(),
+            ),
+            (
+                "attach".into(),
+                serde_json::json!({"session":"host:s", "thread":12, "cursor":null}).to_string(),
+            ),
+            ("session".into(), "new-session".into()),
+        ];
+        let requests = super::parse_attachments(&params).unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].session, "host:s");
+        assert_eq!(requests[0].thread, Some(11));
+        assert_eq!(requests[1].thread, Some(12));
+        assert_eq!(requests[2].thread, None);
+        for body in [
+            serde_json::json!({"session":"s", "branch":11}),
+            serde_json::json!({"session":"s", "branch":11, "thread":12}),
+            serde_json::json!({"session":"s"}),
+            serde_json::json!({"session":"s", "thread":null}),
+            serde_json::json!({"session":"s", "thread":0}),
+            serde_json::json!({"session":"s", "thread":-1}),
+            serde_json::json!({"session":"s", "thread":1.5}),
+            serde_json::json!({"session":"s", "thread":"11"}),
+            serde_json::json!({"session":"s", "thread":9223372036854775808_u64}),
+            serde_json::json!({"session":"s", "thread":11, "future":true}),
+        ] {
+            assert!(
+                super::parse_attachments(&[("attach".into(), body.to_string())]).is_err(),
+                "accepted {body}",
             );
         }
     }

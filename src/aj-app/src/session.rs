@@ -27,15 +27,13 @@ use aj_models::ThinkingConfig;
 use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::types::{Speed, StreamOptions};
-use aj_session::{
-    Committed, EntryId, Journal, PersistenceFailure, ProjectSessions, SessionLog, TaskRecord,
-};
+use aj_session::{Committed, Journal, PersistenceFailure, ProjectSessions, SessionLog, TaskRecord};
 use aj_tools::tools::bash::{DetachedProcess, watch_background_bash};
+use aj_wire::ForkPoint;
 use anyhow::Result;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::host::HeadTarget;
 use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
     AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts,
@@ -89,23 +87,22 @@ pub enum SessionExit {
     Quit,
     /// A resume pick: rebuild onto the identified session.
     Switch(String),
+    /// Focus a stored thread without changing its runtime or siblings.
+    SwitchThread(aj_wire::ThreadAddress),
     /// New session: rebuild onto a freshly minted session, on `host` when the
     /// peer serves more than one and the user named one (see
     /// [`SessionRequest::New`]).
     New { host: Option<String> },
-    /// Branch the current session: move its head to `target` and, when set,
-    /// auto-submit `prompt` as the branch's first turn. `prompt` is `None`
-    /// for a tree-view switch, which only moves the head.
-    Branch {
-        target: HeadTarget,
-        prompt: Option<crate::composer::PreparedPrompt>,
+    /// Create a thread at `target` with `prompt` as its first turn.
+    Fork {
+        target: ForkPoint,
+        prompt: crate::composer::PreparedPrompt,
     },
 }
 
 /// A session change requested by a command or selector. The session's
-/// driver loop maps it onto a [`SessionExit`] so the host can tear down
-/// the current session and build the next one. Only emitted with no
-/// turn in flight.
+/// driver loop maps it onto a [`SessionExit`] to change the client's view
+/// without stopping work on the session it leaves.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionRequest {
     /// Mint a session, on `host` when the user named one of the peer's hosts.
@@ -117,12 +114,7 @@ pub enum SessionRequest {
         host: Option<String>,
     },
     Resume(String),
-    /// Switch the current session's head to `head`, with no prompt. Parked
-    /// by the session-tree overlay's confirm, which names a segment tip
-    /// directly rather than a message to branch before.
-    Branch {
-        head: EntryId,
-    },
+    ResumeThread(aj_wire::ThreadAddress),
 }
 
 impl SessionRequest {
@@ -130,10 +122,7 @@ impl SessionRequest {
         match self {
             SessionRequest::New { host } => SessionExit::New { host },
             SessionRequest::Resume(id) => SessionExit::Switch(id),
-            SessionRequest::Branch { head } => SessionExit::Branch {
-                target: HeadTarget::Entry(head),
-                prompt: None,
-            },
+            SessionRequest::ResumeThread(address) => SessionExit::SwitchThread(address),
         }
     }
 }
@@ -239,10 +228,9 @@ pub struct MainAgentSeed {
     pub context_window: u64,
 }
 
-/// Everything with session lifetime that a rendering backend does not
-/// touch, built fresh on every materialization and never reseeded after
-/// construction. Dropping the core drops the agent and its bus
-/// subscriptions in one go.
+/// One thread's runtime, built once against an immutable journal binding.
+/// Siblings share the session log, writer and ID allocator, not agents,
+/// settings, task registries or evaluators. Navigation does not rebuild it.
 pub struct SessionCore {
     /// The session's agent, freshly constructed for this session.
     /// Shared because a submit handler spawns a task that holds it
@@ -284,11 +272,13 @@ pub struct SessionCore {
     /// Convenience copy of the log's session id, readable without
     /// locking `log`.
     pub session_id: String,
+    /// Shared by thread runtimes so concurrently spawned children have distinct IDs.
+    pub sub_agent_ids: aj_agent::SubAgentIds,
     /// Notices produced by resume-time settings restoration (what was
     /// restored, or why a recorded value was kept out). Pumped onto the
     /// chat scrollback by the caller after install.
     pub restore_notices: Vec<String>,
-    /// The branch's goal as the open found it, already paused if it was
+    /// The thread's goal as the open found it, already paused if it was
     /// being pursued.
     pub goal: Option<aj_agent::goal::Goal>,
     /// Whether the session ever recorded a goal.
@@ -450,6 +440,7 @@ impl SessionCore {
         // The floor of the sub-agent counter, so that a freshly minted
         // sub-agent id does not collide with a thread already stored.
         let sub_agent_counter = log.max_agent_id().unwrap_or(0);
+        let sub_agent_ids = aj_agent::SubAgentIds::new(sub_agent_counter);
 
         // The log is written through its journal from here on. The agent,
         // and each sub-agent built from the builder below, stores through
@@ -471,6 +462,7 @@ impl SessionCore {
             journal.store(),
             task_registry.clone(),
         );
+        agent.set_sub_agent_ids(sub_agent_ids.clone());
         agent.set_session_env(session_env.unwrap_or_default());
         // The settled main agent's transcript and Code Mode values.
         agent.seed_session(AgentSeed {
@@ -515,6 +507,7 @@ impl SessionCore {
             run_config,
             log,
             session_id,
+            sub_agent_ids,
             restore_notices,
             goal: recovered.goal.take(),
             goal_history: recovered.goal_history,
@@ -524,6 +517,87 @@ impl SessionCore {
         };
         core.install(recovered, &system_prompt, config, restore);
         Ok((core, seed))
+    }
+
+    /// Build one stored thread without changing the session's other runtimes.
+    /// The supplied journal remains bound to this Main thread for its lifetime.
+    pub(crate) async fn build_branch(
+        config: &Config,
+        run_config: RunConfigSnapshot,
+        log: Arc<TokioMutex<SessionLog>>,
+        journal: Journal,
+        sub_agent_ids: aj_agent::SubAgentIds,
+        restore: Option<&RestoreContext>,
+    ) -> Result<Self> {
+        let mut recovered = journal
+            .record_with(|log| crate::recovery::recover(log))
+            .await?;
+        let session_id = log.lock().await.session_id().to_owned();
+        let system_prompt = journal.lock().await.system_prompt()?.unwrap_or_default();
+        let run_config = Arc::new(StdMutex::new(run_config));
+        run_config
+            .lock()
+            .expect("run config mutex poisoned")
+            .accounts
+            .replace(recovered.main.settings.accounts.clone());
+        let restore_notices = match restore {
+            Some(restore) => crate::session_setup::restore_session_settings(
+                &run_config,
+                &recovered.main.settings,
+                restore,
+            ),
+            None => crate::settings::speed_fallback_notices(
+                &run_config.lock().expect("run config mutex poisoned"),
+            ),
+        };
+        let AgentParts { tools, env, .. } = agent_parts(
+            config,
+            &run_config.lock().expect("run config mutex poisoned"),
+        );
+        let task_registry = TaskRegistry::new(Arc::new(SessionTaskStore(journal.clone())));
+        let mut agent = build_agent(
+            config,
+            &run_config.lock().expect("run config mutex poisoned"),
+            tools,
+            env.working_directory.clone(),
+            journal.store(),
+            task_registry.clone(),
+        );
+        agent.set_sub_agent_ids(sub_agent_ids.clone());
+        agent.set_session_env(recovered.session_env.clone().unwrap_or_default());
+        agent.seed_session(AgentSeed {
+            transcript: std::mem::take(&mut recovered.main.transcript),
+            assembled_system_prompt: Some(system_prompt.clone()),
+            sub_agent_counter: 0,
+            code_mode_store: std::mem::take(&mut recovered.main.code_mode_store),
+        });
+        agent.seed_usage(std::mem::take(&mut recovered.main.usage));
+        let registry = SubAgentRegistry::default();
+        agent.set_sub_agent_registry(registry.clone());
+        let context = agent.context_hint();
+        journal.forward(&agent.event_subscriptions());
+        let sub_agents = agent.sub_agent_builder();
+        let core = SessionCore {
+            agent: Arc::new(TokioMutex::new(agent)),
+            env,
+            registry,
+            sub_agents,
+            task_registry,
+            context,
+            sub_overrides: Arc::new(StdMutex::new(HashMap::new())),
+            run_config,
+            log,
+            session_id,
+            sub_agent_ids,
+            restore_notices,
+            goal: recovered.goal.take(),
+            goal_history: recovered.goal_history,
+            open_notices: StdMutex::new(std::mem::take(&mut recovered.notices)),
+            watch: StdMutex::new(Vec::new()),
+            journal,
+        };
+        core.install(recovered, &system_prompt, config, restore);
+        Ok(core)
     }
 
     /// Install a settled session in this live one: build the sub-agents
@@ -570,6 +644,15 @@ impl SessionCore {
         *self.watch.lock().expect("watch mutex poisoned") = watch;
     }
 
+    /// Hosted clients receive restoration notices through the same stream,
+    /// after their opening state. Direct print-mode callers retain the list.
+    pub(crate) fn prepare_host_notices(&mut self) {
+        self.open_notices
+            .lock()
+            .expect("notices mutex poisoned")
+            .extend(std::mem::take(&mut self.restore_notices));
+    }
+
     /// Take the notices this open owes the first client it serves, each
     /// once: that its resume repaired an interrupted final write, and one
     /// for each sub-agent it could not restore.
@@ -596,6 +679,12 @@ impl SessionCore {
         let (failure_signal, failures) = tokio::sync::oneshot::channel();
         self.log.lock().await.install_failure_signal(failure_signal);
         let stream = self.journal.stream();
+        self.start_watching_tasks().await;
+        (stream, failures)
+    }
+
+    /// Start watchers only after this thread has joined the session's stream router.
+    pub(crate) async fn start_watching_tasks(&self) {
         let watch = std::mem::take(&mut *self.watch.lock().expect("watch mutex poisoned"));
         for (owner, task) in watch {
             // Nothing else holds an agent before the first turn.
@@ -604,14 +693,13 @@ impl SessionCore {
                 watch_background_bash(&agent, crate::recovery::saved_bash_task(&task));
             }
         }
-        (stream, failures)
     }
 
-    /// Build sub-agent `n` from its stored run on the selected branch and
+    /// Build sub-agent `n` from its stored run on the selected thread and
     /// retain it, so it is prompted like one this process spawned. `runs`
     /// is a read of its runs there (see
     /// [`aj_session::SessionLog::branch_read`]) and `system_prompt` the
-    /// session's. `None` when the branch shows no run of that sub-agent.
+    /// session's. `None` when the thread shows no run of that sub-agent.
     ///
     /// See [`Self::build_sub_agent`] for what is and is not rebuilt.
     pub fn rebuild_sub_agent(

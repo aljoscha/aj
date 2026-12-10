@@ -1111,8 +1111,8 @@ mod tests {
             .export_jsonl(&id, &dir.path().join("exported"))
             .expect("export the session from its file");
         assert_eq!(
-            std::fs::read(exported).expect("read the export"),
-            std::fs::read(&path).expect("read the source"),
+            serde_json::to_value(crate::read_jsonl(&exported).expect("read the export")).unwrap(),
+            serde_json::to_value(crate::read_jsonl(&path).expect("read the source")).unwrap(),
         );
 
         let log = SessionLog::resume(&persistence, &id).expect("open the session");

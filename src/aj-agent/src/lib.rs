@@ -30,6 +30,7 @@ pub use sanitize::sanitize_terminal_output;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aj_models::ThinkingConfig;
@@ -707,6 +708,13 @@ impl Agent {
         }
         self.session_state
             .seed_sub_agent_counter(seed.sub_agent_counter);
+    }
+
+    /// Share the session's child ID allocator with this branch. Install it
+    /// before constructing child builders or starting the first turn.
+    pub fn set_sub_agent_ids(&mut self, ids: SubAgentIds) {
+        ids.seed(self.session_state.sub_agent_ids.0.load(Ordering::Relaxed));
+        self.session_state.sub_agent_ids = ids;
     }
 
     /// Replace the in-memory transcript wholesale. Contract: call only
@@ -3149,13 +3157,35 @@ pub(crate) struct SessionState {
     inner: Arc<StdMutex<SessionStateInner>>,
     // Shared across the agent hierarchy without sharing per-agent bookkeeping.
     session_env: Arc<StdMutex<BTreeMap<String, String>>>,
+    sub_agent_ids: SubAgentIds,
+}
+
+/// One allocator shared by all branches of a hosted session. Restored IDs
+/// raise its floor, so opening a branch cannot reuse another branch's IDs.
+#[derive(Clone, Debug, Default)]
+pub struct SubAgentIds(Arc<AtomicUsize>);
+
+impl SubAgentIds {
+    pub fn new(last: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(last)))
+    }
+
+    fn seed(&self, last: usize) {
+        self.0.fetch_max(last, Ordering::Relaxed);
+    }
+
+    fn next(&self) -> usize {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("sub-agent IDs exhausted")
+            + 1
+    }
 }
 
 #[derive(Debug)]
 struct SessionStateInner {
     working_directory: PathBuf,
     accumulated_usage: Usage,
-    sub_agent_counter: usize,
     wait_enabled: bool,
     wait_requested: bool,
 }
@@ -3166,11 +3196,11 @@ impl SessionState {
             inner: Arc::new(StdMutex::new(SessionStateInner {
                 working_directory,
                 accumulated_usage: Usage::default(),
-                sub_agent_counter: 0,
                 wait_enabled: false,
                 wait_requested: false,
             })),
             session_env: Arc::new(StdMutex::new(BTreeMap::new())),
+            sub_agent_ids: SubAgentIds::default(),
         }
     }
 
@@ -3202,9 +3232,7 @@ impl SessionState {
     }
 
     fn next_sub_agent_id(&self) -> usize {
-        let mut inner = self.lock();
-        inner.sub_agent_counter += 1;
-        inner.sub_agent_counter
+        self.sub_agent_ids.next()
     }
 
     /// Seed the subagent counter to `value` so subsequent
@@ -3212,7 +3240,7 @@ impl SessionState {
     /// greater than `value`. Used on resume to avoid colliding
     /// with subagent subtrees already persisted in the log.
     fn seed_sub_agent_counter(&self, value: usize) {
-        self.lock().sub_agent_counter = value;
+        self.sub_agent_ids.seed(value);
     }
 }
 
@@ -3231,6 +3259,22 @@ mod session_state_tests {
         state.seed_sub_agent_counter(3);
         assert_eq!(state.next_sub_agent_id(), 4);
         assert_eq!(state.next_sub_agent_id(), 5);
+    }
+
+    #[test]
+    fn branch_allocators_share_ids_without_sharing_agent_state() {
+        let ids = super::SubAgentIds::new(3);
+        let mut a = SessionState::new(PathBuf::from("/a"));
+        let mut b = SessionState::new(PathBuf::from("/b"));
+        a.sub_agent_ids = ids.clone();
+        b.sub_agent_ids = ids;
+        assert_eq!(a.next_sub_agent_id(), 4);
+        b.seed_sub_agent_counter(2);
+        assert_eq!(b.next_sub_agent_id(), 5);
+        a.seed_sub_agent_counter(8);
+        assert_eq!(b.next_sub_agent_id(), 9);
+        assert_eq!(a.working_directory(), PathBuf::from("/a"));
+        assert_eq!(b.working_directory(), PathBuf::from("/b"));
     }
 }
 

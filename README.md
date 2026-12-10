@@ -45,8 +45,8 @@ aj "explain this codebase"  # submit a first message on launch
 ## Using AJ
 
 Most actions live in the **command palette**, opened with
-`Ctrl+O`. From there you can switch model, set the thinking effort, start or
-resume a session, log in or out, check usage across providers, toggle skills,
+`Ctrl+O`. From there you can switch model, set the thinking effort, start a
+session, switch threads, log in or out, check usage across providers, toggle skills,
 set or manage a **Goal**, open settings, and more.
 
 A handful of keys worth knowing:
@@ -59,7 +59,7 @@ A handful of keys worth knowing:
 | `Ctrl+R` | Search your prompt history |
 | `Tab` | Focus the transcript, then step through older user messages |
 | `Shift+Tab` | Step back toward newer user messages |
-| `b` | Branch from the focused message |
+| `b` | Fork from the focused message |
 | `Ctrl+C` | Interrupt the current turn (press again when idle to quit) |
 
 ## Sessions
@@ -73,16 +73,37 @@ aj continue            # resume the most recent session that is not archived
 aj continue <id>       # resume a specific session, archived or not
 ```
 
-You can also resume a session or start a new one from the command palette.
+To reopen an exact thread, supply its session and numeric thread ID:
 
-The resume picker and prompt-history search (`Ctrl+R`) match every term you
+```bash
+aj continue SESSION_ID --thread 19
+aj connect http://host:6161 SESSION_ID --thread 19
+```
+
+Thread IDs belong to a host's store, not a global namespace. Importing a
+session can assign new numeric IDs. Exit hints include the selected thread.
+
+A session groups related threads, which can work concurrently. Its sidebar
+row opens the original main thread. Additional threads appear indented below
+it, with identifiers and optional tags.
+
+Choose **thread switch** in the command palette to find and view a thread,
+or **session new** to start a new session. Switching views does not restart
+work. **Thread continue** resumes an interrupted turn.
+
+The thread picker and prompt-history search (`Ctrl+R`) match every term you
 type, in any order and ignoring case. Quote a phrase to match it exactly.
+The picker also searches thread tags and numeric identifiers. A leading `#`
+narrows the search to tags.
 
 Press `Tab` to focus the transcript and move through earlier user messages.
-Press `b` on a focused message to edit it and continue from that point,
-creating a new branch while preserving the existing branch. Open
-**session tree** from the command palette to view the branches in the current
-session and switch between them.
+Press `b` on a focused message to edit it and fork a new thread from that
+point, preserving the original. Its first prompt or goal creates the thread.
+
+**Thread tag** names the selected thread. On the main row it names the
+session instead, without creating a separate main-thread name. **Session tag**
+names the group from any thread. **Session export** exports the whole
+session as shareable HTML.
 
 ## Features
 
@@ -126,6 +147,11 @@ Override an action's shortcut in the `[keybindings]` table:
 [keybindings]
 "aj.palette.open" = "ctrl+shift+p"
 ```
+
+Thread controls use `aj.thread.next`, `aj.thread.prev`, `aj.thread.tag`,
+`aj.thread.archive` and `aj.thread.toggle_archived`. The fork gesture is
+`aj.transcript.fork_message`, and agent view is `aj.agent.view`.
+`aj.session.new` still creates a session.
 
 An invalid or conflicting override is rejected with a startup warning.
 

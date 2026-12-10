@@ -129,7 +129,17 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             host.inner.shared.layers.lock().unwrap().project_path =
                 Some(dir.path().join("config.toml"));
             let id = host.create().await.unwrap();
-            let session = Arc::clone(&host.inner.sessions.lock().await.get(&id).unwrap().session);
+            let session = Arc::clone(
+                &host
+                    .inner
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&id)
+                    .unwrap()
+                    .initial
+                    .session,
+            );
             prompt(&host, &id, "warm history").await;
             idle(&host, &id, &session).await;
             assert_eq!(requests.lock().unwrap().len(), 1);
@@ -262,7 +272,17 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         };
         let host = test_host(dir, config, run.lock().unwrap().clone());
         let id = host.create().await.unwrap();
-        let session = Arc::clone(&host.inner.sessions.lock().await.get(&id).unwrap().session);
+        let session = Arc::clone(
+            &host
+                .inner
+                .sessions
+                .lock()
+                .await
+                .get(&id)
+                .unwrap()
+                .initial
+                .session,
+        );
         prompt(&host, &id, "warm history").await;
         idle(&host, &id, &session).await;
         assert_eq!(requests.lock().unwrap().len(), 1);
@@ -273,6 +293,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         // What a client is sent from here on, drained as it comes.
         let mut watching = host
             .attach(&[crate::host::AttachRequest {
+                thread: None,
                 session: id.clone(),
                 cursor: None,
             }])
@@ -436,6 +457,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         let mut lifecycle = crate::session::AgentLifecycle::default();
         let mut attachment = host
             .attach(&[crate::host::AttachRequest {
+                thread: None,
                 session: id.clone(),
                 cursor: None,
             }])

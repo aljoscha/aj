@@ -20,17 +20,17 @@ use std::collections::BTreeMap;
 use aj_agent::events::AgentId;
 use aj_agent::tool::TaskId;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HeadTarget, HostError,
-    QueueOp, SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, QueueOp,
+    SessionHost, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::thinking_display_name;
 use aj_models::types::UserContent;
 use aj_models::{speed_name, thinking_config_name, verbosity_name};
 use aj_wire::{
     AccountList, AccountRequest, ArchiveRequest, CancelRequest, CompactRequest,
-    CreateSessionRequest, EnvRequest, Frame, HeadRequest, KillAgentRequest, ModelSelection,
-    PromptInput, PromptRequest, QueueOperation, QueueRequest, SessionList, SessionSettings,
-    SessionTree, SettingsRequest, SteerRequest, TagRequest,
+    CreateSessionRequest, EnvRequest, Frame, KillAgentRequest, ModelSelection, PromptInput,
+    PromptRequest, QueueOperation, QueueRequest, SessionList, SessionSettings, SettingsRequest,
+    SteerRequest, TagRequest,
 };
 use futures::{FutureExt, StreamExt};
 use reqwest::StatusCode;
@@ -98,8 +98,7 @@ impl ControlError {
     }
 
     /// Whether the peer refused because its current state conflicts with the
-    /// request: a turn in flight, background work live, a head switch that
-    /// would strand it (the wire's 409).
+    /// request: a turn in flight or background work live (the wire's 409).
     ///
     /// This is the one distinction a caller acts on rather than just displays,
     /// because a busy refusal has a local remedy to name (the chord that
@@ -219,6 +218,7 @@ impl Control {
     pub(crate) async fn account_overview(
         &self,
         session: &str,
+        thread: Option<i64>,
         additional_providers: &[String],
     ) -> Result<(aj_wire::CredentialOverview, Vec<AccountList>), ControlError> {
         let overview = self.credential_overview(session).await?;
@@ -240,7 +240,7 @@ impl Control {
         let accounts = futures::future::try_join_all(
             providers
                 .into_iter()
-                .map(|provider| self.accounts(session, Some(provider))),
+                .map(|provider| self.accounts_at(session, thread, Some(provider))),
         )
         .await?;
         Ok((overview, accounts))
@@ -319,6 +319,86 @@ impl Control {
         }
     }
 
+    pub(crate) async fn command_at(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        command: Command,
+    ) -> Result<CommandOutcome, ControlError> {
+        match thread {
+            Some(thread) => {
+                self.thread_command(
+                    &aj_wire::ThreadAddress {
+                        session: session.to_owned(),
+                        thread,
+                    },
+                    command,
+                )
+                .await
+            }
+            None => self.command(session, command).await,
+        }
+    }
+
+    /// Execute against an immutable thread address, independent of UI focus.
+    pub(crate) async fn thread_command(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        command: Command,
+    ) -> Result<CommandOutcome, ControlError> {
+        match self {
+            Self::Local(local) => {
+                let mut command = command;
+                if let Command::Settings(change) = &mut command
+                    && let SettingsAxis::Model(info) = &change.axis
+                {
+                    change.axis = SettingsAxis::Model(local.host.resolve_model_selection(
+                        &ModelSelection {
+                            api: info.provider.clone(),
+                            name: info.id.clone(),
+                            url: None,
+                        },
+                    )?);
+                }
+                Ok(local.host.thread_command(address, command).await?)
+            }
+            Self::Remote(remote) => Ok(remote
+                .client
+                .thread_command(address, &wire_command(command))
+                .await?),
+        }
+    }
+
+    pub(crate) async fn fork(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        request: aj_wire::ForkRequest,
+    ) -> Result<aj_wire::ThreadCreated, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local.host.fork(address, request).await?),
+            Self::Remote(remote) => Ok(remote.client.fork(address, &request).await?),
+        }
+    }
+
+    pub(crate) async fn thread_history(
+        &self,
+        address: &aj_wire::ThreadAddress,
+        agent: AgentId,
+        before: u64,
+        limit: u64,
+    ) -> Result<aj_wire::HistoryPage, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local
+                .host
+                .thread_history(address, agent, before, limit)
+                .await?),
+            Self::Remote(remote) => Ok(remote
+                .client
+                .thread_history(address, agent, before, limit)
+                .await?),
+        }
+    }
+
     /// One page of `agent`'s history before log position `before` (see
     /// [`aj_wire::HistoryPage`]).
     pub(crate) async fn history(
@@ -374,7 +454,7 @@ impl Control {
     }
 
     /// Aggregate facts of the session as the host's store holds it. Like
-    /// the tree, a page of history, the environment, the accounts and the
+    /// a page of history, the environment, the accounts and the
     /// export, this read does not open the session.
     pub(crate) async fn session_info(
         &self,
@@ -385,6 +465,26 @@ impl Control {
                 &local.host.session_info(session).await?,
             )),
             Self::Remote(remote) => Ok(remote.client.session_info(session).await?),
+        }
+    }
+
+    pub(crate) async fn session_info_at(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<aj_wire::SessionInfo, ControlError> {
+        let Some(thread) = thread else {
+            return self.session_info(session).await;
+        };
+        let address = aj_wire::ThreadAddress {
+            session: session.to_owned(),
+            thread,
+        };
+        match self {
+            Self::Local(local) => Ok(aj_app::session_info::to_wire(
+                &local.host.thread_session_info(&address).await?,
+            )),
+            Self::Remote(remote) => Ok(remote.client.thread_session_info(&address).await?),
         }
     }
 
@@ -401,14 +501,6 @@ impl Control {
                 .client
                 .stream_prompt_history(session, updates)
                 .await?),
-        }
-    }
-
-    /// The session's branch tree, with its current head.
-    pub(crate) async fn tree(&self, session: &str) -> Result<SessionTree, ControlError> {
-        match self {
-            Self::Local(local) => Ok(local.host.tree(session).await?),
-            Self::Remote(remote) => Ok(remote.client.tree(session).await?),
         }
     }
 
@@ -499,6 +591,43 @@ impl Control {
         match self {
             Self::Local(local) => Ok(local.host.task_output(session, task, offset).await?),
             Self::Remote(remote) => Ok(remote.client.task_output(session, task, offset).await?),
+        }
+    }
+
+    pub(crate) async fn environment_at(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        let Some(thread) = thread else {
+            return self.environment(session).await;
+        };
+        let address = aj_wire::ThreadAddress {
+            session: session.to_owned(),
+            thread,
+        };
+        match self {
+            Self::Local(local) => Ok(local.host.thread_environment(&address).await?),
+            Self::Remote(remote) => Ok(remote.client.thread_environment(&address).await?),
+        }
+    }
+
+    pub(crate) async fn accounts_at(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        provider: Option<&str>,
+    ) -> Result<aj_wire::AccountList, ControlError> {
+        let Some(thread) = thread else {
+            return self.accounts(session, provider).await;
+        };
+        let address = aj_wire::ThreadAddress {
+            session: session.to_owned(),
+            thread,
+        };
+        match self {
+            Self::Local(local) => Ok(local.host.thread_accounts(&address, provider).await?),
+            Self::Remote(remote) => Ok(remote.client.thread_accounts(&address, provider).await?),
         }
     }
 
@@ -706,21 +835,9 @@ fn wire_command(command: Command) -> RemoteCommand {
             tag: tag.unwrap_or_default(),
         }),
         Command::Archive { archived } => RemoteCommand::Archive(ArchiveRequest { archived }),
-        Command::Head { target, changes } => {
-            let mut request = head_request(target);
-            request.changes = changes;
-            RemoteCommand::Head(request)
-        }
         Command::KillAgent { agent } => RemoteCommand::KillAgent(KillAgentRequest { agent }),
         Command::KillTask { task } => RemoteCommand::KillTask(task),
         Command::Continue => RemoteCommand::Continue,
-    }
-}
-
-fn head_request(target: HeadTarget) -> HeadRequest {
-    match target {
-        HeadTarget::Entry(entry) => HeadRequest::entry(entry),
-        HeadTarget::Before(entry) => HeadRequest::before(entry),
     }
 }
 
@@ -1300,5 +1417,8 @@ mod context_tests;
 #[cfg(test)]
 mod task_output_tests;
 
+#[cfg(test)]
+#[path = "control/branch_tests.rs"]
+mod branch_tests;
 #[cfg(test)]
 mod goal_tests;

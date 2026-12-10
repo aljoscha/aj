@@ -22,13 +22,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::keybindings::{
-    ACTION_AGENT_PICKER, ACTION_BRANCH_MESSAGE, ACTION_CHAT_PAGE_DOWN, ACTION_CHAT_PAGE_UP,
-    ACTION_CHAT_SCROLL_BOTTOM, ACTION_CHAT_SCROLL_TOP, ACTION_CLIPBOARD_PASTE_IMAGE,
-    ACTION_COPY_MESSAGE, ACTION_DEQUEUE, ACTION_HISTORY_OPEN, ACTION_OVERLAY_CLOSE_ALL,
-    ACTION_PALETTE_OPEN, ACTION_SESSION_ARCHIVE, ACTION_SESSION_NEW, ACTION_SESSION_NEXT,
-    ACTION_SESSION_PREV, ACTION_SESSION_TAG, ACTION_SIDEBAR_ARCHIVED, ACTION_SIDEBAR_FOLD,
-    ACTION_SIDEBAR_TOGGLE, ACTION_SUBMIT_STEERING, ACTION_THINKING_TOGGLE, ACTION_TOOLS_EXPAND,
-    ACTION_TRANSCRIPT_FOCUS, AJ_KEYBINDINGS, default_chord, effective_chord, set_overrides,
+    ACTION_AGENT_VIEW, ACTION_CHAT_PAGE_DOWN, ACTION_CHAT_PAGE_UP, ACTION_CHAT_SCROLL_BOTTOM,
+    ACTION_CHAT_SCROLL_TOP, ACTION_CLIPBOARD_PASTE_IMAGE, ACTION_COPY_MESSAGE, ACTION_DEQUEUE,
+    ACTION_FORK_MESSAGE, ACTION_HISTORY_OPEN, ACTION_OVERLAY_CLOSE_ALL, ACTION_PALETTE_OPEN,
+    ACTION_SESSION_NEW, ACTION_SIDEBAR_ARCHIVED, ACTION_SIDEBAR_FOLD, ACTION_SIDEBAR_TOGGLE,
+    ACTION_SUBMIT_STEERING, ACTION_THINKING_TOGGLE, ACTION_THREAD_ARCHIVE, ACTION_THREAD_NEXT,
+    ACTION_THREAD_PREV, ACTION_THREAD_TAG, ACTION_TOOLS_EXPAND, ACTION_TRANSCRIPT_FOCUS,
+    AJ_KEYBINDINGS, default_chord, effective_chord, set_overrides,
 };
 
 /// A global keymap action, the typed counterpart of the `aj.*` action-ID
@@ -54,8 +54,8 @@ pub enum AjAction {
     CloseAllOverlays,
     /// Open the prompt-history search (`aj.history.open`).
     HistoryOpen,
-    /// Open the agent picker (`aj.agent.open`).
-    AgentPickerOpen,
+    /// Open the agent picker (`aj.agent.view`).
+    AgentView,
     /// Submit / queue the editor text as a steering message
     /// (`aj.message.steer`).
     Steer,
@@ -78,24 +78,24 @@ pub enum AjAction {
     /// Copy the focused user message to the clipboard, live only in
     /// transcript-focus mode (`aj.transcript.copy_message`).
     CopyMessage,
-    /// Branch the session from the focused user message, live only in
-    /// transcript-focus mode (`aj.transcript.branch_message`).
-    BranchMessage,
+    /// Fork from the focused user message, live only in
+    /// transcript-focus mode (`aj.transcript.fork_message`).
+    ForkMessage,
     /// Show or hide the session sidebar (`aj.sidebar.toggle`).
     SidebarToggle,
     /// Fold or unfold the focused session's host group in the sidebar
     /// (`aj.sidebar.fold`).
     SidebarFold,
-    /// Focus the next session in the sidebar's order (`aj.session.next`).
-    SessionNext,
-    /// Focus the previous session in the sidebar's order (`aj.session.prev`).
-    SessionPrev,
+    /// Focus the next thread in the sidebar's order (`aj.thread.next`).
+    ThreadNext,
+    /// Focus the previous thread in the sidebar's order (`aj.thread.prev`).
+    ThreadPrev,
     /// Create a session on this client's peer and focus it (`aj.session.new`).
     SessionNew,
-    /// Edit the focused session's tag (`aj.session.tag`).
-    SessionTag,
-    /// Archive the focused session, or unarchive it (`aj.session.archive`).
-    SessionArchive,
+    /// Edit the focused thread's tag (`aj.thread.tag`).
+    ThreadTag,
+    /// Archive the focused thread, or unarchive it (`aj.thread.archive`).
+    ThreadArchive,
     /// Show the archived sessions in the sidebar, or hide them again
     /// (`aj.sidebar.archived`).
     SidebarArchived,
@@ -118,14 +118,14 @@ impl AjAction {
             AjAction::PaletteOpen => ACTION_PALETTE_OPEN,
             AjAction::CloseAllOverlays => ACTION_OVERLAY_CLOSE_ALL,
             AjAction::HistoryOpen => ACTION_HISTORY_OPEN,
-            AjAction::AgentPickerOpen => ACTION_AGENT_PICKER,
+            AjAction::AgentView => ACTION_AGENT_VIEW,
             AjAction::SidebarToggle => ACTION_SIDEBAR_TOGGLE,
             AjAction::SidebarFold => ACTION_SIDEBAR_FOLD,
-            AjAction::SessionNext => ACTION_SESSION_NEXT,
-            AjAction::SessionPrev => ACTION_SESSION_PREV,
+            AjAction::ThreadNext => ACTION_THREAD_NEXT,
+            AjAction::ThreadPrev => ACTION_THREAD_PREV,
             AjAction::SessionNew => ACTION_SESSION_NEW,
-            AjAction::SessionTag => ACTION_SESSION_TAG,
-            AjAction::SessionArchive => ACTION_SESSION_ARCHIVE,
+            AjAction::ThreadTag => ACTION_THREAD_TAG,
+            AjAction::ThreadArchive => ACTION_THREAD_ARCHIVE,
             AjAction::SidebarArchived => ACTION_SIDEBAR_ARCHIVED,
             AjAction::Steer => ACTION_SUBMIT_STEERING,
             AjAction::Dequeue => ACTION_DEQUEUE,
@@ -135,7 +135,7 @@ impl AjAction {
             AjAction::ChatScrollToBottom => ACTION_CHAT_SCROLL_BOTTOM,
             AjAction::TranscriptFocus => ACTION_TRANSCRIPT_FOCUS,
             AjAction::CopyMessage => ACTION_COPY_MESSAGE,
-            AjAction::BranchMessage => ACTION_BRANCH_MESSAGE,
+            AjAction::ForkMessage => ACTION_FORK_MESSAGE,
             AjAction::CancelTurn | AjAction::Quit => return None,
         })
     }
@@ -321,14 +321,14 @@ pub fn global_bindings() -> Vec<GlobalBinding> {
             Capture,
         ),
         compiled(AjAction::HistoryOpen, ACTION_HISTORY_OPEN, Capture),
-        compiled(AjAction::AgentPickerOpen, ACTION_AGENT_PICKER, Capture),
+        compiled(AjAction::AgentView, ACTION_AGENT_VIEW, Capture),
         compiled(AjAction::SidebarToggle, ACTION_SIDEBAR_TOGGLE, Capture),
         compiled(AjAction::SidebarFold, ACTION_SIDEBAR_FOLD, Capture),
-        compiled(AjAction::SessionNext, ACTION_SESSION_NEXT, Capture),
-        compiled(AjAction::SessionPrev, ACTION_SESSION_PREV, Capture),
+        compiled(AjAction::ThreadNext, ACTION_THREAD_NEXT, Capture),
+        compiled(AjAction::ThreadPrev, ACTION_THREAD_PREV, Capture),
         compiled(AjAction::SessionNew, ACTION_SESSION_NEW, Capture),
-        compiled(AjAction::SessionTag, ACTION_SESSION_TAG, Capture),
-        compiled(AjAction::SessionArchive, ACTION_SESSION_ARCHIVE, Capture),
+        compiled(AjAction::ThreadTag, ACTION_THREAD_TAG, Capture),
+        compiled(AjAction::ThreadArchive, ACTION_THREAD_ARCHIVE, Capture),
         compiled(AjAction::SidebarArchived, ACTION_SIDEBAR_ARCHIVED, Capture),
         compiled(AjAction::Steer, ACTION_SUBMIT_STEERING, Capture),
         compiled(AjAction::Dequeue, ACTION_DEQUEUE, Capture),
@@ -342,12 +342,11 @@ pub fn global_bindings() -> Vec<GlobalBinding> {
         ),
         compiled(AjAction::TranscriptFocus, ACTION_TRANSCRIPT_FOCUS, Capture),
         compiled(AjAction::CopyMessage, ACTION_COPY_MESSAGE, Capture),
-        compiled(AjAction::BranchMessage, ACTION_BRANCH_MESSAGE, Capture),
+        compiled(AjAction::ForkMessage, ACTION_FORK_MESSAGE, Capture),
     ]
 }
 
-/// A user keybinding override that was rejected, surfaced as a startup warning
-/// so the user learns their config line had no effect.
+/// A rejected keybinding override, surfaced as a startup warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeybindingProblem {
     /// The config key is not a known `aj.*` action id.
@@ -641,7 +640,7 @@ mod tests {
             chord(ChordKey::Char('r'), true, false, false, false)
         );
         assert_eq!(
-            spec(AjAction::AgentPickerOpen),
+            spec(AjAction::AgentView),
             chord(ChordKey::Char('a'), false, true, false, false)
         );
         assert_eq!(
@@ -840,14 +839,14 @@ mod tests {
     #[test]
     fn install_keybindings_rejects_a_clash_with_an_earlier_override() {
         let _guard = STORE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        // Both target alt+p (no default uses it). `aj.agent.open` sorts
+        // Both target alt+p (no default uses it). `aj.agent.view` sorts
         // before `aj.palette.open`, so palette is the later id and gets dropped.
         let problems = install_keybindings([
-            ("aj.agent.open".to_string(), "alt+p".to_string()),
+            ("aj.agent.view".to_string(), "alt+p".to_string()),
             ("aj.palette.open".to_string(), "alt+p".to_string()),
         ]);
 
-        assert_eq!(effective_chord("aj.agent.open"), Some("alt+p"));
+        assert_eq!(effective_chord("aj.agent.view"), Some("alt+p"));
         assert_eq!(
             effective_chord("aj.palette.open"),
             Some("ctrl+o"),
@@ -868,7 +867,7 @@ mod tests {
         let _guard = STORE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let overrides = [
             ("aj.palette.open", "ctrl+shift+p"),
-            ("aj.agent.open", "shift+enter"),
+            ("aj.agent.view", "shift+enter"),
             ("aj.history.open", "f21"),
             ("aj.tools.expand", "ctrl+i"),
             ("aj.thinking.toggle", "alt+]"),
@@ -934,7 +933,7 @@ mod tests {
         // Palette (default ctrl+o) and agent (default alt+a) trade chords.
         let problems = install_keybindings([
             ("aj.palette.open".to_string(), "alt+a".to_string()),
-            ("aj.agent.open".to_string(), "ctrl+o".to_string()),
+            ("aj.agent.view".to_string(), "ctrl+o".to_string()),
         ]);
 
         assert!(
@@ -942,7 +941,7 @@ mod tests {
             "a swap is collision-free: {problems:?}"
         );
         assert_eq!(effective_chord("aj.palette.open"), Some("alt+a"));
-        assert_eq!(effective_chord("aj.agent.open"), Some("ctrl+o"));
+        assert_eq!(effective_chord("aj.agent.view"), Some("ctrl+o"));
 
         set_overrides(BTreeMap::new());
     }
@@ -953,7 +952,7 @@ mod tests {
     fn install_keybindings_accepts_a_chain() {
         let _guard = STORE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let problems = install_keybindings([
-            ("aj.agent.open".to_string(), "ctrl+o".to_string()),
+            ("aj.agent.view".to_string(), "ctrl+o".to_string()),
             ("aj.palette.open".to_string(), "f5".to_string()),
         ]);
 
@@ -961,7 +960,7 @@ mod tests {
             problems.is_empty(),
             "a chain is collision-free: {problems:?}"
         );
-        assert_eq!(effective_chord("aj.agent.open"), Some("ctrl+o"));
+        assert_eq!(effective_chord("aj.agent.view"), Some("ctrl+o"));
         assert_eq!(effective_chord("aj.palette.open"), Some("f5"));
 
         set_overrides(BTreeMap::new());

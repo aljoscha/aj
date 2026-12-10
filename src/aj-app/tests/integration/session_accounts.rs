@@ -228,6 +228,7 @@ async fn frames_until(stream: &mut Attachment, done: impl Fn(&Frame) -> bool) ->
 
 async fn attach(host: &SessionHost, session: &str) -> Attachment {
     let mut stream = bounded(host.attach(&[AttachRequest {
+        thread: None,
         session: session.into(),
         cursor: None,
     }]))

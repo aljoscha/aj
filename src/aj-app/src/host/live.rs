@@ -77,6 +77,8 @@ pub(crate) enum ReleaseOutcome {
 /// attach and a list build run without a round trip through a task that
 /// may be mid-turn.
 pub(crate) struct SessionStatus {
+    /// The Main thread this runtime owns. None only until its initial draft commits.
+    pub(crate) thread: Option<i64>,
     /// Opaque token minted per materialization and replaced on a head
     /// switch. Never persisted, so a host restart invalidates every cursor.
     pub(crate) epoch: String,
@@ -115,6 +117,8 @@ pub(crate) struct SessionStatus {
     pub(crate) oracle_settings: Option<AgentSettings>,
     pub(crate) goal: Option<aj_agent::goal::Goal>,
     pub(crate) last_activity: DateTime<Utc>,
+    /// The latest owned entry timestamp, stable across live and cold reads.
+    pub(crate) branch_activity: DateTime<Utc>,
     /// The session's label, read from the store when the session
     /// was materialized and kept current by the tag command.
     ///
@@ -136,6 +140,7 @@ impl SessionStatus {
     /// The `state` frame this status describes.
     fn frame(&self, session: &str) -> Frame {
         Frame::State {
+            thread: self.thread,
             session: session.to_string(),
             epoch: self.epoch.clone(),
             opens_block: false,
@@ -186,6 +191,10 @@ impl LiveSession {
         }
     }
 
+    pub(crate) fn thread(&self) -> Option<i64> {
+        self.core.journal.id()
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.core.session_id
     }
@@ -214,7 +223,7 @@ impl LiveSession {
     }
 
     /// How many task notifications wait for each agent of the selected
-    /// branch, as the session's store holds them. An agent that none
+    /// thread, as the session's store holds them. An agent that none
     /// waits for is left out.
     ///
     /// The store holds a notification from the commit that ends its task
@@ -276,6 +285,7 @@ impl LiveSession {
         fanout: &Fanout,
         update: impl FnOnce(&mut SessionStatus) -> bool,
     ) {
+        self.publish_binding(fanout);
         let mut status = self.status();
         let live = self.live_subs();
         let waiting = self.waiting_notifications();
@@ -284,6 +294,23 @@ impl LiveSession {
         status.task_notifications = waiting;
         if update(&mut status) || moved {
             fanout.publish(status.frame(self.id()));
+        }
+    }
+
+    /// Promote the initial subscription before emitting any frame with its
+    /// permanent ID, including announcements that precede the first entry.
+    pub(crate) fn publish_binding(&self, fanout: &Fanout) {
+        let Some(thread) = self.core.journal.id() else {
+            return;
+        };
+        let promoted = {
+            let mut status = self.status();
+            let promoted = status.thread.is_none();
+            status.thread = Some(thread);
+            promoted
+        };
+        if promoted {
+            fanout.promote_draft(self.id(), thread);
         }
     }
 
@@ -338,7 +365,12 @@ impl LiveSession {
 pub(crate) fn releasable(session: &LiveSession, fanout: &Fanout) -> bool {
     {
         let status = session.status();
-        if status.working {
+        if status.working
+            || status
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.status == aj_agent::goal::GoalStatus::Active)
+        {
             return false;
         }
     }

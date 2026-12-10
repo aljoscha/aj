@@ -56,21 +56,6 @@
       }
     ]
   },
-  "tree": {
-    "segments": [
-      {
-        "head": "entry-7",
-        "label": "hello",
-        "message_count": 3,
-        "last_timestamp": "2026-08-03T12:00:02Z",
-        "parent": null,
-        "children": [],
-        "on_active_path": true,
-        "is_leaf": true
-      }
-    ],
-    "head": "entry-6"
-  },
   "hosts": {
     "hosts": [
       {

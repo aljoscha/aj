@@ -31,8 +31,7 @@ use aj_app::directory::SessionDirectory;
 #[cfg(test)]
 use aj_app::host::AttachRequest;
 use aj_app::host::{
-    Command, CommandOutcome, CreateError, HeadTarget, LocalHandles, QueueOp, SettingsAxis,
-    SettingsChange,
+    Command, CommandOutcome, CreateError, LocalHandles, QueueOp, SettingsAxis, SettingsChange,
 };
 use aj_app::keybindings::fixed_keys;
 use aj_app::session::{SessionExit, SessionRequest};
@@ -53,7 +52,7 @@ use aj_models::{ThinkingConfig, thinking_config_from_name};
 use aj_session::{ProjectSessions, PromptEntry};
 use aj_wire::SessionPreview;
 use aj_wire::{
-    CredentialMutation, CredentialOutcome, CredentialOverview, StoredCredentialMetadata,
+    CredentialMutation, CredentialOutcome, CredentialOverview, ForkPoint, StoredCredentialMetadata,
 };
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
@@ -95,8 +94,7 @@ use crate::quit_hint::QuitHint;
 use crate::remote::RemoteError;
 use crate::session_env::open_session_env;
 use crate::session_selector::{SessionScan, extend_session_scan, open_session_selector};
-use crate::session_tag::{TagEdit, open_session_tag};
-use crate::session_tree::{build_tree_rows, open_session_tree};
+use crate::session_tag::{TagEdit, open_session_tag, open_thread_tag};
 use crate::settings_ui::{
     MODEL_SETTING_ID, SelectorActivity, SettingsCatalogs, SettingsUi, SettingsValues, SkillRow,
     SkillsFetch, SkillsFill, build_skill_rows, fill_model, fill_settings, fill_thinking,
@@ -104,7 +102,7 @@ use crate::settings_ui::{
 };
 use crate::sidebar::{
     MIN_TRANSCRIPT_COLS, SIDEBAR_COLS, SessionSidebar, SidebarState, StripGesture,
-    min_cols_with_sidebar, step_session,
+    min_cols_with_sidebar,
 };
 #[cfg(test)]
 use crate::sidebar::{RowStatus, SidebarRow};
@@ -112,7 +110,7 @@ use crate::splash::{SPLASH_WAKE_EVENT, Splash};
 use crate::status::{Connection, STATUS_WAKE_EVENT, StatusLine, StatusState};
 use crate::task_output::{TaskOutputView, open_task_output};
 use crate::terminal::TerminalCaps;
-use crate::toasts::{ToastBody, ToastStack, Toasts, busy_refusal, show_toast};
+use crate::toasts::{ToastBody, ToastStack, Toasts, show_toast};
 use crate::transcript::{TranscriptDisplay, TranscriptStyles, TranscriptView, vaxis_color};
 use crate::usage_overlay::open_usage_overlay;
 
@@ -194,7 +192,7 @@ struct World {
     /// Local startup rows owed by the first Caught after a cross-session focus.
     /// Separate from action feedback so a failed action followed by passive
     /// recovery still receives its session's context and restore notices.
-    startup: HashMap<String, PendingStartup>,
+    startup: HashMap<(String, Option<i64>), PendingStartup>,
     /// Handle to the selected session's model, also held by its directory entry
     /// and widget tree. Selection changes this handle, never the cell's session.
     /// Only the loop mutates models. Never borrowed across an await.
@@ -262,10 +260,12 @@ fn startup_session(
         Some(CliCommand::Continue {
             session_id: Some(id),
             prompt: _,
+            ..
         }) => StartupSession::Resume(id.clone()),
         Some(CliCommand::Continue {
             session_id: None,
             prompt: _,
+            ..
         }) => match persistence.get_latest_session_id()? {
             Some(latest) => StartupSession::Resume(latest),
             None => {
@@ -276,6 +276,28 @@ fn startup_session(
         },
         _ => StartupSession::Create,
     })
+}
+
+/// Validate explicit addresses before terminal setup or launch submission.
+async fn startup_directory(
+    args: &Args,
+    control: &Control,
+    session: &str,
+    chat: Rc<RefCell<ChatState>>,
+) -> Result<SessionDirectory> {
+    match args.launch_thread() {
+        Some(thread) => {
+            let address = aj_wire::ThreadAddress {
+                session: session.to_string(),
+                thread,
+            };
+            control
+                .thread_history(&address, AgentId::Main, u64::MAX, 1)
+                .await?;
+            Ok(SessionDirectory::for_thread(address, chat))
+        }
+        None => Ok(SessionDirectory::new(session.to_string(), chat)),
+    }
 }
 
 /// Build the session world: the host, the session it opens with, and the
@@ -337,17 +359,17 @@ async fn build_world(
     };
     let control = Control::local(host);
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
-    let mut directory = SessionDirectory::new(session.clone(), Rc::clone(&chat));
+    let mut directory = startup_directory(args, &control, &session, Rc::clone(&chat)).await?;
     // The stream before the handles: its attachment is what stops the host from
     // releasing the session in between (attachment is the retention signal an
     // idle session is released without), which would leave the
     // world holding handles into a core nothing drives.
     let stream = open_stream(&control, &mut directory).await?;
-    let handles = control
-        .host()
-        .expect("a local run holds the host")
-        .local_handles(&session)
-        .await?;
+    let host = control.host().expect("a local run holds the host");
+    let handles = match directory.focused_address() {
+        Some(address) => host.thread_local_handles(&address).await?,
+        None => host.local_handles(&session).await?,
+    };
     let env = handles.env.clone();
     let settings = {
         let cfg = handles
@@ -416,8 +438,9 @@ async fn build_world(
             .provider;
         let outcome = world
             .control
-            .command(
+            .command_at(
                 &session,
+                args.launch_thread(),
                 Command::Account {
                     provider,
                     account: selection.name,
@@ -440,7 +463,7 @@ async fn build_world(
         }
     }
     world.startup.insert(
-        session,
+        world.view_key(),
         PendingStartup {
             fresh,
             attaching: !fresh,
@@ -520,7 +543,7 @@ async fn build_connect_world(
     } = connected;
     let working_directory_follows_focus = working_directory.is_none();
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
-    let mut directory = SessionDirectory::new(session.clone(), Rc::clone(&chat));
+    let mut directory = startup_directory(args, &control, &session, Rc::clone(&chat)).await?;
     // No run config to seed from: the block's opening `state` frame carries
     // the host's own settings and lands before the first paint.
     let stream = open_stream(&control, &mut directory).await?;
@@ -576,7 +599,7 @@ async fn build_connect_world(
         connect_url(&world)
     )));
     world.startup.insert(
-        world.session().to_string(),
+        world.view_key(),
         PendingStartup {
             fresh: created,
             attaching: false,
@@ -618,6 +641,30 @@ impl World {
     /// The session this frontend renders.
     fn session(&self) -> &str {
         self.directory.focused()
+    }
+
+    fn view_key(&self) -> (String, Option<i64>) {
+        (self.session().to_owned(), self.client().thread())
+    }
+
+    /// Adopt an initial view's permanent identity alongside its startup notice.
+    /// An explicit sibling attachment must not consume the initial view's notice.
+    fn apply_frame(&mut self, frame: aj_wire::Frame) -> aj_app::chat::Redraw {
+        let adopted = self.directory.initial_binding(&frame);
+        let redraw = self.directory.apply(frame);
+        if let Some(address) = adopted
+            && let Some(startup) = self.startup.remove(&(address.session.clone(), None))
+        {
+            self.startup
+                .insert((address.session, Some(address.thread)), startup);
+        }
+        redraw
+    }
+
+    async fn command(&self, command: Command) -> Result<CommandOutcome, ControlError> {
+        self.control
+            .command_at(self.session(), self.client().thread(), command)
+            .await
     }
 
     /// The live stream, mutably.
@@ -704,7 +751,7 @@ impl World {
 /// The caller folds the blocks with [`fold_attach_block`], which awaits the
 /// focused session's: blocks are producer-paced, so they are not
 /// necessarily queued when this returns. The cursors offered are the clients'
-/// own, so a re-attach after a head switch is served under the new epoch and
+/// own, so a re-attach after runtime recovery is served under the new epoch and
 /// one within an epoch is served the suffix.
 async fn open_stream(
     control: &Control,
@@ -713,24 +760,6 @@ async fn open_stream(
     let stream = control.attach_all(&directory.attach_requests()).await?;
     directory.attach_requested();
     Ok(stream)
-}
-
-/// Read the focused session's tree from the host and open the tree overlay
-/// over it, answering the built select.
-///
-/// The read carries the current head alongside the segments, and
-/// the overlay needs both: the head selects the row the session is on, and
-/// makes confirming that row a no-op rather than a switch onto itself. It is
-/// the one read that materializes a session, which an attached one already
-/// is.
-async fn open_tree_overlay(
-    world: &World,
-    shell: &Rc<RefCell<Shell>>,
-) -> Result<Rc<RefCell<FilterableSelect>>, ControlError> {
-    let tree = world.control.tree(world.session()).await?;
-    let rows = build_tree_rows(&tree, Utc::now());
-    let handles = shell.borrow().overlay_handles();
-    Ok(open_session_tree(&handles, rows, tree.head))
 }
 
 /// Fold every frame already queued on the focused session's stream.
@@ -745,7 +774,7 @@ async fn open_tree_overlay(
 fn fold_ready_frames(world: &mut World) -> bool {
     let mut redraw = false;
     while let Some(frame) = world.stream_mut().try_recv() {
-        redraw |= world.directory.apply(frame).0;
+        redraw |= world.apply_frame(frame).0;
     }
     redraw
 }
@@ -793,7 +822,7 @@ enum AttachStall {
 impl AttachStall {
     fn reason(&self) -> String {
         match self {
-            Self::Reset => "the session changed on the host".to_string(),
+            Self::Reset => "the thread changed on the host".to_string(),
             Self::StreamClosed => "the connection closed".to_string(),
             // The transport's own words already say what failed.
             Self::StreamLost(reason) => reason.clone(),
@@ -904,9 +933,15 @@ impl Block {
             "a block folded against another session's client",
         );
         if self.settled.is_some() {
-            return world.directory.apply(frame).0;
+            return world.apply_frame(frame).0;
         }
-        let mine = frame.session() == Some(self.session.as_str());
+        let mine = frame.session() == Some(self.session.as_str())
+            && (frame.thread() == world.client().thread()
+                || (frame.thread().is_none()
+                    && matches!(
+                        frame,
+                        aj_wire::Frame::Reset { .. } | aj_wire::Frame::Error { .. }
+                    )));
         let refusal = match &frame {
             aj_wire::Frame::Error { code, message, .. } if mine => {
                 Some((message.clone(), Refusal::from_code(code)))
@@ -918,7 +953,7 @@ impl Block {
         // because folding is what records the re-attach it asks for.
         let abandons = mine && matches!(frame, aj_wire::Frame::Reset { .. });
         let applying = world.client().attach_phase() == Attach::Applying;
-        let redraw = world.directory.apply(frame).0;
+        let redraw = world.apply_frame(frame).0;
         if let Some((reason, refusal)) = refusal {
             self.settle(CatchUp::Refused { reason, refusal });
         } else if abandons {
@@ -963,6 +998,22 @@ fn directory_tag(world: &World, session: &str) -> Option<String> {
         .find(|row| row.id == session)?
         .tag
         .clone()
+}
+
+fn selection_tag(world: &World, session: &str, thread: Option<i64>) -> Option<String> {
+    let Some(id) = thread.filter(|id| main_thread_id(world, session) != Some(*id)) else {
+        return directory_tag(world, session).map(|tag| crate::text::one_line(&tag));
+    };
+    let tag = world
+        .directory
+        .rows()
+        .iter()
+        .find(|row| row.id == session)
+        .and_then(|row| row.threads.iter().find(|thread| thread.id == id))
+        .and_then(|thread| thread.tag.as_deref())
+        .map(|tag| format!(" ({})", crate::text::one_line(tag)))
+        .unwrap_or_default();
+    Some(format!("thread #{id}{tag}"))
 }
 
 /// How a message names the session it is about: the label the user gave it
@@ -1026,14 +1077,19 @@ fn selected_session_failure(
     tag: Option<&str>,
     reason: &str,
     reconnect_url: Option<&str>,
+    thread: Option<i64>,
 ) -> String {
     let mut message = format!(
         "Couldn't open {}: {reason}. It remains selected.",
         session_subject(session, tag)
     );
     if let Some(url) = reconnect_url {
+        let target = match thread {
+            Some(id) => format!("thread #{id} in session {session}"),
+            None => format!("session {session}"),
+        };
         message.push_str(&format!(
-            " To return to it later, reconnect to {url} and select session {session}."
+            " To return to it later, reconnect to {url} and select {target}."
         ));
     }
     message
@@ -1049,10 +1105,6 @@ enum PendingTransition {
     Switch {
         session: String,
         tag: Option<String>,
-    },
-    Head {
-        branching: bool,
-        prompt: Option<PreparedPrompt>,
     },
 }
 
@@ -1082,15 +1134,17 @@ struct Launch {
 enum FocusRequest {
     /// Mint a session and focus it, on `host` when the peer serves more than
     /// one and the user named one (see [`SessionRequest::New`]).
-    Create { host: Option<String> },
+    Create {
+        host: Option<String>,
+    },
     /// Focus a session that already exists.
     Resume(String),
-    /// Move the focused session's head, then re-attach onto the branch that
-    /// leaves, auto-submitting `prompt` as its first turn when one was
-    /// handed off.
-    Branch {
-        target: HeadTarget,
-        prompt: Option<PreparedPrompt>,
+    ResumeThread(aj_wire::ThreadAddress),
+    /// Create a thread with the edited prompt as its first durable action,
+    /// then focus its address without changing the source runtime.
+    Fork {
+        target: ForkPoint,
+        prompt: PreparedPrompt,
     },
 }
 
@@ -1100,10 +1154,9 @@ enum Focus {
     Same,
 }
 
-/// Apply a session change: select another session, or move the focused one's
-/// head and re-attach.
+/// Select an existing thread, create a session, or fork with a first prompt.
 ///
-/// Create refusal and Head refusal leave selection alone because their
+/// Creation and fork refusals leave selection alone because their
 /// authoritative mutation did not happen. Once a cross-session target exists,
 /// selecting it is the gesture's commit point. Its prior stream closes and the
 /// target remains selected even when opening or catching up fails.
@@ -1133,18 +1186,21 @@ async fn apply_focus_request(
             apply_create_result(app, shell, world, created).await
         }
         FocusRequest::Resume(session)
-            if session == world.session() && world.client().withheld().is_none() =>
+            if session == world.session()
+                && main_thread_id(world, &session)
+                    .is_none_or(|main| world.client().thread() == Some(main))
+                && world.client().withheld().is_none() =>
         {
             // Nothing to do, and doing it anyway would announce a switch that
-            // did not happen, discard an armed branch anchor and reset the
+            // did not happen, discard an armed thread anchor and reset the
             // scroll. Reachable from a stepping chord answered off a mirror
             // that has not caught up with the last switch yet. Returned before
             // the repaint below, because there is nothing new to paint.
             return Focus::Same;
         }
         FocusRequest::Resume(session) => {
-            let moved = session != world.session();
-            let tag = directory_tag(world, &session);
+            let previous = world.view_key();
+            let tag = selection_tag(world, &session, None);
             focus_session(
                 app,
                 shell,
@@ -1153,11 +1209,37 @@ async fn apply_focus_request(
                 PendingTransition::Switch { session, tag },
             )
             .await;
-            if moved { Focus::Moved } else { Focus::Same }
+            if world.view_key() != previous {
+                Focus::Moved
+            } else {
+                Focus::Same
+            }
         }
-        FocusRequest::Branch { target, prompt } => {
+        FocusRequest::ResumeThread(address) => {
+            if world.directory.focused_address().as_ref() == Some(&address)
+                && world.client().withheld().is_none()
+            {
+                return Focus::Same;
+            }
+            let tag = selection_tag(world, &address.session, Some(address.thread));
+            let transition = PendingTransition::Switch {
+                session: address.session.clone(),
+                tag,
+            };
+            focus_target(
+                app,
+                shell,
+                world,
+                address.session,
+                Some(address.thread),
+                transition,
+            )
+            .await;
+            Focus::Moved
+        }
+        FocusRequest::Fork { target, prompt } => {
             branch_focused_session(app, shell, world, target, prompt).await;
-            // A branch stays inside its session, so the banner keeps
+            // A thread stays inside its session, so the banner keeps
             // counting it as the live one.
             Focus::Same
         }
@@ -1277,25 +1359,62 @@ async fn focus_session(
     session: String,
     transition: PendingTransition,
 ) {
+    let thread = main_thread_id(world, &session)
+        .or_else(|| {
+            world
+                .directory
+                .client_for(&session)
+                .and_then(|client| client.thread())
+        })
+        .or_else(|| {
+            let shell = shell.borrow();
+            let views = shell.views.borrow();
+            let mut known = views
+                .parked
+                .keys()
+                .filter_map(|(id, thread)| (id == &session).then_some(*thread).flatten());
+            let first = known.next()?;
+            known.next().is_none().then_some(first)
+        });
+    focus_target(app, shell, world, session, thread, transition).await;
+}
+
+async fn focus_target(
+    app: &mut AsyncApp,
+    shell: &Rc<RefCell<Shell>>,
+    world: &mut World,
+    session: String,
+    thread: Option<i64>,
+    transition: PendingTransition,
+) {
+    shell.borrow().adopt_parked_branches();
+    shell.borrow().view().thread.set(world.client().thread());
     // Navigation drops a wait on the prior focus's block. The block itself, if
     // the stream stays, keeps folding into that session's own client.
     world.resume = None;
-    // Navigation cancels the prior selection attempt. A branch prompt belongs
+    // Navigation cancels the prior selection attempt. A thread prompt belongs
     // to the user even when they navigate away before its attach settles.
-    if let Some(PendingTransition::Head {
-        prompt: Some(prompt),
-        ..
-    }) = world.transition.take()
-    {
-        replace_editor_preserving_draft(&shell.borrow().view().editor, &prompt.draft);
-    }
-    let attaching = !world.directory.is_attached(&session);
+    world.transition.take();
+    let address = thread.map(|thread| aj_wire::ThreadAddress {
+        session: session.clone(),
+        thread,
+    });
+    let attaching = !address.as_ref().map_or_else(
+        || world.directory.is_attached(&session),
+        |address| world.directory.is_thread_attached(address),
+    );
     let reopening = attaching
         || world.stream.is_none()
-        || world.directory.would_retire(&session)
-        || world
-            .directory
-            .client_for(&session)
+        || address.as_ref().map_or_else(
+            || world.directory.would_retire(&session),
+            |address| world.directory.thread_would_retire(address),
+        )
+        || address
+            .as_ref()
+            .map_or_else(
+                || world.directory.client_for(&session),
+                |address| world.directory.thread_client(address),
+            )
             .is_some_and(|client| client.needs_reattach() || client.withheld().is_some());
     let startup = match &transition {
         PendingTransition::Create { partial, .. } => Some(PendingStartup {
@@ -1310,10 +1429,13 @@ async fn focus_session(
             partial_create: None,
             launch: None,
         }),
-        PendingTransition::Switch { .. } | PendingTransition::Head { .. } => None,
+        PendingTransition::Switch { .. } => None,
     };
     if let Some(startup) = startup {
-        world.startup.entry(session.clone()).or_insert(startup);
+        world
+            .startup
+            .entry((session.clone(), thread))
+            .or_insert(startup);
     }
     free_session_images(app, shell);
     let remembered = shell
@@ -1321,11 +1443,15 @@ async fn focus_session(
         .views
         .borrow()
         .parked
-        .get(&session)
+        .get(&(session.clone(), thread))
         .map(|view| Rc::clone(&view.chat));
-    world.directory.focus(&session, || {
-        remembered.unwrap_or_else(|| Rc::new(RefCell::new(ChatState::new(unknown_settings()))))
-    });
+    let mint =
+        || remembered.unwrap_or_else(|| Rc::new(RefCell::new(ChatState::new(unknown_settings()))));
+    if let Some(address) = &address {
+        world.directory.focus_thread(address, mint);
+    } else {
+        world.directory.focus(&session, mint);
+    }
     world.chat = world.directory.chat();
     world.sync_working_directory();
     // A swap reads the session's handles now; a reopen reads them once the
@@ -1371,7 +1497,7 @@ async fn focus_session(
         data: None,
     });
     if swapped && world.connection == Connection::Connected {
-        complete_pending_transition(app, shell, world).await;
+        complete_pending_transition(app, shell, world);
     }
     app.request_redraw();
 }
@@ -1443,12 +1569,7 @@ fn fold_attach_interruption(world: &mut World) {
 /// Complete the pending user transition after the selected target's Caught.
 /// With no action pending this is passive recovery, never delayed action success.
 /// A retained model keeps its reading position. A rebuilt one opens at the tail.
-async fn complete_pending_transition(
-    app: &mut AsyncApp,
-    shell: &Rc<RefCell<Shell>>,
-    world: &mut World,
-) {
-    let session = world.session().to_string();
+fn complete_pending_transition(app: &mut AsyncApp, shell: &Rc<RefCell<Shell>>, world: &mut World) {
     // Over a connection, inference authenticates from the host's store. Its
     // opening state carries the warning from that store; fold it the first
     // time this client shows the session, whether its first block arrived in
@@ -1460,7 +1581,7 @@ async fn complete_pending_transition(
     {
         fold_warning(world, &warning);
     }
-    let startup = world.startup.remove(&session);
+    let startup = world.startup.remove(&world.view_key());
     let launched = startup
         .as_ref()
         .is_some_and(|startup| startup.launch.is_some());
@@ -1495,20 +1616,6 @@ async fn complete_pending_transition(
                 "Switched to {}.",
                 session_subject(&session, tag.as_deref())
             ));
-        }
-        PendingTransition::Head { prompt, .. } => {
-            shell
-                .borrow()
-                .show_toast(branch_switch_notice(prompt.is_some()));
-            if let Some(prompt) = prompt {
-                submit_prepared_editor(world, shell, prompt, AgentId::Main).await;
-                shell
-                    .borrow()
-                    .view()
-                    .transcript
-                    .borrow_mut()
-                    .resume_follow_tail();
-            }
         }
     }
     app.request_redraw();
@@ -1571,7 +1678,14 @@ fn fail_pending_transition(
             if !failure.refused() {
                 fold_warning(
                     world,
-                    &format!("Could not open the selected session: {reason}"),
+                    &format!(
+                        "Could not open the selected {}: {reason}",
+                        if world.client().thread().is_some() {
+                            "thread"
+                        } else {
+                            "session"
+                        }
+                    ),
                 );
             }
             shell.borrow().show_toast(selected_session_failure(
@@ -1579,159 +1693,114 @@ fn fail_pending_transition(
                 tag.as_deref(),
                 &reason,
                 world.control.base_url(),
+                world.client().thread(),
             ));
-        }
-        PendingTransition::Head { branching, prompt } => {
-            let restored_prompt = prompt.is_some();
-            if let Some(prompt) = &prompt {
-                replace_editor_preserving_draft(&shell.borrow().view().editor, &prompt.draft);
-            }
-            let action = if branching {
-                "The branch changed"
-            } else {
-                "The selected branch changed"
-            };
-            let mut toast = format!("{action}, but it could not be loaded: {reason}.");
-            if restored_prompt {
-                toast.push_str(" Your message is back in the editor.");
-            }
-            // The warning lands on the abandoned branch, which stays on screen
-            // until a block for the new epoch replaces it.
-            if !failure.refused() {
-                fold_warning(
-                    world,
-                    &format!("The branch changed, but it could not be loaded: {reason}"),
-                );
-            }
-            shell.borrow().show_toast(toast);
         }
     }
     app.request_redraw();
     true
 }
 
-/// Move the focused session's head and re-attach onto the branch that
-/// leaves, handing `prompt` to it under the prompt-safety invariant.
-///
-/// The head switch is the host's: it refuses while work is live, clears the
-/// abandoned branch's queues, mints a fresh epoch and publishes `reset`.
-/// Re-attaching under the client we already hold is what adopts that epoch,
-/// which is what drops the abandoned branch's transcript.
-///
-/// The gesture reports itself in toasts. A branch that took replaces the
-/// transcript wholesale, so a confirmation folded into it would be describing
-/// the switch from inside what the switch just built, and a refusal would land
-/// on the branch the user was trying to leave. What a fold is still right for
-/// here is the lost stream: that is about the transcript on screen no longer
-/// being fed, not about the gesture.
+/// Commit an edited prompt on a new thread and focus its returned address.
+/// A refusal restores the unsent draft. A committed partial creation stays
+/// selected and reports what could not start, without resubmitting its prompt.
 async fn branch_focused_session(
     app: &mut AsyncApp,
     shell: &Rc<RefCell<Shell>>,
     world: &mut World,
-    target: HeadTarget,
-    prompt: Option<PreparedPrompt>,
+    target: ForkPoint,
+    prompt: PreparedPrompt,
 ) {
-    if refuse_while_attaching(world, shell, "change branches") {
-        if let Some(prompt) = &prompt {
-            shell
-                .borrow()
-                .view()
-                .editor
-                .borrow_mut()
-                .set_text(&prompt.draft);
-        }
-        app.request_redraw();
+    let Some(source) = world.directory.focused_address() else {
+        shell
+            .borrow()
+            .show_toast("This host has not provided a thread address. Update it before forking.");
+        shell
+            .borrow()
+            .view()
+            .editor
+            .borrow_mut()
+            .set_text(&prompt.draft);
         return;
-    }
-    let session = world.session().to_string();
-    let branching = matches!(target, HeadTarget::Before(_));
-    let changes = {
-        let shell = shell.borrow();
-        let view = shell.view();
-        let draft = view.branch_anchor.borrow();
-        draft
-            .as_ref()
-            .filter(|draft| {
-                prompt.is_some()
-                    && matches!(&target, HeadTarget::Before(message) if message == &draft.message)
-            })
-            .map(|draft| draft.changes.clone())
-            .unwrap_or_default()
     };
-    let has_changes = !changes.is_empty();
-    if let Err(err) = world
-        .control
-        .command(&session, Command::Head { target, changes })
-        .await
-    {
-        // One toast for one failed gesture. The refusal names the action, so
-        // the restoration is a clause on it rather than a second toast that
-        // names the same failure again. It stays a separate sentence because
-        // the fallback arm of `head_refusal` ends in opaque peer refusal text
-        // whose punctuation we do not control.
-        let mut refusal = if has_changes && err.invalid() {
-            format!("Can't branch: {}", peer_refusal(&err))
-        } else {
-            head_refusal(branching, &err)
-        };
-        // The head did not move, so the prompt would run against the branch
-        // the user meant to leave. Restore it verbatim instead; it is
-        // already in prompt history (recorded at the submit site), so it is
-        // never lost either way.
-        if let Some(prompt) = prompt {
+    let changes = shell
+        .borrow()
+        .view()
+        .branch_anchor
+        .borrow()
+        .as_ref()
+        .map(|draft| draft.changes.clone())
+        .unwrap_or_default();
+    let branching = matches!(target, ForkPoint::Before(_));
+    let request = aj_wire::ForkRequest {
+        at: target,
+        changes,
+        start: aj_wire::ForkStart::Prompt {
+            input: aj_wire::PromptInput::Content {
+                content: prompt.content,
+            },
+        },
+    };
+    match world.control.fork(&source, request).await {
+        Ok(created) => {
+            if let Some(reason) = created.incomplete {
+                shell
+                    .borrow()
+                    .show_toast(format!("Thread saved, but not started: {reason}"));
+            }
+            let address = created.address;
+            shell.borrow().disarm_branch();
+            let transition = PendingTransition::Switch {
+                session: address.session.clone(),
+                tag: Some(format!("thread #{}", address.thread)),
+            };
+            focus_target(
+                app,
+                shell,
+                world,
+                address.session,
+                Some(address.thread),
+                transition,
+            )
+            .await;
+        }
+        Err(error) => {
             shell
                 .borrow()
                 .view()
                 .editor
                 .borrow_mut()
                 .set_text(&prompt.draft);
-            refusal.push_str(" Your message is back in the editor.");
+            shell.borrow().show_toast(format!(
+                "{}. Your message is back in the editor.",
+                head_refusal(branching, &error).trim_end_matches('.')
+            ));
         }
-        shell.borrow().show_toast(refusal);
-        app.request_redraw();
-        return;
     }
-    shell.borrow().disarm_branch();
-    // Head is authoritative once accepted. Close the old epoch's stream and
-    // recover forward in the drive loop. The prompt remains client-owned until
-    // the new branch reaches Caught, so a failed follow cannot submit it
-    // against a projection the user has not reached.
-    //
-    // The chat is not reset here. Whatever block comes next replaces it: the
-    // host minted a fresh epoch with the switch, so the client's old epoch
-    // mismatches, and a refusal in between leaves its own reset-on-rejoin. Until
-    // then the abandoned branch stays visible, which is where a failure to
-    // follow the switch is reported.
-    world.client_mut().owe_reattach();
-    world.stream.take();
-    world.connection = Connection::Reconnecting;
-    world.resume = Some(Resume::new());
-    world.transition = Some(PendingTransition::Head { branching, prompt });
-    sync_status(world);
     app.request_redraw();
 }
 
-/// What a refused head switch tells the user.
+/// What a refused fork target tells the user.
 ///
 /// The host quotes the entry id it was handed, which is a hash the user has
-/// never seen. The caller knows whether it pointed at a message to branch
-/// before (`branching`) or at a branch tip to switch to, so it says that.
+/// never seen. The caller knows whether it pointed at a message to fork
+/// before (`branching`) or at a thread tip to switch to, so it says that.
 /// Anything the two arms below do not recognize is reported in the peer's own
 /// words rather than guessed at.
 ///
-/// NOTE: the malformed arm reads as "the first message" because the branch
+/// NOTE: the malformed arm reads as "the first message" because the thread
 /// gesture only arms on a main-thread user message, so the root is the only
-/// entry whose parent the host can refuse. A gesture that could branch before
+/// entry whose parent the host can refuse. A gesture that could fork before
 /// a sub-agent entry would have to tell the two 400s apart.
 fn head_refusal(branching: bool, err: &ControlError) -> String {
     if branching && err.unknown_entry() {
-        "Can't branch: that message is no longer in this session.".to_string()
+        "Can't fork: that message is no longer in this session.".to_string()
     } else if branching && err.invalid() {
-        "Can't branch at the first message.".to_string()
+        "Can't fork at the first message.".to_string()
     } else if err.unknown_entry() {
-        "Can't switch: that branch is no longer in this session.".to_string()
+        "Can't switch: that thread is no longer in this session.".to_string()
     } else {
-        format!("Failed to branch the session: {}", peer_refusal(err))
+        format!("Failed to fork the thread: {}", peer_refusal(err))
     }
 }
 
@@ -1739,7 +1808,7 @@ fn head_refusal(branching: bool, err: &ControlError) -> String {
 ///
 /// The client is the one we already hold, so a fresh epoch is adopted
 /// through the block's opening `state` frame, which resets the chat model
-/// before the new branch's backfill lands. A `reset` frame still queued on
+/// before the new thread's backfill lands. A `reset` frame still queued on
 /// the outgoing stream goes away with it.
 ///
 /// Answers what became of the attach block. A caller has to act on every outcome
@@ -1780,21 +1849,13 @@ async fn refresh_local_handles(world: &mut World) -> Result<(), ControlError> {
     let Some(host) = world.control.host().cloned() else {
         return Ok(());
     };
-    let handles = host.local_handles(world.session()).await?;
+    let handles = match world.directory.focused_address() {
+        Some(address) => host.thread_local_handles(&address).await?,
+        None => host.local_handles(world.session()).await?,
+    };
     world.working_directory = handles.env.working_directory.clone();
     world.local = Some(handles);
     Ok(())
-}
-
-/// The confirmation for a branch, chosen from whether a prompt is handed
-/// off: the `b`-submit flow (the prompt auto-submits as the branch's first
-/// turn) vs a tree-view switch that only moved the head.
-fn branch_switch_notice(prompt_present: bool) -> &'static str {
-    if prompt_present {
-        "Branched the session from an earlier message."
-    } else {
-        "Switched to the selected branch."
-    }
 }
 
 /// Transmit the images the just-drawn frame recorded as pending, so the next
@@ -2001,7 +2062,7 @@ fn refuse_while_attaching(world: &World, shell: &Rc<RefCell<Shell>>, action: &st
     }
     shell
         .borrow()
-        .show_toast(format!("Can't {action} while the session is loading."));
+        .show_toast(format!("Can't {action} while the thread is loading."));
     true
 }
 
@@ -2101,10 +2162,11 @@ fn credential_title(world: &World, title: &str, host: &str) -> String {
 fn open_credential_picker(world: &World, shell: &Rc<RefCell<Shell>>, action: CommandAction) {
     let host = credential_host(world);
     let session = world.session().to_string();
+    let owner_thread = world.client().thread();
     let title = match action {
         CommandAction::OpenLoginSelector => "Log in",
         CommandAction::OpenLogoutSelector => "Log out",
-        CommandAction::OpenAccountSelector => "Session account",
+        CommandAction::OpenAccountSelector => "Thread account",
         _ => "Default account",
     };
     let handles = shell.borrow().overlay_handles();
@@ -2116,13 +2178,14 @@ fn open_credential_picker(world: &World, shell: &Rc<RefCell<Shell>>, action: Com
         &credential_title(world, title, &host),
         Vec::new(),
         AuthPickerTarget {
+            thread: world.client().thread(),
             session: session.to_string(),
             host: host.to_string(),
         },
     );
     let control = world.control.clone();
-    let branch = branch_settings(shell);
-    let mut additional_providers: Vec<String> = branch
+    let thread = branch_settings(shell);
+    let mut additional_providers: Vec<String> = thread
         .as_ref()
         .map(|state| state.accounts.keys().cloned().collect())
         .unwrap_or_default();
@@ -2133,12 +2196,12 @@ fn open_credential_picker(world: &World, shell: &Rc<RefCell<Shell>>, action: Com
     tokio::spawn(async move {
         let result = if action == CommandAction::OpenAccountSelector {
             control
-                .account_overview(&session, &additional_providers)
+                .account_overview(&session, owner_thread, &additional_providers)
                 .await
                 .map(|(overview, lists)| {
                     let mut rows = Vec::new();
                     for mut list in lists {
-                        if let Some(state) = &branch {
+                        if let Some(state) = &thread {
                             list.selected = state.accounts.get(&list.provider).cloned();
                         }
                         rows.extend(session_account_rows(&overview, list));
@@ -2506,6 +2569,7 @@ fn open_default_logout_resolution(
         &credential_title(world, "Log out", host),
         Vec::new(),
         AuthPickerTarget {
+            thread: world.client().thread(),
             session: session.to_string(),
             host: host.to_string(),
         },
@@ -2671,12 +2735,21 @@ async fn start_auth_request(
     pending: &mut Option<CredentialChange>,
 ) {
     let AuthPickerRequest {
-        target: AuthPickerTarget { session, host },
+        target:
+            AuthPickerTarget {
+                session,
+                thread,
+                host,
+            },
         action: request,
     } = request;
     match request {
         AuthPickerAction::SelectAccount { provider, account } => {
-            match world.control.accounts(&session, Some(&provider)).await {
+            match world
+                .control
+                .accounts_at(&session, thread, Some(&provider))
+                .await
+            {
                 Ok(list) if list.override_active => {
                     fold_notice(
                         world,
@@ -2697,26 +2770,29 @@ async fn start_auth_request(
                 }
                 Ok(_) => {}
             }
-            if session == world.session() && shell.borrow().view().branch_anchor.borrow().is_some()
+            if session == world.session()
+                && thread == world.client().thread()
+                && shell.borrow().view().branch_anchor.borrow().is_some()
             {
                 if let Some(draft) = shell.borrow().view().branch_anchor.borrow_mut().as_mut() {
                     draft.changes.accounts.insert(provider, account);
                 }
-                shell
-                    .borrow()
-                    .show_toast("Account applies when you send the branch message.".to_string());
+                shell.borrow().show_toast(
+                    "Account applies when you send the first message in the new thread."
+                        .to_string(),
+                );
                 app.request_redraw();
                 return;
             }
             match world
                 .control
-                .command(&session, Command::Account { provider, account })
+                .command_at(&session, thread, Command::Account { provider, account })
                 .await
             {
                 Ok(outcome) => fold_confirmation(world, AgentId::Main, outcome),
                 Err(err) => {
                     let message = if err.unknown_endpoint() {
-                        "This host is too old for session account selection. Update it.".to_string()
+                        "This host is too old for thread account selection. Update it.".to_string()
                     } else {
                         format!("Account not changed: {}", peer_refusal(&err))
                     };
@@ -3031,6 +3107,7 @@ fn sync_status(world: &World) -> bool {
 /// than seeded once, so a width changed in the settings window is the width
 /// the next frame draws.
 fn sync_sidebar(world: &World, shell: &Rc<RefCell<Shell>>) {
+    shell.borrow().adopt_parked_branches();
     // A peer that has sent no `list` frame yet leaves the strip empty rather
     // than inventing a row for the focused session: the next frame fills it,
     // and a fabricated row would carry no status.
@@ -3050,13 +3127,7 @@ fn sync_sidebar(world: &World, shell: &Rc<RefCell<Shell>>) {
             shell.sidebar_configured_cols = cols;
         }
     }
-    let rows = crate::sidebar::rows_for_display(
-        world.directory.rows(),
-        world.session(),
-        |row| world.directory.is_unseen(row),
-        |id| world.directory.is_attached(id),
-        reveal_archived,
-    );
+    let rows = crate::sidebar::rows_for_threads(&world.directory, reveal_archived);
     let sidebar = Rc::clone(&shell.borrow().sidebar);
     let mut state = sidebar.borrow_mut();
     // Showing itself once the peer offers a choice is the default, and an
@@ -3087,7 +3158,7 @@ fn park_session_request(
     ctx.redraw = true;
 }
 
-fn branch_settings(shell: &Rc<RefCell<Shell>>) -> Option<aj_wire::BranchSettings> {
+fn branch_settings(shell: &Rc<RefCell<Shell>>) -> Option<aj_wire::ThreadSettings> {
     shell
         .borrow()
         .view()
@@ -3142,18 +3213,18 @@ fn editing_speed(world: &World, shell: &Rc<RefCell<Shell>>, target: AgentId) -> 
         .map(|settings| settings.speed.clone())
 }
 
-/// Stage an axis choice on the pending branch draft. With a branch open the
+/// Stage an axis choice on the pending thread draft. With a thread open the
 /// running session must not change, so the session effect waits for the
-/// branch's submission while `save`, an editor row's config edit, is written
-/// to the host right away. Cancelling the branch discards the staged effect,
+/// thread's submission while `save`, an editor row's config edit, is written
+/// to the host right away. Cancelling the thread discards the staged effect,
 /// not the saved config.
 async fn stage_branch_setting(
     owner: &SettingsOwner,
     save: Option<aj_wire::ConfigEdit>,
     axis: SettingsAxis,
 ) -> String {
-    let staged = if let Some(branch) = &owner.branch
-        && let Some(draft) = branch.borrow_mut().as_mut()
+    let staged = if let Some(thread) = &owner.fork
+        && let Some(draft) = thread.borrow_mut().as_mut()
         && owner.branch_message.as_ref() == Some(&draft.message)
     {
         draft.set(axis);
@@ -3175,12 +3246,10 @@ async fn stage_branch_setting(
         },
     };
     let notice = match (saved, staged) {
-        (true, true) => "Default saved. This session changes when you send the branch message.",
-        (true, false) => {
-            "Default saved. The branch is no longer open, so this session is unchanged."
-        }
-        (false, true) => "Setting applies when you send the branch message.",
-        (false, false) => "The branch is no longer open, so this session is unchanged.",
+        (true, true) => "Default saved. The new thread uses it when you send its first message.",
+        (true, false) => "Default saved. The fork is no longer open, so this thread is unchanged.",
+        (false, true) => "Setting applies when you send the first message in the new thread.",
+        (false, false) => "The fork is no longer open, so this thread is unchanged.",
     };
     join_notice(notice.to_string(), note)
 }
@@ -3195,7 +3264,7 @@ fn replace_editor_preserving_draft(editor: &Rc<RefCell<TextArea>>, message: &str
     editor.set_text(message);
 }
 
-/// The editor's top-bar label while a branch anchor is armed: the mode, what
+/// The editor's top-bar label while a thread anchor is armed: the mode, what
 /// it wants, and how to leave it.
 ///
 /// Arming is a mode the user stays in until they submit or cancel, not an
@@ -3205,12 +3274,12 @@ fn replace_editor_preserving_draft(editor: &Rc<RefCell<TextArea>>, message: &str
 /// into a transcript that has nothing to do with it.
 fn branch_armed_hint() -> String {
     format!(
-        "branching \u{00b7} type a message \u{00b7} {} cancels",
+        "forking \u{00b7} type a message \u{00b7} {} cancels",
         close_key_label()
     )
 }
 
-/// The refusal toast for a gesture incoherent with an armed branch anchor
+/// The refusal toast for a gesture incoherent with an armed thread anchor
 /// (steer, dequeue): it points the user at Esc to cancel.
 ///
 /// A refused gesture is a completed client action with nothing left pending,
@@ -3219,7 +3288,7 @@ fn branch_armed_hint() -> String {
 /// editor's chrome.
 fn branch_armed_refusal(what: &str) -> String {
     format!(
-        "Can't {what} while branching. Press {} to cancel the branch first.",
+        "Can't {what} while forking. Press {} to cancel the fork first.",
         close_key_label()
     )
 }
@@ -3247,15 +3316,11 @@ async fn handle_submit(world: &mut World, text: String) -> bool {
 /// Send a prompt command and fold the host's reason when it refuses.
 ///
 /// Every refusal here is one the host alone can decide: a sub-agent the
-/// selected branch does not show, an attachment that cannot be queued
+/// selected thread does not show, an attachment that cannot be queued
 /// behind a busy agent. Its wording is user-facing, and a remote client
 /// shows the same string.
 async fn prompt_host(world: &mut World, agent: AgentId, content: Vec<UserContent>) -> bool {
-    match world
-        .control
-        .command(world.session(), Command::Prompt { agent, content })
-        .await
-    {
+    match world.command(Command::Prompt { agent, content }).await {
         Ok(_) => true,
         Err(err) => {
             fold_agent_notice(world, agent, &err.to_string());
@@ -3327,8 +3392,8 @@ async fn submit_prepared_editor(
 ///
 /// Kept as a standalone step called from `run` outside the outer session
 /// loop, so only the initial session submits and an in-process session
-/// switch never resubmits. The branch flow calls it too, for the prompt it
-/// hands to the branch it just opened. The launch turn is not recorded into
+/// switch never resubmits. The thread flow calls it too, for the prompt it
+/// hands to the thread it just opened. The launch turn is not recorded into
 /// the editor's prompt history, matching `aj`.
 async fn auto_submit_launch(world: &mut World, content: Vec<UserContent>) {
     if content.is_empty() {
@@ -3358,11 +3423,7 @@ async fn cancel_viewed_turn(world: &mut World) -> bool {
     if !view_busy(world, active) {
         return false;
     }
-    if let Err(err) = world
-        .control
-        .command(world.session(), Command::Cancel { agent: active })
-        .await
-    {
+    if let Err(err) = world.command(Command::Cancel { agent: active }).await {
         tracing::warn!("the host refused a cancel: {err}");
         fold_agent_notice(world, active, &err.to_string());
     }
@@ -3408,11 +3469,7 @@ fn quit_arm_running_work(world: &World) -> Option<String> {
 async fn yank_pending_into_editor(world: &World, shell: &Rc<RefCell<Shell>>) -> bool {
     let target = world.chat.borrow().active_view();
     let withdrawn = world
-        .control
-        .command(
-            world.session(),
-            Command::Queue(QueueOp::Remove { agent: target }),
-        )
+        .command(Command::Queue(QueueOp::Remove { agent: target }))
         .await;
     let text = match withdrawn {
         Ok(CommandOutcome::Withdrawn(Some(text))) => text,
@@ -3476,9 +3533,9 @@ async fn handle_steer(world: &mut World, shell: &Rc<RefCell<Shell>>) {
         }
         return;
     }
-    // Read and clear the editor upfront: the queue and spawn branches both
-    // consume the draft (matching `aj`), and the promote/no-op branches only
-    // run when it was already empty, so clearing is right on every branch.
+    // Read and clear the editor upfront: the queue and spawn threads both
+    // consume the draft (matching `aj`), and the promote/no-op threads only
+    // run when it was already empty, so clearing is right on every thread.
     let text = {
         let shell = shell.borrow();
         let view = shell.view();
@@ -3488,14 +3545,10 @@ async fn handle_steer(world: &mut World, shell: &Rc<RefCell<Shell>>) {
         text
     };
     let steered = world
-        .control
-        .command(
-            world.session(),
-            Command::Steer {
-                agent: target,
-                text: text.clone(),
-            },
-        )
+        .command(Command::Steer {
+            agent: target,
+            text: text.clone(),
+        })
         .await;
     match steered {
         Ok(_) if !text.is_empty() => {
@@ -3551,8 +3604,8 @@ async fn handle_host_action(
             yanked || absorbed
         }
         AjAction::Steer => {
-            // Steering is incoherent with an armed branch anchor: it would
-            // consume the branch prompt as steering for the branch being
+            // Steering is incoherent with an armed thread anchor: it would
+            // consume the thread prompt as steering for the thread being
             // abandoned. Refuse and keep the anchor and editor text intact.
             if shell.borrow().view().branch_anchor.borrow().is_some() {
                 shell.borrow().show_toast(branch_armed_refusal("steer"));
@@ -3562,8 +3615,8 @@ async fn handle_host_action(
             true
         }
         AjAction::Dequeue => {
-            // Dequeueing is incoherent with an armed branch anchor: it would
-            // splice queued text into the prefilled branch prompt. Refuse and
+            // Dequeueing is incoherent with an armed thread anchor: it would
+            // splice queued text into the prefilled thread prompt. Refuse and
             // keep the anchor and editor text intact.
             if shell.borrow().view().branch_anchor.borrow().is_some() {
                 shell
@@ -3583,16 +3636,16 @@ async fn handle_host_action(
             *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::OpenPromptHistory);
             false
         }
-        AjAction::AgentPickerOpen => {
-            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::OpenAgentPicker);
+        AjAction::AgentView => {
+            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::OpenAgentView);
             false
         }
-        AjAction::SessionTag => {
-            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::OpenSessionTag);
+        AjAction::ThreadTag => {
+            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::OpenThreadTag);
             false
         }
-        AjAction::SessionArchive => {
-            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::ArchiveSession);
+        AjAction::ThreadArchive => {
+            *shell.borrow().command_slot.borrow_mut() = Some(CommandAction::ArchiveThread);
             false
         }
         // Handled inside the controller's dispatch-side handler (see
@@ -3607,12 +3660,12 @@ async fn handle_host_action(
         | AjAction::ChatScrollToBottom
         | AjAction::TranscriptFocus
         | AjAction::CopyMessage
-        | AjAction::BranchMessage
+        | AjAction::ForkMessage
         | AjAction::SidebarToggle
         | AjAction::SidebarFold
         | AjAction::SidebarArchived
-        | AjAction::SessionNext
-        | AjAction::SessionPrev
+        | AjAction::ThreadNext
+        | AjAction::ThreadPrev
         | AjAction::SessionNew
         | AjAction::Quit => false,
     }
@@ -3627,23 +3680,23 @@ fn session_busy_notice(what: &str) -> String {
     )
 }
 
-/// The outcome of a submit made while a branch anchor is armed.
+/// The outcome of a submit made while a thread anchor is armed.
 enum ArmedSubmit {
     /// Stay in the current session: the submit was refused (empty, or busy).
     /// The anchor and any needed notice or toast are handled inside, the
     /// caller only redraws.
     Stay,
-    /// Resolved: break the drive loop, move the session's head to `target`,
-    /// and run `prompt` as the branch's first turn.
-    Branch {
-        target: HeadTarget,
+    /// Resolved: leave the drive loop to create a thread at `target` and run
+    /// `prompt` as its first turn.
+    Fork {
+        target: ForkPoint,
         prompt: PreparedPrompt,
     },
 }
 
 /// Decide what an armed-anchor submit does. Called at the drive-loop submit
 /// site only when an anchor is armed (the prompt has already been recorded to
-/// history by the caller, so it survives a failed branch).
+/// history by the caller, so it survives a failed thread).
 ///
 /// Refusals keep the anchor and restore the editor text (submit clears the
 /// editor). The draft stays client-owned until the host accepts the head
@@ -3659,17 +3712,6 @@ async fn submit_with_armed_anchor(
     // asking for the message this submit did not carry (see
     // [`branch_armed_hint`]).
     if text.trim().is_empty() {
-        return ArmedSubmit::Stay;
-    }
-    // Busy: refuse and keep the anchor and text. A head switch mid-turn
-    // would let the running turn persist onto the branch being left, so the
-    // host refuses one while a turn or background work is live. We check the
-    // mirror here too, for the toast wording and so the editor's text is
-    // kept rather than handed to a refusal one layer down.
-    let (agents, bash) = running_work(world);
-    if agents + bash > 0 {
-        shell.borrow().view().editor.borrow_mut().set_text(&text);
-        shell.borrow().show_toast(busy_refusal("branch"));
         return ArmedSubmit::Stay;
     }
     let message_id = shell
@@ -3689,11 +3731,11 @@ async fn submit_with_armed_anchor(
         return ArmedSubmit::Stay;
     };
     // The anchor names the message, and the host moves the head to its
-    // parent: a branch replaces the message rather than continuing after it.
+    // parent: a thread replaces the message rather than continuing after it.
     // Resolving it here would need the log, which a connection
     // does not have, and would race an append besides.
-    ArmedSubmit::Branch {
-        target: HeadTarget::Before(message_id),
+    ArmedSubmit::Fork {
+        target: ForkPoint::Before(message_id),
         prompt,
     }
 }
@@ -3725,6 +3767,24 @@ enum ActionEffect {
     OpenedOverlay,
 }
 
+/// The original Main thread precedes its forks in stored thread-ID order.
+fn main_thread_id(world: &World, session: &str) -> Option<i64> {
+    world
+        .directory
+        .rows()
+        .iter()
+        .find(|row| row.id == session)
+        .and_then(|row| row.threads.iter().min_by_key(|thread| thread.id))
+        .map(|main| main.id)
+}
+
+fn focused_is_main(world: &World) -> bool {
+    world
+        .client()
+        .thread()
+        .is_none_or(|thread| main_thread_id(world, world.session()) == Some(thread))
+}
+
 /// The tag the peer reports for the focused session, `None` when it has none
 /// or the peer has not published a row for it yet.
 ///
@@ -3732,12 +3792,23 @@ enum ActionEffect {
 /// answer both modes have, and it is the same row the sidebar draws, so the
 /// editor opens on the label the user is looking at.
 fn focused_tag(world: &World) -> Option<String> {
+    if focused_is_main(world) {
+        return directory_tag(world, world.session());
+    }
+
     world
         .directory
         .rows()
         .iter()
         .find(|row| row.id == world.session())
-        .and_then(|row| row.tag.clone())
+        .and_then(|row| match world.client().thread() {
+            Some(id) => row
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .and_then(|thread| thread.tag.clone()),
+            None => row.tag.clone(),
+        })
 }
 
 /// Whether the peer reports the focused session as archived, `false` when it
@@ -3754,7 +3825,14 @@ fn focused_archived(world: &World) -> bool {
         .rows()
         .iter()
         .find(|row| row.id == world.session())
-        .is_some_and(|row| row.archived)
+        .is_some_and(|row| match world.client().thread() {
+            Some(id) => row
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .is_some_and(|thread| thread.archived),
+            None => row.archived,
+        })
 }
 
 /// Put the focused session away, or bring it back, and say which happened.
@@ -3771,20 +3849,41 @@ fn focused_archived(world: &World) -> bool {
 /// lock and republishes the row.
 async fn apply_archive(world: &mut World, archived: bool) {
     let session = world.session().to_string();
-    match world
-        .control
-        .command(&session, Command::Archive { archived })
-        .await
-    {
+    let address = world.directory.focused_address();
+    match world.command(Command::Archive { archived }).await {
         Ok(_) if archived => {
-            world.directory.mark_archived(&session, archived);
+            if let Some(address) = &address {
+                if !world.directory.mark_thread_archived(address, archived)
+                    && let Ok(rows) = world.control.sessions().await
+                {
+                    let _ = world.apply_frame(aj_wire::Frame::List {
+                        sessions: rows.sessions,
+                        hosts: rows.hosts,
+                    });
+                    world.directory.mark_thread_archived(address, archived);
+                }
+            } else {
+                world.directory.mark_archived(&session, archived);
+            }
             fold_notice(
                 world,
-                "Archived. Hidden from the session lists after you switch away.",
+                "Archived. Hidden from the thread lists after you switch away.",
             );
         }
         Ok(_) => {
-            world.directory.mark_archived(&session, archived);
+            if let Some(address) = &address {
+                if !world.directory.mark_thread_archived(address, archived)
+                    && let Ok(rows) = world.control.sessions().await
+                {
+                    let _ = world.apply_frame(aj_wire::Frame::List {
+                        sessions: rows.sessions,
+                        hosts: rows.hosts,
+                    });
+                    world.directory.mark_thread_archived(address, archived);
+                }
+            } else {
+                world.directory.mark_archived(&session, archived);
+            }
             fold_notice(world, "Unarchived.");
         }
         // A peer older than the endpoint refuses the request itself rather than
@@ -3793,12 +3892,12 @@ async fn apply_archive(world: &mut World, archived: bool) {
         Err(err) if err.unknown_endpoint() => {
             fold_notice(
                 world,
-                "This host is too old for archiving sessions. Update it.",
+                "This host is too old for archiving threads. Update it.",
             );
         }
         Err(err) => fold_notice(
             world,
-            &format!("Could not archive the session: {}", peer_refusal(&err)),
+            &format!("Could not archive the thread: {}", peer_refusal(&err)),
         ),
     }
 }
@@ -3809,14 +3908,33 @@ async fn apply_archive(world: &mut World, archived: bool) {
 /// lock and republishes the row, so the sidebar shows the new label without
 /// this loop touching a sidecar. A refusal is folded in the peer's words.
 async fn apply_tag_edit(world: &mut World, edit: TagEdit) {
-    if let Err(err) = world
-        .control
-        .command(world.session(), Command::Tag { tag: edit.tag })
-        .await
-    {
+    if world.client().thread().is_some() && main_thread_id(world, world.session()).is_none() {
         fold_notice(
             world,
-            &format!("Could not set the session tag: {}", peer_refusal(&err)),
+            "Thread details are still loading. Try naming it again shortly.",
+        );
+        return;
+    }
+    let outcome = if focused_is_main(world) {
+        world
+            .control
+            .command(world.session(), Command::Tag { tag: edit.tag })
+            .await
+    } else {
+        world.command(Command::Tag { tag: edit.tag }).await
+    };
+    if let Err(err) = outcome {
+        fold_notice(
+            world,
+            &format!(
+                "Could not set the {} tag: {}",
+                if focused_is_main(world) {
+                    "session"
+                } else {
+                    "thread"
+                },
+                peer_refusal(&err)
+            ),
         );
     }
 }
@@ -3843,7 +3961,8 @@ async fn apply_command_action(
 ) -> ActionEffect {
     let gated = match action {
         CommandAction::Goal => Some("manage a goal"),
-        CommandAction::ArchiveSession => Some("archive the session"),
+        CommandAction::ArchiveThread => Some("archive the thread"),
+        CommandAction::ArchiveSession => Some("archive the session group"),
         CommandAction::Compact => Some("compact"),
         CommandAction::ExportHtml => Some("export the session"),
         CommandAction::OpenThinkingSelector => Some("change thinking effort"),
@@ -3853,8 +3972,8 @@ async fn apply_command_action(
             Some("change Oracle settings")
         }
         CommandAction::OpenAccountSelector => Some("change the account"),
-        CommandAction::OpenSessionTag => Some("change the session tag"),
-        CommandAction::OpenSessionEnv => Some("edit the session environment"),
+        CommandAction::OpenThreadTag | CommandAction::OpenSessionTag => Some("change the name"),
+        CommandAction::OpenThreadEnv => Some("edit the thread environment"),
         _ => None,
     };
     let local_choice = shell.borrow().view().branch_anchor.borrow().is_some()
@@ -3874,7 +3993,8 @@ async fn apply_command_action(
             let fill = crate::goal_ui::open_goal(
                 shell.borrow().overlay_handles(),
                 world.control.clone(),
-                world.session().to_string(),
+                world.view_key(),
+                shell.borrow().view().branch_anchor.borrow().clone(),
                 Rc::clone(&world.chat),
                 redraw_tx.clone(),
                 false,
@@ -3882,18 +4002,47 @@ async fn apply_command_action(
             shell.borrow_mut().fills.push(fill);
             ActionEffect::OpenedOverlay
         }
-        CommandAction::ArchiveSession => {
+        CommandAction::ArchiveThread => {
             apply_archive(world, !focused_archived(world)).await;
+            ActionEffect::Redraw
+        }
+        CommandAction::ArchiveSession => {
+            let session = world.session().to_owned();
+            let archived = !world
+                .directory
+                .rows()
+                .iter()
+                .any(|row| row.id == session && row.archived);
+            match world
+                .control
+                .command(&session, Command::Archive { archived })
+                .await
+            {
+                Ok(_) => {
+                    world.directory.mark_archived(&session, archived);
+                    fold_notice(
+                        world,
+                        if archived {
+                            "Session group archived."
+                        } else {
+                            "Session group unarchived."
+                        },
+                    );
+                }
+                Err(error) => fold_notice(
+                    world,
+                    &format!(
+                        "Could not archive the session group: {}",
+                        peer_refusal(&error)
+                    ),
+                ),
+            }
             ActionEffect::Redraw
         }
         CommandAction::Continue => {
             // The host decides whether there is a turn to resume, and its
             // refusal says why not.
-            if let Err(err) = world
-                .control
-                .command(world.session(), Command::Continue)
-                .await
-            {
+            if let Err(err) = world.command(Command::Continue).await {
                 fold_notice(world, &err.to_string());
             }
             ActionEffect::Redraw
@@ -3904,11 +4053,7 @@ async fn apply_command_action(
             // is the protocol's; the local notice points at the chord that
             // cancels the turn first, which is why the conflict is the one
             // refusal reworded here.
-            match world
-                .control
-                .command(world.session(), Command::Compact { instructions: None })
-                .await
-            {
+            match world.command(Command::Compact { instructions: None }).await {
                 Ok(_) => {}
                 Err(err) if err.conflict() => {
                     fold_notice(world, &session_busy_notice("compact"));
@@ -3990,67 +4135,87 @@ async fn apply_command_action(
                 .push(Box::pin(fill_host_skills(fetch)));
             ActionEffect::OpenedOverlay
         }
-        // The session-selector and session-tree overlays open READ-ONLY at any
-        // time, even mid-work. A session switch leaves the session behind
-        // attached and is never refused. A branch switch is refused by the
-        // tree's confirm closure while busy. Neither needs an open-time guard.
-        CommandAction::OpenSessionSelector => {
+        // The session selector is read-only and remains available while work runs.
+        CommandAction::OpenThreadSelector => {
             let handles = shell.borrow().overlay_handles();
             open_session_selector(
                 &handles,
                 world.session().to_string(),
+                world.client().thread(),
                 world.directory.rows(),
                 world.directory.hosts(),
             );
             ActionEffect::OpenedOverlay
         }
-        CommandAction::OpenSessionTree => match open_tree_overlay(world, shell).await {
-            Ok(_) => ActionEffect::OpenedOverlay,
-            Err(err) => {
-                fold_notice(
-                    world,
-                    &format!("Could not read the session tree: {}", peer_refusal(&err)),
-                );
-                ActionEffect::Redraw
-            }
-        },
+
         // Read-only to open and safe mid-work: relabelling a session touches
         // nothing a turn is using. The peer's own row is what the editor is
         // prefilled from, so a local and a connected session start from the
         // label the sidebar is showing.
-        CommandAction::OpenSessionTag => {
-            let current = focused_tag(world);
+        CommandAction::OpenThreadTag | CommandAction::OpenSessionTag => {
+            let drafting = shell.borrow().view().branch_anchor.borrow().is_some();
+            if drafting && action == CommandAction::OpenThreadTag {
+                shell.borrow().show_toast(
+                    "Name the thread after sending its first prompt or setting a goal.",
+                );
+                return ActionEffect::Redraw;
+            }
+            if action == CommandAction::OpenThreadTag
+                && world.client().thread().is_some()
+                && main_thread_id(world, world.session()).is_none()
+            {
+                shell
+                    .borrow()
+                    .show_toast("Thread details are still loading. Try naming it again shortly.");
+                return ActionEffect::Redraw;
+            }
+            let group = matches!(action, CommandAction::OpenSessionTag) || focused_is_main(world);
+            shell.borrow().tag_group.set(group);
+            let current = if group {
+                directory_tag(world, world.session())
+            } else {
+                focused_tag(world)
+            };
             let handles = shell.borrow().overlay_handles();
-            open_session_tag(&handles, current.as_deref());
+            if group {
+                open_session_tag(&handles, current.as_deref());
+            } else {
+                open_thread_tag(&handles, current.as_deref());
+            }
             ActionEffect::OpenedOverlay
         }
-        CommandAction::OpenSessionEnv => {
-            // A branch being drafted has no environment of its own yet. Its
-            // first message creates it with the environment at the branch
+        CommandAction::OpenThreadEnv => {
+            // A thread being drafted has no environment of its own yet. Its
+            // first message creates it with the environment at the thread
             // point, and the editor changes that from then on.
             if shell.borrow().view().branch_anchor.borrow().is_some() {
                 shell.borrow().show_toast(
-                    "The session environment can be changed after the first message of the \
-                     new branch."
+                    "The thread environment can be changed after the first message of the \
+                     new thread."
                         .to_string(),
                 );
                 return ActionEffect::Redraw;
             }
-            match world.control.environment(world.session()).await {
+            match world
+                .control
+                .environment_at(world.session(), world.client().thread())
+                .await
+            {
                 Ok(values) => {
                     open_session_env(
                         shell.borrow().overlay_handles(),
                         world.session().to_string(),
+                        world.client().thread(),
                         values,
                     );
                     ActionEffect::OpenedOverlay
                 }
                 Err(err) => {
                     let message = if err.unknown_endpoint() {
-                        "This host is too old for the session environment. Update it.".to_string()
+                        "This host is too old for the thread environment. Update it.".to_string()
                     } else {
                         format!(
-                            "Could not read the session environment: {}",
+                            "Could not read the thread environment: {}",
                             peer_refusal(&err)
                         )
                     };
@@ -4080,7 +4245,7 @@ async fn apply_command_action(
             );
             ActionEffect::OpenedOverlay
         }
-        CommandAction::OpenAgentPicker => {
+        CommandAction::OpenAgentView => {
             let snapshot = {
                 let chat = world.chat.borrow();
                 PickerSnapshot::gather(&chat, world.client().lifecycle())
@@ -4106,7 +4271,7 @@ async fn apply_command_action(
             {
                 shell
                     .borrow()
-                    .show_toast("This host is too old for account choices on a branch. Update it.");
+                    .show_toast("This host is too old for account choices on a thread. Update it.");
                 return ActionEffect::Redraw;
             }
             open_credential_picker(world, shell, CommandAction::OpenAccountSelector);
@@ -4248,11 +4413,7 @@ async fn apply_picker_outcome(
             if refuse_while_attaching(world, shell, "kill an agent") {
                 return ActionEffect::Redraw;
             }
-            if let Err(error) = world
-                .control
-                .command(world.session(), Command::KillAgent { agent })
-                .await
-            {
+            if let Err(error) = world.command(Command::KillAgent { agent }).await {
                 fold_notice(world, &format!("Could not kill agent: {error}"));
             }
             ActionEffect::Redraw
@@ -4301,11 +4462,7 @@ async fn kill_task(world: &World, id: TaskId) -> String {
     let live = world.chat.borrow().tasks().get(&id).map(|task| task.status);
     match live {
         Some(aj_agent::tool::TaskStatus::Running) => {
-            match world
-                .control
-                .command(world.session(), Command::KillTask { task: id })
-                .await
-            {
+            match world.command(Command::KillTask { task: id }).await {
                 Ok(_) => format!("Killing background task #{id}."),
                 Err(err) => err.to_string(),
             }
@@ -4371,15 +4528,16 @@ fn viewed_model(world: &World, target: AgentId) -> (String, String) {
         .unwrap_or_default()
 }
 
-/// An editor's opening host, session, catalog and optional branch draft.
+/// An editor's opening host, session, catalog and optional thread draft.
 /// Focus changes cannot turn a queued edit into a command for another session.
 #[derive(Clone)]
 pub(crate) struct SettingsOwner {
     control: Control,
     session: String,
+    thread: Option<i64>,
     models: Arc<Vec<ModelInfo>>,
-    branch: Option<Rc<RefCell<Option<crate::branch::BranchDraft>>>>,
-    // A rearmed anchor must not redirect a queued choice to another branch.
+    fork: Option<Rc<RefCell<Option<crate::branch::BranchDraft>>>>,
+    // A rearmed anchor must not redirect a queued choice to another thread.
     branch_message: Option<String>,
     // Callbacks own this context, so the return link must not keep the list alive.
     rows: std::rc::Weak<RefCell<crate::settings_ui::SettingList>>,
@@ -4390,8 +4548,9 @@ impl SettingsOwner {
         Self {
             control,
             session,
+            thread: None,
             models,
-            branch: None,
+            fork: None,
             branch_message: None,
             rows: std::rc::Weak::new(),
         }
@@ -4399,10 +4558,11 @@ impl SettingsOwner {
 
     fn capture(world: &World, shell: &Rc<RefCell<Shell>>, models: Arc<Vec<ModelInfo>>) -> Self {
         let mut owner = Self::new(world.control.clone(), world.session().to_string(), models);
-        let branch = Rc::clone(&shell.borrow().view().branch_anchor);
-        if branch.borrow().is_some() {
-            owner.branch_message = branch.borrow().as_ref().map(|draft| draft.message.clone());
-            owner.branch = Some(Rc::clone(&branch));
+        owner.thread = world.client().thread();
+        let thread = Rc::clone(&shell.borrow().view().branch_anchor);
+        if thread.borrow().is_some() {
+            owner.branch_message = thread.borrow().as_ref().map(|draft| draft.message.clone());
+            owner.fork = Some(Rc::clone(&thread));
         }
         owner
     }
@@ -4493,12 +4653,14 @@ async fn dispatch_selector_activity(
             | SelectorActivity::SkillToggle { owner, .. } => Some(owner),
             _ => None,
         };
-        let focused_operation = opening_owner.is_none_or(|owner| owner.session == world.session());
-        let draft_choice = opening_owner.map_or(draft_choice, |owner| owner.branch.is_some());
+        let focused_operation = opening_owner.is_none_or(|owner| {
+            owner.session == world.session() && owner.thread == world.client().thread()
+        });
+        let draft_choice = opening_owner.map_or(draft_choice, |owner| owner.fork.is_some());
         if session_mutation
             && focused_operation
             && !draft_choice
-            && refuse_while_attaching(world, shell, "change session settings")
+            && refuse_while_attaching(world, shell, "change thread settings")
         {
             // The settings widgets update their rows optimistically. Closing the
             // window makes the refusal atomic from the user's perspective; a
@@ -4508,7 +4670,7 @@ async fn dispatch_selector_activity(
         }
         match item {
             SelectorActivity::OracleConfirmed { owner, axis } => {
-                if owner.branch.is_some() {
+                if owner.fork.is_some() {
                     let notice = stage_branch_setting(&owner, None, axis).await;
                     shell.borrow().show_toast(notice);
                 } else {
@@ -4525,7 +4687,7 @@ async fn dispatch_selector_activity(
                 target,
                 level,
             } => {
-                if owner.branch.is_some() {
+                if owner.fork.is_some() {
                     let notice =
                         stage_branch_setting(&owner, None, SettingsAxis::Thinking(level)).await;
                     shell.borrow().show_toast(notice);
@@ -4547,7 +4709,7 @@ async fn dispatch_selector_activity(
                 speed,
             } => {
                 let axis = SettingsAxis::Speed(speed);
-                if owner.branch.is_some() {
+                if owner.fork.is_some() {
                     let notice = stage_branch_setting(&owner, None, axis).await;
                     shell.borrow().show_toast(notice);
                 } else {
@@ -4564,7 +4726,7 @@ async fn dispatch_selector_activity(
                 target,
                 info,
             } => {
-                if owner.branch.is_some() {
+                if owner.fork.is_some() {
                     let notice =
                         stage_branch_setting(&owner, None, SettingsAxis::Model(*info)).await;
                     shell.borrow().show_toast(notice);
@@ -4626,8 +4788,9 @@ async fn dispatch_selector_activity(
             SelectorActivity::EnvironmentEdit(edit) => {
                 match world
                     .control
-                    .command(
+                    .command_at(
                         &edit.session,
+                        edit.thread,
                         Command::Env {
                             key: edit.key.clone(),
                             value: edit.value.clone(),
@@ -4701,7 +4864,7 @@ async fn command_settings(
     };
     owner
         .control
-        .command(&owner.session, Command::Settings(change))
+        .command_at(&owner.session, owner.thread, Command::Settings(change))
         .await
         .map_err(|err| err.to_string())
 }
@@ -4798,7 +4961,7 @@ async fn apply_host_setting_change(
                 return Some(err);
             }
         };
-        if owner.branch.is_some() && id != "thinking_display" {
+        if owner.fork.is_some() && id != "thinking_display" {
             let save = (persist != PersistAction::None).then(|| aj_wire::ConfigEdit {
                 key: id.to_string(),
                 value: (persist != PersistAction::ProjectClear).then(|| value.to_string()),
@@ -4814,7 +4977,7 @@ async fn apply_host_setting_change(
         };
         match owner
             .control
-            .command(&owner.session, Command::Settings(change))
+            .command_at(&owner.session, owner.thread, Command::Settings(change))
             .await
         {
             Ok(CommandOutcome::Incomplete(message)) => {
@@ -5040,7 +5203,7 @@ async fn apply_owned_setting_change(
         };
     }
     let notice = apply_host_setting_change(owner, persist, id, value).await;
-    if owner.branch.is_some() && id != "thinking_display" {
+    if owner.fork.is_some() && id != "thinking_display" {
         if let Some(notice) = notice {
             shell.borrow().show_toast(notice);
         }
@@ -5104,12 +5267,22 @@ fn spawn_overlay_fetch(
             // The label lives beside the log, and the peer's row is where both
             // modes can read it, so it is taken here rather than inside the
             // spawned read.
-            let tag = focused_tag(world);
+            let tag = directory_tag(world, world.session());
             let control = world.control.clone();
             let session = world.session().to_string();
+            let thread = world.client().thread();
+            let thread_tag = if focused_is_main(world) {
+                None
+            } else {
+                focused_tag(world)
+            };
             tokio::spawn(async move {
-                let rows = match control.session_info(&session).await {
-                    Ok(stats) => session_info_rows(&stats, tag.as_deref()),
+                let rows = match control.session_info_at(&session, thread).await {
+                    Ok(stats) => session_info_rows(
+                        &stats,
+                        tag.as_deref(),
+                        thread.map(|id| (id, thread_tag.as_deref())),
+                    ),
                     Err(err) => {
                         let message = if err.unknown_endpoint() {
                             "This host is too old for session info. Update it.".to_string()
@@ -5236,7 +5409,7 @@ impl From<bool> for SelectorKind {
 }
 
 /// Open a session settings selector on a loading placeholder and capture
-/// what its fill needs: the host, the session, and the branch it was opened
+/// what its fill needs: the host, the session, and the thread it was opened
 /// against, so neither a focus change nor a re-armed anchor can redirect the
 /// choice.
 fn open_host_selector(
@@ -5283,7 +5456,7 @@ fn open_host_selector(
     };
     let mut owner = SettingsOwner::capture(world, shell, Arc::new(Vec::new()));
     if matches!(target, SelectorTarget::Agent(AgentId::Sub(_))) {
-        owner.branch = None;
+        owner.fork = None;
     }
     SelectorFetch {
         select: Rc::downgrade(&select),
@@ -5520,7 +5693,10 @@ async fn fill_host_skills(fetch: SkillsFetch) {
 }
 
 /// A history fetch's answer, with the session it was asked for.
-type HistoryFetched = (String, Result<aj_wire::HistoryPage, ControlError>);
+type HistoryFetched = (
+    (String, Option<i64>),
+    Result<aj_wire::HistoryPage, ControlError>,
+);
 
 /// Fetch the page of the shown agent's history before what the focused
 /// transcript shows, when its view wants one and no fetch is in flight. The transcript decides
@@ -5552,14 +5728,25 @@ fn fetch_wanted_history(
         let chat = chat.borrow();
         (chat.active_view(), chat.history_start(chat.active_view()))
     };
-    let (control, session, tx) = (
-        world.control.clone(),
-        world.session().to_string(),
-        tx.clone(),
-    );
+    let (control, session, tx) = (world.control.clone(), world.view_key(), tx.clone());
     *fetching = true;
     tokio::spawn(async move {
-        let page = control.history(&session, agent, before, limit).await;
+        let page = match session.1 {
+            Some(thread) => {
+                control
+                    .thread_history(
+                        &aj_wire::ThreadAddress {
+                            session: session.0.clone(),
+                            thread,
+                        },
+                        agent,
+                        before,
+                        limit,
+                    )
+                    .await
+            }
+            None => control.history(&session.0, agent, before, limit).await,
+        };
         let _ = tx.send((session, page));
     });
 }
@@ -5574,7 +5761,17 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
             // A dropped page answers a question this client no longer asks
             // (another epoch or position). Asking again at once would get
             // the same answer, so wait for the reader to scroll.
-            if !world.directory.apply_history(&session, page) && session == world.session() {
+            let applied = match session.1 {
+                Some(thread) => world.directory.apply_thread_history(
+                    &aj_wire::ThreadAddress {
+                        session: session.0.clone(),
+                        thread,
+                    },
+                    page,
+                ),
+                None => world.directory.apply_history(&session.0, page),
+            };
+            if !applied && session == world.view_key() {
                 shell
                     .borrow()
                     .view()
@@ -5584,6 +5781,9 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
             }
         }
         Err(err) => {
+            if session != world.view_key() {
+                return;
+            }
             shell
                 .borrow()
                 .view()
@@ -5757,9 +5957,6 @@ pub(crate) struct OverlayHandles {
     pub(crate) auth_request: Rc<RefCell<Option<AuthPickerRequest>>>,
     /// Where the session-tag editor parks a confirmed label.
     pub(crate) tag_edit: Rc<RefCell<Option<TagEdit>>>,
-    /// The shared work-in-flight flag the session-changing overlays read at
-    /// confirm time to refuse a switch mid-work.
-    pub(crate) busy: Rc<Cell<bool>>,
     /// The shared toast stack those refusals raise into.
     pub(crate) toasts: ToastStack,
 }
@@ -5785,7 +5982,6 @@ impl OverlayHandles {
             session_request: Rc::new(RefCell::new(None)),
             auth_request: Rc::new(RefCell::new(None)),
             tag_edit: Rc::new(RefCell::new(None)),
-            busy: Rc::new(Cell::new(false)),
             toasts: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -5860,6 +6056,8 @@ impl Widget for ChatSlot {
 /// session, even while the directory drops and rebuilds its attachment.
 struct SessionView {
     id: String,
+    thread: Cell<Option<i64>>,
+    header: Rc<RefCell<Text>>,
     chat: Rc<RefCell<ChatState>>,
     status: Rc<RefCell<StatusState>>,
     layout: WidgetRef,
@@ -5960,6 +6158,8 @@ impl SessionView {
         }));
         Self {
             id: id.to_string(),
+            thread: Cell::new(None),
+            header,
             chat,
             status,
             layout,
@@ -5995,7 +6195,7 @@ impl SessionView {
 /// A stable layout slot selecting a whole session tree, not its contents.
 struct SessionViews {
     active: Rc<SessionView>,
-    parked: HashMap<String, Rc<SessionView>>,
+    parked: HashMap<(String, Option<i64>), Rc<SessionView>>,
 }
 
 impl Widget for SessionViews {
@@ -6052,12 +6252,6 @@ struct Shell {
     /// and the `toast_box` that draws them. The drive loop prunes it and
     /// wakes at the earliest live deadline.
     toasts: ToastStack,
-    /// Whether any work is in flight (an in-flight turn OR background
-    /// sub-agents / bash tasks). Refreshed every drive-loop iteration by
-    /// [`sync_keymap_ctx`] from `running_work_counts`. The session-overlay
-    /// confirm closures read it at Enter time to refuse a switch mid-work
-    /// while still opening read-only.
-    busy: Rc<Cell<bool>>,
     /// Whether the frame-stats overlay is shown. Seeded from
     /// `config.show_frame_stats` at build time and flipped live by the
     /// settings window through `apply_setting_change`, which shares this cell.
@@ -6148,6 +6342,7 @@ struct Shell {
     /// Where the session-tag editor parks a confirmed label, read by the drive
     /// loop, which owns the control surface the tag command travels over.
     tag_edit: Rc<RefCell<Option<TagEdit>>>,
+    tag_group: Cell<bool>,
     /// The probed terminal capabilities, unknown at construction (the probe
     /// runs after `app.init`). Set once by [`Shell::set_terminal_caps`] and
     /// read via [`Shell::terminal_caps`] and [`Shell::restyle`] so a rebuild
@@ -6195,7 +6390,6 @@ impl Shell {
                 Rc::new(RefCell::new(OverlayChrome::from_theme(&t))),
             )
         };
-        let busy = Rc::new(Cell::new(false));
         let quit_hint_warning: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let quit_hint = RefCell::new(QuitHint::new(
             Rc::clone(&styles),
@@ -6326,14 +6520,21 @@ impl Shell {
                     // below the one highlighted, whether or not that session has
                     // ever been attached. Parked as a session request, which is how
                     // every session change reaches the loop that owns the world.
-                    AjAction::SessionNext | AjAction::SessionPrev => {
-                        let forward = matches!(action, AjAction::SessionNext);
-                        if let Some(session) = step_session(&sidebar_for_actions.borrow(), forward)
+                    AjAction::ThreadNext | AjAction::ThreadPrev => {
+                        let forward = matches!(action, AjAction::ThreadNext);
+                        if let Some(target) =
+                            crate::sidebar::step_target(&sidebar_for_actions.borrow(), forward)
                         {
                             park_session_request(
                                 &session_request_for_actions,
                                 ctx,
-                                SessionRequest::Resume(session),
+                                match target {
+                                    StripGesture::Focus(session) => SessionRequest::Resume(session),
+                                    StripGesture::FocusBranch(address) => {
+                                        SessionRequest::ResumeThread(address)
+                                    }
+                                    _ => return,
+                                },
                             );
                         }
                     }
@@ -6428,20 +6629,20 @@ impl Shell {
                             ctx.copy_to_clipboard(text);
                         }
                     }
-                    AjAction::BranchMessage => {
-                        // `focused_branch` already gates on focus mode, the
+                    AjAction::ForkMessage => {
+                        // `focused_thread` already gates on focus mode, the
                         // cursor sitting on a user message, and the active view
-                        // being Main (a sub-agent user message is not a branch
+                        // being Main (a sub-agent user message is not a thread
                         // point), so a `Some` here means the gesture is valid.
                         // Inert otherwise.
                         let transcript = transcript_for_actions.borrow();
-                        let anchor = transcript.focused_branch();
+                        let anchor = transcript.focused_thread();
                         drop(transcript);
                         if let Some((draft, text)) = anchor {
                             // Prefill the editor with the message (preserving the
                             // user's draft on the recall history), arm the anchor,
                             // and move focus to the editor so the user edits the
-                            // branch prompt. The focus move's `FocusOut` exits
+                            // thread prompt. The focus move's `FocusOut` exits
                             // transcript focus, but the transcript keeps the
                             // highlight box on the branched-from message by reading
                             // the armed anchor.
@@ -6456,9 +6657,9 @@ impl Shell {
                     | AjAction::Dequeue
                     | AjAction::PasteImage
                     | AjAction::HistoryOpen
-                    | AjAction::AgentPickerOpen
-                    | AjAction::SessionTag
-                    | AjAction::SessionArchive => {
+                    | AjAction::AgentView
+                    | AjAction::ThreadTag
+                    | AjAction::ThreadArchive => {
                         *action_slot.borrow_mut() = Some(*action);
                     }
                 }
@@ -6477,6 +6678,7 @@ impl Shell {
                 .set_on_gesture(Box::new(move |ctx, gesture| {
                     let request = match gesture {
                         StripGesture::Focus(session) => SessionRequest::Resume(session),
+                        StripGesture::FocusBranch(address) => SessionRequest::ResumeThread(address),
                         StripGesture::Fold(group) => {
                             sidebar_for_gesture
                                 .borrow_mut()
@@ -6509,7 +6711,6 @@ impl Shell {
             frame_stats_box,
             toast_box,
             toasts,
-            busy,
             show_frame_stats,
             display,
             frame_stats,
@@ -6536,6 +6737,7 @@ impl Shell {
             presentation_save_tail: None,
             credential_change: None,
             tag_edit,
+            tag_group: Cell::new(false),
             terminal_caps: Cell::new(TerminalCaps::default()),
             width_method: Cell::new(vaxis::gwidth::Method::Unicode),
         };
@@ -6548,7 +6750,7 @@ impl Shell {
         self.view().submitted.borrow_mut().take()
     }
 
-    /// Clear the armed branch anchor.
+    /// Clear the armed thread anchor.
     fn disarm_branch(&self) {
         *self.view().branch_anchor.borrow_mut() = None;
     }
@@ -6661,7 +6863,6 @@ impl Shell {
             session_request: Rc::clone(&self.session_request),
             auth_request: Rc::clone(&self.auth_request),
             tag_edit: Rc::clone(&self.tag_edit),
-            busy: Rc::clone(&self.busy),
             toasts: Rc::clone(&self.toasts),
         }
     }
@@ -6820,14 +7021,44 @@ impl Shell {
             }));
     }
 
+    /// A parked draft keeps its editor when another client materializes it.
+    fn adopt_parked_branches(&self) {
+        let mut views = self.views.borrow_mut();
+        let bound: Vec<_> = views
+            .parked
+            .iter()
+            .filter_map(|(key, view)| {
+                if key.1.is_none() {
+                    view.chat
+                        .borrow()
+                        .bound_thread()
+                        .map(|thread| (key.clone(), thread))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (draft, thread) in bound {
+            let view = views
+                .parked
+                .remove(&draft)
+                .expect("matched the parked draft");
+            view.thread.set(Some(thread));
+            views.parked.insert((draft.0, Some(thread)), view);
+        }
+    }
+
     /// Select an existing session tree, or construct it on the first visit.
     /// The shell, sidebar, keymap and overlay stack keep their identity.
     fn select_session(&mut self, world: &World) {
         let current = self.view();
-        if current.id != world.session() {
+        if Rc::ptr_eq(&current.chat, &world.chat) {
+            current.thread.set(world.client().thread());
+        }
+        if (current.id.clone(), current.thread.get()) != world.view_key() {
             self.goal_entry_pending = true;
             current.suspend();
-            let incoming = self.views.borrow_mut().parked.remove(world.session());
+            let incoming = self.views.borrow_mut().parked.remove(&world.view_key());
             let incoming = incoming.unwrap_or_else(|| {
                 let view = Rc::new(SessionView::new(
                     Rc::clone(&world.chat),
@@ -6839,11 +7070,14 @@ impl Shell {
                     world.session(),
                     world.working_directory.clone(),
                 ));
+                view.thread.set(world.client().thread());
                 self.wire_view(&view);
                 view
             });
             let mut views = self.views.borrow_mut();
-            views.parked.insert(current.id.clone(), current);
+            views
+                .parked
+                .insert((current.id.clone(), current.thread.get()), current);
             views.active = incoming;
         }
         let view = self.view();
@@ -6860,14 +7094,19 @@ impl Shell {
         self.restyle();
     }
 
-    /// Repoint the chrome that names the focused session's host directory.
+    /// Refresh the focused thread's identity and host directory in the chrome.
     fn rebind_working_directory(&mut self, world: &World) {
         self.view()
             .footer
             .borrow_mut()
             .set_working_directory(world.working_directory.display().to_string());
-        self.window_title =
-            aj_app::session::window_title(APP_TITLE, world.session(), &world.working_directory);
+        let suffix = thread_suffix(world);
+        self.view().header.borrow_mut().text =
+            format!("{APP_TITLE} - session {}{suffix}", world.session());
+        self.window_title = format!(
+            "{}{suffix}",
+            aj_app::session::window_title(APP_TITLE, world.session(), &world.working_directory)
+        );
     }
 }
 
@@ -6949,7 +7188,7 @@ impl Widget for Shell {
         // built bottom-up: the Ctrl+C quit-arm hint at the bottom, then the
         // live toasts (oldest closest to the bottom). The quit hint is
         // suppressed under a modal (a quit never arms there); the toast stack
-        // is drawn in the modal branch below instead, same spot, higher z.
+        // is drawn in the modal thread below instead, same spot, higher z.
         //
         // The quit hint is drawn straight from the live keymap state, so it
         // appears and clears with the armed state, no mirror. The keymap's
@@ -7051,7 +7290,7 @@ impl Widget for Shell {
             // session-overlay confirm that refuses a switch mid-work raises a
             // toast and keeps the overlay open, so toasts must sit above the
             // scrim and the overlay (z 3). Same bottom-right spot and stacking
-            // as the no-modal branch above; only the quit hint stays
+            // as the no-modal thread above; only the quit hint stays
             // suppressed under modals.
             let editor_top = term
                 .height
@@ -7171,7 +7410,7 @@ impl Widget for Shell {
                 // A cancel is a client action that has completed: the mode is
                 // gone, nothing is pending, and the session was never
                 // part of it. That is a toast, not a fold.
-                self.show_toast("Branch cancelled.");
+                self.show_toast("Fork cancelled.");
                 ctx.consume_and_redraw();
                 return;
             }
@@ -7198,29 +7437,23 @@ impl Widget for Shell {
 fn sync_keymap_ctx(world: &World, shell: &Rc<RefCell<Shell>>) {
     let active = world.chat.borrow().active_view();
     let busy = view_busy(world, active);
-    // The global busy flag the session-overlay confirm closures read: any
-    // in-flight turn OR background work (background sub-agents + bash tasks),
-    // not just the viewed agent. Distinct from `turn_running` above, which is
-    // per-view and gates the keymap's steer/dequeue chords.
-    let (agents, bash) = running_work(world);
     let shell = shell.borrow();
-    shell.busy.set(agents + bash > 0);
     let mut ctx = shell.keymap_ctx.borrow_mut();
     ctx.turn_running = busy;
     ctx.active_view = active;
 }
 
 /// Reconcile the editor's border tint and top-bar label from the active view
-/// and branch state. The border follows the viewed agent's thinking level
-/// (aj's color-bar parity). The label reads the branch hint while a branch is
+/// and thread state. The border follows the viewed agent's thinking level
+/// (aj's color-bar parity). The label reads the thread hint while a thread is
 /// armed (the salient mode), else `agent N` for a sub-agent, cleared for the
 /// main agent. This is the single writer: the drive loop calls it once per
 /// iteration and once before the first paint, so no view-switch, arm, or
 /// thinking-change path has to remember to retint.
 fn sync_editor_chrome(world: &World, shell: &Rc<RefCell<Shell>>) {
     let active = world.chat.borrow().active_view();
-    let branch = branch_settings(shell);
-    let level = if let Some(state) = &branch {
+    let thread = branch_settings(shell);
+    let level = if let Some(state) = &thread {
         state
             .thinking
             .as_deref()
@@ -7231,10 +7464,10 @@ fn sync_editor_chrome(world: &World, shell: &Rc<RefCell<Shell>>) {
     };
     let shell = shell.borrow();
     let color = editor_border_color(&shell.theme.read(), level.as_ref());
-    // A pending branch overrides the agent marker: while composing the branch
+    // A pending thread overrides the agent marker: while composing the thread
     // prompt the mode matters more than which view is behind it.
-    let label = if let Some(state) = branch {
-        Some(if state == aj_wire::BranchSettings::default() {
+    let label = if let Some(state) = thread {
+        Some(if state == aj_wire::ThreadSettings::default() {
             branch_armed_hint()
         } else {
             format!(
@@ -7360,6 +7593,7 @@ pub async fn run(args: Args) -> Result<()> {
         world.session(),
         cwd,
     )));
+    shell.borrow_mut().rebind_working_directory(&world);
     let root: WidgetRef = to_widget_ref(Rc::clone(&shell));
 
     // Seed the frame-stats overlay toggle and the transcript display from
@@ -7428,7 +7662,7 @@ pub async fn run(args: Args) -> Result<()> {
     });
 
     // Outer session loop. Each iteration drives one focused session; a
-    // new-session, resume or branch request exits `drive` with the matching
+    // new-session, resume or thread request exits `drive` with the matching
     // `SessionExit`, whereupon the focus moves over the same Shell (see
     // `focus_session`). Quit and fatal errors break out.
     let run_result: Result<()> = loop {
@@ -7450,7 +7684,8 @@ pub async fn run(args: Args) -> Result<()> {
             Err(fatal) => break Err(fatal),
             Ok(SessionExit::New { host }) => FocusRequest::Create { host },
             Ok(SessionExit::Switch(session_id)) => FocusRequest::Resume(session_id),
-            Ok(SessionExit::Branch { target, prompt }) => FocusRequest::Branch { target, prompt },
+            Ok(SessionExit::SwitchThread(address)) => FocusRequest::ResumeThread(address),
+            Ok(SessionExit::Fork { target, prompt }) => FocusRequest::Fork { target, prompt },
         };
 
         apply_focus_request(&mut app, &shell, &mut world, request).await;
@@ -7855,7 +8090,7 @@ fn reattached_notice(control: &Control) -> &'static str {
     if control.is_remote() {
         "Reconnected to the host."
     } else {
-        "Reconnected to the session."
+        "Reattached to the thread."
     }
 }
 
@@ -8033,7 +8268,8 @@ async fn drive(
                 let fill = crate::goal_ui::open_goal(
                     shell.borrow().overlay_handles(),
                     world.control.clone(),
-                    world.session().to_string(),
+                    world.view_key(),
+                    shell.borrow().view().branch_anchor.borrow().clone(),
                     Rc::clone(&world.chat),
                     redraw_tx.clone(),
                     true,
@@ -8047,8 +8283,10 @@ async fn drive(
             }
         }
         pending_fills.extend(shell.borrow_mut().fills.drain(..));
-        if world.sync_working_directory() {
-            shell.borrow_mut().rebind_working_directory(world);
+        let cwd_changed = world.sync_working_directory();
+        let old_title = shell.borrow().window_title.clone();
+        shell.borrow_mut().rebind_working_directory(world);
+        if cwd_changed || shell.borrow().window_title != old_title {
             app.post_app_event(UserEvent {
                 name: SET_TITLE_EVENT.to_string(),
                 data: None,
@@ -8254,21 +8492,21 @@ async fn drive(
                             // most-recent entries an Up press reaches, with the
                             // disk seed spliced in beneath (see
                             // `InputHistory::load`). Recording it
-                            // before the branch resolution below means the
-                            // prompt survives a failed branch.
+                            // before the thread resolution below means the
+                            // prompt survives a failed thread.
                             shell.borrow_mut().remember_submission(world.session(), &text);
-                            // With a branch anchor armed, submit resolves the
-                            // branch instead of starting a turn: a refusal
+                            // With a thread anchor armed, submit resolves the
+                            // thread instead of starting a turn: a refusal
                             // stays in the session, a resolution breaks out
-                            // with `SessionExit::Branch`.
+                            // with `SessionExit::Fork`.
                             let armed = shell.borrow().view().branch_anchor.borrow().is_some();
                             if armed {
                                 match submit_with_armed_anchor(world, shell, text).await {
                                     ArmedSubmit::Stay => app.request_redraw(),
-                                    ArmedSubmit::Branch { target, prompt } => {
-                                        break Ok(SessionExit::Branch {
+                                    ArmedSubmit::Fork { target, prompt } => {
+                                        break Ok(SessionExit::Fork {
                                             target,
-                                            prompt: Some(prompt),
+                                            prompt,
                                         });
                                     }
                                 }
@@ -8431,25 +8669,25 @@ async fn drive(
                         // first: the command awaits on the peer.
                         let tag_edit = shell.borrow().take_tag_edit();
                         if let Some(edit) = tag_edit {
-                            if !refuse_while_attaching(world, shell, "change the session tag") {
+                            let action = if shell.borrow().tag_group.get() { "change the session tag" } else { "change the thread tag" };
+                            if !refuse_while_attaching(world, shell, action) {
+                                if shell.borrow().tag_group.get() {
+                                    if let Err(error) = world.control.command(world.session(), Command::Tag { tag: edit.tag }).await {
+                                        fold_notice(world, &format!("Could not name the session: {}", peer_refusal(&error)));
+                                    }
+                                    app.request_redraw();
+                                    continue;
+                                }
                                 apply_tag_edit(world, edit).await;
                             }
                             app.request_redraw();
                         }
-                        // A parked session change (the `NewSession` command, a
-                        // confirmed resume pick, a tree-view branch switch).
-                        // The request sites refuse while work is live up front
-                        // and the host refuses a head switch it cannot serve,
-                        // so there is nothing to recheck here. Bind the take
-                        // out of the borrow first so no RefCell ref outlives
-                        // the statement.
+                        // A parked create or focus request. Navigation does not
+                        // change running work. Bind the take out of the borrow
+                        // so no RefCell reference crosses the transition.
                         let session_request = shell.borrow().take_session_request();
                         if let Some(request) = session_request {
-                            if matches!(request, SessionRequest::Branch { .. })
-                                && refuse_while_attaching(world, shell, "change branches")
-                            {
-                                app.request_redraw();
-                            } else if let Some(request) =
+                            if let Some(request) =
                                 // A create the peer leaves a choice about goes
                                 // back to the user first, and parks itself again
                                 // once they have named a host.
@@ -8728,7 +8966,7 @@ async fn drive(
                             break Err(anyhow::anyhow!("the session host is gone: {error}"));
                         }
                         world.connection = Connection::Connected;
-                        complete_pending_transition(app, shell, world).await;
+                        complete_pending_transition(app, shell, world);
                         resume = None;
                     }
                     refused @ CatchUp::Refused { refusal, .. } => {
@@ -8757,7 +8995,7 @@ async fn drive(
                             state.report(
                                 world,
                                 format!(
-                                    "Couldn't load the session: {reason}. Retrying (attempt {})…",
+                                    "Couldn't load the thread: {reason}. Retrying (attempt {})…",
                                     state.failures
                                 ),
                             );
@@ -8866,6 +9104,20 @@ async fn shut_down_host(world: &World) {
     }
 }
 
+/// Main keeps its quiet session presentation. Additional threads always name
+/// their ID, even while their directory row (and optional tag) is arriving.
+fn thread_suffix(world: &World) -> String {
+    match world.client().thread() {
+        Some(id) if !focused_is_main(world) => {
+            let tag = focused_tag(world)
+                .map(|tag| format!(" ({})", crate::text::one_line(&tag)))
+                .unwrap_or_default();
+            format!(" - thread #{id}{tag}")
+        }
+        _ => String::new(),
+    }
+}
+
 /// The active session's resume hint, printed after leaving the alternate screen.
 struct ExitBanner {
     resume_hint: Option<String>,
@@ -8875,7 +9127,11 @@ impl ExitBanner {
     async fn collect(world: &World) -> ExitBanner {
         if let Some(url) = world.control.base_url() {
             return ExitBanner {
-                resume_hint: Some(format_remote_resume_hint(url, world.session())),
+                resume_hint: Some(format_remote_resume_hint(
+                    url,
+                    world.session(),
+                    world.client().thread(),
+                )),
             };
         }
         // Offer local resume once there is persisted main-thread state.
@@ -8889,7 +9145,8 @@ impl ExitBanner {
             None => false,
         };
         ExitBanner {
-            resume_hint: resume_eligible.then(|| format_resume_hint(world.session())),
+            resume_hint: resume_eligible
+                .then(|| format_resume_hint(world.session(), world.client().thread())),
         }
     }
 
@@ -8902,7 +9159,7 @@ impl ExitBanner {
 
 /// Quote the endpoint and opaque session id for a shell, without exposing
 /// credentials in URL userinfo, query parameters, or fragments.
-fn format_remote_resume_hint(url: &str, session: &str) -> String {
+fn format_remote_resume_hint(url: &str, session: &str, thread: Option<i64>) -> String {
     fn quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -8919,8 +9176,11 @@ fn format_remote_resume_hint(url: &str, session: &str) -> String {
     } else {
         "\"$AJ_CONNECT_URL\"".to_string()
     };
+    let target = thread
+        .map(|id| format!(" --thread {id}"))
+        .unwrap_or_default();
     let mut hint = format!(
-        "Session: {session} (resume with: aj connect {endpoint} {})",
+        "Session: {session} (resume with: aj connect {endpoint} {}{target})",
         quote(session)
     );
     if !printable {
@@ -9174,7 +9434,7 @@ mod tests {
         let subject = session_subject(session, Some("fix-auth"));
         assert_eq!(subject, "fix-auth (gateway-host:remote-session)");
         assert_eq!(
-            selected_session_failure(session, Some("fix-auth"), "the host is busy", None),
+            selected_session_failure(session, Some("fix-auth"), "the host is busy", None, None),
             "Couldn't open fix-auth (gateway-host:remote-session): the host is busy. It remains \
              selected.",
             "local failures keep their local recovery wording",
@@ -9185,10 +9445,21 @@ mod tests {
                 Some("fix-auth"),
                 "the host is busy",
                 Some("http://gateway.example"),
+                None,
             ),
             "Couldn't open fix-auth (gateway-host:remote-session): the host is busy. It remains \
              selected. To return to it later, reconnect to http://gateway.example and select \
              session gateway-host:remote-session.",
+        );
+        assert!(
+            selected_session_failure(
+                session,
+                Some("thread #19"),
+                "unavailable",
+                Some("http://gateway.example"),
+                Some(19),
+            )
+            .contains("select thread #19 in session gateway-host:remote-session")
         );
     }
 
@@ -9795,15 +10066,24 @@ mod tests {
         let deadline = Instant::now() + SETTLE_DEADLINE;
         loop {
             fold_ready_frames(world);
+            if world.client().needs_reattach() {
+                reattach_for_host_state(world).await;
+            }
             let sessions = world.control.sessions().await.expect("session list");
             let row = sessions
                 .sessions
                 .iter()
                 .find(|entry| entry.id == world.session());
             let caught_up = row.is_some_and(|row| {
-                !row.working
-                    && world.client().applied_seq_for_test().unwrap_or(0)
-                        >= row.last_seq.unwrap_or(0)
+                let (working, last_seq) = match world.client().thread() {
+                    Some(id) => match row.threads.iter().find(|thread| thread.id == id) {
+                        Some(thread) => (thread.working, thread.last_seq),
+                        None => return false,
+                    },
+                    None => (row.working, row.last_seq),
+                };
+                !working
+                    && world.client().applied_seq_for_test().unwrap_or(0) >= last_seq.unwrap_or(0)
             });
             // Background tasks are judged from the client's own table, which
             // `TaskStart` and `TaskEnd` keep current: every task a turn launched
@@ -9846,13 +10126,17 @@ mod tests {
     async fn fold_until(world: &mut World, what: &str, seen: impl Fn(&World) -> bool) {
         let deadline = Instant::now() + SETTLE_DEADLINE;
         while !seen(world) {
+            if world.client().needs_reattach() {
+                reattach_for_host_state(world).await;
+                continue;
+            }
             let received = tokio::time::timeout_at(deadline.into(), world.stream_mut().recv());
             let received = received.await;
             let received = received.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
             let ControlFrame::Frame(frame) = received else {
                 panic!("the stream ended while waiting for {what}");
             };
-            let _ = world.directory.apply(frame);
+            let _ = world.apply_frame(frame);
         }
     }
 
@@ -9938,28 +10222,6 @@ mod tests {
     /// await.
     async fn shut_down(world: &World) {
         world.host().shutdown().await;
-    }
-
-    /// A resumed world plus the Shell and app the focus-change paths need.
-    async fn resumed_world_shell_app(
-        dir: &TempDir,
-        demo: &str,
-        session_id: &str,
-    ) -> (World, Rc<RefCell<Shell>>, AsyncApp, PipeWriter, WidgetRef) {
-        let world = resumed_world(dir, demo, session_id).await;
-        let shell = shell_for(&world);
-        let root: WidgetRef = to_widget_ref(Rc::clone(&shell));
-        let (reader, mut writer) = std::io::pipe().expect("pipe");
-        writer.write_all(b"\x1b[?c").expect("write DA1 reply");
-        let mut app = AsyncApp::new(
-            Vaxis::new(VaxisOptions::default()),
-            Box::new(TestTty::new()),
-            reader.into(),
-        );
-        app.init(Rc::clone(&root), Options::default())
-            .await
-            .expect("init");
-        (world, shell, app, writer, root)
     }
 
     /// A world resumed from `session_id`, reusing `dir`'s persistence so the
@@ -10432,16 +10694,19 @@ mod tests {
         let written = world.session().to_string();
         // Let the host go, so the resume below can take the session's lock.
         shut_down(&world).await;
-        // The session as a JSONL file under an id of its own, which is what
-        // an interrupted append tears.
-        let exported = persistence
-            .export_jsonl(&written, &dir.path().join("exported"))
-            .expect("export the session");
+        // A legacy append-only JSONL file is the format whose torn tail can
+        // be repaired. Versioned exports must instead remain complete.
         let session_id = "2000-01-01-00-00-00-000".to_string();
         let log_path = persistence
             .sessions_dir()
             .join(format!("{session_id}.jsonl"));
-        std::fs::copy(exported, &log_path).expect("a JSONL session");
+        let legacy: String = persistence
+            .read_entries(&written)
+            .unwrap()
+            .iter()
+            .map(|entry| serde_json::to_string(entry).unwrap() + "\n")
+            .collect();
+        std::fs::write(&log_path, legacy).expect("a legacy JSONL session");
 
         // Tear the last child's end record after its final response was
         // saved. Recovery must deliver that response, not rerun or fail it.
@@ -10679,7 +10944,7 @@ mod tests {
 
     /// `--tag` names the session a local run creates: the label lands on the
     /// created session, through the host's own create rather than beside it.
-    /// The session has no message yet, so the store holds nothing for it.
+    /// Naming remains draft metadata until the first prompt.
     #[tokio::test]
     async fn the_tag_flag_names_the_session_a_local_run_creates() {
         let dir = TempDir::new().expect("tempdir");
@@ -11058,7 +11323,7 @@ mod tests {
             .unwrap();
         resumed
             .startup
-            .get_mut(&session)
+            .get_mut(&(session.clone(), None))
             .unwrap()
             .launch
             .as_mut()
@@ -11297,13 +11562,16 @@ mod tests {
         install_unpaced_demo(&world, "streaming-text");
         persist_session(&mut world).await;
         if let Some(tag) = tag {
-            apply_tag_edit(
-                &mut world,
-                TagEdit {
-                    tag: Some(tag.to_string()),
-                },
-            )
-            .await;
+            world
+                .control
+                .command(
+                    world.session(),
+                    Command::Tag {
+                        tag: Some(tag.to_owned()),
+                    },
+                )
+                .await
+                .unwrap();
         }
         let id = world.session().to_string();
         // The host holds a live session's lock until it shuts down, so the id
@@ -11467,7 +11735,7 @@ mod tests {
             .await
             .expect("the directory after release");
         assert!(released.sessions.iter().any(|row| row.id == held));
-        let _ = world.directory.apply(aj_wire::Frame::List {
+        let _ = world.apply_frame(aj_wire::Frame::List {
             sessions: released.sessions,
             hosts: released.hosts,
         });
@@ -11565,7 +11833,7 @@ mod tests {
         .await;
         assert!(matches!(moved, Focus::Moved));
         assert!(
-            !world.startup.contains_key(&first),
+            !world.startup.keys().any(|(session, _)| session == &first),
             "a cached session with no startup work retained a stale obligation",
         );
         settle_pending_transition(&mut app, &shell, &mut world).await;
@@ -12135,10 +12403,7 @@ mod tests {
             Some(AjAction::HistoryOpen)
         );
         press(b"\x1ba").await;
-        assert_eq!(
-            shell.borrow().take_host_action(),
-            Some(AjAction::AgentPickerOpen)
-        );
+        assert_eq!(shell.borrow().take_host_action(), Some(AjAction::AgentView));
         assert_eq!(
             shell.borrow().view().editor.borrow().cursor(),
             (0, 0),
@@ -13004,13 +13269,8 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// A `reset` frame (a head switch this client did not make) leaves the
-    /// client owing a re-attach, and the re-attach rebuilds the transcript
-    /// under the new epoch without duplicating what it already had.
-    ///
-    /// The drive loop discharges the same obligation at the bottom of each
-    /// iteration. Nothing in phase 1 moves a head behind this client's back,
-    /// so the command below stands in for the second writer that will.
+    /// A peer reset leaves the client owing a re-attach. Re-reading the
+    /// authoritative thread must not duplicate its existing transcript.
     #[tokio::test]
     async fn a_reset_is_discharged_by_a_re_attach() {
         let dir = TempDir::new().expect("tempdir");
@@ -13020,25 +13280,13 @@ mod tests {
         let before = user_rows(&world);
         assert_eq!(before, vec!["seed"]);
 
-        let head = world
-            .handles()
-            .log
-            .lock()
-            .await
-            .head()
-            .cloned()
-            .expect("a persisted head");
+        let thread = world.client().thread();
         world
             .host()
-            .command(
-                world.session(),
-                Command::Head {
-                    target: HeadTarget::Entry(head),
-                    changes: Default::default(),
-                },
-            )
-            .await
-            .expect("the head switch is accepted");
+            .publish_live_frame_for_test(aj_wire::Frame::Reset {
+                session: world.session().to_owned(),
+                thread,
+            });
         fold_ready_frames(&mut world);
         assert!(
             world.client().needs_reattach(),
@@ -13179,7 +13427,7 @@ mod tests {
         assert!(
             main_notices(&world)
                 .iter()
-                .any(|text| text == "Reconnected to the session."),
+                .any(|text| text == "Reattached to the thread."),
             "the re-attach is surfaced: {:?}",
             main_notices(&world),
         );
@@ -13364,8 +13612,7 @@ mod tests {
         assert_eq!(caught, CatchUp::Caught, "the launch's block did not land");
         world.sync_working_directory();
         world.connection = Connection::Connected;
-        let session = world.session().to_string();
-        if let Some(startup) = world.startup.remove(&session) {
+        if let Some(startup) = world.startup.remove(&world.view_key()) {
             fold_selected_startup(&mut world, startup);
         }
         fold_attach_interruption(&mut world);
@@ -13442,7 +13689,7 @@ mod tests {
             let reattached = poll_for(|| {
                 notices_of(&chat.borrow())
                     .iter()
-                    .any(|text| text == "Reconnected to the session.")
+                    .any(|text| text == "Reattached to the thread.")
                     .then_some(())
             })
             .await;
@@ -13484,7 +13731,7 @@ mod tests {
         let task = register_bash_task(&mut world, "sleep 100").await;
         queue_follow_up(&world.handles().journal, AgentId::Main, "queued").await;
 
-        // Re-attach the focused session, the way the branch path does.
+        // Re-attach the focused session, the way the thread path does.
         reattach(&mut world, &shell).await.expect("re-attach");
 
         {
@@ -13567,7 +13814,7 @@ mod tests {
             chat.tasks(),
         );
         // The task notification arrived as a typed task-notification
-        // entry (not a user prompt), so navigation and export branch on
+        // entry (not a user prompt), so navigation and export fork on
         // it.
         assert!(
             entries
@@ -13949,7 +14196,7 @@ mod tests {
             toast_lines(&shell)
                 .iter()
                 .any(|toast| toast.contains("Can't steer")
-                    && toast.contains("while the session is loading")),
+                    && toast.contains("while the thread is loading")),
             "the refused steer was not surfaced: {:?}",
             toast_lines(&shell),
         );
@@ -14215,10 +14462,10 @@ mod tests {
             shell.borrow().take_command(),
             Some(CommandAction::OpenPromptHistory)
         );
-        handle_host_action(&mut world, &shell, AjAction::AgentPickerOpen).await;
+        handle_host_action(&mut world, &shell, AjAction::AgentView).await;
         assert_eq!(
             shell.borrow().take_command(),
-            Some(CommandAction::OpenAgentPicker)
+            Some(CommandAction::OpenAgentView)
         );
         shut_down(&world).await;
     }
@@ -14371,20 +14618,17 @@ mod tests {
         shell.borrow().attach_image(path.clone());
         let draft = shell.borrow().view().editor.borrow().expanded_text();
         shell.borrow().view().editor.borrow_mut().clear();
-        let ArmedSubmit::Branch { target, prompt } =
+        let ArmedSubmit::Fork { target, prompt } =
             submit_with_armed_anchor(&mut world, &shell, draft).await
         else {
-            panic!("valid image prompt resolves the branch");
+            panic!("valid image prompt resolves the thread");
         };
         std::fs::remove_file(path).unwrap();
         apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target,
-                prompt: Some(prompt),
-            },
+            FocusRequest::Fork { target, prompt },
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
@@ -15059,13 +15303,15 @@ mod tests {
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
         app.render(&root).expect("render");
-        writer.write_all(b"switch\r").expect("write query + enter");
-        for _ in 0..7 {
+        writer
+            .write_all(b"agent view\r")
+            .expect("write query + enter");
+        for _ in 0..11 {
             let event = app.next_input().await.expect("input event");
             app.handle_input(event);
         }
         let action = shell.borrow().take_command().expect("opener parked");
-        assert_eq!(action, CommandAction::OpenAgentPicker);
+        assert_eq!(action, CommandAction::OpenAgentView);
         assert_eq!(
             shell.borrow().overlays.borrow().depth(),
             1,
@@ -15096,7 +15342,7 @@ mod tests {
         app.render(&root).expect("render");
 
         // The palette kept focus: Enter re-parks the opener (still filtered to
-        // "switch"). Re-open the picker over the palette.
+        // "agent view"). Re-open the picker over the palette.
         writer.write_all(b"\r").expect("write enter");
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
@@ -15104,7 +15350,7 @@ mod tests {
             .borrow()
             .take_command()
             .expect("palette had focus and re-parked the opener");
-        assert_eq!(action, CommandAction::OpenAgentPicker);
+        assert_eq!(action, CommandAction::OpenAgentView);
         assert!(matches!(
             apply_command(&mut world, &shell, action).await,
             ActionEffect::OpenedOverlay
@@ -16167,6 +16413,7 @@ mod tests {
         let (redraw, _) = unbounded_channel();
         let mut login = None;
         let request = AuthPickerTarget {
+            thread: None,
             session: world.session().to_string(),
             host: credential_host(&world),
         }
@@ -16886,6 +17133,7 @@ mod tests {
         let mut login_session = None;
 
         let request = AuthPickerTarget {
+            thread: None,
             session: world.session().to_string(),
             host: credential_host(&world),
         }
@@ -17346,6 +17594,7 @@ mod tests {
         let before = stored_auth_bytes(&world.auth);
         *shell.borrow().auth_request.borrow_mut() = Some(
             AuthPickerTarget {
+                thread: None,
                 session: world.session().to_string(),
                 host: credential_host(&world),
             }
@@ -17427,6 +17676,7 @@ mod tests {
             let before = stored_auth_bytes(&world.auth);
             *shell.borrow().auth_request.borrow_mut() = Some(
                 AuthPickerTarget {
+                    thread: None,
                     session: world.session().to_string(),
                     host: credential_host(&world),
                 }
@@ -17752,7 +18002,7 @@ mod tests {
     }
 
     /// Full-log export is identical locally, over HTTP, and through the gateway,
-    /// even when a host branch is absent from the client's attached transcript.
+    /// even when a host thread is absent from the client's attached transcript.
     #[tokio::test]
     async fn export_html_parity_saves_the_full_host_log_on_the_client() {
         let Some(home) = isolated_test_home() else {
@@ -17761,23 +18011,44 @@ mod tests {
         let dir = TempDir::new().expect("host dir");
         let (mut local_world, local_shell) = world_and_shell(&dir, "streaming-text").await;
         install_unpaced_demo(&local_world, "streaming-text");
-        run_prompt(&mut local_world, "visible branch").await;
+        run_prompt(&mut local_world, "visible thread").await;
         let log = Arc::clone(&local_world.local.as_ref().unwrap().log);
         let head = log.lock().await.head().unwrap().to_string();
-        let sentinel = "host-only abandoned branch contents";
+        let sentinel = "host-only abandoned thread contents";
         run_prompt(&mut local_world, sentinel).await;
         let session = local_world.session().to_string();
-        local_world
+        let source = local_world.directory.focused_address().unwrap();
+        let fork = local_world
             .control
-            .command(
-                &session,
-                Command::Head {
-                    target: HeadTarget::Entry(head),
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Entry(head),
                     changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
                 },
             )
             .await
             .unwrap();
+        assert!(fork.incomplete.is_none());
+        let fork = fork.address;
+        let (mut app, _writer, _root) = app_over(&local_shell).await;
+        apply_focus_request(
+            &mut app,
+            &local_shell,
+            &mut local_world,
+            FocusRequest::ResumeThread(fork.clone()),
+        )
+        .await;
+        assert_eq!(
+            settle_pending_transition(&mut app, &local_shell, &mut local_world).await,
+            CatchUp::Caught
+        );
+        settle(&mut local_world).await;
         let expected = {
             let log = log.lock().await;
             assert!(
@@ -17785,7 +18056,8 @@ mod tests {
                     .unwrap()
                     .contains(sentinel)
             );
-            aj_app::export::render_session_html(&log.all())
+            let stored = aj_session::SessionLog::resume(&store_in(&dir), &session).unwrap();
+            aj_app::export::render_session_html(&stored.all())
         };
         let host = local_world.control.host().unwrap().clone();
         let server = crate::remote::RemoteServer::bind(
@@ -17804,7 +18076,26 @@ mod tests {
             let client_dir = TempDir::new().expect("client dir");
             let (mut world, shell) = connect_world_and_shell_at(&client_dir, &url, &[]).await;
             assert!(world.local.is_none());
-            assert_eq!(user_rows(&world), vec!["visible branch"]);
+            let address = aj_wire::ThreadAddress {
+                session: world.session().to_owned(),
+                thread: fork.thread,
+            };
+            let (mut app, _writer, _root) = app_over(&shell).await;
+            apply_focus_request(
+                &mut app,
+                &shell,
+                &mut world,
+                FocusRequest::ResumeThread(address),
+            )
+            .await;
+            assert_eq!(
+                settle_pending_transition(&mut app, &shell, &mut world).await,
+                CatchUp::Caught
+            );
+            assert_eq!(
+                user_rows(&world),
+                vec!["visible thread", "create alternative"]
+            );
             let actual = world.control.export_html(world.session()).await.unwrap();
             assert_eq!(actual.html, expected, "real adapter parity at {url}");
             assert!(!exports.exists(), "host rendering must not write an export");
@@ -18045,14 +18336,14 @@ mod tests {
         app.handle_input(event);
         let _ = shell.borrow_mut().draw(&full_draw_ctx());
         assert!(shell.borrow().view().branch_anchor.borrow().is_none());
-        assert_eq!(toast_lines(&shell), vec!["Branch cancelled."]);
+        assert_eq!(toast_lines(&shell), vec!["Fork cancelled."]);
         assert!(
             !transcript.borrow().is_following_tail(),
-            "branch cancellation preserves detached follow state"
+            "thread cancellation preserves detached follow state"
         );
         assert!(
             !transcript.borrow().is_at_bottom(),
-            "branch cancellation preserves the historical viewport"
+            "thread cancellation preserves the historical viewport"
         );
 
         writer.write_all(b"\x1b").expect("write second esc");
@@ -18331,7 +18622,7 @@ mod tests {
                         .await
                         .expect("caught local session exposes its handles");
                     world.connection = Connection::Connected;
-                    complete_pending_transition(app, shell, world).await;
+                    complete_pending_transition(app, shell, world);
                     return CatchUp::Caught;
                 }
                 ResumeAdvance::Settled { mut state, caught } => {
@@ -18771,7 +19062,7 @@ mod tests {
         other.id = "another-session".into();
         other.working = true;
         rows.push(other);
-        let _ = world.directory.apply(aj_wire::Frame::List {
+        let _ = world.apply_frame(aj_wire::Frame::List {
             sessions: rows,
             hosts: vec![],
         });
@@ -18879,7 +19170,7 @@ mod tests {
                 // the first epoch continues from the client's position.
                 if step != 1 {
                     let fresh = block_fresh(world.session(), epoch);
-                    let _ = world.directory.apply(serde_json::from_str(&fresh).unwrap());
+                    let _ = world.apply_frame(serde_json::from_str(&fresh).unwrap());
                 }
                 let _ = world
                     .directory
@@ -18899,7 +19190,7 @@ mod tests {
                     let commits =
                         aj_app::test_support::commit_frames(&session, epoch, image_entries(data));
                     for commit in commits {
-                        let _ = world.directory.apply(commit);
+                        let _ = world.apply_frame(commit);
                     }
                     image_entry(&world.chat)
                 };
@@ -19072,6 +19363,7 @@ mod tests {
         let mut stream = world
             .host()
             .attach(&[AttachRequest {
+                thread: None,
                 session: world.session().to_string(),
                 cursor: None,
             }])
@@ -19141,6 +19433,7 @@ mod tests {
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         fold_ready_frames(&mut world);
         let mut frame = aj_wire::Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: world.session().into(),
             epoch: world.client().cursor().unwrap().epoch,
@@ -19162,7 +19455,7 @@ mod tests {
             task_notifications: Vec::new(),
             draft_context: None,
         };
-        let _ = world.directory.apply(frame.clone());
+        let _ = world.apply_frame(frame.clone());
         assert!(!world.client().working());
         assert!(!world.client().rebuilding());
         assert!(sync_status(&world), "an active idle goal needs clock ticks");
@@ -19199,14 +19492,15 @@ mod tests {
             *opens_block = true;
             *epoch = "rebuilt-goal".into();
         }
-        let _ = world.directory.apply(frame.clone());
+        let _ = world.apply_frame(frame.clone());
         assert!(world.client().rebuilding());
         sync_status(&world);
         assert!(!world.status.borrow().goal_running);
         assert!(footer_row(&shell).contains("Pursuing goal (1m)"));
         let fresh = aj_app::test_support::fresh_block(world.session(), "rebuilt-goal");
-        let _ = world.directory.apply(fresh);
-        let _ = world.directory.apply(aj_wire::Frame::CaughtUp {
+        let _ = world.apply_frame(fresh);
+        let _ = world.apply_frame(aj_wire::Frame::CaughtUp {
+            thread: None,
             session: world.session().into(),
             epoch: "rebuilt-goal".into(),
             last_seq: 0,
@@ -19223,7 +19517,7 @@ mod tests {
             *opens_block = false;
             goal.as_mut().unwrap().status = GoalStatus::Paused;
         }
-        let _ = world.directory.apply(frame);
+        let _ = world.apply_frame(frame);
         assert!(!sync_status(&world));
         let mut ctx = EventContext::new();
         line.borrow_mut().handle_event(&mut ctx, &Event::Tick);
@@ -19237,6 +19531,7 @@ mod tests {
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         fold_ready_frames(&mut world);
         let frame = aj_wire::Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: world.session().into(),
             epoch: world.client().cursor().unwrap().epoch,
@@ -19251,7 +19546,7 @@ mod tests {
             task_notifications: Vec::new(),
             draft_context: None,
         };
-        let _ = world.directory.apply(frame);
+        let _ = world.apply_frame(frame);
         for action in [
             CommandAction::OpenOracleModelSelector,
             CommandAction::OpenOracleThinkingSelector,
@@ -19296,7 +19591,7 @@ mod tests {
             };
             host_delegates(&mut world, AgentId::Sub(n), start).await;
         }
-        apply_command(&mut world, &shell, CommandAction::OpenAgentPicker).await;
+        apply_command(&mut world, &shell, CommandAction::OpenAgentView).await;
         focus_overlay(&mut app, &root);
         let page = top_overlay_rows(&shell).join("\n");
         for label in ["agent 3", "agent 5", "agent(oracle) 7"] {
@@ -19368,7 +19663,7 @@ mod tests {
         };
         *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
             "historical-message".into(),
-            Some(aj_wire::BranchSettings {
+            Some(aj_wire::ThreadSettings {
                 oracle_model: Some(selection.clone()),
                 oracle_thinking: Some("high".into()),
                 ..Default::default()
@@ -20284,10 +20579,38 @@ mod tests {
             panic!("an event is announced, not stored");
         };
         let journal = world.handles().journal.clone();
-        let store = |log: &mut aj_session::SessionLog| {
-            aj_app::test_support::store_as_agent(log, agent, entry.clone())
-        };
-        let stored = journal.record(store).await;
+        let stored = journal
+            .record(|log| match agent {
+                AgentId::Sub(n) if log.latest_leaf(agent).is_none() => {
+                    let at = log
+                        .head()
+                        .cloned()
+                        .expect("a child starts at its main thread");
+                    let aj_session::LogEntryKind::SubAgentSpawn {
+                        task,
+                        tool_name,
+                        call_id,
+                        background,
+                        settings,
+                        inherit_context,
+                    } = &entry
+                    else {
+                        panic!("a fixture child starts with its spawn record");
+                    };
+                    log.append_subagent_spawn(
+                        n,
+                        at,
+                        task,
+                        tool_name,
+                        call_id.as_deref(),
+                        *background,
+                        settings,
+                        *inherit_context,
+                    )
+                }
+                _ => log.append(agent, entry.clone()),
+            })
+            .await;
         let stored = stored.expect("the session takes the entry");
         let seq = stored.seq;
         let given = |world: &World| world.client().applied_seq_for_test() >= Some(seq);
@@ -20464,14 +20787,14 @@ mod tests {
         assert_eq!(snapshot.active, AgentId::Main);
     }
 
-    /// The `OpenAgentPicker` command opens the picker overlay from the
+    /// The `OpenAgentView` command opens the picker overlay from the
     /// host path.
     #[tokio::test]
     async fn open_agent_picker_command_opens_the_overlay() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         seed_sub_and_task(&mut world).await;
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenAgentPicker).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenAgentView).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         assert!(shell.borrow().overlays.borrow().is_open());
     }
@@ -20933,7 +21256,7 @@ mod tests {
         );
     }
 
-    /// The branch hint reaches the screen through the loop and the composed
+    /// The thread hint reaches the screen through the loop and the composed
     /// layout: with an anchor armed, one real drive iteration reconciles the
     /// editor chrome and the painted frame carries the hint. Read off the
     /// paint rather than the widget, so a hint the layout does not draw fails
@@ -20965,7 +21288,7 @@ mod tests {
         assert!(matches!(exit, SessionExit::Quit), "EOF quit the loop");
 
         let painted = painted_rows(&shell, 100, 40).join("\n");
-        for part in ["branching", "type a message", "cancels"] {
+        for part in ["forking", "type a message", "cancels"] {
             assert!(
                 painted.contains(part),
                 "the painted frame says {part:?}: {painted}",
@@ -20973,7 +21296,7 @@ mod tests {
         }
     }
 
-    /// Esc typed at the real terminal, through the real loop: the branch is
+    /// Esc typed at the real terminal, through the real loop: the thread is
     /// disarmed, the cancel toast is painted, the standing hint is gone from
     /// the chrome, and the transcript gained nothing. Every wire in the
     /// path is live here, from the key bytes to the composed frame.
@@ -21004,15 +21327,15 @@ mod tests {
 
         assert!(
             shell.borrow().view().branch_anchor.borrow().is_none(),
-            "the typed Esc disarmed the branch",
+            "the typed Esc disarmed the thread",
         );
         let painted = painted_rows(&shell, 100, 40).join("\n");
         assert!(
-            painted.contains("Branch cancelled."),
+            painted.contains("Fork cancelled."),
             "the cancel is toasted onto the frame: {painted}",
         );
         assert!(
-            !painted.contains("branching"),
+            !painted.contains("forking"),
             "and the standing hint is gone with the mode: {painted}",
         );
         assert_eq!(
@@ -21032,7 +21355,7 @@ mod tests {
         let id = register_bash_task(&mut world, "cargo build").await;
         seed_sub_and_task(&mut world).await;
         assert!(matches!(
-            apply_command(&mut world, &shell, CommandAction::OpenAgentPicker).await,
+            apply_command(&mut world, &shell, CommandAction::OpenAgentView).await,
             ActionEffect::OpenedOverlay
         ));
         focus_overlay(&mut app, &root);
@@ -21572,6 +21895,344 @@ mod tests {
         settle(world).await;
     }
 
+    #[tokio::test]
+    async fn session_rows_always_open_main_and_names_follow_the_row_scope() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell, mut app, _writer, _root) =
+            world_shell_app(&dir, "streaming-text", default_layers()).await;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "original work").await;
+        refresh_browser_directory(&mut world).await;
+        let main = world.directory.focused_address().unwrap();
+        let epoch = world.client().cursor().unwrap().epoch;
+        apply_tag_edit(
+            &mut world,
+            TagEdit {
+                tag: Some("auth fix".into()),
+            },
+        )
+        .await;
+        refresh_browser_directory(&mut world).await;
+        pin_sidebar_open(&shell);
+        sync_sidebar(&world, &shell);
+        assert_eq!(shell.borrow().sidebar.borrow().rows.len(), 1);
+        assert!(!shell.borrow().sidebar.borrow().rows[0].fork);
+        assert_eq!(focused_tag(&world).as_deref(), Some("auth fix"));
+        let head = world.handles().journal.lock().await.head().unwrap().clone();
+        install_unpaced_demo(&world, "streaming-text");
+        branch_focused_session(
+            &mut app,
+            &shell,
+            &mut world,
+            ForkPoint::Entry(head),
+            "fork work".to_owned().into(),
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        settle(&mut world).await;
+        refresh_browser_directory(&mut world).await;
+        sync_sidebar(&world, &shell);
+        let fork = world.directory.focused_address().unwrap();
+        assert_ne!(main, fork);
+        {
+            let shell = shell.borrow();
+            let sidebar = shell.sidebar.borrow();
+            assert_eq!(sidebar.rows.len(), 2);
+            assert_eq!(sidebar.rows[0].thread, Some(main.thread));
+            assert_eq!(sidebar.rows[0].tag.as_deref(), Some("auth fix"));
+            assert!(!sidebar.rows[0].fork);
+            assert_eq!(sidebar.rows[1].thread, Some(fork.thread));
+            assert!(sidebar.rows[1].fork && sidebar.rows[1].focused);
+            assert!(
+                sidebar.rows[1].tag.is_none(),
+                "unnamed means no invented name"
+            );
+        }
+        apply_tag_edit(
+            &mut world,
+            TagEdit {
+                tag: Some("retry handling".into()),
+            },
+        )
+        .await;
+        refresh_browser_directory(&mut world).await;
+        assert_eq!(focused_tag(&world).as_deref(), Some("retry handling"));
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::Resume(main.session.clone()),
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        assert_eq!(world.directory.focused_address(), Some(main.clone()));
+        assert_eq!(world.client().cursor().unwrap().epoch, epoch);
+        assert_eq!(focused_tag(&world).as_deref(), Some("auth fix"));
+        let saved = world.control.sessions().await.unwrap();
+        let _ = world.apply_frame(aj_wire::Frame::List {
+            sessions: Vec::new(),
+            hosts: Vec::new(),
+        });
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadTag).await;
+        assert!(matches!(effect, ActionEffect::Redraw));
+        assert!(
+            !shell.borrow().overlays.borrow().is_open(),
+            "unknown thread scope must not guess which name to edit"
+        );
+        let _ = world.apply_frame(aj_wire::Frame::List {
+            sessions: saved.sessions,
+            hosts: saved.hosts,
+        });
+        apply_tag_edit(
+            &mut world,
+            TagEdit {
+                tag: Some("session renamed".into()),
+            },
+        )
+        .await;
+        let listing = world.control.sessions().await.unwrap();
+        let row = listing
+            .sessions
+            .iter()
+            .find(|row| row.id == main.session)
+            .unwrap();
+        assert_eq!(row.tag.as_deref(), Some("session renamed"));
+        assert_eq!(
+            row.threads
+                .iter()
+                .find(|thread| thread.id == fork.thread)
+                .unwrap()
+                .tag
+                .as_deref(),
+            Some("retry handling")
+        );
+        world
+            .control
+            .thread_command(&main, Command::Archive { archived: true })
+            .await
+            .unwrap();
+        refresh_browser_directory(&mut world).await;
+        let other = world
+            .control
+            .create(None, None, None, None, None)
+            .await
+            .unwrap();
+        apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(other)).await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        assert!(!world.directory.is_thread_attached(&main));
+        sync_sidebar(&world, &shell);
+        let kept_parent = shell.borrow().sidebar.borrow().rows.iter().any(|row| {
+            row.id == main.session && row.thread == Some(main.thread) && !row.fork && row.archived
+        });
+        assert!(
+            kept_parent,
+            "a visible fork retains its archived main row as context"
+        );
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn a_prepared_fork_cannot_rename_its_source() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "source prompt").await;
+        let before = world.control.sessions().await.unwrap().sessions;
+        let head = world.handles().journal.lock().await.head().unwrap().clone();
+        arm_branch(&shell.borrow().view().branch_anchor, head);
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadTag).await;
+        assert!(matches!(effect, ActionEffect::Redraw));
+        assert!(!shell.borrow().overlays.borrow().is_open());
+        assert!(
+            toast_lines(&shell)
+                .iter()
+                .any(|text| text.contains("first prompt"))
+        );
+        let after = world.control.sessions().await.unwrap().sessions;
+        assert_eq!(before[0].threads, after[0].threads);
+        assert_eq!(before[0].tag, after[0].tag);
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn a_parked_draft_keeps_its_editor_when_submitted_then_retired_elsewhere() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        let session = world.session().to_owned();
+        let original = shell.borrow().view();
+        original.editor.borrow_mut().set_text("unsent draft");
+        let other = world
+            .control
+            .create(None, None, None, None, None)
+            .await
+            .unwrap();
+        let (mut app, _writer, _root) = app_over(&shell).await;
+        apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(other)).await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        world
+            .control
+            .command(
+                &session,
+                Command::Tag {
+                    tag: Some("named elsewhere".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            world
+                .directory
+                .client_for(&session)
+                .unwrap()
+                .thread()
+                .is_none()
+        );
+        world
+            .control
+            .command(
+                &session,
+                Command::Prompt {
+                    agent: AgentId::Main,
+                    content: vec![UserContent::text("submitted elsewhere")],
+                },
+            )
+            .await
+            .unwrap();
+        fold_until(&mut world, "background draft binding", |world| {
+            world
+                .directory
+                .client_for(&session)
+                .unwrap()
+                .thread()
+                .is_some()
+        })
+        .await;
+        let address = world
+            .directory
+            .client_for(&session)
+            .unwrap()
+            .address()
+            .unwrap();
+        world
+            .control
+            .thread_command(&address, Command::Archive { archived: true })
+            .await
+            .unwrap();
+        let listing = world.control.sessions().await.unwrap();
+        let _ = world.apply_frame(aj_wire::Frame::List {
+            sessions: listing.sessions,
+            hosts: listing.hosts,
+        });
+        assert!(
+            !world.directory.is_thread_attached(&address),
+            "the thread retired before the shell synchronized its parked view"
+        );
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::ResumeThread(address),
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        assert!(Rc::ptr_eq(&original, &shell.borrow().view()));
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "unsent draft");
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn draft_adoption_and_sibling_focus_preserve_each_editor_and_runtime() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        let original_view = shell.borrow().view();
+        assert!(world.client().thread().is_none());
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "create the initial thread").await;
+        let original = world
+            .directory
+            .focused_address()
+            .expect("creation resolved its address");
+        let epoch = world.client().cursor().unwrap().epoch;
+        shell.borrow_mut().select_session(&world);
+        assert!(Rc::ptr_eq(&original_view, &shell.borrow().view()));
+        original_view
+            .editor
+            .borrow_mut()
+            .set_text("original unsent text");
+        let at = world.handles().journal.lock().await.head().unwrap().clone();
+        let fork = world
+            .control
+            .fork(
+                &original,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Entry(at),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fork.incomplete.is_none());
+        let fork = fork.address;
+        install_busy_script(world.handles());
+        assert!(handle_submit(&mut world, "keep source running".into()).await);
+        fold_ready_frames(&mut world);
+        assert!(world.client().working());
+        original_view
+            .editor
+            .borrow_mut()
+            .set_text("original unsent text");
+        let (mut app, _writer, _root) = app_over(&shell).await;
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::ResumeThread(fork.clone()),
+        )
+        .await;
+        assert_eq!(
+            settle_pending_transition(&mut app, &shell, &mut world).await,
+            CatchUp::Caught
+        );
+        assert_eq!(world.client().address(), Some(fork));
+        assert!(!Rc::ptr_eq(&original_view, &shell.borrow().view()));
+        shell
+            .borrow()
+            .view()
+            .editor
+            .borrow_mut()
+            .set_text("fork unsent text");
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::ResumeThread(original.clone()),
+        )
+        .await;
+        assert_eq!(
+            settle_pending_transition(&mut app, &shell, &mut world).await,
+            CatchUp::Caught
+        );
+        assert_eq!(world.client().address(), Some(original));
+        assert_eq!(world.client().cursor().unwrap().epoch, epoch);
+        assert!(Rc::ptr_eq(&original_view, &shell.borrow().view()));
+        assert_eq!(
+            shell.borrow().view().editor.borrow().text(),
+            "original unsent text"
+        );
+        assert!(
+            world.client().working(),
+            "navigation left the source running"
+        );
+        cancel_viewed_turn(&mut world).await;
+        settle(&mut world).await;
+        shut_down(&world).await;
+    }
+
     /// The `NewSession` command parks a new-session request while idle; the
     /// drive loop turns that into `SessionExit::New`.
     #[tokio::test]
@@ -21601,7 +22262,7 @@ mod tests {
 
         // The selector opens read-only mid-turn.
         assert!(matches!(
-            apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await,
+            apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await,
             ActionEffect::OpenedOverlay
         ));
         assert!(
@@ -21667,57 +22328,6 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// The session tree opens read-only even mid-turn (the branch switch it
-    /// leads to is refused at confirm time, not by refusing to open).
-    #[tokio::test]
-    async fn session_tree_opens_mid_turn() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-        handle_submit(&mut world, "go".to_string()).await;
-        fold_ready_frames(&mut world);
-        assert!(world.client().working(), "busy");
-
-        assert!(matches!(
-            apply_command(&mut world, &shell, CommandAction::OpenSessionTree).await,
-            ActionEffect::OpenedOverlay
-        ));
-        assert!(
-            shell.borrow().overlays.borrow().is_open(),
-            "the tree opens read-only mid-turn"
-        );
-        assert!(
-            !main_notices(&world)
-                .iter()
-                .any(|n| n.contains("open the session tree")),
-            "no open-time refusal notice: {:?}",
-            main_notices(&world)
-        );
-
-        // Settle the turn so teardown is clean.
-        cancel_viewed_turn(&mut world).await;
-        settle(&mut world).await;
-        shut_down(&world).await;
-    }
-
-    /// While idle the session tree opens read-only, listing the current
-    /// session's single branch (its first user message).
-    #[tokio::test]
-    async fn session_tree_opens_and_lists_the_branch_when_idle() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-        install_unpaced_demo(&world, "streaming-text");
-        run_prompt(&mut world, "tree branch prompt").await;
-
-        assert!(matches!(
-            apply_command(&mut world, &shell, CommandAction::OpenSessionTree).await,
-            ActionEffect::OpenedOverlay
-        ));
-        assert!(
-            shell.borrow().overlays.borrow().is_open(),
-            "the tree overlay opened"
-        );
-    }
-
     /// The toast stack renders ABOVE an open session overlay: the busy-refuse
     /// keeps the overlay open, so the toast must float over it (z above the
     /// scrim/overlay) rather than being suppressed like the quit hint.
@@ -21725,17 +22335,17 @@ mod tests {
     async fn toast_stack_renders_over_an_open_overlay() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-        apply_command(&mut world, &shell, CommandAction::OpenSessionTree).await;
+        apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(
             shell.borrow().overlays.borrow().is_open(),
             "the overlay is open"
         );
         shell
             .borrow()
-            .show_toast("Can't switch branches while work is running.");
+            .show_toast("Can't switch threads while work is running.");
         let body = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
         assert!(
-            body.contains("Session tree"),
+            body.contains("Switch thread"),
             "the overlay is drawn: {body}"
         );
         assert!(
@@ -21746,7 +22356,7 @@ mod tests {
 
     async fn refresh_browser_directory(world: &mut World) {
         let directory = world.control.sessions().await.expect("host directory");
-        let _ = world.directory.apply(aj_wire::Frame::List {
+        let _ = world.apply_frame(aj_wire::Frame::List {
             sessions: directory.sessions,
             hosts: directory.hosts,
         });
@@ -21778,7 +22388,7 @@ mod tests {
         run_prompt(&mut world, "current session prompt").await;
 
         refresh_browser_directory(&mut world).await;
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
         let scan = shell
@@ -21816,9 +22426,10 @@ mod tests {
         assert!(
             matches!(
                 shell.borrow().take_session_request(),
-                Some(SessionRequest::Resume(id)) if id == alpha
+                Some(SessionRequest::ResumeThread(address)) if address.session == alpha
+                    && Some(address.thread) == main_thread_id(&world, &alpha)
             ),
-            "confirming a different session parks a resume for its id"
+            "confirming a session row selects its original main thread"
         );
         assert!(
             !shell.borrow().overlays.borrow().is_open(),
@@ -21849,7 +22460,7 @@ mod tests {
             .expect("archive the session on disk");
 
         refresh_browser_directory(&mut world).await;
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
         let scan = shell
@@ -21868,7 +22479,7 @@ mod tests {
             listed(&shell),
         );
 
-        let chord = action_id_bytes(aj_app::keybindings::ACTION_SESSION_TOGGLE_ARCHIVED);
+        let chord = action_id_bytes(aj_app::keybindings::ACTION_THREAD_TOGGLE_ARCHIVED);
         writer.write_all(&chord).expect("the toggle chord");
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
@@ -21924,7 +22535,7 @@ mod tests {
 
         // Confirm the pre-selected current row through the real input parser.
         refresh_browser_directory(&mut world).await;
-        apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         focus_overlay(&mut app, &root);
         let scan = shell.borrow().take_session_scan().expect("scan parked");
         fill_browser_previews(&world, &scan).await;
@@ -21932,12 +22543,20 @@ mod tests {
         writer.write_all(b"\r").expect("enter on the current row");
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
-        let Some(SessionRequest::Resume(session)) = shell.borrow().take_session_request() else {
+        let Some(SessionRequest::ResumeThread(address)) = shell.borrow().take_session_request()
+        else {
             panic!("confirming the current row must reach the frontend");
         };
-        assert_eq!(session, world.session());
+        assert_eq!(address.session, world.session());
+        assert_eq!(Some(address.thread), world.client().thread());
         assert!(matches!(
-            apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(session)).await,
+            apply_focus_request(
+                &mut app,
+                &shell,
+                &mut world,
+                FocusRequest::ResumeThread(address)
+            )
+            .await,
             Focus::Same
         ));
         assert!(
@@ -21950,7 +22569,7 @@ mod tests {
         );
 
         // Re-open and Esc: cancels without parking a switch.
-        apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         focus_overlay(&mut app, &root);
         shell.borrow().take_session_scan();
         writer.write_all(b"\x1b").expect("esc");
@@ -22017,7 +22636,10 @@ mod tests {
 
         assert_eq!(
             ExitBanner::collect(&world).await.resume_hint,
-            Some(format!("Session: {beta} (resume with: aj continue {beta})")),
+            Some(format!(
+                "Session: {beta} (resume with: aj continue '{beta}' --thread {})",
+                world.client().thread().unwrap()
+            )),
         );
 
         // A fresh session's transcript is empty, but its seeded settings
@@ -22043,7 +22665,7 @@ mod tests {
         assert_eq!(
             ExitBanner::collect(&world).await.resume_hint,
             Some(format!(
-                "Session: {fresh} (resume with: aj continue {fresh})"
+                "Session: {fresh} (resume with: aj continue '{fresh}')"
             )),
         );
         shut_down(&world).await;
@@ -22084,7 +22706,7 @@ mod tests {
             let old_count = held.len();
             let observed = Rc::clone(&shell);
             let (exit, (armed, edited, cancelled)) = crate::remote::tests::bounded(
-                "branch preparation without host access",
+                "thread preparation without host access",
                 drive_until(&mut world, &shell, move |mut writer| async move {
                     writer.write_all(b"\tb").unwrap();
                     let armed = settled(Duration::from_secs(3), || {
@@ -22176,21 +22798,6 @@ mod tests {
         }
     }
 
-    /// The clean-rebuild branch confirmation distinguishes the `b`-submit
-    /// flow (a prompt is handed off) from a tree-view switch (a bare head
-    /// move).
-    #[test]
-    fn branch_switch_notice_distinguishes_b_flow_from_tree_switch() {
-        assert_eq!(
-            branch_switch_notice(true),
-            "Branched the session from an earlier message."
-        );
-        assert_eq!(
-            branch_switch_notice(false),
-            "Switched to the selected branch."
-        );
-    }
-
     #[tokio::test]
     async fn branch_refusal_retains_edits_and_cancel_or_rearm_discards_only_the_draft() {
         let dir = TempDir::new().expect("tempdir");
@@ -22247,7 +22854,7 @@ mod tests {
             branch_settings(&shell).unwrap().thinking.as_deref(),
             Some("high")
         );
-        let ArmedSubmit::Branch { target, prompt } =
+        let ArmedSubmit::Fork { target, prompt } =
             submit_with_armed_anchor(&mut world, &shell, "keep my prompt".into()).await
         else {
             panic!("submit")
@@ -22255,7 +22862,7 @@ mod tests {
         // Work can begin after the client's idle check but before the host
         // accepts the head change. A refused command must retain both edits.
         let task = register_bash_task(&mut world, "sleep 100").await;
-        branch_focused_session(&mut app, &shell, &mut world, target, Some(prompt)).await;
+        branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
         assert_eq!(world.handles().log.lock().await.head(), Some(&old_head));
         assert_eq!(
             shell.borrow().view().editor.borrow().text(),
@@ -22310,12 +22917,12 @@ mod tests {
             std::fs::read_to_string(&project_path)
                 .unwrap()
                 .contains("high"),
-            "cancelling a branch does not undo an intentional default"
+            "cancelling a thread does not undo an intentional default"
         );
         shut_down(&world).await;
     }
 
-    /// While a branch is armed the editor chrome carries the standing hint:
+    /// While a thread is armed the editor chrome carries the standing hint:
     /// the mode, what it wants, and how to leave it. Arming is a mode the
     /// user stays in, so the hint stands for as long as the mode does rather
     /// than expiring like a toast or settling into the transcript. Disarming
@@ -22328,14 +22935,14 @@ mod tests {
 
         sync_editor_chrome(&world, &shell);
         assert!(
-            !editor_top_bar_text(&shell).contains("branching"),
+            !editor_top_bar_text(&shell).contains("forking"),
             "no hint before arming"
         );
 
         arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
         sync_editor_chrome(&world, &shell);
         let armed = editor_top_bar_text(&shell);
-        for part in ["branching", "type a message", "cancels"] {
+        for part in ["forking", "type a message", "cancels"] {
             assert!(
                 armed.contains(part),
                 "armed: the chrome says {part:?}: {armed}",
@@ -22350,7 +22957,7 @@ mod tests {
         shell.borrow().disarm_branch();
         sync_editor_chrome(&world, &shell);
         assert!(
-            !editor_top_bar_text(&shell).contains("branching"),
+            !editor_top_bar_text(&shell).contains("forking"),
             "disarming clears the hint"
         );
     }
@@ -22383,7 +22990,7 @@ mod tests {
         assert_eq!(
             editor.borrow().text(),
             "my unsent draft",
-            "up recalls the draft the branch prefill would have discarded"
+            "up recalls the draft the thread prefill would have discarded"
         );
     }
 
@@ -22424,7 +23031,7 @@ mod tests {
         );
         assert_eq!(
             toast_lines(&shell),
-            vec!["Branch cancelled."],
+            vec!["Fork cancelled."],
             "the cancel is a completed client action, so it toasts",
         );
         assert_eq!(
@@ -22439,9 +23046,9 @@ mod tests {
         );
     }
 
-    /// Steer and dequeue are refused while a branch anchor is armed, keeping
+    /// Steer and dequeue are refused while a thread anchor is armed, keeping
     /// the anchor and the editor draft intact (both are incoherent with a
-    /// pending branch). The refusal is a completed client gesture, so it
+    /// pending thread). The refusal is a completed client gesture, so it
     /// toasts rather than folding into a transcript it never reached.
     #[tokio::test]
     async fn steer_and_dequeue_refused_while_branch_armed() {
@@ -22453,18 +23060,18 @@ mod tests {
             .view()
             .editor
             .borrow_mut()
-            .set_text("branch draft");
+            .set_text("thread draft");
         {
             let sh = shell.borrow();
             arm_branch(&sh.view().branch_anchor, "m1".to_string());
         }
         // Steer is refused: the editor keeps its draft and the anchor stays.
         assert!(handle_host_action(&mut world, &shell, AjAction::Steer).await);
-        assert_eq!(shell.borrow().view().editor.borrow().text(), "branch draft");
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "thread draft");
         assert!(shell.borrow().view().branch_anchor.borrow().is_some());
         // Dequeue is refused the same way.
         assert!(handle_host_action(&mut world, &shell, AjAction::Dequeue).await);
-        assert_eq!(shell.borrow().view().editor.borrow().text(), "branch draft");
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "thread draft");
         assert!(shell.borrow().view().branch_anchor.borrow().is_some());
 
         let toasts = toast_lines(&shell);
@@ -22472,7 +23079,7 @@ mod tests {
             assert!(
                 toasts
                     .iter()
-                    .any(|t| t.contains(&format!("Can't {what} while branching"))),
+                    .any(|t| t.contains(&format!("Can't {what} while forking"))),
                 "the {what} refusal toasts: {toasts:?}",
             );
         }
@@ -22513,99 +23120,8 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// A submit while busy (here a live turn) is refused with a toast, keeping
-    /// the anchor and restoring the editor text the submit cleared, and spawns
-    /// no rebuild or new turn.
-    #[tokio::test]
-    async fn busy_submit_refused_toasts_keeps_anchor_and_restores_text() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-        // Start a turn so the session is busy.
-        handle_submit(&mut world, "first".to_string()).await;
-        fold_ready_frames(&mut world);
-        assert!(world.client().working(), "a turn is in flight");
-        {
-            let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
-        }
-        let outcome = submit_with_armed_anchor(&mut world, &shell, "edited".to_string()).await;
-        assert!(matches!(outcome, ArmedSubmit::Stay));
-        assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
-            "the anchor is kept on a busy submit"
-        );
-        assert_eq!(
-            shell.borrow().view().editor.borrow().text(),
-            "edited",
-            "the text is restored into the editor"
-        );
-        assert!(
-            crate::toasts::toast_texts(&shell.borrow().toasts)
-                .iter()
-                .any(|m| m.contains("Can't branch while work is running")),
-            "the refusal raises the branch toast: {:?}",
-            crate::toasts::toast_texts(&shell.borrow().toasts),
-        );
-        // Settle the turn so the teardown below is clean.
-        cancel_viewed_turn(&mut world).await;
-        settle(&mut world).await;
-        let prompts: Vec<String> = world
-            .chat
-            .borrow()
-            .transcript(AgentId::Main)
-            .expect("main transcript")
-            .entries()
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EntryKind::User(u) => Some(u.joined_text()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            prompts,
-            vec!["first"],
-            "the refused submit never reached the host",
-        );
-        shut_down(&world).await;
-    }
-
-    /// A submit while a background bash task runs (no turn in flight) is
-    /// refused the same way: a toast, the anchor kept, the text restored, and
-    /// no branch resolved. This is the case the removed two-step
-    /// background-task confirm used to cover.
-    #[tokio::test]
-    async fn background_task_submit_refused_toasts_keeps_anchor() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-        install_unpaced_demo(&world, "streaming-text");
-        run_prompt(&mut world, "seed").await;
-        assert!(!world.client().working(), "no turn in flight");
-        let task = register_bash_task(&mut world, "sleep 100").await;
-        {
-            let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
-        }
-        let outcome = submit_with_armed_anchor(&mut world, &shell, "edited".to_string()).await;
-        assert!(matches!(outcome, ArmedSubmit::Stay));
-        assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
-            "the anchor is kept on a background-task submit"
-        );
-        assert_eq!(shell.borrow().view().editor.borrow().text(), "edited");
-        assert!(
-            crate::toasts::toast_texts(&shell.borrow().toasts)
-                .iter()
-                .any(|m| m.contains("Can't branch while work is running")),
-            "the refusal raises the branch toast"
-        );
-        world
-            .handles()
-            .task_registry
-            .set_status(task, aj_agent::tool::TaskStatus::Killed);
-    }
-
     /// Submitting with an anchor armed on a persisted user message resolves to
-    /// a branch exit naming that message as the one to branch before, so the
+    /// a thread exit naming that message as the one to fork before, so the
     /// host moves the head to its parent, carrying the edited prompt. The
     /// anchor remains client-owned until the host accepts the switch.
     #[tokio::test]
@@ -22649,9 +23165,9 @@ mod tests {
             arm_branch(&sh.view().branch_anchor, message_id);
         }
         match submit_with_armed_anchor(&mut world, &shell, "edited prompt".to_string()).await {
-            ArmedSubmit::Branch { target, prompt } => {
-                let HeadTarget::Before(named) = target else {
-                    panic!("the branch gesture names the message, not a head");
+            ArmedSubmit::Fork { target, prompt } => {
+                let ForkPoint::Before(named) = target else {
+                    panic!("the thread gesture names the message, not a head");
                 };
                 assert_eq!(named, anchored, "the anchor's own message travels");
                 assert_eq!(prompt.draft, "edited prompt");
@@ -22664,23 +23180,57 @@ mod tests {
                     &mut app,
                     &shell,
                     &mut world,
-                    HeadTarget::Before(named),
-                    Some(prompt),
+                    ForkPoint::Before(named),
+                    prompt,
                 )
                 .await;
                 assert_eq!(
-                    world
-                        .handles()
-                        .log
-                        .lock()
-                        .await
-                        .head()
-                        .cloned()
-                        .expect("a head"),
-                    expected_head,
+                    settle_pending_transition(&mut app, &shell, &mut world).await,
+                    CatchUp::Caught
+                );
+                let address = world.directory.focused_address().unwrap();
+                let rows = world.control.sessions().await.unwrap();
+                let thread = rows
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == address.session)
+                    .unwrap()
+                    .threads
+                    .iter()
+                    .find(|thread| thread.id == address.thread)
+                    .unwrap();
+                let all = world.handles().log.lock().await.all();
+                let expected = all
+                    .shown(0, u64::MAX)
+                    .find(|(_, entry)| entry.id == expected_head)
+                    .unwrap()
+                    .0;
+                let parent = thread.parent.expect("the new thread has a fork point");
+                assert_eq!(parent.1, expected);
+                let snapshot = world
+                    .handles()
+                    .journal
+                    .lock()
+                    .await
+                    .branch_read(AgentId::Main)
+                    .read()
+                    .unwrap();
+                assert!(
+                    !snapshot.contains(&anchored),
+                    "the edited message is replaced"
+                );
+                assert!(
+                    serde_json::to_string(
+                        &snapshot
+                            .agent_branch(AgentId::Main)
+                            .unwrap()
+                            .agent_messages()
+                    )
+                    .unwrap()
+                    .contains("edited prompt")
                 );
             }
-            ArmedSubmit::Stay => panic!("expected a branch exit"),
+            ArmedSubmit::Stay => panic!("expected a thread exit"),
         }
         assert!(
             shell.borrow().view().branch_anchor.borrow().is_none(),
@@ -22749,7 +23299,7 @@ mod tests {
             )
             .await;
             run_prompt(&mut world, "original prompt").await;
-            // The branch gesture selects a delivered message, not a log entry
+            // The thread gesture selects a delivered message, not a log entry
             // whose remote frames might still be in flight.
             assert_eq!(reattach(&mut world, &shell).await.unwrap(), CatchUp::Caught);
             let handles = host.local_handles(&session).await.unwrap();
@@ -22797,7 +23347,7 @@ mod tests {
             assert_ne!(
                 inherited.model.as_ref().unwrap().name,
                 info.id,
-                "the branch point must differ from today's model"
+                "the thread point must differ from today's model"
             );
             assert_ne!(
                 inherited.thinking.as_deref(),
@@ -22841,6 +23391,7 @@ mod tests {
             .await;
             let (redraw, _rx) = unbounded_channel();
             let request = AuthPickerTarget {
+                thread: None,
                 session: world.session().to_string(),
                 host: credential_host(&world),
             }
@@ -22850,18 +23401,18 @@ mod tests {
             });
             apply_auth_request(&mut world, &shell, &mut app, &mut None, &redraw, request).await;
 
-            // The environment editor is not offered for a branch that does
+            // The environment editor is not offered for a thread that does
             // not exist yet: a notice, and no overlay.
             assert!(matches!(
-                apply_command(&mut world, &shell, CommandAction::OpenSessionEnv).await,
+                apply_command(&mut world, &shell, CommandAction::OpenThreadEnv).await,
                 ActionEffect::Redraw
             ));
             assert!(!shell.borrow().overlays.borrow().is_open());
             let toasts = toast_lines(&shell);
             assert!(
                 toasts.iter().any(|toast| toast
-                    == "The session environment can be changed after the first message of \
-                        the new branch."),
+                    == "The thread environment can be changed after the first message of \
+                        the new thread."),
                 "{toasts:?}"
             );
 
@@ -22870,7 +23421,7 @@ mod tests {
             assert_eq!(preview.thinking.as_deref(), Some("high"));
             assert_eq!(preview.speed.as_deref(), Some("fast"));
             assert_eq!(preview.verbosity.as_deref(), Some("high"));
-            // The branch gets the environment at its branch point.
+            // The thread gets the environment at its thread point.
             let expected_env = BTreeMap::from([("REMOVE".into(), "old".into())]);
             sync_editor_chrome(&world, &shell);
             let chrome = editor_top_bar_text(&shell);
@@ -22881,7 +23432,7 @@ mod tests {
             let narrow = painted_rows(&shell, 60, 24).join("\n");
             assert!(
                 narrow.contains("Esc cancels"),
-                "branch cancellation stays visible before optional settings detail: {narrow}"
+                "thread cancellation stays visible before optional settings detail: {narrow}"
             );
             assert_eq!(
                 editing_model(&world, &shell, AgentId::Main),
@@ -22905,41 +23456,43 @@ mod tests {
                     Some("old")
                 );
             }
-            let ArmedSubmit::Branch { target, prompt } =
+            let ArmedSubmit::Fork { target, prompt } =
                 submit_with_armed_anchor(&mut world, &shell, "edited prompt".into()).await
             else {
-                panic!("branch submit")
+                panic!("thread submit")
             };
-            branch_focused_session(&mut app, &shell, &mut world, target, Some(prompt)).await;
+            branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
             assert!(
                 shell.borrow().view().branch_anchor.borrow().is_none(),
-                "accepted branch consumes its draft"
+                "accepted thread consumes its draft"
             );
-            let applied = handles.run_config.lock().unwrap().settings();
+            let address = world.directory.focused_address().unwrap();
+            let fork_handles = host.thread_local_handles(&address).await.unwrap();
+            let applied = fork_handles.run_config.lock().unwrap().settings();
             assert_eq!(applied.model_id, preview.model.unwrap().name);
             assert_eq!(Some(applied.thinking), preview.thinking);
             assert_eq!(Some(applied.speed), preview.speed);
             assert_eq!(Some(applied.verbosity), preview.verbosity);
-            assert_eq!(host.environment(&session).await.unwrap(), expected_env);
+            assert_eq!(
+                host.thread_environment(&address).await.unwrap(),
+                expected_env
+            );
             {
-                let log = handles.log.lock().await;
-                let new = log.all().linearize(log.head().unwrap(), AgentId::Main);
+                let snapshot = fork_handles
+                    .journal
+                    .lock()
+                    .await
+                    .branch_read(AgentId::Main)
+                    .read()
+                    .unwrap();
+                let new = snapshot.agent_branch(AgentId::Main).unwrap();
                 assert!(
                     !new.entries().iter().any(|entry| entry.id == message),
-                    "the branch replaces the anchored message"
+                    "the thread replaces the anchored message"
                 );
             }
-            // The old branch retains its own choices, rather than inheriting
-            // either the draft or the new branch's explicit state entries.
-            host.command(
-                &session,
-                Command::Head {
-                    target: HeadTarget::Entry(old_head),
-                    changes: Default::default(),
-                },
-            )
-            .await
-            .unwrap();
+            // The old thread retains its own choices, rather than inheriting
+            // either the draft or the new thread's explicit state entries.
             {
                 let log = handles.log.lock().await;
                 let recorded = log
@@ -22961,85 +23514,6 @@ mod tests {
                 shut_down(&world).await;
             }
         }
-    }
-
-    /// A branch switch is refused while a turn or a background task is live,
-    /// and proceeds once idle.
-    ///
-    /// The refusal is the host's: a mid-turn head switch would let the running
-    /// turn persist onto the branch being left. The frontend surfaces the
-    /// reason as the branch-failure notice.
-    #[tokio::test]
-    async fn branch_switch_refused_while_busy_and_proceeds_when_idle() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell, mut app, _writer, _root) =
-            world_shell_app(&dir, "streaming-text", default_layers()).await;
-        install_unpaced_demo(&world, "streaming-text");
-        run_prompt(&mut world, "seed").await;
-        let head = world
-            .handles()
-            .log
-            .lock()
-            .await
-            .head()
-            .cloned()
-            .expect("a persisted head");
-        let branch = || FocusRequest::Branch {
-            target: HeadTarget::Entry(head.clone()),
-            prompt: None,
-        };
-
-        // A live turn refuses the switch.
-        install_busy_script(world.handles());
-        handle_submit(&mut world, "busy".to_string()).await;
-        fold_ready_frames(&mut world);
-        assert!(world.client().working(), "a turn is in flight");
-        apply_focus_request(&mut app, &shell, &mut world, branch()).await;
-        assert!(
-            toast_lines(&shell)
-                .iter()
-                .any(|t| t.contains("Failed to branch the session") && t.contains("running")),
-            "a live turn refuses the branch switch: {:?}",
-            toast_lines(&shell),
-        );
-        cancel_viewed_turn(&mut world).await;
-        settle(&mut world).await;
-
-        // A running background task refuses it too, even with no turn. The
-        // stack dedups an identical live toast, so this asks for the refusal
-        // to be there rather than for a second box.
-        let task = register_bash_task(&mut world, "cargo build").await;
-        apply_focus_request(&mut app, &shell, &mut world, branch()).await;
-        assert!(
-            toast_lines(&shell)
-                .iter()
-                .any(|t| t.contains("Failed to branch the session")),
-            "a running background task refuses the branch switch: {:?}",
-            toast_lines(&shell),
-        );
-
-        // Idle (turn settled, task terminal): the switch takes.
-        world
-            .handles()
-            .task_registry
-            .set_status(task, aj_agent::tool::TaskStatus::Killed);
-        apply_focus_request(&mut app, &shell, &mut world, branch()).await;
-        settle_pending_transition(&mut app, &shell, &mut world).await;
-        assert!(
-            toast_lines(&shell)
-                .iter()
-                .any(|t| t == "Switched to the selected branch."),
-            "an idle branch switch confirms: {:?}",
-            toast_lines(&shell),
-        );
-        assert!(
-            !main_notices(&world)
-                .iter()
-                .any(|n| n.contains("branch") || n.contains("Branch")),
-            "and none of it was folded into the transcript: {:?}",
-            main_notices(&world),
-        );
-        shut_down(&world).await;
     }
 
     /// A session change leaves the outgoing session's background work running:
@@ -23322,7 +23796,7 @@ mod tests {
             let ControlFrame::Frame(frame) = received else {
                 return;
             };
-            let _ = world.directory.apply(frame);
+            let _ = world.apply_frame(frame);
         }
         panic!("the stream never went quiet");
     }
@@ -23404,16 +23878,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        run_prompt(&mut world, "on the first branch").await;
+        run_prompt(&mut world, "on the first thread").await;
         let first = world.session().to_string();
-        let head = world
-            .handles()
-            .log
-            .lock()
-            .await
-            .head()
-            .cloned()
-            .expect("a persisted head");
+        let thread = world.client().thread();
 
         let moved = apply_focus_request(
             &mut app,
@@ -23426,15 +23893,10 @@ mod tests {
         settle_pending_transition(&mut app, &shell, &mut world).await;
         world
             .host()
-            .command(
-                &first,
-                Command::Head {
-                    target: HeadTarget::Entry(head),
-                    changes: Default::default(),
-                },
-            )
-            .await
-            .expect("the head switch is accepted");
+            .publish_live_frame_for_test(aj_wire::Frame::Reset {
+                session: first.clone(),
+                thread,
+            });
 
         let deadline = Instant::now() + SETTLE_DEADLINE;
         while !world.directory.needs_reattach() {
@@ -23478,23 +23940,16 @@ mod tests {
     /// A `reset` for a *background* session is discharged too. Another peer
     /// switching that session's head mints a fresh epoch, and until a re-attach
     /// is served its fold filters out every later frame, so a switch onto it
-    /// would paint the branch the reset abandoned.
+    /// would paint the thread the reset abandoned.
     #[tokio::test]
     async fn a_background_session_reset_by_another_peer_recovers() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         install_unpaced_demo(&world, "streaming-text");
-        run_prompt(&mut world, "on the first branch").await;
+        run_prompt(&mut world, "on the first thread").await;
         let first = world.session().to_string();
-        let head = world
-            .handles()
-            .log
-            .lock()
-            .await
-            .head()
-            .cloned()
-            .expect("a persisted head");
+        let thread = world.client().thread();
 
         let moved = apply_focus_request(
             &mut app,
@@ -23506,19 +23961,13 @@ mod tests {
         assert!(matches!(moved, Focus::Moved));
         settle_pending_transition(&mut app, &shell, &mut world).await;
 
-        // Another writer moves the backgrounded session's head. The host mints a
-        // fresh epoch and publishes `reset` for it.
+        // A transport reset for the parked thread must not move focus.
         world
             .host()
-            .command(
-                &first,
-                Command::Head {
-                    target: HeadTarget::Entry(head),
-                    changes: Default::default(),
-                },
-            )
-            .await
-            .expect("the head switch is accepted");
+            .publish_live_frame_for_test(aj_wire::Frame::Reset {
+                session: first.clone(),
+                thread,
+            });
 
         let deadline = Instant::now() + SETTLE_DEADLINE;
         while !world.directory.needs_reattach() {
@@ -23554,8 +24003,8 @@ mod tests {
         );
         assert_eq!(
             user_messages(&world),
-            vec!["on the first branch"],
-            "and the transcript is the branch the head now names",
+            vec!["on the first thread"],
+            "and the transcript is the thread the head now names",
         );
         shut_down(&world).await;
     }
@@ -23737,6 +24186,7 @@ mod tests {
             world
                 .control
                 .attach_all(&[AttachRequest {
+                    thread: None,
                     session: elsewhere.clone(),
                     cursor: None,
                 }])
@@ -23779,144 +24229,6 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// End-to-end tree switch (the prompt-`None` run-loop path): a two-branch
-    /// session on disk, a selector confirm parks `SessionRequest::Branch`, its
-    /// `into_exit` yields a prompt-less `SessionExit::Branch`, and the head
-    /// switch plus re-attach land on the chosen head without auto-submitting.
-    /// Switching back onto the other head shows that branch instead, the
-    /// spec's round-trip check.
-    ///
-    /// Driving the whole `run()` loop is impractical in the harness, so we
-    /// assert the chain up to `into_exit()` plus the focus change `run()`
-    /// makes of it.
-    #[tokio::test]
-    async fn tree_switch_rebuilds_onto_the_selected_head_without_submitting() {
-        use aj_agent::message::AgentMessage;
-        use aj_models::types::{
-            AssistantContent, AssistantMessage, Message, TextContent, UserMessage,
-        };
-        use aj_session::{LogEntryKind, SessionLog};
-
-        let dir = TempDir::new().expect("tempdir");
-        let persistence = ProjectSessions::new(dir.path().join("sessions"));
-
-        let user = |t: &str| LogEntryKind::Message {
-            message: AgentMessage::wire(Message::User(UserMessage::text(t))),
-        };
-        let assistant = |t: &str| LogEntryKind::Message {
-            message: AgentMessage::wire(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContent::Text(TextContent {
-                    text: t.to_string(),
-                    text_signature: None,
-                })],
-                ..AssistantMessage::empty()
-            })),
-        };
-
-        // A branch on disk: shared prefix, then branch A and branch B off it.
-        let (session_id, branch_a, branch_b) = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
-            log.set_system_prompt("prompt".to_string())
-                .expect("system prompt");
-            log.append(AgentId::Main, user("shared question"))
-                .expect("shared");
-            let fork = log
-                .append(AgentId::Main, assistant("shared answer"))
-                .expect("fork")
-                .id;
-            let branch_a = log
-                .append(AgentId::Main, user("branch A prompt"))
-                .expect("branch A")
-                .id;
-            log.set_head(fork).expect("back to the fork");
-            let branch_b = log
-                .append(AgentId::Main, user("branch B prompt"))
-                .expect("branch B")
-                .id;
-            (log.session_id().to_string(), branch_a, branch_b)
-        };
-
-        let (mut world, shell, mut app, _writer, _root) =
-            resumed_world_shell_app(&dir, "streaming-text", &session_id).await;
-
-        // A tree-selector confirm parks a branch switch for branch A's head;
-        // the drive loop maps it to a prompt-less branch exit.
-        match (SessionRequest::Branch {
-            head: branch_a.clone(),
-        })
-        .into_exit()
-        {
-            SessionExit::Branch { target, prompt } => {
-                let HeadTarget::Entry(head) = target else {
-                    panic!("a tree switch names a head directly");
-                };
-                assert_eq!(head, branch_a, "the switch targets the selected head");
-                assert!(prompt.is_none(), "a tree switch carries no prompt");
-            }
-            _ => panic!("a branch request maps to a branch exit"),
-        }
-
-        // Move the head onto branch A (the main loop's branch path with no
-        // prompt).
-        apply_focus_request(
-            &mut app,
-            &shell,
-            &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Entry(branch_a.clone()),
-                prompt: None,
-            },
-        )
-        .await;
-        settle_pending_transition(&mut app, &shell, &mut world).await;
-
-        let rows = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
-        assert!(
-            rows.contains("branch A prompt"),
-            "branch A content shown: {rows}"
-        );
-        assert!(
-            !rows.contains("branch B prompt"),
-            "branch B content absent after switching to A: {rows}"
-        );
-        assert!(
-            toast_lines(&shell)
-                .iter()
-                .any(|t| t == "Switched to the selected branch."),
-            "the tree switch reports itself in a toast: {:?}",
-            toast_lines(&shell),
-        );
-        assert!(
-            !world.client().working(),
-            "a prompt-less tree switch spawns no turn"
-        );
-
-        // Switch back via the tree onto branch B: the transcript matches that
-        // branch instead, proving each head re-attaches faithfully.
-        apply_focus_request(
-            &mut app,
-            &shell,
-            &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Entry(branch_b.clone()),
-                prompt: None,
-            },
-        )
-        .await;
-        settle_pending_transition(&mut app, &shell, &mut world).await;
-        let rows = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
-        assert!(
-            rows.contains("branch B prompt"),
-            "branch B content shown after switching back: {rows}"
-        );
-        assert!(
-            !rows.contains("branch A prompt"),
-            "branch A content absent after switching to B: {rows}"
-        );
-        assert!(!world.client().working(), "still no turn spawned");
-        shut_down(&world).await;
-    }
-
     #[tokio::test]
     async fn inherited_child_refusals_are_visible_and_preserve_the_draft() {
         use aj_agent::message::AgentMessage;
@@ -23935,20 +24247,35 @@ mod tests {
             ),
         )
         .await;
+        let source = world.directory.focused_address().unwrap();
+        let fork = world
+            .control
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Before(marker.id),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fork.incomplete.is_none());
         apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Before(marker.id),
-                prompt: None,
-            },
+            FocusRequest::ResumeThread(fork.address),
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
         let child = AgentId::Sub(1);
         assert!(world.chat.borrow().transcript(child).is_some());
-        assert!(!world.handles().log.lock().await.owns_sub_agent(1));
+        assert!(!world.handles().journal.owns_sub_agent(1));
         world.chat.borrow_mut().set_active_view(child);
         let main_before = main_notices(&world);
         handle_editor_submit(&mut world, &shell, "inspect this".into()).await;
@@ -23957,7 +24284,9 @@ mod tests {
         assert!(
             notices
                 .iter()
-                .any(|text| text.contains("not owned by this branch"))
+                .any(|text| text.contains("has no run on this thread")),
+            "child notices: {notices:?}; main: {:?}",
+            main_notices(&world)
         );
         handle_steer(&mut world, &shell).await;
         assert_eq!(shell.borrow().view().editor.borrow().text(), "inspect this");
@@ -23967,11 +24296,11 @@ mod tests {
         );
         assert_eq!(main_notices(&world), main_before);
         let rendered = painted_rows(&shell, 120, 50).join("\n");
-        assert!(rendered.contains("not owned by this branch"), "{rendered}");
+        assert!(rendered.contains("has no run on this thread"), "{rendered}");
         shut_down(&world).await;
     }
 
-    /// A branch onto a stale head is refused by the host, so the session stays
+    /// A fork onto a stale head is refused by the host, so the session stays
     /// where it is, the failure notice names the reason, and the pending prompt
     /// is restored into the editor rather than run against a head that did not
     /// move.
@@ -23988,9 +24317,9 @@ mod tests {
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Entry("does-not-exist".to_string()),
-                prompt: Some("edited prompt".to_string().into()),
+            FocusRequest::Fork {
+                target: ForkPoint::Entry("does-not-exist".to_string()),
+                prompt: "edited prompt".to_string().into(),
             },
         )
         .await;
@@ -24002,7 +24331,7 @@ mod tests {
         assert_eq!(
             toasts,
             vec![
-                "Can't switch: that branch is no longer in this session. \
+                "Can't switch: that thread is no longer in this session. \
                  Your message is back in the editor."
                     .to_string()
             ],
@@ -24055,7 +24384,7 @@ mod tests {
         }
         let outcome =
             submit_with_armed_anchor(&mut world, &shell, "edited root prompt".to_string()).await;
-        let ArmedSubmit::Branch { target, prompt } = outcome else {
+        let ArmedSubmit::Fork { target, prompt } = outcome else {
             panic!("the submit hands the anchor to the host");
         };
         assert!(
@@ -24064,7 +24393,7 @@ mod tests {
         );
         sync_editor_chrome(&world, &shell);
         assert!(
-            editor_top_bar_text(&shell).contains("branching"),
+            editor_top_bar_text(&shell).contains("forking"),
             "the pending draft retains its standing hint: {}",
             editor_top_bar_text(&shell),
         );
@@ -24075,15 +24404,12 @@ mod tests {
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target,
-                prompt: Some(prompt),
-            },
+            FocusRequest::Fork { target, prompt },
         )
         .await;
         assert!(
             toast_lines(&shell).iter().any(|toast| toast
-                == "Can't branch at the first message. \
+                == "Can't fork at the first message. \
                     Your message is back in the editor."),
             "the refusal is worded for a human, not quoted from the host, and \
              carries the restoration in the same toast: {:?}",
@@ -24102,7 +24428,7 @@ mod tests {
     }
 
     /// A real session change (here onto a fresh session) clears the armed
-    /// branch anchor, so it can never resolve against a different session's
+    /// thread anchor, so it can never resolve against a different session's
     /// log. This drives `focus_session` rather than calling `disarm_branch`
     /// directly, so a regression removing the clear fails here.
     #[tokio::test]
@@ -24135,8 +24461,8 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// A branch that resolved auto-submits the prompt handed to it as the new
-    /// branch's first turn, under the confirmation that says so.
+    /// A thread that resolved auto-submits the prompt handed to it as the new
+    /// thread's first turn, under the confirmation that says so.
     ///
     /// The restore path (a head that did not move) is covered by
     /// `a_stale_head_keeps_the_session_and_restores_the_prompt`.
@@ -24165,21 +24491,21 @@ mod tests {
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Entry(head),
-                prompt: Some("branch turn".to_string().into()),
+            FocusRequest::Fork {
+                target: ForkPoint::Entry(head),
+                prompt: "thread turn".to_string().into(),
             },
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
 
         fold_ready_frames(&mut world);
-        assert!(world.client().working(), "the branch prompt ran as a turn");
+        assert!(world.client().working(), "the thread prompt ran as a turn");
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|t| t == "Branched the session from an earlier message."),
-            "under the branch-with-prompt confirmation: {:?}",
+                .any(|t| t.starts_with("Switched to thread ")),
+            "under the thread-with-prompt confirmation: {:?}",
             toast_lines(&shell),
         );
         assert_eq!(
@@ -24363,11 +24689,312 @@ mod tests {
         connect_world_at(dir, &remote.url(), argv).await
     }
 
+    #[tokio::test]
+    async fn exact_thread_startup_targets_only_selected_thread_locally_remotely_and_via_gateway() {
+        let dir = TempDir::new().unwrap();
+        let mut seed = scripted_world(&dir, "streaming-text").await;
+        install_unpaced_demo(&seed, "streaming-text");
+        run_prompt(&mut seed, "shared history").await;
+        let source = seed.directory.focused_address().unwrap();
+        let head = seed.handles().log.lock().await.head().unwrap().to_string();
+        let fork = seed
+            .control
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Entry(head),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "fork seed".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .address;
+        assert_ne!(source.thread, fork.thread);
+        shut_down(&seed).await;
+        let thread = fork.thread.to_string();
+        let auth = AuthStorage::for_test(dir.path().join("auth.json"));
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let args = Args::parse_from([
+            "aj",
+            "--scripted",
+            "streaming-text",
+            "continue",
+            &source.session,
+            "--thread",
+            &thread,
+            "local exact startup",
+        ]);
+        let mut local = build_world(
+            &args,
+            layers_spilling_into(&dir),
+            &[],
+            &auth,
+            &persistence,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(local.client().thread(), Some(fork.thread));
+        assert_eq!(local.directory.attach_requests().len(), 1);
+        install_unpaced_demo(&local, "streaming-text");
+        submit_launch(
+            &mut local,
+            aj_app::cli::initial_input(&args, dir.path(), true).unwrap(),
+        )
+        .await;
+        let mut local = launched(local).await;
+        settle(&mut local).await;
+        assert!(user_rows(&local).contains(&"local exact startup".to_string()));
+        let original = local
+            .control
+            .thread_history(&source, AgentId::Main, u64::MAX, 1000)
+            .await
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&original)
+                .unwrap()
+                .contains("local exact startup")
+        );
+        assert_eq!(
+            ExitBanner::collect(&local).await.resume_hint,
+            Some(format!(
+                "Session: {} (resume with: aj continue '{}' --thread {})",
+                source.session, source.session, thread
+            ))
+        );
+
+        let host = local.host().clone();
+        let server = crate::remote::RemoteServer::bind(
+            host.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            crate::remote::IdentityGate::local(),
+        )
+        .await
+        .unwrap();
+        let remote = RemoteHost { host, server };
+        let gateway = RemoteGateway::over(&[&remote]).await;
+        gateway.until_sessions(1).await;
+        for (index, url) in [remote.url(), gateway.url()].into_iter().enumerate() {
+            let session = if index == 0 {
+                source.session.clone()
+            } else {
+                format!("{}:{}", remote.host.hello().host_id, source.session)
+            };
+            let client_dir = TempDir::new().unwrap();
+            let prompt = format!("remote exact startup {index}");
+            let args = Args::parse_from([
+                "aj", "connect", &url, &session, "--thread", &thread, &prompt,
+            ]);
+            let connected = dial_at(
+                &url,
+                &client_config(),
+                &nothing_stated(),
+                &[&session, "--thread", &thread],
+            )
+            .await
+            .unwrap();
+            let mut world =
+                build_connect_world(&args, connected, default_layers(), &[], &auth, &persistence)
+                    .await
+                    .unwrap();
+            assert_eq!(world.client().thread(), Some(fork.thread));
+            assert_eq!(world.directory.attach_requests().len(), 1);
+            submit_launch(
+                &mut world,
+                aj_app::cli::initial_input(&args, client_dir.path(), true).unwrap(),
+            )
+            .await;
+            let submission_notices = main_notices(&world);
+            let mut world = launched(world).await;
+            fold_until(&mut world, "the exact-thread startup prompt", |world| {
+                user_rows(world).contains(&prompt)
+            })
+            .await;
+            settle(&mut world).await;
+            assert!(
+                user_rows(&world).contains(&prompt),
+                "{url}: users={:?}, submission={submission_notices:?}, notices={:?}",
+                user_rows(&world),
+                main_notices(&world)
+            );
+            let original = world
+                .control
+                .thread_history(
+                    &aj_wire::ThreadAddress {
+                        session: session.clone(),
+                        thread: source.thread,
+                    },
+                    AgentId::Main,
+                    u64::MAX,
+                    1000,
+                )
+                .await
+                .unwrap();
+            assert!(!serde_json::to_string(&original).unwrap().contains(&prompt));
+            assert_eq!(
+                ExitBanner::collect(&world).await.resume_hint,
+                Some(format!(
+                    "Session: {session} (resume with: aj connect '{url}' '{session}' --thread {thread})"
+                ))
+            );
+
+            let bad_args = Args::parse_from([
+                "aj",
+                "connect",
+                &url,
+                &session,
+                "--thread",
+                "9223372036854775807",
+            ]);
+            let connected = dial_at(&url, &client_config(), &nothing_stated(), &[&session])
+                .await
+                .unwrap();
+            let error = build_connect_world(
+                &bad_args,
+                connected,
+                default_layers(),
+                &[],
+                &auth,
+                &persistence,
+            )
+            .await
+            .err()
+            .expect("unknown thread must fail startup");
+            assert!(error.to_string().contains("9223372036854775807"), "{error}");
+        }
+        gateway.shutdown().await;
+        remote.shutdown().await;
+        let bad_args = Args::parse_from([
+            "aj",
+            "--scripted",
+            "streaming-text",
+            "continue",
+            &source.session,
+            "--thread",
+            "9223372036854775807",
+        ]);
+        assert!(
+            build_world(
+                &bad_args,
+                layers_spilling_into(&dir),
+                &[],
+                &auth,
+                &persistence,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_thread_header_distinguishes_fork_with_sidebar_closed() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "main history").await;
+        refresh_browser_directory(&mut world).await;
+        shell.borrow_mut().rebind_working_directory(&world);
+        assert_eq!(
+            shell.borrow().view().header.borrow().text,
+            format!("aj - session {}", world.session())
+        );
+        assert!(!shell.borrow().window_title.contains("thread #"));
+        let source = world.directory.focused_address().unwrap();
+        let head = world.handles().log.lock().await.head().unwrap().to_string();
+        let fork = world
+            .control
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Entry(head),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "fork seed".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .address;
+        world
+            .control
+            .thread_command(
+                &fork,
+                Command::Tag {
+                    tag: Some("investigate".into()),
+                },
+            )
+            .await
+            .unwrap();
+        world.directory.focus_thread(&fork, || {
+            Rc::new(RefCell::new(ChatState::new(unknown_settings())))
+        });
+        world.chat = world.directory.chat();
+        refresh_browser_directory(&mut world).await;
+        shell.borrow_mut().select_session(&world);
+        shell.borrow().sidebar.borrow_mut().visible = false;
+        let identity = format!("thread #{} (investigate)", fork.thread);
+        let title = shell.borrow().window_title.clone();
+        let header = painted_rows(&shell, 150, 40)[0].clone();
+        println!("{title}\n{header}");
+        assert!(shell.borrow().window_title.contains(&identity));
+        assert!(painted_rows(&shell, 150, 40)[0].contains(&identity));
+        // Directory labels are peer-supplied observations. They can bypass
+        // the host's command-side validation and must be safe at both sinks.
+        let malicious = "remote\x1b\\\x1b[2J\x07\r\n";
+        let mut sessions = world.directory.rows().to_vec();
+        sessions
+            .iter_mut()
+            .find(|row| row.id == fork.session)
+            .unwrap()
+            .threads
+            .iter_mut()
+            .find(|row| row.id == fork.thread)
+            .unwrap()
+            .tag = Some(malicious.into());
+        let hosts = world.directory.hosts().to_vec();
+        let _ = world.apply_frame(aj_wire::Frame::List { sessions, hosts });
+        assert_eq!(focused_tag(&world).as_deref(), Some(malicious));
+        shell.borrow_mut().select_session(&world);
+        assert!(!shell.borrow().window_title.chars().any(char::is_control));
+        assert!(
+            !shell
+                .borrow()
+                .view()
+                .header
+                .borrow()
+                .text
+                .chars()
+                .any(char::is_control)
+        );
+        assert!(
+            shell
+                .borrow()
+                .window_title
+                .contains(&crate::text::one_line(malicious))
+        );
+        assert!(painted_rows(&shell, 150, 40)[0].contains("remote"));
+        world.directory.focus_thread(&source, || unreachable!());
+        world.chat = world.directory.chat();
+        shell.borrow_mut().select_session(&world);
+        assert!(!shell.borrow().window_title.contains("thread #"));
+        assert!(!painted_rows(&shell, 150, 40)[0].contains("thread #"));
+        shut_down(&world).await;
+    }
+
     #[test]
     fn remote_exit_hint_quotes_shell_arguments_and_hides_sensitive_urls() {
         let url = "https://example.org/a'b/$(echo injected)";
         let session = "host:session";
-        let hint = format_remote_resume_hint(url, session);
+        let hint = format_remote_resume_hint(url, session, Some(7));
         let command = hint
             .split_once(" (resume with: ")
             .unwrap()
@@ -24382,7 +25009,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             output.stdout,
-            format!("connect\0{url}\0{session}\0").into_bytes()
+            format!("connect\0{url}\0{session}\0--thread\07\0").into_bytes()
         );
 
         for url in [
@@ -24392,8 +25019,8 @@ mod tests {
             "https://example.org/\x1bsecret",
         ] {
             assert_eq!(
-                format_remote_resume_hint(url, session),
-                "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:session')\nSet AJ_CONNECT_URL to the same connection URL."
+                format_remote_resume_hint(url, session, Some(7)),
+                "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:session' --thread 7)\nSet AJ_CONNECT_URL to the same connection URL."
             );
         }
     }
@@ -24425,7 +25052,12 @@ mod tests {
             assert_eq!(
                 ExitBanner::collect(&world).await.resume_hint,
                 Some(format!(
-                    "Session: {session} (resume with: aj connect '{url}' '{session}')"
+                    "Session: {session} (resume with: aj connect '{url}' '{session}'{})",
+                    world
+                        .client()
+                        .thread()
+                        .map(|id| format!(" --thread {id}"))
+                        .unwrap_or_default()
                 )),
             );
             // Named connects resolve through the directory. Creation can be
@@ -24678,7 +25310,7 @@ mod tests {
             }
             match tokio::time::timeout_at(deadline, world.stream_mut().recv()).await {
                 Ok(ControlFrame::Frame(frame)) => {
-                    let _ = world.directory.apply(frame);
+                    let _ = world.apply_frame(frame);
                 }
                 _ => return false,
             }
@@ -24711,7 +25343,7 @@ mod tests {
             }
             match tokio::time::timeout_at(deadline, world.stream_mut().recv()).await {
                 Ok(ControlFrame::Frame(frame)) => {
-                    let _ = world.directory.apply(frame);
+                    let _ = world.apply_frame(frame);
                 }
                 _ => return false,
             }
@@ -24747,6 +25379,7 @@ mod tests {
         // Punctuate the log: a session with nothing on disk is never released.
         run_prompt(&mut world, "seed").await;
         let home = world.session().to_string();
+        let home_branch = world.client().thread().unwrap();
         let other = world
             .control
             .create(None, None, None, None, None)
@@ -24775,7 +25408,7 @@ mod tests {
         // Archive the one on screen. It stays: the strip is what says where
         // the user is, and they are still here.
         writer
-            .write_all(&chord_bytes(AjAction::SessionArchive))
+            .write_all(&chord_bytes(AjAction::ThreadArchive))
             .expect("the archive chord");
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
@@ -24783,7 +25416,7 @@ mod tests {
             .borrow()
             .take_host_action()
             .expect("the chord parked a host action");
-        assert_eq!(parked, AjAction::SessionArchive);
+        assert_eq!(parked, AjAction::ThreadArchive);
         handle_host_action(&mut world, &shell, parked).await;
         let command = shell
             .borrow()
@@ -24800,7 +25433,11 @@ mod tests {
             main_notices(&world),
         );
         assert!(
-            poll_directory_row(&mut world, &home, |row| row.archived).await,
+            poll_directory_row(&mut world, &home, |row| row
+                .threads
+                .iter()
+                .any(|thread| thread.id == home_branch && thread.archived))
+            .await,
             "the peer never published the bit",
         );
         sync_sidebar(&world, &shell);
@@ -24845,7 +25482,7 @@ mod tests {
         .await;
         assert!(matches!(moved, Focus::Moved));
         settle_pending_transition(&mut app, &shell, &mut world).await;
-        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveThread).await;
         assert!(
             main_notices(&world)
                 .iter()
@@ -24854,7 +25491,11 @@ mod tests {
             main_notices(&world),
         );
         assert!(
-            poll_directory_row(&mut world, &home, |row| !row.archived).await,
+            poll_directory_row(&mut world, &home, |row| !row
+                .threads
+                .iter()
+                .any(|thread| thread.id == home_branch && thread.archived))
+            .await,
             "the bit is still set on the peer",
         );
         shut_down(&world).await;
@@ -24875,8 +25516,8 @@ mod tests {
             "the session starts archived, so this measures nothing",
         );
 
-        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
-        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveThread).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveThread).await;
         assert_eq!(
             main_notices(&world)
                 .iter()
@@ -24889,6 +25530,34 @@ mod tests {
         assert!(
             poll_directory_row(&mut world, &home, |row| !row.archived).await,
             "the session was left archived by a pair of presses",
+        );
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn session_group_archive_is_separate_from_branch_archive() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "thread").await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveThread).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
+        let rows = world.control.sessions().await.unwrap();
+        let row = rows
+            .sessions
+            .iter()
+            .find(|row| row.id == world.session())
+            .unwrap();
+        assert!(
+            !row.archived,
+            "the group action can restore an archived session"
+        );
+        assert!(
+            row.threads
+                .iter()
+                .any(|thread| Some(thread.id) == world.client().thread() && thread.archived),
+            "the group action preserves individual thread markers"
         );
         shut_down(&world).await;
     }
@@ -24931,12 +25600,12 @@ mod tests {
         world.control =
             Control::remote(crate::remote::RemoteClient::new(&elsewhere).expect("a client"));
 
-        apply_command(&mut world, &shell, CommandAction::ArchiveSession).await;
+        apply_command(&mut world, &shell, CommandAction::ArchiveThread).await;
         let notices = main_notices(&world);
         assert!(
             notices
                 .iter()
-                .any(|notice| notice == "This host is too old for archiving sessions. Update it."),
+                .any(|notice| notice == "This host is too old for archiving threads. Update it."),
             "the refusal does not name what the user asked for: {notices:?}",
         );
         remote.shutdown().await;
@@ -24951,15 +25620,6 @@ mod tests {
     }
 
     impl FeedbackObservation {
-        fn toast(message: String) -> Self {
-            Self {
-                toast_delta: 1,
-                notice_delta: 0,
-                toasts: vec![message],
-                notices: Vec::new(),
-            }
-        }
-
         fn notice(message: String) -> Self {
             Self {
                 toast_delta: 0,
@@ -25002,26 +25662,14 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     struct RefusalFeedback {
-        actions: [FeedbackObservation; 4],
-        tree_redrew: bool,
+        actions: [FeedbackObservation; 2],
     }
 
     async fn refusal_feedback(
         world: &mut World,
         shell: &Rc<RefCell<Shell>>,
-        app: &mut AsyncApp,
+        _app: &mut AsyncApp,
     ) -> RefusalFeedback {
-        let before = feedback_counts(world, shell);
-        branch_focused_session(
-            app,
-            shell,
-            world,
-            HeadTarget::Entry("irrelevant-entry".to_string()),
-            None,
-        )
-        .await;
-        let head = feedback_since(world, shell, before);
-
         let before = feedback_counts(world, shell);
         apply_archive(world, true).await;
         let archive = feedback_since(world, shell, before);
@@ -25036,41 +25684,16 @@ mod tests {
         .await;
         let tag = feedback_since(world, shell, before);
 
-        let before = feedback_counts(world, shell);
-        let tree_redrew = matches!(
-            apply_command(world, shell, CommandAction::OpenSessionTree).await,
-            ActionEffect::Redraw
-        );
-        let tree = feedback_since(world, shell, before);
-
         RefusalFeedback {
-            actions: [head, archive, tag, tree],
-            tree_redrew,
+            actions: [archive, tag],
         }
-    }
-
-    async fn missing_entry_feedback(
-        world: &mut World,
-        shell: &Rc<RefCell<Shell>>,
-        app: &mut AsyncApp,
-    ) -> FeedbackObservation {
-        let before = feedback_counts(world, shell);
-        branch_focused_session(
-            app,
-            shell,
-            world,
-            HeadTarget::Before("missing-entry".to_string()),
-            None,
-        )
-        .await;
-        feedback_since(world, shell, before)
     }
 
     /// Each ruled surface presents the peer's own sentence in both modes. The
     /// remote half crosses real HTTP routes and begins as `RemoteError::Status`;
     /// the local half reaches the same four fallbacks as `HostError::UnknownSession`.
     #[tokio::test]
-    async fn four_status_refusals_match_their_local_user_facing_seams() {
+    async fn metadata_refusals_match_their_local_user_facing_seams() {
         const SESSION: &str = "recognizable-refusal";
         const REASON: &str = "unknown session recognizable-refusal";
 
@@ -25080,7 +25703,6 @@ mod tests {
         let local_session = local.directory.rename_focused(SESSION.to_string());
         let local_feedback = refusal_feedback(&mut local, &local_shell, &mut local_app).await;
         local.directory.rename_focused(local_session);
-        let local_missing = missing_entry_feedback(&mut local, &local_shell, &mut local_app).await;
         shut_down(&local).await;
 
         let remote_dir = process_lifetime_test_dir();
@@ -25091,30 +25713,16 @@ mod tests {
         let remote_session = remote.directory.rename_focused(SESSION.to_string());
         let remote_feedback = refusal_feedback(&mut remote, &remote_shell, &mut remote_app).await;
         remote.directory.rename_focused(remote_session);
-        let remote_missing =
-            missing_entry_feedback(&mut remote, &remote_shell, &mut remote_app).await;
         peer.shutdown().await;
 
         let expected = RefusalFeedback {
             actions: [
-                FeedbackObservation::toast(format!("Failed to branch the session: {REASON}")),
-                FeedbackObservation::notice(format!("Could not archive the session: {REASON}")),
+                FeedbackObservation::notice(format!("Could not archive the thread: {REASON}")),
                 FeedbackObservation::notice(format!("Could not set the session tag: {REASON}")),
-                FeedbackObservation::notice(format!("Could not read the session tree: {REASON}")),
             ],
-            tree_redrew: true,
         };
         assert_eq!(local_feedback, expected, "local refusal feedback");
         assert_eq!(remote_feedback, expected, "remote refusal feedback");
-
-        let specialized = FeedbackObservation::toast(
-            "Can't branch: that message is no longer in this session.".to_string(),
-        );
-        assert_eq!(local_missing, specialized, "local unknown-entry refusal");
-        assert_eq!(
-            remote_missing, specialized,
-            "remote unknown-entry refusal must stay ahead of the fallback"
-        );
 
         for message in remote_feedback
             .actions
@@ -25475,7 +26083,7 @@ mod tests {
             sessions: sessions.clone(),
             hosts,
         };
-        let redraw = world.directory.apply(list(hosts.clone()));
+        let redraw = world.apply_frame(list(hosts.clone()));
         assert!(redraw.0, "the directory took the frame as news");
         sync_sidebar(&world, &shell);
 
@@ -25511,7 +26119,7 @@ mod tests {
                 unreachable: false,
             },
         ];
-        let redraw = world.directory.apply(list(back));
+        let redraw = world.apply_frame(list(back));
         assert!(redraw.0, "first contact is news");
         sync_sidebar(&world, &shell);
         let painted = sidebar_rows(&shell);
@@ -25575,7 +26183,7 @@ mod tests {
             working_directory: None,
             unreachable: false,
         };
-        let redraw = world.directory.apply(aj_wire::Frame::List {
+        let redraw = world.apply_frame(aj_wire::Frame::List {
             sessions: sessions.clone(),
             hosts: vec![
                 named("aaa-laptop", "~/workshop"),
@@ -25605,7 +26213,7 @@ mod tests {
     /// Resuming the session already focused does nothing at all.
     ///
     /// Not merely "moves nowhere": running the switch body would fold a notice
-    /// for a switch that did not happen, discard an armed branch anchor, and
+    /// for a switch that did not happen, discard an armed thread anchor, and
     /// reset the scroll.
     #[tokio::test]
     async fn resuming_the_focused_session_changes_nothing() {
@@ -25655,7 +26263,7 @@ mod tests {
                 .as_ref()
                 .map(|draft| draft.message.clone()),
             Some(head),
-            "an armed branch survives a switch that did not happen",
+            "an armed thread survives a switch that did not happen",
         );
         shut_down(&world).await;
     }
@@ -25911,21 +26519,24 @@ mod tests {
                     assert!(poll_for(|| (shell.borrow().sidebar.borrow().rows.len() >= 2).then_some(())).await.is_some(),
                         "both sessions are available for the switch chord");
                     writer
-                        .write_all(&chord_bytes(AjAction::SessionNext))
+                        .write_all(&chord_bytes(AjAction::ThreadNext))
                         .expect("switch session");
                 }
             );
-            let SessionExit::Switch(target) = exit
+            let (target, request) = match exit
                 .expect("completion and switch finish")
                 .expect("drive exits")
-            else {
-                panic!("the session chord exits the drive loop");
+            {
+                SessionExit::SwitchThread(address) => {
+                    (address.session.clone(), FocusRequest::ResumeThread(address))
+                }
+                SessionExit::Switch(session) => (session.clone(), FocusRequest::Resume(session)),
+                _ => panic!("the session chord exits the drive loop"),
             };
             if expected == "completed B" {
                 assert_eq!(target, a);
                 assert_eq!(view_a.editor.borrow().text(), "unfinished @");
-                apply_focus_request(&mut app, &shell, &mut world, FocusRequest::Resume(target))
-                    .await;
+                apply_focus_request(&mut app, &shell, &mut world, request).await;
                 settle_pending_transition(&mut app, &shell, &mut world).await;
             }
         }
@@ -26180,7 +26791,7 @@ mod tests {
             app.render(&root).expect("render original model");
             press(&mut app, &mut writer, b"\t").await;
             assert!(view.transcript.borrow().in_focus_mode());
-            assert!(view.transcript.borrow().focused_branch().is_some());
+            assert!(view.transcript.borrow().focused_thread().is_some());
             let user_index = world
                 .chat
                 .borrow()
@@ -26194,7 +26805,7 @@ mod tests {
             let mut host = aj_app::test_support::Watcher::default();
             let mut replacement = ChatState::new(unknown_settings());
             // Replace the message at the focused index, not just the length of
-            // the transcript. A stale branch chord could otherwise be inert.
+            // the transcript. A stale thread chord could otherwise be inert.
             for _ in 0..user_index {
                 let _ = host.announce(&mut replacement, notice_event("replacement context"));
             }
@@ -26207,10 +26818,10 @@ mod tests {
             assert_ne!(replacement.generation(), generation);
             if key_before_paint {
                 *world.chat.borrow_mut() = replacement;
-                press(&mut app, &mut writer, &chord_bytes(AjAction::BranchMessage)).await;
+                press(&mut app, &mut writer, &chord_bytes(AjAction::ForkMessage)).await;
                 assert!(
                     view.branch_anchor.borrow().is_none(),
-                    "an unseen replacement cannot become a branch anchor"
+                    "an unseen replacement cannot become a thread anchor"
                 );
                 assert_eq!(view.editor.borrow().text(), "private draft");
                 press(&mut app, &mut writer, b"x").await;
@@ -26289,7 +26900,7 @@ mod tests {
             .collect::<String>();
         install_unpaced_demo(&world, "streaming-text");
         run_prompt(&mut world, &context).await;
-        run_prompt(&mut world, "branch here").await;
+        run_prompt(&mut world, "thread here").await;
         let message = world
             .chat
             .borrow()
@@ -26298,12 +26909,12 @@ mod tests {
             .entries()
             .iter()
             .find_map(|entry| match &entry.kind {
-                EntryKind::User(user) if user.joined_text() == "branch here" => {
+                EntryKind::User(user) if user.joined_text() == "thread here" => {
                     user.message_id.clone()
                 }
                 _ => None,
             })
-            .expect("persisted branch point");
+            .expect("persisted thread point");
         arm_branch(&shell.borrow().view().branch_anchor, message);
         let transcript = Rc::clone(&shell.borrow().view().transcript);
         painted_rows(&shell, 100, 30);
@@ -26313,27 +26924,16 @@ mod tests {
         let before = painted_rows(&shell, 100, 30);
         assert!(before.iter().any(|row| row.contains("context row 000")));
         assert!(!transcript.borrow().is_following_tail());
-        world.handles().run_config.lock().unwrap().main.provider =
-            Arc::new(aj_models::scripted::ScriptedProvider::from_messages(
-                vec![aj_app::test_support::finalized_text_message(
-                    "branch response complete",
-                )],
-                0,
-                Duration::ZERO,
-            ));
-        let ArmedSubmit::Branch { target, prompt } =
-            submit_with_armed_anchor(&mut world, &shell, "edited branch prompt".to_string()).await
+        let ArmedSubmit::Fork { target, prompt } =
+            submit_with_armed_anchor(&mut world, &shell, "edited thread prompt".to_string()).await
         else {
-            panic!("armed submit requests a branch")
+            panic!("armed submit requests a thread")
         };
         apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target,
-                prompt: Some(prompt),
-            },
+            FocusRequest::Fork { target, prompt },
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
@@ -26342,15 +26942,27 @@ mod tests {
         assert!(
             user_messages(&world)
                 .iter()
-                .any(|text| text == "edited branch prompt")
+                .any(|text| text == "edited thread prompt")
+        );
+        let reply = assistant_rows(&world).pop().expect("the fork has answered");
+        let first_words = reply
+            .split_whitespace()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(after.join("\n").contains(&first_words), "{after:?}");
+        assert!(
+            shell
+                .borrow()
+                .view()
+                .transcript
+                .borrow()
+                .is_following_tail()
         );
         assert!(
-            after
-                .iter()
-                .any(|row| row.contains("branch response complete")),
-            "{after:?}"
+            !transcript.borrow().is_following_tail(),
+            "the original thread keeps its reading position"
         );
-        assert!(transcript.borrow().is_following_tail());
         shut_down(&world).await;
     }
 
@@ -26382,20 +26994,35 @@ mod tests {
         assert_eq!(world.chat.borrow().active_view(), observed);
         assert!(world.chat.borrow().transcript(observed).is_some());
 
+        let source = world.directory.focused_address().unwrap();
+        let fork = world
+            .control
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: aj_wire::ForkPoint::Entry(before_spawn),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "create alternative".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fork.incomplete.is_none());
         apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Entry(before_spawn),
-                prompt: None,
-            },
+            FocusRequest::ResumeThread(fork.address),
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
         assert!(
             world.chat.borrow().transcript(observed).is_none(),
-            "the selected branch excludes the real sub-agent thread"
+            "the selected thread excludes the real sub-agent thread"
         );
         assert_eq!(world.chat.borrow().active_view(), AgentId::Main);
         sync_status(&world);
@@ -26403,14 +27030,14 @@ mod tests {
             painted_rows(&shell, 100, 30)
                 .iter()
                 .any(|row| row.contains("run the demo")),
-            "the selected branch is visible rather than an absent agent's view"
+            "the selected thread is visible rather than an absent agent's view"
         );
-        handle_submit(&mut world, "continue on selected branch".to_string()).await;
+        handle_submit(&mut world, "continue on selected thread".to_string()).await;
         settle(&mut world).await;
         assert!(
             user_messages(&world)
                 .iter()
-                .any(|text| text == "continue on selected branch"),
+                .any(|text| text == "continue on selected thread"),
             "the next prompt is submitted to Main"
         );
         shut_down(&world).await;
@@ -26597,7 +27224,7 @@ mod tests {
 
         // Both chords are in the buffer before the loop reads either, which is
         // what a held key does.
-        let chord = chord_bytes(AjAction::SessionNext);
+        let chord = chord_bytes(AjAction::ThreadNext);
         writer.write_all(&chord).expect("first chord");
         writer.write_all(&chord).expect("second chord");
 
@@ -26672,7 +27299,7 @@ mod tests {
         let mut prompt_history_rx: Option<UnboundedReceiver<Vec<String>>> = None;
 
         writer
-            .write_all(&chord_bytes(AjAction::SessionNext))
+            .write_all(&chord_bytes(AjAction::ThreadNext))
             .expect("write the step chord");
         let exit = drive(
             &mut app,
@@ -27315,7 +27942,7 @@ mod tests {
 
         // One session: nothing to step to.
         sync_sidebar(&world, &shell);
-        press(chord_bytes(AjAction::SessionNext)).await;
+        press(chord_bytes(AjAction::ThreadNext)).await;
         assert!(
             shell.borrow().take_session_request().is_none(),
             "a lone session has nowhere to step",
@@ -27360,13 +27987,13 @@ mod tests {
             "three rows must distinguish the directions",
         );
 
-        press(chord_bytes(AjAction::SessionNext)).await;
+        press(chord_bytes(AjAction::ThreadNext)).await;
         assert_eq!(
             shell.borrow().take_session_request(),
             Some(SessionRequest::Resume(expected_next)),
             "next names the row below the focused one",
         );
-        press(chord_bytes(AjAction::SessionPrev)).await;
+        press(chord_bytes(AjAction::ThreadPrev)).await;
         assert_eq!(
             shell.borrow().take_session_request(),
             Some(SessionRequest::Resume(expected_prev)),
@@ -27979,7 +28606,7 @@ mod tests {
         app.render(&root).expect("render palette");
         type_text(&mut app, &mut writer, "env\r").await;
         let command = shell.borrow().take_command().expect("palette command");
-        assert_eq!(command, CommandAction::OpenSessionEnv);
+        assert_eq!(command, CommandAction::OpenThreadEnv);
         assert!(matches!(
             apply_command(&mut world, &shell, command).await,
             ActionEffect::OpenedOverlay
@@ -28088,6 +28715,19 @@ mod tests {
         );
     }
 
+    /// A stored main row carrying the session name.
+    async fn seed_main_tag(world: &mut World, shell: &Rc<RefCell<Shell>>, tag: &str) {
+        seed_tag(world, shell, tag).await;
+        assert!(
+            world.directory.focused_address().is_none(),
+            "a draft name creates no thread"
+        );
+        run_prompt(world, "create the thread to rename").await;
+        assert!(world.directory.focused_address().is_some());
+        refresh_browser_directory(world).await;
+        assert_eq!(focused_tag(world).as_deref(), Some(tag));
+    }
+
     /// The full gesture from real key bytes: the chord opens the editor
     /// prefilled with the label the session carries, and a submit relabels the
     /// row the strip paints.
@@ -28105,9 +28745,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        seed_tag(&mut world, &shell, "fix-auth").await;
+        seed_main_tag(&mut world, &shell, "fix-auth").await;
 
-        press(&mut app, &mut writer, &chord_bytes(AjAction::SessionTag)).await;
+        press(&mut app, &mut writer, &chord_bytes(AjAction::ThreadTag)).await;
         let effect = drain_parked_action(&mut world, &shell)
             .await
             .expect("the chord parked the tag command");
@@ -28168,13 +28808,13 @@ mod tests {
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         let session = world.session().to_string();
-        seed_tag(&mut world, &shell, "fix-auth").await;
+        seed_main_tag(&mut world, &shell, "fix-auth").await;
 
         // A client holding no row for its own session, which is what an attach
         // whose first list frame has not landed yet looks like.
         world.directory = SessionDirectory::new(session.clone(), Rc::clone(&world.chat));
 
-        press(&mut app, &mut writer, &chord_bytes(AjAction::SessionTag)).await;
+        press(&mut app, &mut writer, &chord_bytes(AjAction::ThreadTag)).await;
         drain_parked_action(&mut world, &shell)
             .await
             .expect("the chord parked the tag command");
@@ -28191,7 +28831,7 @@ mod tests {
             shell.borrow().take_tag_edit().is_none(),
             "and asked the peer for nothing",
         );
-        // The session has no entry yet, so its label lives with the host.
+        // Read the authoritative thread label rather than the empty client mirror.
         let rows = world.control.sessions().await.expect("session list");
         let row = rows.sessions.iter().find(|row| row.id == session);
         assert_eq!(
@@ -28213,7 +28853,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        seed_tag(&mut world, &shell, "fix-auth").await;
+        seed_main_tag(&mut world, &shell, "fix-auth").await;
 
         // Ctrl+O opens the palette; `tag` filters to the one row and Enter
         // confirms it, which parks the command for the loop.
@@ -28221,7 +28861,7 @@ mod tests {
         app.render(&root).expect("render");
         type_text(&mut app, &mut writer, "tag\r").await;
         let command = shell.borrow().take_command();
-        assert_eq!(command, Some(CommandAction::OpenSessionTag));
+        assert_eq!(command, Some(CommandAction::OpenThreadTag));
         let effect = apply_command(&mut world, &shell, command.expect("a command")).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
@@ -28246,7 +28886,7 @@ mod tests {
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         pin_sidebar_open(&shell);
-        seed_tag(&mut world, &shell, "fix-auth").await;
+        seed_main_tag(&mut world, &shell, "fix-auth").await;
         // What the strip paints before the clear, so the assertion below is
         // about the clear rather than about a label that was never there.
         let painted = |shell: &Rc<RefCell<Shell>>| {
@@ -28256,7 +28896,7 @@ mod tests {
         };
         assert!(painted(&shell), "{:?}", strip_labels(&shell));
 
-        press(&mut app, &mut writer, &chord_bytes(AjAction::SessionTag)).await;
+        press(&mut app, &mut writer, &chord_bytes(AjAction::ThreadTag)).await;
         drain_parked_action(&mut world, &shell)
             .await
             .expect("the chord parked the tag command");
@@ -28308,7 +28948,7 @@ mod tests {
         let mut prompt_history_rx: Option<UnboundedReceiver<Vec<String>>> = None;
 
         writer
-            .write_all(&chord_bytes(AjAction::SessionTag))
+            .write_all(&chord_bytes(AjAction::ThreadTag))
             .expect("the tag chord");
         writer.write_all(b"from-the-loop\r").expect("the label");
         writer
@@ -28449,16 +29089,17 @@ mod tests {
             .await;
         assert!(handle_submit(&mut local_client, "persist the host log".to_string()).await);
         settle(&mut local_client).await;
+        let thread = local_client.client().thread();
         drop(local_client);
 
         let local = Control::local(remote.host.clone());
         let stats = local.session_info(&session).await.expect("local stats");
         assert_eq!(
-            stats.session_env.as_ref().unwrap()[sentinel_key],
+            stats.thread_env.as_ref().unwrap()[sentinel_key],
             sentinel_value
         );
         assert!(stats.user_messages > 0 && !stats.usage_breakdown.is_empty());
-        let expected = session_info_rows(&stats, None);
+        let expected = session_info_rows(&stats, None, thread.map(|id| (id, None)));
         let mut overlay = crate::content_overlay::ContentOverlay::new(expected);
         let expected_page = flatten(&overlay.draw(&draw_ctx(120, 100))).join("\n");
         let gateway = RemoteGateway::over(&[&remote]).await;
@@ -28531,7 +29172,7 @@ mod tests {
         seed_tag(&mut world, &shell, "fix-auth").await;
 
         refresh_browser_directory(&mut world).await;
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         let scan = shell
             .borrow()
@@ -28620,7 +29261,7 @@ mod tests {
         let host = world.control.host().expect("a local host").clone();
         world.control = Control::remote(crate::remote::RemoteClient::new(&url).unwrap());
 
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
         let (mut theme_watch, mut history) = drive_parts();
@@ -28673,9 +29314,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        seed_tag(&mut world, &shell, "fix-auth").await;
+        seed_main_tag(&mut world, &shell, "fix-auth").await;
 
-        press(&mut app, &mut writer, &chord_bytes(AjAction::SessionTag)).await;
+        press(&mut app, &mut writer, &chord_bytes(AjAction::ThreadTag)).await;
         drain_parked_action(&mut world, &shell)
             .await
             .expect("the chord parked the tag command");
@@ -28736,6 +29377,8 @@ mod tests {
 
     fn sidebar_row(id: &str, host: Option<&str>, focused: bool) -> SidebarRow {
         SidebarRow {
+            thread: None,
+            fork: false,
             id: id.to_string(),
             tag: None,
             host: host.map(str::to_string),
@@ -28946,7 +29589,7 @@ mod tests {
         );
 
         writer
-            .write_all(&chord_bytes(AjAction::SessionNext))
+            .write_all(&chord_bytes(AjAction::ThreadNext))
             .expect("write chord");
         let event = app.next_input().await.expect("input event");
         app.handle_input(event);
@@ -29364,6 +30007,7 @@ mod tests {
         let mut observer = remote
             .host
             .attach(&[aj_app::host::AttachRequest {
+                thread: None,
                 session: session.clone(),
                 cursor: None,
             }])
@@ -29883,6 +30527,7 @@ mod tests {
         credential_warning: Option<&str>,
     ) -> String {
         serde_json::to_string(&aj_wire::Frame::State {
+            thread: None,
             turn_interrupted: false,
             session: session.to_string(),
             epoch: epoch.to_string(),
@@ -29939,6 +30584,7 @@ mod tests {
     /// puts them in the chat while the block is still open.
     fn block_marker(session: &str, epoch: &str) -> String {
         serde_json::to_string(&aj_wire::Frame::Event {
+            thread: None,
             session: session.to_string(),
             epoch: epoch.to_string(),
             event: AgentEvent::MessageStart {
@@ -29953,6 +30599,7 @@ mod tests {
     /// is the position the block's own durable frames left.
     fn block_end(session: &str, epoch: &str, last_seq: u64) -> String {
         serde_json::to_string(&aj_wire::Frame::CaughtUp {
+            thread: None,
             session: session.to_string(),
             epoch: epoch.to_string(),
             last_seq,
@@ -30056,7 +30703,7 @@ mod tests {
                 let kept =
                     observed_shell.borrow().view().editor.borrow().text() == "steer while catching";
                 let refused = toast_lines(&observed_shell).iter().any(|toast| {
-                    toast.contains("Can't steer") && toast.contains("while the session is loading")
+                    toast.contains("Can't steer") && toast.contains("while the thread is loading")
                 });
                 (kept && refused).then_some(())
             })
@@ -30193,6 +30840,7 @@ mod tests {
             opening["turn_interrupted"] = true.into();
             let child_notice = "Sub-agent 1's last turn did not finish.";
             let child_event = serde_json::to_string(&aj_wire::Frame::Event {
+                thread: None,
                 session: target.clone(),
                 epoch: "auth-epoch".into(),
                 event: notice_event(child_notice).into(),
@@ -30454,7 +31102,7 @@ mod tests {
              {mid_block:?}",
         );
         assert!(
-            mid_block.iter().any(|row| row.contains("Loading session")),
+            mid_block.iter().any(|row| row.contains("Loading thread")),
             "the loader did not name the wait while the block arrived: {mid_block:?}",
         );
         assert!(caught.is_some(), "the block never committed");
@@ -30483,12 +31131,22 @@ mod tests {
         // The cursor lags the applied high-water mark by one durable frame, so
         // a suffix the fold will not drop as already applied starts past both.
         let missed = cursor.seq + 2;
+        let scoped = |frame: String| {
+            let mut value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            value["thread"] = serde_json::json!(world.client().thread());
+            value.to_string()
+        };
         let peer = WarmPeer::start(
             vec![
-                block_opening(&session, &cursor.epoch),
-                block_note(&session, &cursor.epoch, missed, "missed while away"),
-                block_marker(&session, &cursor.epoch),
-                block_end(&session, &cursor.epoch, missed),
+                scoped(block_opening(&session, &cursor.epoch)),
+                scoped(block_note(
+                    &session,
+                    &cursor.epoch,
+                    missed,
+                    "missed while away",
+                )),
+                scoped(block_marker(&session, &cursor.epoch)),
+                scoped(block_end(&session, &cursor.epoch, missed)),
             ],
             Duration::from_millis(500),
         )
@@ -30668,7 +31326,7 @@ mod tests {
         )
         .await;
         drop(writer);
-        assert!(world.startup.contains_key(&target));
+        assert!(world.startup.keys().any(|(session, _)| session == &target));
 
         let status = Rc::clone(&world.status);
         let editor = Rc::clone(&shell.borrow().view().editor);
@@ -30710,7 +31368,12 @@ mod tests {
             "the directory rejoin never reached Caught"
         );
         assert_eq!(world.session(), target);
-        assert!(!world.startup.contains_key(world.session()));
+        assert!(
+            !world
+                .startup
+                .keys()
+                .any(|(session, _)| session == world.session())
+        );
         assert!(
             !toast_lines(&shell)
                 .iter()
@@ -30809,7 +31472,7 @@ mod tests {
             "the full replacement lost the PartialCreate fact: {:?}",
             main_notices(&world),
         );
-        assert!(!world.startup.contains_key(&session));
+        assert!(!world.startup.keys().any(|(id, _)| id == &session));
         remote.shutdown().await;
     }
 
@@ -31088,8 +31751,8 @@ mod tests {
         ignore = "slow: paced demo and WarmPeer recovery frames"
     )]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_accepted_head_locked_follow_recovers_forward_without_submitting() {
-        accepted_head_refused_follow_recovers_forward("locked", Refusal::Locked).await;
+    async fn an_accepted_fork_locked_follow_recovers_without_resubmitting() {
+        accepted_fork_refused_follow_recovers("locked", Refusal::Locked).await;
     }
 
     #[cfg_attr(
@@ -31097,20 +31760,18 @@ mod tests {
         ignore = "slow: paced demo and WarmPeer recovery frames"
     )]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_accepted_head_unknown_follow_recovers_forward_without_submitting() {
-        accepted_head_refused_follow_recovers_forward("unknown_session", Refusal::Other).await;
+    async fn an_accepted_fork_unknown_follow_recovers_without_resubmitting() {
+        accepted_fork_refused_follow_recovers("unknown_session", Refusal::Other).await;
     }
 
-    /// Once Head is accepted, a refused follow keeps the branch prompt unsent and
-    /// restores it to the editor, leaving the abandoned branch on screen under
-    /// the peer's error. Like any refusal it is not retried on a timer (spec
-    /// 5.5). Selecting the session again shows the new branch alone, with no
-    /// delayed branch success or submit.
-    async fn accepted_head_refused_follow_recovers_forward(code: &str, expected: Refusal) {
+    /// A fork commits its prompt before attachment. A refused first attach
+    /// must preserve the new selection and newer editor text, and recovery
+    /// must never submit that already-accepted prompt again.
+    async fn accepted_fork_refused_follow_recovers(code: &str, expected: Refusal) {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        run_prompt(&mut world, "branch source").await;
+        run_prompt(&mut world, "thread source").await;
         let session = world.session().to_string();
         let message = world
             .chat
@@ -31131,12 +31792,9 @@ mod tests {
                 .await
                 .expect("local handles");
             let log = handles.log.lock().await;
-            log.all()
-                .parent_of(&message)
-                .expect("the source prompt has a parent")
-                .clone()
+            log.head().expect("source thread has a head").clone()
         };
-        let prompt = "kept branch prompt";
+        let prompt = "kept thread prompt";
         let stale_image_entry = world
             .chat
             .borrow()
@@ -31144,7 +31802,7 @@ mod tests {
             .expect("main transcript")
             .entries()
             .first()
-            .expect("the branch has an entry")
+            .expect("the thread has an entry")
             .id;
         shell
             .borrow()
@@ -31157,9 +31815,9 @@ mod tests {
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target: HeadTarget::Before(message),
-                prompt: Some(prompt.to_string().into()),
+            FocusRequest::Fork {
+                target: ForkPoint::Before(message),
+                prompt: prompt.to_string().into(),
             },
         )
         .await;
@@ -31170,33 +31828,65 @@ mod tests {
                 .host()
                 .local_handles(&session)
                 .await
-                .expect("the accepted Head keeps the session")
+                .expect("the accepted fork keeps the source")
                 .log
                 .lock()
                 .await
                 .head(),
             Some(&expected_head),
-            "the host's authoritative Head did not change",
+            "the source runtime was changed by the fork",
+        );
+        let target = world.directory.focused_address().unwrap();
+        let handles = world.host().thread_local_handles(&target).await.unwrap();
+        let snapshot = handles
+            .journal
+            .lock()
+            .await
+            .branch_read(AgentId::Main)
+            .read()
+            .unwrap();
+        let recorded = serde_json::to_string(
+            &snapshot
+                .agent_branch(AgentId::Main)
+                .unwrap()
+                .agent_messages(),
+        )
+        .unwrap();
+        let waiting = handles
+            .journal
+            .waiting(AgentId::Main)
+            .input()
+            .map(|(_, input)| input.text());
+        assert!(
+            recorded.contains(prompt) || waiting.as_deref() == Some(prompt),
+            "the fork accepted its first prompt durably"
         );
         world.host().shutdown().await;
+        let scoped = |frame: String| {
+            let mut value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            if value.get("session").is_some() {
+                value["thread"] = serde_json::json!(target.thread);
+            }
+            value.to_string()
+        };
 
-        let reason = "the committed head's first follow was refused";
+        let reason = "the committed thread's first follow was refused";
         let peer = WarmPeer::answering(
             vec![
                 vec![
                     serde_json::to_string(&aj_wire::Frame::Heartbeat).expect("a heartbeat"),
-                    refusal_frame(&session, code, reason),
+                    scoped(refusal_frame(&session, code, reason)),
                 ],
                 vec![
-                    block_opening(&session, "authoritative-head"),
-                    block_fresh(&session, "authoritative-head"),
-                    block_note(
+                    scoped(block_opening(&session, "authoritative-head")),
+                    scoped(block_fresh(&session, "authoritative-head")),
+                    scoped(block_note(
                         &session,
                         "authoritative-head",
                         1,
-                        "authoritative branch recovered",
-                    ),
-                    block_end(&session, "authoritative-head", 1),
+                        "authoritative thread recovered",
+                    )),
+                    scoped(block_end(&session, "authoritative-head", 1)),
                 ],
             ],
             Duration::from_millis(150),
@@ -31210,7 +31900,7 @@ mod tests {
         );
         world.local = None;
 
-        // A newer draft must survive restoring the held branch prompt when
+        // A newer draft must survive restoring the held thread prompt when
         // the attach refusal settles. Recovery waits for explicit selection.
         shell
             .borrow()
@@ -31234,20 +31924,26 @@ mod tests {
         );
         assert_eq!(
             user_messages(&world),
-            vec!["branch source"],
-            "the refusal did not leave the abandoned branch visible",
+            Vec::<String>::new(),
+            "the source transcript must not appear in the newly selected thread before attach",
         );
         assert!(
             main_notices(&world).iter().any(|notice| notice == reason),
-            "the refusal was not reported over the abandoned branch: {:?}",
+            "the refusal was not reported over the abandoned thread: {:?}",
             main_notices(&world),
         );
 
+        assert!(
+            !toast_lines(&shell)
+                .iter()
+                .any(|toast| toast.starts_with("Switched to")),
+            "a refused first attach must not announce success"
+        );
         apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Resume(session.clone()),
+            FocusRequest::ResumeThread(target),
         )
         .await;
         let status = Rc::clone(&world.status);
@@ -31257,7 +31953,7 @@ mod tests {
                 let connected = status.borrow().connection == Connection::Connected;
                 let row = notices_of(&chat.borrow())
                     .iter()
-                    .any(|notice| notice == "authoritative branch recovered");
+                    .any(|notice| notice == "authoritative thread recovered");
                 (connected && row).then_some(())
             })
             .await;
@@ -31271,7 +31967,11 @@ mod tests {
             "explicit forward recovery never reached Caught"
         );
         assert_eq!(peer.opens(), 2, "the explicit retry opens one stream");
-        assert_eq!(peer.prompts(), 0, "the held branch prompt was submitted");
+        assert_eq!(
+            peer.prompts(),
+            0,
+            "the accepted first prompt was resubmitted"
+        );
         assert_eq!(peer.heads(), 0, "recovery issued a compensating Head");
         assert_eq!(
             shell
@@ -31283,47 +31983,34 @@ mod tests {
             None,
             "the rejoin retained the abandoned projection's image id",
         );
-        assert_eq!(shell.borrow().view().editor.borrow().text(), prompt);
+        assert_eq!(shell.borrow().view().editor.borrow().text(), "newer draft");
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|toast| toast.contains(reason) && toast.contains("back in the editor")),
-            "the accepted-Head failure was not visible: {:?}",
+                .any(|toast| toast.contains(reason) && !toast.contains("back in the editor")),
+            "the accepted-fork follow failure was not visible: {:?}",
             toast_lines(&shell),
-        );
-        shell.borrow().view().editor.borrow_mut().set_text("");
-        shell.borrow().view().editor.borrow_mut().handle_event(
-            &mut EventContext::new(),
-            &Event::KeyPress(Key {
-                codepoint: Key::UP,
-                mods: Modifiers::empty(),
-                ..Key::default()
-            }),
-        );
-        assert_eq!(
-            shell.borrow().view().editor.borrow().text(),
-            "newer draft",
-            "restoring the held branch prompt discarded the newer draft",
         );
         assert!(
             user_messages(&world).is_empty(),
-            "the abandoned branch or held prompt entered the recovered transcript: {:?}",
+            "the abandoned thread or held prompt entered the recovered transcript: {:?}",
             user_messages(&world),
         );
-        assert!(
-            !toast_lines(&shell).iter().any(|toast| {
-                toast == "Branched the session from an earlier message."
-                    || toast == "Switched to the selected branch."
-            }),
-            "passive recovery emitted delayed action success: {:?}",
+        assert_eq!(
+            toast_lines(&shell)
+                .iter()
+                .filter(|toast| toast.starts_with("Switched to"))
+                .count(),
+            1,
+            "only the explicit retry earns a success confirmation: {:?}",
             toast_lines(&shell),
         );
         // The refusal's own error row is the one local row a rejoin keeps.
-        // Everything else on screen is the new branch.
+        // Everything else on screen is the new thread.
         assert_eq!(
             main_notices(&world),
-            vec![reason, "authoritative branch recovered"],
-            "the rejoin did not replace the abandoned branch",
+            vec![reason, "authoritative thread recovered"],
+            "the rejoin did not replace the abandoned thread",
         );
         assert_eq!(
             world
@@ -31334,7 +32021,7 @@ mod tests {
                 .entries()
                 .len(),
             2,
-            "rows of the abandoned branch survived the rejoin",
+            "rows of the abandoned thread survived the rejoin",
         );
     }
 
@@ -31357,6 +32044,7 @@ mod tests {
         let script = vec![
             block_opening(&session, "epoch-reset"),
             serde_json::to_string(&aj_wire::Frame::Reset {
+                thread: None,
                 session: session.clone(),
             })
             .expect("a reset frame"),
@@ -31601,6 +32289,7 @@ mod tests {
         let refusal = "no host serves this session any more";
         let script = vec![
             serde_json::to_string(&aj_wire::Frame::Error {
+                thread: None,
                 session: world.session().to_string(),
                 code: "unknown_session".to_string(),
                 message: refusal.to_string(),
@@ -31759,6 +32448,7 @@ mod tests {
         script.push(block_fresh(&session, epoch));
         script.push(block_note(&session, epoch, 1, "backfill 1"));
         let arriving = aj_wire::Frame::Event {
+            thread: None,
             session: session.clone(),
             epoch: epoch.to_string(),
             event: notice_event("the block is arriving").into(),
@@ -31786,7 +32476,7 @@ mod tests {
                 })
                 .await;
                 writer
-                    .write_all(&chord_bytes(AjAction::SessionNext))
+                    .write_all(&chord_bytes(AjAction::ThreadNext))
                     .expect("write the step chord");
                 (arriving, ())
             }),
@@ -31900,6 +32590,7 @@ mod tests {
     /// A `list` row for `session`, as a peer publishes it.
     fn listed_row(session: &str) -> aj_wire::SessionSummary {
         aj_wire::SessionSummary {
+            threads: Vec::new(),
             id: session.to_string(),
             live: true,
             working: false,
@@ -31940,6 +32631,7 @@ mod tests {
     /// A per-session attach refusal carrying `code`, as a peer sends one.
     fn refusal_frame(session: &str, code: &str, message: &str) -> String {
         serde_json::to_string(&aj_wire::Frame::Error {
+            thread: None,
             session: session.to_string(),
             code: code.to_string(),
             message: message.to_string(),
@@ -32061,6 +32753,7 @@ mod tests {
 
         let refusal = |session: &str| {
             serde_json::to_string(&aj_wire::Frame::Error {
+                thread: None,
                 session: session.to_string(),
                 code: "unknown_session".to_string(),
                 message: "no host serves this session any more".to_string(),
@@ -33132,7 +33825,7 @@ mod tests {
         let target_tag = target.tag.clone().expect("the target is tagged");
         let (mut app, mut writer, root) = app_over(&shell).await;
 
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
         assert!(
@@ -33613,9 +34306,9 @@ mod tests {
         let remote = RemoteHost::start(&dir, "streaming-text").await;
         let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
         let (mut app, mut writer, root) = app_over(&shell).await;
-        seed_tag(&mut world, &shell, "over-the-wire").await;
+        seed_main_tag(&mut world, &shell, "over-the-wire").await;
 
-        press(&mut app, &mut writer, &chord_bytes(AjAction::SessionTag)).await;
+        press(&mut app, &mut writer, &chord_bytes(AjAction::ThreadTag)).await;
         let effect = drain_parked_action(&mut world, &shell)
             .await
             .expect("the chord parked the tag command");
@@ -34066,41 +34759,11 @@ mod tests {
         walk
     }
 
-    /// The head the tree read carries reaches the overlay, so the row the
-    /// session is on opens selected and confirming it is a no-op.
-    ///
-    /// Without the head the overlay falls back to its default cursor, and
-    /// confirming that row parks a real branch request, so the user switches
-    /// to the branch they were already on.
+    /// The session browser and fork gesture work over a connection. The
+    /// anchor travels as a `before` target resolved by the host, while the
+    /// source runtime keeps its original head.
     #[tokio::test]
-    async fn the_tree_overlay_opens_on_the_head_the_read_carries() {
-        let dir = TempDir::new().expect("tempdir");
-        let (mut world, shell, _app, _writer, _root) =
-            world_shell_app(&dir, "streaming-text", default_layers()).await;
-        install_unpaced_demo(&world, "streaming-text");
-        assert!(handle_submit(&mut world, "first".to_string()).await);
-        settle(&mut world).await;
-
-        let select = open_tree_overlay(&world, &shell)
-            .await
-            .expect("the tree read");
-        let picked = select.borrow().selected().expect("a row is selected");
-        if let Some(confirm) = select.borrow_mut().on_confirm.as_mut() {
-            let mut ctx = EventContext::new();
-            confirm(&mut ctx, &picked);
-        }
-        assert!(
-            shell.borrow().take_session_request().is_none(),
-            "confirming the row the session is already on parks no switch",
-        );
-        shut_down(&world).await;
-    }
-
-    /// The tree view and the branch gesture work over a connection: the tree
-    /// read carries the head the overlay pre-selects, and the branch anchor
-    /// travels as a `before` target the host resolves to the message's parent.
-    #[tokio::test]
-    async fn connect_mode_browses_the_tree_and_branches() {
+    async fn connect_mode_forks_from_a_message() {
         let dir = TempDir::new().expect("tempdir");
         let remote = RemoteHost::start(&dir, "streaming-text").await;
         let (mut world, shell) = connect_world_and_shell(&dir, &remote, &["--new"]).await;
@@ -34111,21 +34774,26 @@ mod tests {
         assert!(handle_submit(&mut world, "first".to_string()).await);
         settle(&mut world).await;
 
-        // The tree opens against the host's read rather than a local log.
-        apply_command(&mut world, &shell, CommandAction::OpenSessionTree).await;
+        // The browser uses the peer directory rather than a local log.
+        apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(
             shell.borrow().overlays.borrow().is_open(),
-            "the tree view opened over the connection: {:?}",
+            "the session browser opened over the connection: {:?}",
             main_notices(&world),
         );
         shell.borrow().overlays.borrow_mut().close_all();
 
-        let tree = world
-            .control
-            .tree(world.session())
+        let head = remote
+            .host
+            .local_handles(world.session())
             .await
-            .expect("the tree read");
-        let head = tree.head.clone().expect("a session with a turn has a head");
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .head()
+            .unwrap()
+            .clone();
 
         // Branch before the user message, which the host resolves to its
         // parent, so the head really moves.
@@ -34161,15 +34829,15 @@ mod tests {
         }
         let outcome =
             submit_with_armed_anchor(&mut world, &shell, "edited prompt".to_string()).await;
-        let ArmedSubmit::Branch { target, prompt } = outcome else {
+        let ArmedSubmit::Fork { target, prompt } = outcome else {
             panic!(
-                "an armed submit branches over a connection: {:?}",
+                "an armed submit threads over a connection: {:?}",
                 main_notices(&world)
             );
         };
         assert!(
-            matches!(&target, HeadTarget::Before(entry) if entry == &message),
-            "the anchor travels as the message to branch before",
+            matches!(&target, ForkPoint::Before(entry) if entry == &message),
+            "the anchor travels as the message to fork before",
         );
 
         let (mut app, _writer, _root) = app_over(&shell).await;
@@ -34177,31 +34845,28 @@ mod tests {
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Branch {
-                target,
-                prompt: Some(prompt),
-            },
+            FocusRequest::Fork { target, prompt },
         )
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|toast| toast.contains("Branched the session")),
+                .any(|toast| toast.contains("Switched to thread #")),
             "{:?}",
             toast_lines(&shell),
         );
 
-        // A branch replaces the message it was taken from rather than
+        // A thread replaces the message it was taken from rather than
         // continuing after it, so the original prompt is gone from
-        // the branch's transcript and the edited one stands in its place. An
+        // the thread's transcript and the edited one stands in its place. An
         // `entry` target would land on the message and keep both.
         settle(&mut world).await;
-        // The branch's prompt reaches this client over the stream the reset
+        // The thread's prompt reaches this client over the stream the reset
         // obliged it to reopen, and the host can still be appending it when
         // that attach block is generated. So wait for a prompt to land rather
         // than assume the block carried one. Waiting for any prompt, not the
-        // expected one: a branch that wrongly kept both messages satisfies
+        // expected one: a thread that wrongly kept both messages satisfies
         // this and then fails the assertion below, which is the point.
         let deadline = Instant::now() + SETTLE_DEADLINE;
         let prompts = loop {
@@ -34223,32 +34888,37 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "the branch's transcript never reached the client",
+                "the thread's transcript never reached the client",
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
         assert_eq!(
             prompts,
             vec!["edited prompt".to_string()],
-            "the branch replaced the message it was taken from",
+            "the thread replaced the message it was taken from",
         );
 
-        // And the head really moved off it, onto the new branch below the
+        // And the head really moved off it, onto the new thread below the
         // parent the host resolved.
-        let moved = world
-            .control
-            .tree(world.session())
+        let address = world.directory.focused_address().unwrap();
+        let moved = remote
+            .host
+            .thread_local_handles(&address)
             .await
-            .expect("the tree read")
-            .head
-            .expect("a head");
+            .unwrap()
+            .journal
+            .lock()
+            .await
+            .head()
+            .unwrap()
+            .clone();
         assert_ne!(moved, head, "the head moved off the branched-from message");
         assert_ne!(moved, message, "the head is not the message itself");
         assert!(
             ancestors(&remote.host, world.session(), &moved)
                 .await
                 .contains(&parent),
-            "the new branch hangs off the message's parent",
+            "the new thread hangs off the message's parent",
         );
 
         settle(&mut world).await;
@@ -34742,13 +35412,13 @@ mod tests {
         let observed = Rc::clone(&shell);
         let (exit, (loaded, right_preview, filtered, last_right_rows)) =
             drive_until(&mut world, &shell, move |mut writer| async move {
-                writer.write_all(b"\x0fresume\r").unwrap();
+                writer.write_all(b"\x0fthread switch\r").unwrap();
                 let loaded = poll_for(|| {
                     if !observed.borrow().overlays.borrow().is_open() {
                         return None;
                     }
                     let rows = top_overlay_rows(&observed).join("\n");
-                    (rows.contains("Resume session") && !rows.contains("loading previews"))
+                    (rows.contains("Switch thread") && !rows.contains("loading previews"))
                         .then_some(rows)
                 })
                 .await;
@@ -34786,8 +35456,8 @@ mod tests {
             })
             .await;
         let requested = match exit.expect("drive loop") {
-            SessionExit::Switch(id) => id,
-            _ => panic!("confirm must request a session switch"),
+            SessionExit::SwitchThread(address) => address,
+            _ => panic!("confirm must request a thread switch"),
         };
         let loaded = loaded.expect("the production loop did not finish loading previews");
         assert!(
@@ -34805,13 +35475,17 @@ mod tests {
         let filtered = filtered
             .expect("prompt text beyond the rendered prefix must find an initially offscreen row");
         assert!(!filtered.contains("right-host"), "{filtered}");
-        assert_eq!(requested, target, "confirm preserves the qualified id");
+        assert_eq!(
+            requested.session, target,
+            "confirm preserves the qualified id"
+        );
+        assert_eq!(Some(requested.thread), main_thread_id(&world, &target));
         let (mut app, _writer, _root) = app_over(&shell).await;
         let moved = apply_focus_request(
             &mut app,
             &shell,
             &mut world,
-            FocusRequest::Resume(requested),
+            FocusRequest::ResumeThread(requested),
         )
         .await;
         assert!(matches!(moved, Focus::Moved));
@@ -34940,7 +35614,7 @@ mod tests {
             .expect("the other row is tagged");
         let (mut app, mut writer, root) = app_over(&shell).await;
 
-        let effect = apply_command(&mut world, &shell, CommandAction::OpenSessionSelector).await;
+        let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadSelector).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
         let parked_preview_scan = shell.borrow().take_session_scan().is_some();
@@ -35130,7 +35804,7 @@ mod tests {
             .find(|host| host.id.as_deref() == Some(&focused_host))
             .expect("the focused host has a directory row")
             .working_directory = Some(refreshed_directory.clone());
-        let redraw = world.directory.apply(aj_wire::Frame::List {
+        let redraw = world.apply_frame(aj_wire::Frame::List {
             sessions: world.directory.rows().to_vec(),
             hosts,
         });

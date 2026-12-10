@@ -70,6 +70,7 @@ where
 
 fn event(event: AgentEvent) -> Frame {
     Frame::Event {
+        thread: None,
         session: "left:s-1".into(),
         epoch: "epoch-1".into(),
         event: event.into(),
@@ -93,6 +94,7 @@ fn durable(seq: u64) -> Frame {
 /// carries as the context window.
 fn state(revision: u64) -> Frame {
     Frame::State {
+        thread: None,
         turn_interrupted: false,
         session: "left:s-1".into(),
         epoch: "epoch-1".into(),
@@ -246,6 +248,7 @@ fn snapshots_drop_but_durable_reliable_and_unknown_frames_evict() {
         reliable("warning"),
         Frame::Heartbeat,
         Frame::CaughtUp {
+            thread: None,
             session: "s".into(),
             epoch: "e".into(),
             last_seq: 1,
@@ -253,9 +256,11 @@ fn snapshots_drop_but_durable_reliable_and_unknown_frames_evict() {
             queues: Default::default(),
         },
         Frame::Reset {
+            thread: None,
             session: "s".into(),
         },
         Frame::Error {
+            thread: None,
             session: "s".into(),
             code: "unknown_session".into(),
             message: "no session here".into(),

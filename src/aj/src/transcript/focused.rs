@@ -1,5 +1,5 @@
 //! A presentation-only projection. Original entry indices stay intact so
-//! selection, message navigation and branch anchors keep their identities.
+//! selection, message navigation and thread anchors keep their identities.
 //! Hidden activity has zero height. Assistant blocks are projected separately
 //! because one message can contain both thinking and user-facing prose.
 

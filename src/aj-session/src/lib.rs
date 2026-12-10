@@ -24,8 +24,6 @@
 //! - [`compaction`] is the pure planning library for context
 //!   compaction: token estimation, cut-point selection, summary
 //!   prompt templates, and file-op extraction over log entries.
-//! - [`tree`] projects the log's branch structure onto a
-//!   segment-collapsed [`SessionTree`] for the tree-view overlay.
 //! - [`repair`] finds the tool calls an interrupted turn left without a
 //!   result, and answers them.
 //! - [`stats`] is the digest behind a session-info view, [`prompt_history`]
@@ -38,6 +36,7 @@
 //!   `legacy` is everything that deals with session files from before the
 //!   database that were never imported.
 
+pub mod branches;
 pub mod compaction;
 pub mod id;
 pub mod journal;
@@ -54,9 +53,9 @@ pub mod tag;
 mod tasks;
 mod threads;
 mod tool_details;
-pub mod tree;
 mod turn;
 
+pub use branches::{BranchId, BranchSummary};
 pub use compaction::{
     CompactionDetails, CompactionPlan, ContextEstimate, estimate_context_tokens,
     prepare_compaction, should_compact,
@@ -64,6 +63,7 @@ pub use compaction::{
 pub use id::is_valid_session_id;
 pub use journal::{Committed, Journal, JournalGuard};
 pub use lock::{LockHolder, SessionLock};
+pub use log::BranchLog;
 #[cfg(any(test, feature = "test-support"))]
 pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{
@@ -82,7 +82,6 @@ pub use repair::{
 pub use stats::{SessionStats, UsageBucket};
 pub use tag::{MAX_TAG_BYTES, TagError, normalize_tag};
 pub use tool_details::{compact_tool_details, resolve_tool_details};
-pub use tree::{SessionTree, TreeSegment};
 
 mod pending;
 pub use jsonl::{TailRepair, read_jsonl};

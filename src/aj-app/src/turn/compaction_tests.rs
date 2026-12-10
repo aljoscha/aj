@@ -118,9 +118,9 @@ async fn assert_replay(
     checkpoints: usize,
 ) {
     let guard = log.lock().await;
-    let branch = guard.all().linearize(guard.head().unwrap(), AgentId::Main);
+    let thread = guard.all().linearize(guard.head().unwrap(), AgentId::Main);
     assert_eq!(
-        branch
+        thread
             .entries()
             .iter()
             .filter(|entry| matches!(entry.entry, LogEntryKind::Compaction { .. }))
@@ -135,7 +135,7 @@ async fn assert_replay(
     {
         persisted.push(Message::Assistant(last.clone()).into());
     }
-    assert_eq!(json(&branch.agent_messages()), json(&persisted));
+    assert_eq!(json(&thread.agent_messages()), json(&persisted));
     let session_id = guard.session_id().to_string();
     drop(guard);
     let (core, _) = SessionCore::build(
@@ -271,7 +271,9 @@ async fn batch_compacts_before_continuing_with_steering_and_replays_exactly() {
         let stored: Vec<aj_session::LogEntryKind> = std::iter::from_fn(|| stream.try_recv().ok())
             .filter_map(|item| match item {
                 aj_session::Committed::Entries(entries, _) => Some(entries.entries),
-                aj_session::Committed::Event { .. } => None,
+                aj_session::Committed::Event { .. } | aj_session::Committed::BranchEvent { .. } => {
+                    None
+                }
             })
             .flatten()
             .map(|placed| placed.entry.entry.clone())

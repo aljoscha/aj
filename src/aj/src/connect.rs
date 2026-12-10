@@ -176,7 +176,7 @@ async fn resolve_session(
             // Most recently modified, with the id as the tie-break: ids are
             // minted as timestamps, so the higher one is the younger session.
             // An archived session is one its user is done with, and this is
-            // the one branch that picks a session nobody named, so those rows
+            // the one thread that picks a session nobody named, so those rows
             // are passed over.
             let latest = list
                 .sessions
