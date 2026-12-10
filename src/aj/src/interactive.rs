@@ -8056,7 +8056,6 @@ async fn drive(
             app.request_redraw();
         }
         sync_sidebar(world, shell);
-        fetch_wanted_history(world, shell, &history_tx, &mut history_fetching);
         sync_program_status(app, world, &mut program_status, login_session.as_ref());
         // Entry ids restart when the model is replaced. Clear image lookups
         // and terminal allocations before painting, while the terminal handle
@@ -8097,6 +8096,10 @@ async fn drive(
             // them (lazy, draw-driven transmission, see `drain_pending_images`).
             drain_pending_images(app, world, shell);
         }
+        // A first layout can discover that collapsed history does not fill
+        // the viewport. Start its read before waiting, even in an idle session
+        // with no other event to wake the loop.
+        fetch_wanted_history(world, shell, &history_tx, &mut history_fetching);
         // Compute the wake deadline before the select so no arm holds a borrow
         // of `app` another arm needs. It merges the soonest widget tick with
         // the budget expiry of a redraw the cap is holding back, so a paced
@@ -32545,6 +32548,151 @@ mod tests {
             "the store holds no prompt to leak, so the test that reads it \
              measures nothing: {scanned:?}",
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "slow-tests"),
+        ignore = "slow: waits for UI frame pacing"
+    )]
+    async fn opening_collapsed_history_paints_only_after_pages_fill_the_viewport() {
+        use aj_agent::message::AgentMessage;
+        use aj_models::types::{Message, UserMessage};
+
+        let dir = TempDir::new().unwrap();
+        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+        log.set_system_prompt("system".into()).unwrap();
+        let earlier = (0..40)
+            .map(|i| format!("earlier line {i}\n"))
+            .collect::<String>();
+        log.append(
+            AgentId::Main,
+            aj_session::LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text(earlier))),
+            },
+        )
+        .unwrap();
+        let mut thinking = aj_app::test_support::finalized_text_message("");
+        thinking.content = vec![aj_models::types::AssistantContent::Thinking(
+            aj_models::types::ThinkingContent {
+                thinking: "hidden work".into(),
+                thinking_signature: None,
+                redacted: false,
+            },
+        )];
+        for _ in 0..1500 {
+            log.append(
+                AgentId::Main,
+                aj_session::LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::Assistant(thinking.clone())),
+                },
+            )
+            .unwrap();
+        }
+        log.append(
+            AgentId::Main,
+            aj_session::LogEntryKind::Message {
+                message: AgentMessage::wire(Message::Assistant(
+                    aj_app::test_support::finalized_text_message("latest response"),
+                )),
+            },
+        )
+        .unwrap();
+        let session = log.session_id().to_string();
+        drop(log);
+        let args = Args::parse_from(["aj", "--scripted", "streaming-text", "continue", &session]);
+        let auth = AuthStorage::for_test(dir.path().join("auth.json"));
+        let world = build_world(&args, default_layers(), &[], &auth, &persistence, None)
+            .await
+            .unwrap();
+        let mut world = launched(world).await;
+        let shell = shell_for(&world);
+        sync_status(&world);
+        assert!(!world.client().working());
+        assert!(world.chat.borrow().history_start(AgentId::Main) > 1);
+
+        struct Frames {
+            shell: Rc<RefCell<Shell>>,
+            tx: UnboundedSender<(String, u64, Option<u64>)>,
+        }
+        impl Widget for Frames {
+            fn draw(&mut self, ctx: &DrawContext) -> Surface {
+                let surface = draw_widget(&to_widget_ref(Rc::clone(&self.shell)), ctx);
+                let view = self.shell.borrow().view();
+                let _ = self.tx.send((
+                    crate::test_support::rows(&surface).join("\n"),
+                    view.chat.borrow().history_start(AgentId::Main),
+                    view.transcript.borrow().history_wanted(),
+                ));
+                surface
+            }
+        }
+        let (tx, mut rx) = unbounded_channel();
+        let root: WidgetRef = Rc::new(RefCell::new(Frames {
+            shell: Rc::clone(&shell),
+            tx,
+        }));
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"\x1b[?c").unwrap();
+        let mut app = AsyncApp::new(
+            Vaxis::new(VaxisOptions::default()),
+            Box::new(TestTty::new()),
+            reader.into(),
+        );
+        // Init paints no transcript, as when the attach block is still arriving.
+        world.status.borrow_mut().rebuilding = true;
+        app.init(Rc::clone(&root), Options::default())
+            .await
+            .unwrap();
+        sync_status(&world);
+        app.request_redraw();
+        // No queued host frame may rescue a driver that fetches before its
+        // first layout and then sleeps without initiating the history read.
+        let _stream = world.stream.take();
+        let (mut theme, mut history) = drive_parts();
+        let observed = async {
+            let mut limits = Vec::new();
+            let mut last_start = None;
+            while let Some((rows, start, limit)) = rx.recv().await {
+                if rows.contains("latest response") {
+                    assert!(rows.contains("thinking ×1500"), "{rows}");
+                    assert!(rows.contains("earlier line 39"), "{rows}");
+                    assert!(!rows.contains("Loading session…"), "{rows}");
+                    assert_eq!(limits, [400, 800]);
+                    drop(writer);
+                    return;
+                }
+                if rows.contains("Loading session…") {
+                    assert!(
+                        !rows.contains("thinking ×"),
+                        "no partial activity counts: {rows}"
+                    );
+                    if last_start != Some(start) {
+                        limits.push(limit.expect("loading asks for a page"));
+                        last_start = Some(start);
+                    }
+                }
+            }
+            panic!("no completed transcript frame");
+        };
+        let (exit, ()) = tokio::time::timeout(SETTLE_DEADLINE, async {
+            tokio::join!(
+                drive(
+                    &mut app,
+                    &root,
+                    &shell,
+                    &mut world,
+                    &mut theme,
+                    &mut history
+                ),
+                observed
+            )
+        })
+        .await
+        .expect("idle opening must initiate its own history reads");
+        assert!(matches!(exit.unwrap(), SessionExit::Quit));
+        shut_down(&world).await;
     }
 
     #[tokio::test]

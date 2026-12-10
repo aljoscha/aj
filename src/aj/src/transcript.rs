@@ -1809,6 +1809,11 @@ pub struct TranscriptView {
     /// A fetch failed. Nothing more is asked for until the user scrolls
     /// again, so a broken host is not asked in a loop.
     history_paused: bool,
+    /// Keep an opening view behind a loading notice until the fetched history
+    /// fills its viewport, ends, or fails. Later paging never hides the view.
+    opening_history: bool,
+    history_page_size: u64,
+    history_layout: Option<HistoryLayout>,
     /// While true, every draw pins the viewport to the bottom so a
     /// streaming turn stays in view. Wheel-up and thumb drags
     /// disengage, a scroll that lands back at the bottom re-engages.
@@ -1877,6 +1882,16 @@ pub struct TranscriptView {
     /// pending tick to fire once and stop, and a glide started before that
     /// orphan fires reuses it rather than arming a second (double-speed) chain.
     scroll_tick_scheduled: bool,
+}
+
+const HISTORY_PAGE: u64 = 400;
+const MAX_HISTORY_PAGE: u64 = 4000;
+
+/// Only completed layouts can say whether a page added visible height.
+struct HistoryLayout {
+    position: (AgentId, u64),
+    size: Size,
+    padding: u16,
 }
 
 /// The view-wide render inputs the transcript cache does not fingerprint
@@ -2108,6 +2123,9 @@ impl TranscriptView {
             load_all_history: false,
             history_announce: false,
             history_paused: false,
+            opening_history: true,
+            history_page_size: HISTORY_PAGE,
+            history_layout: None,
             follow_tail: true,
             focused,
             branch_armed,
@@ -2170,6 +2188,10 @@ impl TranscriptView {
         list.cursor = 0;
         drop(list);
         self.follow_tail = true;
+        self.opening_history = true;
+        self.history_paused = false;
+        self.history_page_size = HISTORY_PAGE;
+        self.history_layout = None;
         self.activity_reading = false;
         self.selection = None;
         self.cancel_scroll_anim();
@@ -2253,9 +2275,6 @@ impl TranscriptView {
     /// is not near the top of what is loaded, or a fetch failed and the
     /// reader has not scrolled since.
     pub(crate) fn history_wanted(&self) -> Option<u64> {
-        /// Entries per fetch while scrolling, and while Home loads the rest.
-        const PAGE: u64 = 400;
-        const HOME_PAGE: u64 = 4000;
         /// Fetch when fewer entries than this remain above the viewport.
         const NEAR_TOP: u32 = 40;
         let now = self.history_now();
@@ -2265,13 +2284,41 @@ impl TranscriptView {
             return None;
         }
         if self.load_all_history {
-            return Some(HOME_PAGE);
+            return Some(MAX_HISTORY_PAGE);
         }
-        // Near the top of what is loaded, whether the reader scrolled there
-        // or the loaded part is shorter than that. A view not laid out yet
-        // has no position to judge by.
+        let layout = self.history_layout.as_ref()?;
+        if layout.position != now {
+            return None;
+        }
         let list = self.list.borrow();
-        (list.viewport_height().is_some() && list.scroll_top() < NEAR_TOP).then_some(PAGE)
+        if list.viewport_height().is_none() {
+            return None;
+        }
+        (list.scroll_top() < NEAR_TOP).then_some(self.history_page_size)
+    }
+
+    fn note_history_layout(&mut self, size: Size) {
+        let layout = HistoryLayout {
+            position: self.history_now(),
+            size,
+            padding: self.list.borrow().top_pad(),
+        };
+        if let Some(previous) = &self.history_layout {
+            if previous.position.0 != layout.position.0 || previous.size != size {
+                self.history_page_size = HISTORY_PAGE;
+            } else if layout.position.1 < previous.position.1 {
+                // A collapsed activity group can consume page after page
+                // without filling another row. Grow bounded requests until
+                // they reach something visible, then return to normal paging.
+                self.history_page_size = if layout.padding > 0 && layout.padding >= previous.padding
+                {
+                    (self.history_page_size * 2).min(MAX_HISTORY_PAGE)
+                } else {
+                    HISTORY_PAGE
+                };
+            }
+        }
+        self.history_layout = Some(layout);
     }
 
     /// The reader scrolled by a gesture other than Home: a paused fetch may
@@ -2279,6 +2326,8 @@ impl TranscriptView {
     fn reader_moved(&mut self) {
         self.history_paused = false;
         self.load_all_history = false;
+        self.opening_history = false;
+        self.history_page_size = HISTORY_PAGE;
     }
 
     /// Whether Home started loading the rest of the history since the last
@@ -2291,6 +2340,7 @@ impl TranscriptView {
     pub(crate) fn pause_history(&mut self) {
         self.history_paused = true;
         self.load_all_history = false;
+        self.opening_history = false;
     }
 
     /// Install the callback invoked when Esc leaves transcript-focus mode.
@@ -2709,14 +2759,14 @@ impl TranscriptView {
         }
     }
 
-    /// The text of the focused user message, for the copy chord. `None` when
-    /// not in focus mode or the cursor is not on a user message.
+    /// The text of the focused user message, for the copy chord. `None` before
+    /// the transcript is shown, outside focus mode, or off a user message.
     ///
     /// Returns the message's own content (`joined_text`), which is the whole
     /// message the copy action promises, not the rendered cells (that would
     /// carry the border glyphs and padding).
     pub(crate) fn focused_message_text(&self) -> Option<String> {
-        if !self.in_focus_mode() {
+        if !self.in_focus_mode() || self.last_view.height == 0 {
             return None;
         }
         let idx = usize::try_from(self.list.borrow().cursor).ok()?;
@@ -2730,14 +2780,14 @@ impl TranscriptView {
 
     /// The focused user message's branch draft and editor text for the `b` shortcut.
     ///
-    /// `Some` only when in focus mode, the cursor sits on an `EntryKind::User`
-    /// entry, and the active view is Main. A sub-agent user message is not a
+    /// `Some` only when the transcript is shown in focus mode, the cursor sits
+    /// on an `EntryKind::User` entry, and the active view is Main. A sub-agent user message is not a
     /// branch point: its parent chain lives on a sub thread, so anchoring the
     /// main-thread head there would splice the main thread onto a
     /// sub-agent thread. We gate the Main-view check here (rather than in the
     /// caller) because `chat.active_view()` is already in hand.
     pub(crate) fn focused_branch(&self) -> Option<(crate::branch::BranchDraft, String)> {
-        if !self.in_focus_mode() {
+        if !self.in_focus_mode() || self.last_view.height == 0 {
             return None;
         }
         let chat = self.chat.borrow();
@@ -3212,6 +3262,9 @@ impl TranscriptView {
     /// (the scrollbar owns the last column, the far edge is end-of-line).
     /// Returns `None` on an empty transcript, where there is nothing to select.
     fn point_to_sel(&mut self, m_row: i16, m_col: i16) -> Option<SelPos> {
+        if self.last_view.width == 0 || self.last_view.height == 0 {
+            return None;
+        }
         let width = self.content_width();
         let (top_idx, off, top_pad) = {
             let list = self.list.borrow();
@@ -3835,6 +3888,10 @@ impl Widget for TranscriptView {
                 height: 0,
             });
         }
+        if ctx.max.size().height == 0 || ctx.max.size().width == 0 {
+            self.history_layout = None;
+            return Surface::with_size(ctx.max.size());
+        }
         // Global render inputs are not fingerprinted per entry, so a change to
         // any of them invalidates every cached surface. Compare against last
         // frame and clear wholesale on a change. These toggles are rare, so a
@@ -3888,6 +3945,33 @@ impl Widget for TranscriptView {
         // The bars draw the list one column narrower and add the thumb
         // when the reconciled scroll says the transcript overflows.
         let bars_surface = self.bars.borrow_mut().draw(ctx);
+        self.note_history_layout(ctx.max.size());
+        if self.opening_history
+            && self.list.borrow().top_pad() > 0
+            && self.history_wanted().is_some()
+        {
+            // Lay out the real entries to decide what to fetch, but publish
+            // no partial transcript or hit targets during the opening fill.
+            self.agent_hit_rows.clear();
+            self.activity_hit_rows.clear();
+            self.last_view = Size::default();
+            let mut surface = Surface::with_size(ctx.max.size());
+            surface.children.push(SubSurface {
+                origin: RelativePoint {
+                    col: 0,
+                    row: i32::from(ctx.max.size().height.saturating_sub(1)),
+                },
+                surface: RichText::new(vec![TextSpan {
+                    text: " Loading session…".into(),
+                    style: self.styles.dim,
+                    ..TextSpan::default()
+                }])
+                .draw(ctx),
+                z_index: 0,
+            });
+            return surface;
+        }
+        self.opening_history = false;
         // The draw reconciled any pending wheel scroll, so "we are at
         // the bottom" is now accurate. Landing there re-engages
         // follow-tail (except in focus mode, where the cursor owns the
@@ -5018,6 +5102,163 @@ mod tests {
         assert_eq!(view.list.borrow().scroll_top(), 0, "Home ends at the top");
         assert_eq!(view.list.borrow().lines_above, 0);
         assert_eq!(view.history_wanted(), None, "nothing is left");
+    }
+
+    #[test]
+    fn opening_history_waits_for_visible_rows_and_grows_unproductive_pages() {
+        let activity = || {
+            let chat = empty_chat();
+            apply(
+                &chat,
+                &mut Watcher::default(),
+                assistant_message_end(assistant_message(vec![thinking("hidden activity")])),
+            );
+            Rc::try_unwrap(chat).ok().unwrap().into_inner()
+        };
+        let chat = Rc::new(RefCell::new(activity()));
+        chat.borrow_mut().set_history_start(10_000);
+        let mut view = focused_view(&chat);
+        let ctx = draw_ctx(80, 12);
+        assert_eq!(view.history_wanted(), None, "layout decides what is needed");
+        let rows = crate::test_support::rows(&view.draw(&ctx));
+        assert!(rows.iter().any(|row| row.contains("Loading session…")));
+        assert!(!rows.iter().any(|row| row.contains("thinking")));
+        assert_eq!(view.history_wanted(), Some(400));
+
+        for (start, limit) in [
+            (9000, 800),
+            (8000, 1600),
+            (7000, 3200),
+            (6000, 4000),
+            (5000, 4000),
+        ] {
+            chat.borrow_mut()
+                .prepend_history(activity(), AgentId::Main, start);
+            assert_eq!(view.history_wanted(), None, "the page needs a layout first");
+            let rows = crate::test_support::rows(&view.draw(&ctx));
+            assert!(rows.iter().any(|row| row.contains("Loading session…")));
+            assert!(!rows.iter().any(|row| row.contains("thinking")));
+            assert_eq!(view.history_wanted(), Some(limit));
+            let _ = view.draw(&ctx);
+            assert_eq!(
+                view.history_wanted(),
+                Some(limit),
+                "redraws do not grow a request"
+            );
+        }
+
+        let older = Rc::try_unwrap(chat_with_notices(20))
+            .ok()
+            .unwrap()
+            .into_inner();
+        chat.borrow_mut()
+            .prepend_history(older, AgentId::Main, 4000);
+        let rows = crate::test_support::rows(&view.draw(&ctx));
+        assert!(!rows.iter().any(|row| row.contains("Loading session…")));
+        assert!(rows.iter().any(|row| row.contains("thinking ×6")));
+        assert!(rows.iter().any(|row| row.contains("row 19")));
+        assert_eq!(
+            view.history_wanted(),
+            Some(400),
+            "visible progress resets the page size"
+        );
+    }
+
+    #[test]
+    fn opening_history_releases_short_or_failed_views_and_resets_for_a_new_model() {
+        let chat = chat_with_notices(1);
+        chat.borrow_mut().set_history_start(101);
+        let mut view = transcript_view(&chat);
+        let ctx = draw_ctx(40, 10);
+        let _ = view.draw(&draw_ctx(40, 0));
+        assert_eq!(
+            view.history_wanted(),
+            None,
+            "a zero-height slot asks for nothing"
+        );
+        assert!(
+            crate::test_support::rows(&view.draw(&ctx))
+                .join("\n")
+                .contains("Loading session…")
+        );
+        view.pause_history();
+        let rows = crate::test_support::rows(&view.draw(&ctx)).join("\n");
+        assert!(rows.contains("row 0"));
+        assert!(!rows.contains("Loading session…"));
+        assert_eq!(view.history_wanted(), None);
+
+        view.page_up(&mut EventContext::new());
+        let rows = crate::test_support::rows(&view.draw(&ctx)).join("\n");
+        assert!(
+            rows.contains("row 0"),
+            "retrying does not hide what was shown"
+        );
+        assert_eq!(view.history_wanted(), Some(400));
+
+        let fresh = chat_with_user_messages(1);
+        fresh.borrow_mut().set_history_start(101);
+        *chat.borrow_mut() = Rc::try_unwrap(fresh).ok().unwrap().into_inner();
+        assert!(
+            crate::test_support::rows(&view.draw(&ctx))
+                .join("\n")
+                .contains("Loading session…")
+        );
+        for _ in 0..2 {
+            let mut events = EventContext::new();
+            view.handle_event(&mut events, &mouse(2, 8, mouse::Type::Press));
+            view.handle_event(&mut events, &mouse(2, 8, mouse::Type::Release));
+            assert!(
+                view.selection.is_none(),
+                "the loading notice exposes no text selection"
+            );
+            assert!(
+                !events
+                    .cmds
+                    .iter()
+                    .any(|cmd| matches!(cmd, vaxis::vxfw::Command::CopyToClipboard(_)))
+            );
+        }
+        view.handle_event(&mut EventContext::new(), &Event::FocusIn);
+        assert!(
+            crate::test_support::rows(&view.draw(&ctx))
+                .join("\n")
+                .contains("Loading session…")
+        );
+        assert_eq!(
+            view.focused_message_text(),
+            None,
+            "no keyboard copy of hidden text"
+        );
+        assert!(
+            view.focused_branch().is_none(),
+            "no branch from hidden text"
+        );
+        let page = Rc::try_unwrap(chat_with_notices(1))
+            .ok()
+            .unwrap()
+            .into_inner();
+        chat.borrow_mut().prepend_history(page, AgentId::Main, 1);
+        let rows = crate::test_support::rows(&view.draw(&ctx)).join("\n");
+        assert!(rows.contains("row 0"));
+        assert!(!rows.contains("Loading session…"));
+        assert_eq!(
+            view.history_wanted(),
+            None,
+            "the whole short session is shown"
+        );
+    }
+
+    #[test]
+    fn a_full_opening_view_still_prefetches_near_the_top() {
+        let chat = chat_with_notices(10);
+        chat.borrow_mut().set_history_start(101);
+        let mut view = transcript_view(&chat);
+        let rows = crate::test_support::rows(&view.draw(&draw_ctx(40, 8))).join("\n");
+        assert!(rows.contains("row 9"));
+        assert!(!rows.contains("Loading session…"));
+        assert!(view.is_following_tail());
+        assert_eq!(view.list.borrow().top_pad(), 0);
+        assert_eq!(view.history_wanted(), Some(400));
     }
 
     #[test]

@@ -1731,6 +1731,14 @@ nothing. A client never falls back to its own config, credentials or
 session store for something that belongs to the host. The prompt recall
 ring holds this run's own submissions only.
 
+On opening, the TUI lays out the recent history before showing it. If
+collapsed activity leaves the viewport short, it shows `Loading session…`
+while fetching older pages until the viewport fills or history ends. A
+failed read reveals the loaded portion with a notice. Pages that add no
+visible height grow the next request, bounded by the host's page limit.
+Once shown, the transcript stays visible while paging, including the usual
+near-top prefetch. Local and remote sessions use the same presentation.
+
 On exit, the client prints the focused session's id and an
 `aj connect <url> <session>` command using the connected endpoint and the
 complete id, including its host prefix through a gateway. A URL with
