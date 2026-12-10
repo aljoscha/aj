@@ -181,10 +181,10 @@ async fn native_cancelled_cell_leaves_no_store_commit_on_reopen() {
     tasks.shutdown();
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        tasks.wait_for_quiescence(),
+        tasks.wait_terminal(running[0].id),
     )
     .await
-    .expect("cancelled cell quiesces");
+    .expect("the cancelled cell ends");
     agent.reset_code_mode(Default::default()).await.unwrap();
     let session_id = log.lock().await.session_id().to_owned();
     drop(agent);
@@ -272,10 +272,10 @@ async fn completed_uncollected_cell_flushes_its_store_before_session_shutdown() 
     tasks.shutdown();
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        tasks.wait_for_quiescence(),
+        tasks.wait_terminal(open[0].id),
     )
     .await
-    .expect("shutdown drains the uncollected cell");
+    .expect("shutdown ends the uncollected cell");
     agent.reset_code_mode(Default::default()).await.unwrap();
 }
 

@@ -12,8 +12,6 @@
 //! of its frontends. CI enforces them with `scripts/check-no-tui-dep.sh` and
 //! `scripts/check-no-http-dep.sh`.
 
-use std::time::Duration;
-
 use aj_agent::TaskRegistry;
 use aj_agent::events::AgentId;
 use aj_conf::Config;
@@ -65,35 +63,13 @@ pub use system_prompt::SYSTEM_PROMPT;
 /// revision is `unknown` when Git can't resolve `HEAD`.
 pub const VERSION: &str = env!("AJ_VERSION");
 
-/// Bounded grace both modes give task drivers to observe the root
-/// cancel, kill their process groups, and reap before teardown
-/// proceeds. Drivers respond promptly (SIGKILL + reap, or a cancelled
-/// child run), so this only guards against a wedged driver.
-const TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
-/// Kill the background-task tree and report whether every driver quiesced.
-pub(crate) async fn shutdown_background_tasks_quietly(registry: &TaskRegistry) -> bool {
+/// Let go of a session's background tasks: cancel the task tree and drop
+/// the drivers. Nothing is waited for. The caller has closed the session's
+/// journal, so nothing a driver still does reaches the store. A recorded
+/// task keeps running under its record.
+pub(crate) fn drop_background_tasks(registry: &TaskRegistry) {
     registry.shutdown();
-    let graceful = registry.quiesce(TASK_SHUTDOWN_GRACE).await;
-    if !graceful {
-        registry.abort_drivers();
-    }
-    graceful
-}
-
-/// Cancel background work and retain ownership until every detached driver has
-/// returned.
-///
-/// Session supervisors use this before releasing an advisory lock. Unlike the
-/// frontend helper above, it has no second deadline after the forced cutoff:
-/// an uncooperative process keeps the supervisor and lock alive rather than
-/// becoming work owned by nobody.
-pub(crate) async fn shutdown_background_tasks_owned(registry: &TaskRegistry) -> bool {
-    let graceful = shutdown_background_tasks_quietly(registry).await;
-    if !graceful {
-        registry.wait_for_quiescence().await;
-    }
-    graceful
+    registry.abort_drivers();
 }
 
 /// `aj list-sessions`: list existing sessions

@@ -2062,12 +2062,14 @@ impl Driver {
     /// 2. The turns are aborted where they stand. A turn that is cut
     ///    short writes no aborted message and no cancelled tool result,
     ///    which is what tells it from a turn the user cancelled. A
-    ///    foreground command ends with its tool call. The turns' tokens
+    ///    foreground command is signalled as its tool call is dropped,
+    ///    and is not waited for. The turns' tokens
     ///    are fired first, for what runs outside a turn's task and only
     ///    watches the token, a provider request for example.
-    /// 3. The task drivers are let go. A task record keeps running
-    ///    under its row. An agent run and a Code Mode cell end. The next
-    ///    open preserves unfinished agent runs for Continue.
+    /// 3. The task tree is cancelled and its drivers are dropped, without
+    ///    waiting. A task record keeps running under its row. An agent run
+    ///    and a Code Mode cell end. The next open preserves unfinished
+    ///    agent runs for Continue.
     ///
     /// Nothing is recorded about any of it: not that a turn ended, not a
     /// sub-agent's end, not a goal's pause. The next open settles what is
@@ -2077,13 +2079,7 @@ impl Driver {
         self.session.core.journal.close();
         self.turns.cancel_all();
         self.turns.shutdown().await;
-        if !crate::shutdown_background_tasks_quietly(&self.session.core.task_registry).await {
-            tracing::warn!(
-                session = self.session.id(),
-                phase = "background task quiesce",
-                "background tasks still running after the shutdown grace; forced abortable drivers while the session owner retains reap responsibility"
-            );
-        }
+        crate::drop_background_tasks(&self.session.core.task_registry);
     }
 
     /// Whether the store holds the session, which [`live::releasable`]

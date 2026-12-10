@@ -388,7 +388,6 @@ impl Turns {
         let run_config_for_turn = Arc::clone(&core.run_config);
         let sub_overrides_for_turn = Arc::clone(&core.sub_overrides);
         let journal = core.journal.clone();
-        let cleanup = core.task_registry.track_cleanup();
         let turn_cancel = match target {
             AgentId::Sub(n) => core
                 .registry
@@ -405,7 +404,6 @@ impl Turns {
             },
         );
         let handle = self.set.spawn(async move {
-            let _cleanup = cleanup;
             let mut a = handle.lock().await;
             let result = drive_turn(
                 &mut a,

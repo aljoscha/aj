@@ -57,11 +57,6 @@ async fn refused_task_allocation_terminates_a_yielded_cell() {
     assert!(handles.task_registry.snapshot().is_empty());
     assert_eq!(handles.log.lock().await.last_task_id().unwrap(), 0);
     assert!(handles.journal.all_waiting().is_empty());
-    bounded(
-        "the refused cell's callbacks to close",
-        handles.task_registry.wait_for_quiescence(),
-    )
-    .await;
     harness.host.shutdown().await;
 }
 

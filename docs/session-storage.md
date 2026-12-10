@@ -224,7 +224,12 @@ while that prompt waits.
 ## What an open settles
 
 Every exit of a host looks the same to the store, so there is one way back
-in. An open writes what settles the session, in this order:
+in. A host that lets a session go closes it for writing, cancels the
+session's tasks and releases its lock, without waiting for what it stops.
+The closed session refuses whatever that work still tries to write, so
+nothing is written once another host can take the lock.
+
+An open writes what settles the session, in this order:
 
 1. A goal that was being pursued is paused. It is the first write, so
    nothing the open stores counts towards the goal's usage.

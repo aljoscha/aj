@@ -133,7 +133,11 @@ interface and the same commands.
   and Code Mode cells end, and client streams are closed. Nothing is
   written after the close: no aborted message, no cancelled tool result,
   no end of a turn. A client sees its stream end, as when the host is
-  lost. Background `bash` tasks keep running, and the next open of the
+  lost. The host waits for none of the work it stops: the session's lock
+  is released once the session is closed, the task tree is cancelled and
+  the task drivers are dropped. A foreground `bash` command is signalled
+  and may outlive the lock by the 2 seconds before `SIGKILL`. Background
+  `bash` tasks keep running, and the next open of the
   session settles what was left and takes them up
   ([background tasks](background-tasks-spec.md), section 5). An idle
   release and a storage failure stop a session the same way. The process

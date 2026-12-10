@@ -2507,28 +2507,10 @@ struct TaskRegistryInner {
     /// Where tasks are recorded and where the notification of an ended
     /// task waits for its owner.
     store: Arc<dyn TaskStore>,
-    /// Detached drivers that have not returned yet. Status is a user-facing
-    /// lifecycle fact, while this map is the ownership fence: a task is not
-    /// quiescent until its driver has finished every terminal event and
-    /// dropped everything it could still write through.
-    drivers: HashMap<TaskId, TaskDriver>,
-    /// Session work that is not itself a displayed background task: driven
-    /// foreground turns and process cleanup transferred out of a dropped tool
-    /// future. The session lock cannot be released while any lease remains.
-    cleanups: usize,
-    /// Terminal cutoff for this session's detached drivers. Registrations can
-    /// race shutdown while a turn is still being cancelled, so the cutoff is
-    /// sticky and applies to drivers attached afterwards too.
-    drivers_aborted: bool,
-}
-
-struct TaskDriver {
-    abort: Option<tokio::task::AbortHandle>,
-    /// Agent drivers can be aborted after the graceful cutoff because every
-    /// nested process resource transfers its teardown into a tracked cleanup
-    /// lease when its tool future drops. A top-level bash driver remains polled
-    /// through its normal cancellation and reap path.
-    force_abort: bool,
+    /// Detached drivers that have not returned yet, each with its abort
+    /// handle once it is spawned. Status is a user-facing lifecycle fact,
+    /// while an entry here says the driver's task still exists.
+    drivers: HashMap<TaskId, Option<tokio::task::AbortHandle>>,
 }
 
 /// Shared registry of background tasks, sibling of
@@ -2564,9 +2546,8 @@ impl Default for TaskRegistry {
 
 /// Owns one detached task driver from registration through completion.
 ///
-/// The task entry exists before its driver is spawned, so shutdown cannot miss
-/// work in the handoff window. [`Self::spawn`] moves this registration into the
-/// Tokio task as its completion guard.
+/// The task entry exists before its driver is spawned. [`Self::spawn`] moves
+/// this registration into the Tokio task as its completion guard.
 /// Dropping an unspawned registration settles the entry as killed.
 pub struct TaskDriverRegistration {
     registry: TaskRegistry,
@@ -2607,31 +2588,6 @@ impl Drop for TaskDriverRegistration {
     }
 }
 
-/// One non-background-task operation that belongs to the session writer
-/// lifetime.
-///
-/// Dropping the guard publishes completion to
-/// [`TaskRegistry::wait_for_quiescence`].
-/// A resource whose `Drop` spawns asynchronous cleanup moves this guard into
-/// that cleanup future rather than releasing it at the handoff.
-pub struct TaskCleanupGuard {
-    registry: TaskRegistry,
-}
-
-impl Drop for TaskCleanupGuard {
-    fn drop(&mut self) {
-        {
-            let mut inner = self
-                .registry
-                .inner
-                .lock()
-                .expect("task registry mutex poisoned");
-            inner.cleanups -= 1;
-        }
-        self.registry.status_changed.notify_waiters();
-    }
-}
-
 impl TaskRegistry {
     /// An empty registry that records its tasks in `store`, the
     /// session's, and has the notification of an ended task wait there.
@@ -2641,23 +2597,9 @@ impl TaskRegistry {
                 entries: BTreeMap::new(),
                 store,
                 drivers: HashMap::new(),
-                cleanups: 0,
-                drivers_aborted: false,
             })),
             root_cancel: CancellationToken::new(),
             status_changed: Arc::default(),
-        }
-    }
-
-    /// Retain the session writer lifetime for work outside the displayed
-    /// background-task driver map.
-    pub fn track_cleanup(&self) -> TaskCleanupGuard {
-        self.inner
-            .lock()
-            .expect("task registry mutex poisoned")
-            .cleanups += 1;
-        TaskCleanupGuard {
-            registry: self.clone(),
         }
     }
 
@@ -2766,13 +2708,7 @@ impl TaskRegistry {
                 recorded: true,
             },
         );
-        inner.drivers.insert(
-            id,
-            TaskDriver {
-                abort: None,
-                force_abort: false,
-            },
-        );
+        inner.drivers.insert(id, None);
         drop(inner);
         Some((
             cancel,
@@ -2802,13 +2738,13 @@ impl TaskRegistry {
         (id, cancel)
     }
 
-    /// Register a task whose detached driver must be cancelled and reaped with
-    /// this registry.
+    /// Register a task whose detached driver is cancelled with this
+    /// registry.
     ///
     /// The returned registration must be consumed by
-    /// [`TaskDriverRegistration::spawn`] without an await in between. The
-    /// pending driver record makes shutdown safe even if it begins in that
-    /// synchronous handoff window.
+    /// [`TaskDriverRegistration::spawn`] without an await in between. A
+    /// shutdown that begins in that synchronous handoff window has fired
+    /// the token the driver is handed.
     pub fn register_driver(
         &self,
         owner: AgentId,
@@ -2832,16 +2768,9 @@ impl TaskRegistry {
         label: String,
         output: Arc<dyn TaskOutputSource>,
     ) -> (TaskId, CancellationToken, TaskDriverRegistration) {
-        let force_abort = matches!(kind, TaskKind::Agent { .. });
         let cancel = self.register_entry(id, owner, call_id, kind, label, output);
         let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.drivers.insert(
-            id,
-            TaskDriver {
-                abort: None,
-                force_abort,
-            },
-        );
+        inner.drivers.insert(id, None);
         drop(inner);
         (
             id,
@@ -2854,19 +2783,11 @@ impl TaskRegistry {
     }
 
     fn arm_driver(&self, id: TaskId, abort: tokio::task::AbortHandle) {
-        let abort_now = {
-            let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-            let drivers_aborted = inner.drivers_aborted;
-            let Some(driver) = inner.drivers.get_mut(&id) else {
-                // The driver can finish on another runtime worker before the
-                // spawning task records its abort handle.
-                return;
-            };
-            driver.abort = Some(abort.clone());
-            drivers_aborted && driver.force_abort
-        };
-        if abort_now {
-            abort.abort();
+        let mut inner = self.inner.lock().expect("task registry mutex poisoned");
+        // The driver can finish on another runtime worker before the
+        // spawning task records its abort handle.
+        if let Some(driver) = inner.drivers.get_mut(&id) {
+            *driver = Some(abort);
         }
     }
 
@@ -3093,88 +3014,30 @@ impl TaskRegistry {
     }
 
     /// Cancel the session-scoped root token, which cancels every
-    /// task's child token. Callers then await driver quiescence with
-    /// a bounded grace via [`TaskRegistry::quiesce`].
+    /// task's child token.
     pub fn shutdown(&self) {
         self.root_cancel.cancel();
     }
 
-    /// Abort every detached driver whose resources can be dropped
-    /// synchronously.
+    /// Abort every detached driver that has been spawned.
     ///
-    /// Callers first cancel the session root and allow a graceful quiescence
-    /// window. This is the cutoff for a driver wedged in a listener or other
-    /// await that does not observe the task token itself. Background bash
-    /// drivers are not aborted here because dropping one delegates process
-    /// reap to another task. They remain in the completion barrier and keep a
-    /// session supervisor alive until normal cancellation reaps them. A safe
-    /// registration still in its synchronous spawn handoff records the request
-    /// and aborts as soon as its handle is attached.
+    /// Callers cancel the session root first. This is the cutoff for a
+    /// driver that is in an await which does not observe the task token.
+    /// An aborted driver stores and announces nothing more: its task reads
+    /// as killed, and a recorded task keeps running under its record.
     pub fn abort_drivers(&self) {
         let aborts = {
-            let mut inner = self.inner.lock().expect("task registry mutex poisoned");
-            inner.drivers_aborted = true;
+            let inner = self.inner.lock().expect("task registry mutex poisoned");
             inner
                 .drivers
                 .values()
-                .filter(|driver| driver.force_abort)
-                .filter_map(|driver| driver.abort.clone())
+                .flatten()
+                .cloned()
                 .collect::<Vec<_>>()
         };
         for abort in aborts {
             abort.abort();
         }
-    }
-
-    /// Wait until every tracked task reaches a terminal status and every
-    /// detached driver has fully returned, bounded by `grace`.
-    ///
-    /// Returns `true` when the registry is quiescent (every entry
-    /// terminal, or nothing tracked), `false` when the grace expired
-    /// with a task still running. Callers fire
-    /// [`TaskRegistry::shutdown`] first; drivers respond promptly to the root
-    /// cancel (SIGKILL on the process group + reap, or a cancelled child run).
-    /// A caller that cannot leave detached work behind can follow an expiry
-    /// with [`TaskRegistry::abort_drivers`] and another quiescence wait.
-    pub async fn quiesce(&self, grace: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + grace;
-        loop {
-            // Create the `Notified` future before the check so a flip
-            // landing between the check and the await cannot be lost
-            // (same pattern as `wait_terminal`).
-            let notified = self.status_changed.notified();
-            if self.all_terminal() {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.all_terminal();
-            }
-        }
-    }
-
-    /// Wait without a second deadline until every terminal status and detached
-    /// driver completion has landed.
-    ///
-    /// Used after [`TaskRegistry::abort_drivers`]. Tokio task abortion is
-    /// cooperative at await points, while process-owning drivers finish through
-    /// their cancellation path. Returning before this barrier would let a
-    /// snapshotted journal or child process outlive its session
-    /// lock.
-    pub async fn wait_for_quiescence(&self) {
-        loop {
-            let notified = self.status_changed.notified();
-            if self.all_terminal() {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    fn all_terminal(&self) -> bool {
-        let inner = self.inner.lock().expect("task registry mutex poisoned");
-        inner.entries.values().all(|e| e.status.is_terminal())
-            && inner.drivers.is_empty()
-            && inner.cleanups == 0
     }
 }
 
@@ -3533,7 +3396,6 @@ mod task_registry_tests {
                 .is_err()
         );
         assert!(registry.snapshot().is_empty());
-        assert!(registry.quiesce(Duration::ZERO).await);
         assert!(store.minted.lock().unwrap().is_empty());
         store
             .refuse
@@ -3630,8 +3492,8 @@ mod task_registry_tests {
                 registry.shutdown();
             }
             seen.push(rx.await.expect("driver reports"));
-            assert!(registry.quiesce(Duration::from_secs(5)).await);
-            assert_eq!(registry.status(id), None, "the entry is gone");
+            let left = tokio::time::timeout(Duration::from_secs(5), registry.wait_terminal(id));
+            assert_eq!(left.await, Ok(None), "the entry is gone");
         }
         assert_eq!(seen, vec![false, true]);
 
@@ -3740,67 +3602,6 @@ mod task_registry_tests {
         );
     }
 
-    #[tokio::test]
-    async fn quiesce_resolves_when_all_entries_are_terminal() {
-        let registry = TaskRegistry::default();
-        // An empty registry is trivially quiescent.
-        assert!(registry.quiesce(std::time::Duration::from_millis(10)).await);
-
-        let (a, _) = register(&registry, AgentId::Main, "a");
-        let (b, _) = register(&registry, AgentId::Sub(1), "b");
-        registry.set_status(a, TaskStatus::Exited(Some(0)));
-        registry.set_status(b, TaskStatus::Killed);
-        assert!(registry.quiesce(std::time::Duration::from_millis(10)).await);
-
-        // A driver flipping its status during the wait resolves the
-        // quiesce before the grace expires.
-        let (c, _) = register(&registry, AgentId::Main, "c");
-        let wait = registry.quiesce(std::time::Duration::from_secs(5));
-        tokio::pin!(wait);
-        assert!(futures::poll!(&mut wait).is_pending());
-        registry.set_status(c, TaskStatus::Killed);
-        assert!(
-            matches!(futures::poll!(&mut wait), std::task::Poll::Ready(true)),
-            "terminal entries resolve quiescence without spending its grace"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn terminal_status_does_not_quiesce_before_the_detached_driver_returns() {
-        let registry = TaskRegistry::default();
-        let (id, _cancel, driver) = registry
-            .register_driver(
-                AgentId::Main,
-                "test-call".to_string(),
-                TaskKind::Agent {
-                    agent_id: 1,
-                    task: "park after status".to_string(),
-                },
-                "agent 1".to_string(),
-                Arc::new(StubOutput),
-            )
-            .expect("task allocation");
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        driver.spawn(async move {
-            let _ = started_tx.send(());
-            let _ = release_rx.await;
-        });
-        started_rx.await.expect("the tracked driver started");
-
-        registry.set_status(id, TaskStatus::Exited(Some(0)));
-        assert!(
-            !registry.quiesce(std::time::Duration::from_millis(10)).await,
-            "display status is not a completion fence for the driver"
-        );
-
-        release_tx.send(()).expect("release the tracked driver");
-        assert!(
-            registry.quiesce(std::time::Duration::from_secs(1)).await,
-            "quiescence follows the real driver completion"
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn dropping_an_unspawned_registration_settles_its_task() {
         let registry = TaskRegistry::default();
@@ -3815,66 +3616,44 @@ mod task_registry_tests {
                 Arc::new(StubOutput),
             )
             .expect("task allocation");
-        assert!(!registry.quiesce(Duration::ZERO).await);
+        assert_eq!(registry.status(id), Some(TaskStatus::Running));
         drop(driver);
         assert_eq!(registry.status(id), Some(TaskStatus::Killed));
-        assert!(registry.quiesce(Duration::ZERO).await);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pre_spawn_abort_cutoff_kills_agents_but_preserves_bash_cleanup() {
-        for abort_before_registration in [true, false] {
-            for kind in [
-                TaskKind::Agent {
-                    agent_id: 1,
-                    task: "pending".to_string(),
-                },
-                TaskKind::Bash {
-                    command: "pending".to_string(),
-                },
-            ] {
-                let is_agent = matches!(kind, TaskKind::Agent { .. });
-                let registry = TaskRegistry::default();
-                if abort_before_registration {
-                    registry.abort_drivers();
-                }
-                let (id, _, driver) = registry
-                    .register_driver(
-                        AgentId::Main,
-                        "test-call".to_string(),
-                        kind,
-                        "pending".to_string(),
-                        Arc::new(StubOutput),
-                    )
-                    .expect("task allocation");
-                if !abort_before_registration {
-                    registry.abort_drivers();
-                }
-                let (release, released) = tokio::sync::oneshot::channel();
-                driver.spawn(async move {
-                    let _ = released.await;
-                });
-                assert_eq!(registry.quiesce(Duration::from_secs(1)).await, is_agent);
-                if is_agent {
-                    assert_eq!(registry.status(id), Some(TaskStatus::Killed));
-                    assert!(release.send(()).is_err());
-                } else {
-                    assert_eq!(registry.status(id), Some(TaskStatus::Running));
-                    release.send(()).expect("bash cleanup remains polled");
-                    assert!(registry.quiesce(Duration::from_secs(1)).await);
-                }
-            }
+    async fn abort_drivers_ends_a_spawned_driver_of_any_kind() {
+        for kind in [
+            TaskKind::Agent {
+                agent_id: 1,
+                task: "pending".to_string(),
+            },
+            TaskKind::Bash {
+                command: "pending".to_string(),
+            },
+        ] {
+            let registry = TaskRegistry::default();
+            let (id, _, driver) = registry
+                .register_driver(
+                    AgentId::Main,
+                    "test-call".to_string(),
+                    kind,
+                    "pending".to_string(),
+                    Arc::new(StubOutput),
+                )
+                .expect("task allocation");
+            let (release, released) = tokio::sync::oneshot::channel();
+            driver.spawn(async move {
+                let _ = released.await;
+            });
+            registry.abort_drivers();
+            assert_eq!(
+                registry.wait_terminal(id).await,
+                Some(TaskStatus::Killed),
+                "a driver that is gone leaves no task that reads as running"
+            );
+            assert!(release.send(()).is_err(), "the driver was dropped");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quiesce_times_out_gracefully_on_a_wedged_driver() {
-        let registry = TaskRegistry::default();
-        // The entry never flips terminal — a wedged driver. Quiesce
-        // must return `false` once the grace expires rather than
-        // hang.
-        let (_, _cancel) = register(&registry, AgentId::Main, "wedged");
-        assert!(!registry.quiesce(std::time::Duration::from_secs(2)).await);
     }
 }
 
@@ -7315,6 +7094,7 @@ mod event_protocol_tests {
         // announcing the task before finishing it.
         let task_events: Arc<Mutex<Vec<(&'static str, TaskId)>>> = Arc::new(Mutex::new(Vec::new()));
         let task_events_clone = Arc::clone(&task_events);
+        let (task_ended, mut task_end) = tokio::sync::mpsc::unbounded_channel();
         let _handle = agent.subscribe(listener_from_sync(move |event| match event {
             AgentEvent::AgentStart { agent_id, .. } if *agent_id == AgentId::Sub(1) => {
                 sub_lifecycle_clone.lock().unwrap().push("start");
@@ -7327,6 +7107,7 @@ mod event_protocol_tests {
             }
             AgentEvent::TaskEnd { task_id, .. } => {
                 task_events_clone.lock().unwrap().push(("end", *task_id));
+                let _ = task_ended.send(());
             }
             _ => {}
         }));
@@ -7341,9 +7122,11 @@ mod event_protocol_tests {
         // The handle is retained exactly like a blocking spawn's.
         assert_eq!(sub_registry.ids(), vec![1]);
 
-        // Quiescence includes the driver's notification and terminal bus events,
-        // not just its displayed status.
-        assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
+        // `TaskEnd` is the last thing the driver does: it follows the
+        // notification and the displayed status.
+        tokio::time::timeout(std::time::Duration::from_secs(5), task_end.recv())
+            .await
+            .expect("the driver announces the task's end");
         assert!(store.waiting(AgentId::Main).notifications() > 0);
         assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(0))));
         assert_eq!(
@@ -7414,9 +7197,9 @@ mod event_protocol_tests {
             .expect("parent prompt");
         assert_eq!(*started.lock().unwrap(), vec![(1, 1)]);
 
-        assert!(tasks.quiesce(std::time::Duration::from_secs(5)).await);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), tasks.wait_terminal(1));
+        assert_eq!(ended.await, Ok(Some(TaskStatus::Exited(Some(1)))));
         assert!(store.waiting(AgentId::Main).notifications() > 0);
-        assert_eq!(tasks.status(1), Some(TaskStatus::Exited(Some(1))));
         let conclusions: Vec<_> = store
             .stored()
             .into_iter()

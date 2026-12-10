@@ -43,7 +43,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aj_agent::TaskCleanupGuard;
 use aj_agent::events::AgentId;
 use aj_agent::tool::{
     StartedTask, TaskEventSink, TaskId, TaskKind, TaskNotice, TaskOutputSource, TaskRead,
@@ -950,17 +949,15 @@ struct Awaited {
     /// Ends the command with this process. `None` once a drop has handed
     /// it to the escalation.
     lifeline: Option<Lifeline>,
-    /// Keeps the session open through the teardown a drop hands to the
-    /// runtime. `None` once the command has ended and a drop has nothing
-    /// to stop.
-    lease: Option<TaskCleanupGuard>,
+    /// Set once the command has ended and a drop has nothing to stop.
+    ended: bool,
 }
 
 impl Drop for Awaited {
     fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
+        if self.ended {
             return;
-        };
+        }
         let process = self.process.clone();
         if process.alive() {
             process.signal(false);
@@ -979,7 +976,6 @@ impl Drop for Awaited {
             watch.reaped().await;
             // The call's result is the agent's, and names no file.
             discard_files(&process, false);
-            drop(lease);
         });
     }
 }
@@ -998,7 +994,6 @@ pub(super) async fn run(
         Ok(spawned) => spawned,
         Err(outcome) => return Ok(outcome),
     };
-    let lease = ctx.task_registry().track_cleanup();
     // Nothing awaits between the line and the guard, so the call cannot
     // be dropped with the command running and nothing to stop it.
     let (process, watch, lifeline) = spawned.hold();
@@ -1006,7 +1001,7 @@ pub(super) async fn run(
         process: process.clone(),
         watch,
         lifeline: Some(lifeline),
-        lease: Some(lease),
+        ended: false,
     };
 
     let mut tail = Tail::new(process.output_path.clone());
@@ -1050,7 +1045,7 @@ pub(super) async fn run(
         guard.watch.reaped().await;
     }
     // The command has ended, or was stopped as far as it can be.
-    guard.lease = None;
+    guard.ended = true;
     tail.read_to_end();
     let outcome = awaited_outcome(&command, &process, &tail, end, timeout_secs)?;
     let names_output = matches!(
@@ -2037,8 +2032,8 @@ mod tests {
         let _reaper = Reaper(process.pid);
         let registry = recorded.task_registry();
         registry.shutdown();
-        assert!(registry.quiesce(Duration::from_secs(5)).await);
-        assert_eq!(registry.status(1), None, "the registry let go of it");
+        let left = tokio::time::timeout(Duration::from_secs(5), registry.wait_terminal(1));
+        assert_eq!(left.await, Ok(None), "the registry let go of it");
         assert!(store.waiting.notifications(AgentId::Main).is_empty());
         assert!(store.finished.lock().unwrap().is_empty());
         assert!(process.alive(), "the command keeps running");

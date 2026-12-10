@@ -590,12 +590,11 @@ type SessionMap<'a> = tokio::sync::MutexGuard<'a, HashMap<String, LiveEntry>>;
 struct LiveEntry {
     session: Arc<LiveSession>,
     /// Awaited whenever the session is torn down, at shutdown or on release.
-    /// This outer owner retains the session's advisory lock through detached
-    /// task reaping and persistence fencing, so joining it is what releases the
-    /// complete writer lifetime.
+    /// This outer owner holds the session's advisory lock until the session
+    /// is closed for writing, so joining it is what releases the lock.
     driver: JoinHandle<()>,
     /// Aborts the inner driver if the host is dropped without shutdown. The
-    /// outer owner is left alive to finish cleanup before releasing its lock.
+    /// outer owner is left alive to release its lock.
     abort: AbortHandle,
 }
 
@@ -652,20 +651,21 @@ struct HostInner {
 
 impl Drop for HostInner {
     fn drop(&mut self) {
-        // An abandoned host must still stop its drivers. Their outer owners
-        // close each session and retain its writer lock through cleanup.
-        // What is left is what a shutdown leaves, less the command a driver
-        // was in the middle of.
+        // An abandoned host must still stop its drivers. What is left is
+        // what a shutdown leaves, less the command a driver was in the
+        // middle of.
         let abandoned: Vec<&String> = self.sessions.get_mut().keys().collect();
         if !abandoned.is_empty() {
             tracing::warn!("host dropped without shutdown: aborting the drivers of {abandoned:?}");
         }
         for entry in self.sessions.get_mut().values() {
-            // Leave the outer owner task alive. It observes this inner abort,
-            // reaps detached tasks, fences persistence, and only then drops
-            // the advisory lock. Dropping its JoinHandle merely detaches it.
-            entry.session.core.task_registry.shutdown();
-            entry.session.core.task_registry.abort_drivers();
+            // Closed before anything is cancelled, so a driver that observes
+            // its token stores no end a host that died would not have stored.
+            entry.session.core.journal.close();
+            crate::drop_background_tasks(&entry.session.core.task_registry);
+            // Leave the outer owner task alive. It observes this inner abort
+            // and drops the advisory lock. Dropping its JoinHandle merely
+            // detaches it.
             entry.abort.abort();
         }
     }
@@ -1801,10 +1801,10 @@ impl SessionHost {
         }
         // All owners are already running and every shutdown request was sent
         // before this first await. Joining them in order does not serialize
-        // their cleanup or defer release of another owner's writer lock.
+        // their teardown or defer release of another owner's writer lock.
         for (id, entry) in entries {
-            // The outer owner retains the writer lock through task cleanup and
-            // persistence fencing. Await it rather than aborting or detaching it.
+            // The outer owner holds the writer lock until the session is
+            // closed for writing. Await it rather than aborting or detaching it.
             drop(entry.session);
             if let Err(err) = entry.driver.await {
                 tracing::warn!(
@@ -1829,8 +1829,7 @@ impl SessionHost {
     /// The cost is that every other session's materialization waits out this
     /// one's teardown. Short in practice: the driver answers this at its own
     /// queue position, so at worst we wait out one command it had already
-    /// started, and a session that is releasable has no turn to drain and no
-    /// task to quiesce.
+    /// started, and a session that is releasable has no turn to drain.
     ///
     /// The driver has the last word on releasability (see
     /// [`Request::Release`]), so a caller may ask about a session that has
@@ -2287,17 +2286,12 @@ impl SessionHost {
                     "session driver ended abnormally: {err}"
                 );
             }
-            // A driver that was aborted, as when the host is dropped, did
-            // not close the session itself. Closed before the tasks are
-            // stopped, so stopping them writes nothing.
+            // A driver that panicked did not close the session itself.
+            // Closed before the tasks are stopped, so stopping them writes
+            // nothing, and before the lock is dropped, so nothing that
+            // still runs for the session writes under another host's lock.
             journal.close();
-            if !crate::shutdown_background_tasks_owned(&task_registry).await {
-                tracing::warn!(
-                    session = owner_session,
-                    phase = "background task quiesce",
-                    "forced background-task teardown completed after the shutdown grace"
-                );
-            }
+            crate::drop_background_tasks(&task_registry);
             drop(lock);
         });
         sessions.insert(

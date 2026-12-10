@@ -226,7 +226,14 @@ impl Harness {
         self.provider.enqueue("wait", json!({"cell_id": cell_id}));
         self.provider.done();
         self.prompt().await;
-        bounded(self.registry.wait_for_quiescence()).await;
+        self.settled().await;
+    }
+
+    /// Wait until every task of the registry has ended.
+    async fn settled(&self) {
+        for task in self.registry.snapshot() {
+            bounded(self.registry.wait_terminal(task.id)).await;
+        }
     }
 }
 
@@ -636,7 +643,7 @@ catch (e) { text(String(e)); }"#,
 }
 
 #[tokio::test]
-async fn registry_stop_cancels_pending_nested_tool_and_quiesces() {
+async fn registry_stop_cancels_pending_nested_tool() {
     let gate = Gate::default();
     let mut h = Harness::new(true, vec![gate.clone().into()]);
     h.exec("yield_control(); await tools.gate({});").await;
@@ -654,7 +661,6 @@ async fn registry_stop_cancels_pending_nested_tool_and_quiesces() {
         bounded(h.registry.wait_terminal(task)).await,
         Some(TaskStatus::Killed)
     );
-    bounded(h.registry.wait_for_quiescence()).await;
     let notices = h.waiting.notifications(aj_agent::events::AgentId::Main);
     assert_eq!(notices.len(), 1);
     assert_eq!(
@@ -664,7 +670,7 @@ async fn registry_stop_cancels_pending_nested_tool_and_quiesces() {
 }
 
 #[tokio::test]
-async fn session_root_shutdown_cancels_pending_nested_tool_and_quiesces() {
+async fn session_root_shutdown_cancels_pending_nested_tool() {
     let gate = Gate::default();
     let mut h = Harness::new(true, vec![gate.clone().into()]);
     h.exec("yield_control(); await tools.gate({});").await;
@@ -674,8 +680,10 @@ async fn session_root_shutdown_cancels_pending_nested_tool_and_quiesces() {
     h.registry.shutdown();
     bounded(gate.dropped.cancelled()).await;
     assert!(!gate.finished.is_cancelled());
-    bounded(h.registry.wait_for_quiescence()).await;
-    assert_eq!(h.registry.status(task), Some(TaskStatus::Killed));
+    assert_eq!(
+        bounded(h.registry.wait_terminal(task)).await,
+        Some(TaskStatus::Killed)
+    );
 }
 
 #[tokio::test]
@@ -743,7 +751,6 @@ async fn control_call_can_stop_a_cell_holding_a_sequential_resource_permit() {
     assert!(h.result("exec").contains("stopped"));
     assert!(gate.dropped.is_cancelled());
     assert!(!gate.finished.is_cancelled());
-    bounded(h.registry.wait_for_quiescence()).await;
 }
 
 /// A call that runs a child agent is awaited through a cancel, not
@@ -810,7 +817,7 @@ async fn disabling_code_mode_cancels_open_cells_before_ordinary_calls_resume() {
 }
 
 #[tokio::test]
-async fn session_shutdown_owns_a_cell_even_if_the_foreground_prompt_is_dropped() {
+async fn session_shutdown_cancels_a_cell_whose_foreground_prompt_was_dropped() {
     let gate = Gate::default();
     let mut h = Harness::new(true, vec![gate.clone().into()]);
     h.provider.enqueue("exec", json!("await tools.gate({});"));
@@ -829,17 +836,8 @@ async fn session_shutdown_owns_a_cell_even_if_the_foreground_prompt_is_dropped()
     drop(prompt);
     assert!(!gate.dropped.is_cancelled());
     h.registry.shutdown();
-    bounded(h.registry.wait_for_quiescence()).await;
-    assert!(gate.dropped.is_cancelled());
+    bounded(gate.dropped.cancelled()).await;
     assert!(!gate.finished.is_cancelled());
-    assert!(
-        h.waiting.messages().iter().any(|(_, message)| matches!(
-            &message.kind,
-            AgentMessageKind::ToolActivity(activity)
-                if matches!(&activity.message, Message::ToolResult(result) if result.is_error)
-        )),
-        "callback audit must finish before the session writer can be released"
-    );
 }
 
 #[tokio::test]
@@ -950,7 +948,6 @@ async fn store_failure_is_fatal_even_after_the_store_recovers() {
     );
     assert_eq!(h.provider.contexts.lock().unwrap().len(), 1);
     h.registry.shutdown();
-    bounded(h.registry.wait_for_quiescence()).await;
 }
 
 #[tokio::test]
@@ -1000,7 +997,6 @@ async fn background_store_failure_during_admission_prevents_the_next_inference()
     h.provider.done();
     let result = bounded(h.agent.prompt("save".into(), CancellationToken::new())).await;
     h.registry.shutdown();
-    bounded(h.registry.wait_for_quiescence()).await;
     assert!(result.is_err());
     assert_eq!(
         h.provider.contexts.lock().unwrap().len(),
@@ -1074,7 +1070,7 @@ async fn wait_and_terminate_apply_their_own_output_budgets() {
         );
         h.provider.done();
         h.prompt().await;
-        bounded(h.registry.wait_for_quiescence()).await;
+        h.settled().await;
         let output = h.result("wait");
         assert!(
             output.contains(if terminate {

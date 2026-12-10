@@ -5,10 +5,10 @@
 //! the client fold ([`SessionClient`]) would receive.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings, CompactionPhase};
@@ -37,7 +37,6 @@ use aj_models::types::{
 use aj_session::{ProjectSessions, SessionLock, SessionLog, fail_sqlite_commits};
 use aj_wire::{Frame, ModelSelection, SessionSettings, SessionSummary};
 use tempfile::TempDir;
-use tracing_subscriber::fmt::MakeWriter;
 
 #[path = "session_host/branch_ownership.rs"]
 mod branch_ownership;
@@ -88,55 +87,6 @@ const LIST_SETTLE: Duration = Duration::from_millis(600);
 /// cheap. Also used to turn a measured burst duration into how many frames
 /// that burst is allowed to produce.
 const LIST_WINDOW: Duration = Duration::from_millis(200);
-
-#[derive(Clone)]
-struct TraceCapture(Arc<StdMutex<Vec<u8>>>);
-
-struct TraceWriter(Arc<StdMutex<Vec<u8>>>);
-
-impl Write for TraceWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .expect("trace capture mutex poisoned")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for TraceCapture {
-    type Writer = TraceWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        TraceWriter(Arc::clone(&self.0))
-    }
-}
-
-fn trace_capture() -> (Arc<StdMutex<Vec<u8>>>, usize) {
-    static CAPTURE: OnceLock<Arc<StdMutex<Vec<u8>>>> = OnceLock::new();
-    let capture = Arc::clone(CAPTURE.get_or_init(|| {
-        let capture = Arc::new(StdMutex::new(Vec::new()));
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .with_writer(TraceCapture(Arc::clone(&capture)))
-            .try_init()
-            .expect("install the session-host test trace capture");
-        capture
-    }));
-    let start = capture.lock().expect("trace capture mutex poisoned").len();
-    (capture, start)
-}
-
-fn traces_since(capture: &Arc<StdMutex<Vec<u8>>>, start: usize) -> String {
-    let captured = capture.lock().expect("trace capture mutex poisoned");
-    String::from_utf8_lossy(&captured[start..]).into_owned()
-}
 
 /// A host over a temp sessions store, plus the store handles a test needs
 /// to look behind the host's back (the lock, the on-disk log).
@@ -11424,11 +11374,20 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
         "the command must be in flight or the task end cannot queue behind it"
     );
 
+    let (ended, task_end) = tokio::sync::oneshot::channel();
+    let mut ended = Some(ended);
+    let subscriptions = handles.agent.lock().await.event_subscriptions();
+    let _task_end = subscriptions.subscribe(aj_agent::bus::listener_from_sync(move |event| {
+        if matches!(event, AgentEvent::TaskEnd { .. })
+            && let Some(ended) = ended.take()
+        {
+            let _ = ended.send(());
+        }
+    }));
     assert!(handles.task_registry.kill(task), "kill the live task");
-    assert!(
-        handles.task_registry.quiesce(Duration::from_secs(2)).await,
-        "the killed task driver emitted its TaskEnd before shutdown"
-    );
+    bounded("the killed task's driver to emit its TaskEnd", task_end)
+        .await
+        .expect("the TaskEnd listener stays subscribed");
     assert!(
         waiting_notices(&handles.journal, AgentId::Main) > 0,
         "the task notification is ready for the wake this test must suppress"
@@ -11491,73 +11450,13 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
     );
 }
 
-/// A live detached driver keeps shutdown pending and the advisory lock held
-/// until the registry can publish terminal state, however long cleanup takes.
-#[tokio::test(start_paused = true)]
-async fn shutdown_waits_for_detached_driver_ownership_before_lock_release() {
-    let harness = Harness::new(vec![finalized_text_message("started")]);
-    let session = stored_session(&harness).await;
-    let handles = harness
-        .host
-        .local_handles(&session)
-        .await
-        .expect("live session");
-    let registry = handles.task_registry.clone();
-    let (task, _cancel, driver) = registry
-        .register_driver(
-            AgentId::Main,
-            "staged-call".to_string(),
-            TaskKind::Bash {
-                command: "staged detached process".to_string(),
-            },
-            "staged detached process".to_string(),
-            Arc::new(FixedTaskOutput),
-        )
-        .expect("task allocation");
-    let (release, held) = tokio::sync::oneshot::channel();
-    driver.spawn(async move {
-        let _ = held.await;
-    });
-
-    let shutdown_host = harness.host.clone();
-    let shutdown = tokio::spawn(async move { shutdown_host.shutdown().await });
-    for _ in 0..31 {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    assert!(
-        !shutdown.is_finished(),
-        "the host reported shutdown while its detached driver remained live"
-    );
-    assert_eq!(registry.status(task), Some(TaskStatus::Running));
-    assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-            .expect("try_acquire")
-            .is_none(),
-        "shutdown released the advisory lock ahead of detached-driver completion"
-    );
-
-    release.send(()).expect("release staged detached driver");
-    bounded("shutdown to observe detached-driver completion", shutdown)
-        .await
-        .expect("shutdown task");
-    assert_eq!(registry.status(task), Some(TaskStatus::Killed));
-    assert!(registry.quiesce(Duration::ZERO).await);
-    let rival = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-        .expect("try_acquire")
-        .expect("the rival lock follows detached-driver completion");
-    drop(rival);
-}
-
 /// Dropping the final host aborts the session driver before `wind_down`.
-/// The session owner still ends the driver of a recorded background command
-/// before its advisory lock becomes available to a rival writer. The command
-/// itself belongs to its record and keeps running.
+/// The drop closes the session for writing itself, before it cancels
+/// anything, and the session owner then releases the advisory lock to a
+/// rival writer. The registry lets go of a recorded background command,
+/// which belongs to its record and keeps running.
 #[tokio::test]
-async fn host_drop_lets_go_of_recorded_bash_before_releasing_the_session_lock() {
+async fn host_drop_closes_the_session_and_lets_go_of_recorded_bash() {
     let harness = Harness::with_provider(scripted(
         vec![
             calling(
@@ -11598,16 +11497,13 @@ async fn host_drop_lets_go_of_recorded_bash_before_releasing_the_session_lock() 
         panic!("the fixture records its one task: {recorded:?}");
     };
     assert!(process_running(pid));
-    let held = handles.log.lock().await;
     drop(harness.host);
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-            .expect("try_acquire")
-            .is_none(),
-        "dropping the host does not synchronously release detached-process ownership"
+        handles.journal.is_closed(),
+        "the drop closes the session before a cancelled driver can run"
     );
 
-    let rival = bounded("host drop to release detached-process ownership", async {
+    let rival = bounded("host drop to release the session lock", async {
         loop {
             if let Some(lock) =
                 SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
@@ -11620,9 +11516,13 @@ async fn host_drop_lets_go_of_recorded_bash_before_releasing_the_session_lock() 
     })
     .await;
     assert_eq!(
-        handles.task_registry.status(task),
+        bounded(
+            "the registry to let go of the task",
+            handles.task_registry.wait_terminal(task)
+        )
+        .await,
         None,
-        "the registry let go of the task before lock release"
+        "the registry no longer tracks the task"
     );
     assert!(process_running(pid), "the command outlives its host");
     assert_eq!(
@@ -11630,20 +11530,13 @@ async fn host_drop_lets_go_of_recorded_bash_before_releasing_the_session_lock() 
         vec![(task, pid)],
         "the record is what a later host finds the command by"
     );
-    assert!(
-        handles.task_registry.quiesce(Duration::ZERO).await,
-        "lock release includes real detached-driver completion"
-    );
-    assert!(handles.journal.is_closed());
     drop(rival);
-    drop(held);
 }
 
 /// Shutdown stops detached work only once the session is closed for
 /// writing. A command the driver is in the middle of ends first, as it
 /// would have, and until then no task is cancelled: one cancelled while
-/// the session can still be written would record its own end. The session
-/// owner keeps the advisory lock throughout.
+/// the session can still be written would record its own end.
 #[tokio::test]
 async fn shutdown_stops_detached_tasks_only_once_the_session_is_closed() {
     let harness = Harness::new(vec![finalized_text_message("started")]);
@@ -11666,9 +11559,13 @@ async fn shutdown_stops_detached_tasks_only_once_the_session_is_closed() {
             Arc::new(FixedTaskOutput),
         )
         .expect("task allocation");
+    driver.spawn(std::future::pending());
+    // The driver is dropped at shutdown, so what its token sees is watched
+    // from a task the registry does not own, as work the token reaches
+    // outside a driver would see it.
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
     let journal = handles.journal.clone();
-    driver.spawn(async move {
+    tokio::spawn(async move {
         cancel.cancelled().await;
         let _ = cancelled_tx.send(journal.is_closed());
     });
@@ -11732,67 +11629,17 @@ async fn shutdown_stops_detached_tasks_only_once_the_session_is_closed() {
     shutdown.await.expect("shutdown task");
 }
 
-/// Foreground turns are not displayed background-task entries, but they can
-/// write the log and own tool cleanup. The session completion barrier includes
-/// them for the whole spawned future lifetime.
-#[tokio::test]
-async fn a_driven_foreground_turn_is_part_of_session_cleanup_ownership() {
-    let harness = Harness::with_provider(scripted(
-        vec![finalized_text_message(
-            "an answer long enough to remain in flight while ownership is inspected",
-        )],
-        1,
-        Duration::from_millis(20),
-    ));
-    let session = harness.create().await;
-    let mut stream = harness
-        .host
-        .attach(&[attach_request(&session)])
-        .await
-        .expect("attach");
-    frames_until(&mut stream, "caught_up", |frame| {
-        matches!(frame, Frame::CaughtUp { .. })
-    })
-    .await;
-    harness.prompt(&session, "answer this").await;
-    frames_until(&mut stream, "the foreground provider to stream", |frame| {
-        matches!(
-            frame,
-            Frame::Event { event, .. }
-                if matches!(
-                    event.known(),
-                    Some(AgentEvent::MessageUpdate { agent_id: AgentId::Main, .. })
-                )
-        )
-    })
-    .await;
-    let handles = harness
-        .host
-        .local_handles(&session)
-        .await
-        .expect("live session");
-    assert!(
-        !handles.task_registry.quiesce(Duration::ZERO).await,
-        "a foreground turn retains the session completion barrier"
-    );
-
-    harness.host.shutdown().await;
-    assert!(
-        handles.task_registry.quiesce(Duration::ZERO).await,
-        "turn cancellation completion releases the session barrier"
-    );
-}
-
 /// Dropping the final host aborts the inner driver and its foreground turn set.
-/// The turn and a foreground Bash process's asynchronous drop cleanup remain
-/// part of the session owner, so neither can outlive the advisory lock.
+/// A foreground Bash command is signalled when its call is dropped and killed
+/// after the escalation delay when it ignores `SIGTERM`. The advisory lock
+/// does not wait for that.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[cfg_attr(
     not(feature = "slow-tests"),
     ignore = "slow: 2s TERM grace before forced process reaping"
 )]
-async fn host_drop_reaps_foreground_bash_before_releasing_the_lock() {
+async fn host_drop_kills_its_foreground_bash() {
     let process_dir = TempDir::new().expect("process tempdir");
     let pid_path = process_dir.path().join("foreground-bash.pid");
     let command = format!(
@@ -11855,27 +11702,16 @@ async fn host_drop_reaps_foreground_bash_before_releasing_the_lock() {
         .unwrap_or_else(|_| panic!("foreground Bash did not publish its pid at {pid_path:?}"));
     assert!(
         PathBuf::from(format!("/proc/{pid}")).exists(),
-        "the process must be live before host drop or the reap assertion measures nothing"
+        "the process must be live before host drop or the kill assertion measures nothing"
     );
     let handles = harness
         .host
         .local_handles(&session)
         .await
         .expect("live session");
-    let held = handles.log.lock().await;
-    assert!(
-        !handles.task_registry.quiesce(Duration::ZERO).await,
-        "the foreground turn is owned before host drop"
-    );
     drop(harness.host);
-    assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-            .expect("try_acquire")
-            .is_none(),
-        "dropping the host does not synchronously release process ownership"
-    );
 
-    let rival = bounded("host drop to release foreground-process ownership", async {
+    let rival = bounded("host drop to release the session lock", async {
         loop {
             if let Some(lock) =
                 SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
@@ -11887,95 +11723,21 @@ async fn host_drop_reaps_foreground_bash_before_releasing_the_lock() {
         }
     })
     .await;
-    assert!(handles.task_registry.quiesce(Duration::ZERO).await);
     assert!(handles.journal.is_closed());
-    assert!(
-        !process_running(pid),
-        "lock release preceded the foreground command's reaped terminal state"
-    );
-    drop(rival);
-    drop(held);
-}
-
-/// The outer session owner, not the inner driver, owns the advisory lock. A
-/// process-kind task that has passed the driver's bounded grace but is still
-/// reaping keeps that lock until its tracked future actually returns.
-#[tokio::test(start_paused = true)]
-async fn session_owner_retains_the_lock_while_a_non_abortable_task_reaps() {
-    let harness = Harness::new(vec![finalized_text_message("started")]);
-    let session = stored_session(&harness).await;
-    let handles = harness
-        .host
-        .local_handles(&session)
-        .await
-        .expect("live session");
-    let registry = handles.task_registry.clone();
-    let (task, cancel, driver) = registry
-        .register_driver(
-            AgentId::Main,
-            "test-call".to_string(),
-            TaskKind::Bash {
-                command: "a deliberately slow reap".to_string(),
-            },
-            "slow reap".to_string(),
-            Arc::new(FixedTaskOutput),
-        )
-        .expect("task allocation");
-    let driver_registry = registry.clone();
-    driver.spawn(async move {
-        cancel.cancelled().await;
-        // Longer than the driver's five-second background-task grace. Bash
-        // drivers are not force-aborted because dropping one would detach its
-        // process reap, so the outer owner must retain the session instead.
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        driver_registry.set_status(task, TaskStatus::Killed);
-    });
-
-    let shutdown_host = harness.host.clone();
-    let shutdown = tokio::spawn(async move { shutdown_host.shutdown().await });
-    bounded("shutdown to claim the host", async {
-        loop {
-            if harness.host.sessions().await.is_err() {
-                return;
-            }
-            tokio::task::yield_now().await;
+    bounded("the foreground command to be killed", async {
+        while process_running(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    tokio::time::advance(Duration::from_secs(6)).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !shutdown.is_finished() && registry.status(task) == Some(TaskStatus::Running),
-        "the fixture reached owner-level reap after the inner driver's grace"
-    );
-    assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-            .expect("try_acquire")
-            .is_none(),
-        "the advisory lock cannot precede tracked task-driver completion"
-    );
-
-    tokio::time::advance(Duration::from_secs(5)).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    shutdown.await.expect("shutdown task");
-    assert_eq!(registry.status(task), Some(TaskStatus::Killed));
-    assert!(registry.quiesce(Duration::ZERO).await);
-    let rival = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
-        .expect("try_acquire")
-        .expect("tracked task completion releases the session owner");
     drop(rival);
 }
 
-/// A detached agent can already be inside the journal
-/// when graceful task quiescence expires. Forced task teardown drains that
-/// invocation before the old session lock is released.
+/// A detached agent can already be inside the journal, waiting for the log,
+/// when its session is shut down. Closing the session refuses that write, so
+/// nothing is appended once a rival can take the lock.
 #[tokio::test(start_paused = true)]
-async fn timed_out_background_agent_cannot_append_after_a_rival_takes_the_lock() {
-    let (capture, start) = trace_capture();
+async fn background_agent_cannot_append_after_a_rival_takes_the_lock() {
     let harness = detached_sub_harness();
     let session = harness.create().await;
     let mut stream = harness
@@ -12026,34 +11788,27 @@ async fn timed_out_background_agent_cannot_append_after_a_rival_takes_the_lock()
 
     harness.host.shutdown().await;
 
-    assert_eq!(
-        handles.task_registry.status(task),
-        Some(TaskStatus::Killed),
-        "the timed-out detached writer was forced down"
-    );
-    assert!(
-        handles.task_registry.quiesce(Duration::ZERO).await,
-        "shutdown awaited the detached driver, not only its display status"
-    );
     assert!(
         handles.journal.is_closed(),
-        "the session owner fenced every snapshotted persistence invocation before releasing its lock"
-    );
-    let traces = traces_since(&capture, start);
-    assert!(
-        traces.lines().any(|line| line.contains(&session)
-            && line.contains("background task quiesce")
-            && line.contains("session owner retains reap responsibility")),
-        "the fixture exercised the timed-out task path: {traces}"
+        "the session was closed for writing before its lock was released"
     );
     let rival = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
-        .expect("the rival lock follows the old writer fence");
-    drop(rival);
+        .expect("a rival takes the lock as soon as shutdown returns");
     drop(held);
+    assert_eq!(
+        bounded(
+            "the detached driver to be dropped",
+            handles.task_registry.wait_terminal(task)
+        )
+        .await,
+        Some(TaskStatus::Killed),
+        "the detached writer was dropped"
+    );
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
+    drop(rival);
     let resumed = SessionLog::resume(&harness.persistence, &session).expect("resume log");
     assert_eq!(
         resumed.len(),

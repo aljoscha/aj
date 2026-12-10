@@ -1311,7 +1311,6 @@ esac
         let dir = TempDir::new().expect("tempdir");
         let pid_path = dir.path().join("command.pid");
         let mut ctx = DummyToolContext::default();
-        let registry = ctx.task_registry();
         let start = Instant::now();
         let outcome = BashTool::default()
             .execute(
@@ -1354,10 +1353,6 @@ esac
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "timeout returned before its command leader was reaped"
-        );
-        assert!(
-            registry.quiesce(Duration::ZERO).await,
-            "timeout returned with process cleanup still owned"
         );
     }
 
@@ -1643,8 +1638,8 @@ esac
     }
 
     /// A dropped call stops its command, which is what a cancel by the
-    /// user comes to. The session stays open until the teardown the drop
-    /// handed to the runtime is done, and the command's files go with it.
+    /// user comes to. The teardown the drop handed to the runtime removes
+    /// the command's files.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dropped_call_stops_its_command_and_removes_its_files() {
@@ -1656,7 +1651,6 @@ esac
         );
 
         let mut ctx = DummyToolContext::default();
-        let registry = ctx.task_registry();
         drop_when_ready(
             tool_in(&dir).execute(
                 &mut ctx,
@@ -1671,21 +1665,17 @@ esac
         )
         .await;
 
-        assert!(
-            !registry.quiesce(Duration::ZERO).await,
-            "the dropped call hands its session lease to the teardown"
-        );
         let pid = read_pid(&pid_path);
         wait_until(
             || !process_is_live(pid),
             "the dropped command to be stopped",
         )
         .await;
-        assert!(
-            registry.quiesce(Duration::from_secs(5)).await,
-            "the lease ends with the teardown"
-        );
-        assert_eq!(left_in(&dir), Vec::<PathBuf>::new());
+        wait_until(
+            || left_in(&dir).is_empty(),
+            "the teardown to remove the command's files",
+        )
+        .await;
     }
 
     /// A dropped command that ignores `SIGTERM` is still killed.

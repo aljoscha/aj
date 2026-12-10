@@ -214,7 +214,8 @@ async fn a_host_that_ended_under_a_command_keeps_the_result_of_a_call_that_finis
     revived.host.shutdown().await;
 }
 
-/// A host that shuts down under a foreground command stops it. The call
+/// A host that shuts down under a foreground command stops it, without
+/// waiting for it to be gone. The call
 /// is answered once across the shutdown and the next open, and nothing is
 /// recorded for the command.
 #[tokio::test]
@@ -223,7 +224,10 @@ async fn a_host_that_shuts_down_stops_its_foreground_command() {
     harness.host.shutdown().await;
     eventually("the command to end with its host", || !process_running(pid)).await;
     assert!(harness.persistence.recorded_tasks(&session).is_empty());
-    assert_eq!(spill(&harness), Vec::<PathBuf>::new());
+    eventually("the command's files to be removed", || {
+        spill(&harness).is_empty()
+    })
+    .await;
 
     let revived = harness.revive(Vec::new());
     let tasks = registry(&revived, &session).await;

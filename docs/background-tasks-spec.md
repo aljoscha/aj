@@ -123,7 +123,9 @@ task:
   account: the output tail with the standard budgets and markers, and
   `Command failed with exit code: N` for a nonzero status.
 - **It ends with the host**, however the host ends
-  ([principles](principles.md), "Work that outlives the host").
+  ([principles](principles.md), "Work that outlives the host"). A host
+  that lets the session go signals the command and does not wait for it
+  (section 5).
 - **Files.** They are removed when the result is built. The output file
   stays when the result names it: as the full output of a truncated tail,
   or because a process the command left behind is still running, which the
@@ -229,12 +231,19 @@ tool calls waits for, which writes its own results first
 sub-agent is a task and runs on.
 
 Shutdown is not a cancel. It writes nothing, so it leaves what a host that
-died leaves:
+died leaves. At the end of a session, by a shutdown, an idle release or a
+storage failure, the host closes the session for writing, cancels the task
+tree and drops the task drivers, in that order. It waits for none of the
+work it stops, and the session's lock is free as soon as that is done.
+Nothing the stopped work still does is stored, because the session is
+closed.
 
-- A background `bash` task keeps running. The next open takes it up
-  (section 7).
-- A foreground `bash` command ends. Its call stays without a result, and
-  the next open answers it as interrupted.
+- A background `bash` task keeps running under its record. The next open
+  takes it up (section 7).
+- A foreground `bash` command is signalled: `SIGTERM` to the process
+  group, then `SIGKILL` after 2 seconds. It may outlive the session's lock
+  by that delay. Its call stays without a result, and the next open
+  answers it as interrupted.
 - A Code Mode cell ends. The next open delivers its loss (section 7).
 - A background agent turn stops without a task notification. The next open
   preserves its unfinished run for Continue

@@ -400,7 +400,6 @@ impl CodeMode {
                         Arc::new(Delegate {
                             shared: Arc::clone(&self.shared),
                             closed: closed.clone(),
-                            _cleanup: runner.context.task_registry.track_cleanup(),
                         }),
                         None,
                     )
@@ -543,7 +542,7 @@ impl CodeMode {
                     Err(error) => tracing::warn!(%cell_id, "code mode termination failed: {error}"),
                 }
             }
-            // Retain the writer lease until the actor has drained its callbacks,
+            // The end is reported once the actor has drained its callbacks,
             // including when another observer initiated termination.
             closed.cancelled().await;
             let description = match status {
@@ -644,9 +643,6 @@ impl Shared {
 struct Delegate {
     shared: Arc<Shared>,
     closed: CancellationToken,
-    // The session's owner waits for this cell's callbacks to return before
-    // it releases the session's lock, so none of them outlives the session.
-    _cleanup: crate::TaskCleanupGuard,
 }
 
 impl Drop for Delegate {

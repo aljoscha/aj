@@ -574,9 +574,8 @@ impl SessionCore {
     /// not in the stream. It also starts watching the task records
     /// the open found running, so the stream carries their `TaskStart`.
     /// Their drivers are spawned on the current Tokio runtime and hold the
-    /// session's store, so a caller that then gives the session up shuts
-    /// the task registry down and waits for it before it releases the
-    /// session's lock.
+    /// session's store, so a caller that then gives the session up closes
+    /// the journal before it releases the session's lock.
     pub async fn event_stream(
         &mut self,
     ) -> (
