@@ -543,8 +543,8 @@ struct EntryBuilder {
     /// the editor, not the transcript, holds focus. `Some` iff a branch is
     /// armed.
     branch_armed: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
-    /// The pre-styled focus hint (`y to copy \u{b7} b to branch`) and the
-    /// branch hint (`branching \u{b7} Esc to cancel`), resolved once through the
+    /// The pre-styled focus hint (`y to copy  •  b to branch`) and the
+    /// branch hint (`branching  •  Esc to cancel`), resolved once through the
     /// keybinding data. Shared by `Rc` so each `CachingEntry` clones a handle
     /// rather than the spans.
     copy_label: Rc<Vec<TextSpan>>,
@@ -1313,7 +1313,7 @@ fn task_outcome_tag(outcome: &TaskOutcome) -> u8 {
 /// edge, resolved through the keybinding data so the keys are never literals.
 /// Each key renders in the accent color and the rest muted, the way an overlay
 /// styles the key hints in its chrome. Both the copy and branch shortcuts share
-/// the one line (`y to copy · b to branch`).
+/// the one line (`y to copy  •  b to branch`).
 fn copy_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
     let copy_key = action_shortcut(ACTION_COPY_MESSAGE).unwrap_or_default();
     let branch_key = action_shortcut(ACTION_BRANCH_MESSAGE).unwrap_or_default();
@@ -1330,7 +1330,7 @@ fn copy_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
     vec![
         key_span(copy_key),
         dim_span(" to copy"),
-        dim_span(" \u{b7} "),
+        dim_span("  •  "),
         key_span(branch_key),
         dim_span(" to branch"),
     ]
@@ -1354,7 +1354,7 @@ fn branch_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
     };
     vec![
         accent_span("branching"),
-        dim_span(" \u{b7} "),
+        dim_span("  •  "),
         accent_span(&format_keybinding("escape")),
         dim_span(" to cancel"),
     ]
@@ -4458,12 +4458,8 @@ mod tests {
         let copy_key = action_shortcut(ACTION_COPY_MESSAGE).expect("copy chord bound");
         let branch_key = action_shortcut(ACTION_BRANCH_MESSAGE).expect("branch chord bound");
         assert!(
-            row.contains(&format!("{copy_key} to copy")),
-            "copy shortcut on the hint line: {row:?}",
-        );
-        assert!(
-            row.contains(&format!("{branch_key} to branch")),
-            "branch shortcut on the hint line: {row:?}",
+            row.contains(&format!("{copy_key} to copy  •  {branch_key} to branch")),
+            "copy and branch shortcuts separated by a bullet: {row:?}",
         );
     }
 
@@ -6700,7 +6696,7 @@ mod tests {
             "bordered message: {rows:?}"
         );
         assert!(
-            joined.contains("branching") && joined.contains("Esc to cancel"),
+            joined.contains("branching  •  Esc to cancel"),
             "branch hint on the border edge: {rows:?}",
         );
         assert!(
