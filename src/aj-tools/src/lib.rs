@@ -118,7 +118,7 @@ impl Default for BuiltinToolOptions {
 /// full list regardless of config (e.g. argument-name completion).
 pub fn get_builtin_tools(options: &BuiltinToolOptions) -> Vec<ErasedToolDefinition> {
     vec![
-        AgentTool.into(),
+        AgentTool::default().into(),
         OracleTool::default().into(),
         ApplyPatchTool.into(),
         BashTool::new(options.bash_rtk, options.spill_dir.clone())
@@ -140,22 +140,28 @@ pub fn uses_apply_patch(family: Option<&str>) -> bool {
     family.is_some_and(|family| family == "gpt" || family.starts_with("gpt-"))
 }
 
-/// Build the builtin catalog for a model family with the user's
+/// Build the builtin catalog for a model with the user's
 /// `disabled_tools` names filtered out, ready for `Agent::with_provider`.
 /// Sub-agents inherit the filtered list by cloning, minus the tools that
 /// run a child agent (see
 /// [`aj_agent::tool::ToolDefinition::runs_child_agent`]).
 ///
+/// The agent tool advertises and executes the model's context default.
 /// GPT-family models get the Codex-style patch tool. Other families keep
 /// the string-replacement and whole-file editors they are trained to use.
 pub fn builtin_tools_for_model(
     options: &BuiltinToolOptions,
     disabled: &[String],
-    family: Option<&str>,
+    model: &aj_models::registry::ModelInfo,
 ) -> Vec<ErasedToolDefinition> {
-    let patch_editor =
-        uses_apply_patch(family) && !disabled.iter().any(|name| name == "apply_patch");
+    let patch_editor = uses_apply_patch(model.family.as_deref())
+        && !disabled.iter().any(|name| name == "apply_patch");
     let mut tools = get_builtin_tools(options);
+    let agent = tools
+        .iter_mut()
+        .find(|tool| tool.name == "agent")
+        .expect("builtin agent tool");
+    *agent = AgentTool::new(model.inherit_parent_context).into();
     tools.retain(|tool| {
         if patch_editor {
             tool.name != "edit_file" && tool.name != "write_file"
@@ -181,6 +187,15 @@ fn filter_disabled(
 mod tests {
     use super::*;
 
+    fn model(family: Option<&str>) -> aj_models::registry::ModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "id":"test", "name":"test", "provider":"test", "api":"openai-responses",
+            "base_url":"http://localhost", "reasoning":false, "input":["text"],
+            "context_window":10000, "max_tokens":1000, "family":family,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn call_labels_use_descriptions_tasks_and_owned_fallbacks() {
         let args = serde_json::json!({"description": "Check the build", "command": "cargo test"});
@@ -205,14 +220,14 @@ mod tests {
     fn builtin_tools_drop_disabled_names() {
         let opts = BuiltinToolOptions::default();
         let disabled = vec!["bash".to_string(), "write_file".to_string()];
-        let tools = builtin_tools_for_model(&opts, &disabled, None);
+        let tools = builtin_tools_for_model(&opts, &disabled, &model(None));
         assert!(
             tools.iter().all(|t| !disabled.contains(&t.name)),
             "disabled tools must not appear in the catalog"
         );
         assert_eq!(
             tools.len(),
-            builtin_tools_for_model(&opts, &[], None).len() - disabled.len()
+            builtin_tools_for_model(&opts, &[], &model(None)).len() - disabled.len()
         );
     }
 
@@ -234,14 +249,17 @@ mod tests {
     fn builtin_tools_ignores_unknown_disabled_names() {
         let opts = BuiltinToolOptions::default();
         let disabled = ["no_such_tool".to_string(), "task_output".to_string()];
-        let tools = builtin_tools_for_model(&opts, &disabled, None);
-        assert_eq!(tools.len(), builtin_tools_for_model(&opts, &[], None).len());
+        let tools = builtin_tools_for_model(&opts, &disabled, &model(None));
+        assert_eq!(
+            tools.len(),
+            builtin_tools_for_model(&opts, &[], &model(None)).len()
+        );
     }
 
     #[test]
     fn model_family_selects_one_editing_workflow() {
         let opts = BuiltinToolOptions::default();
-        let gpt = builtin_tools_for_model(&opts, &[], Some("gpt-codex"));
+        let gpt = builtin_tools_for_model(&opts, &[], &model(Some("gpt-codex")));
         assert!(gpt.iter().any(|tool| tool.name == "apply_patch"));
         assert!(
             gpt.iter()
@@ -250,13 +268,16 @@ mod tests {
         assert!(uses_apply_patch(Some("gpt-sol")));
         assert!(uses_apply_patch(Some("gpt-mini")));
 
-        let claude = builtin_tools_for_model(&opts, &[], Some("claude-opus"));
+        let claude = builtin_tools_for_model(&opts, &[], &model(Some("claude-opus")));
         assert!(claude.iter().all(|tool| tool.name != "apply_patch"));
         assert!(claude.iter().any(|tool| tool.name == "edit_file"));
         assert!(claude.iter().any(|tool| tool.name == "write_file"));
 
-        let patch_disabled =
-            builtin_tools_for_model(&opts, &["apply_patch".to_string()], Some("gpt-codex"));
+        let patch_disabled = builtin_tools_for_model(
+            &opts,
+            &["apply_patch".to_string()],
+            &model(Some("gpt-codex")),
+        );
         assert!(patch_disabled.iter().all(|tool| tool.name != "apply_patch"));
         assert!(patch_disabled.iter().any(|tool| tool.name == "edit_file"));
         assert!(patch_disabled.iter().any(|tool| tool.name == "write_file"));

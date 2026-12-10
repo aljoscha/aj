@@ -144,6 +144,13 @@ and continuing the original branch delivers what waited there. A draft owns
 no inherited work and is not created by a report belonging to another branch.
 The existing requirement to quiesce work before switching branches remains.
 
+A `SubAgentSpawn` with `inherit_context: true` also uses its immutable parent
+anchor as the model-context endpoint. An absent or false flag starts fresh.
+The model projection combines that frozen parent context with the child's own
+messages. Owned-history reads, task recovery and accounting remain child-only.
+Parent entries are not copied. Child compaction can retain original user entries
+from that ancestry and records its checkpoint on the child's thread.
+
 ## Commit strength
 
 SQLite runs in WAL mode with `synchronous=NORMAL`. A commit survives a crash

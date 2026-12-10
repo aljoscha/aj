@@ -113,6 +113,7 @@ fn model(eligible: bool) -> ModelInfo {
         base_url: "scripted://internal".into(),
         reasoning: false,
         reasoning_options: vec![],
+        inherit_parent_context: false,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: vec![],
@@ -881,8 +882,16 @@ where
         Box::pin(async { Ok(1) })
     }
 
-    fn sub_agent_start<'a>(&'a self, _: &'a SubAgentStart) -> StoreFuture<'a, u64> {
-        Box::pin(async { Ok(1) })
+    fn sub_agent_start<'a>(
+        &'a self,
+        _: &'a SubAgentStart,
+    ) -> StoreFuture<'a, aj_agent::store::SubAgentStarted> {
+        Box::pin(async {
+            Ok(aj_agent::store::SubAgentStarted {
+                seq: 1,
+                context: Vec::new(),
+            })
+        })
     }
 
     fn sub_agent_end<'a>(

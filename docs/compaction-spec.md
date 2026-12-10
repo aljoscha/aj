@@ -1,6 +1,6 @@
 # Context compaction
 
-Compaction replaces the earlier part of the main thread's model context with
+Compaction replaces the earlier part of an agent's model context with
 an LLM-generated summary. Selected original user messages and a recent tail
 stay verbatim. Every entry stays stored and visible in the transcript.
 
@@ -18,13 +18,14 @@ There are three triggers:
   model exactly the post-compaction context.
 - A later compaction folds new history into the previous summary. It does
   not summarize a summary.
-- Only the main thread is compacted. A sub-agent's thread is not.
+- Main and child threads compact independently. A child's effective context
+  includes its inherited parent prefix. Its checkpoint changes only that child.
 - A provider's server-side compaction is not surfaced.
 - The summary is generated with the session's active model.
 
 ## 2. The checkpoint
 
-A compaction is one `Compaction` entry on the main thread, appended at its
+A compaction is one `Compaction` entry on the affected thread, appended at its
 end. It changes only the projection. The entry holds:
 
 - `summary`: the text that stands in for the summarized prefix.
@@ -263,3 +264,18 @@ not hold the whole branch shows an estimate for an older compaction.
 - With `auto_compact_during_turn` off, a long tool-call chain inside one
   turn is compacted only after it overflows, which costs one failed
   request before recovery.
+
+### Child turns
+
+With automatic compaction enabled, children check their effective context before
+inference, including their first foreground or background inference. They use
+the configured threshold and retention budget. On overflow they compact and
+retry at most once inside the turn, before a failure can end the assignment.
+A second overflow ends the turn normally as a failure. Later user-driven child
+turns follow the same policy. A storage failure is fatal, not an ordinary
+summarizer failure or permission to retry.
+
+Retained original users and the cut may refer to the frozen parent ancestry.
+They cannot refer to later parent work or another branch. Reopening derives the
+child's checkpoint and retained context without copying or charging inherited
+history as child work.

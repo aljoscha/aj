@@ -168,6 +168,9 @@ impl ToolRunner {
         cancel: CancellationToken,
     ) -> Result<ToolOutcome, BoxError> {
         let tool = self.tools.get(tool_name).ok_or("tool not found!")?;
+        if self.context.agent_id != AgentId::Main && !tool.allowed_in_child() {
+            return Err(format!("{tool_name} is not permitted for child agents. Shared tool declarations do not grant execution permission.").into());
+        }
         if tool.execution_mode == ExecutionMode::Control {
             return self.invoke(tool, call_id, tool_name, input, cancel).await;
         }

@@ -3251,6 +3251,7 @@ mod tests {
             context_window: 0,
         };
         let spawn = LogEntryKind::SubAgentSpawn {
+            inherit_context: false,
             task: "look".into(),
             tool_name: "agent".into(),
             call_id: None,

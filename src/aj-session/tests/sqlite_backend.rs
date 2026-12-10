@@ -780,8 +780,17 @@ fn pending_work_is_retired_only_by_the_append_that_delivers_it() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    log.append_subagent_spawn(1, prompt.clone(), "task", "agent", None, true, &settings)
-        .unwrap();
+    log.append_subagent_spawn(
+        1,
+        prompt.clone(),
+        "task",
+        "agent",
+        None,
+        true,
+        &settings,
+        false,
+    )
+    .unwrap();
     let sub = aj_agent::events::AgentId::Sub(1);
     follow_up(&mut log, sub, "for the sub-agent");
 
@@ -1560,13 +1569,22 @@ fn a_reopen_lands_on_the_main_thread_last_written() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    log.append_subagent_spawn(1, b, "task", "agent", None, true, &settings)
+    log.append_subagent_spawn(1, b, "task", "agent", None, true, &settings, false)
         .unwrap();
     log.set_head(a).unwrap();
     let last = append(&mut log, "a branch");
     // The session's last entry is a sub-agent's.
-    log.append_subagent_spawn(2, last.clone(), "task", "agent", None, true, &settings)
-        .unwrap();
+    log.append_subagent_spawn(
+        2,
+        last.clone(),
+        "task",
+        "agent",
+        None,
+        true,
+        &settings,
+        false,
+    )
+    .unwrap();
     let id = log.session_id().to_owned();
     drop(log);
     let log = SessionLog::resume(&store, &id).unwrap();
@@ -2561,6 +2579,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
             None,
             true,
             &settings,
+            false,
         )
         .unwrap();
     }
@@ -2697,12 +2716,30 @@ fn a_sub_agents_writes_go_to_its_run_on_the_selected_branch() {
     let id = log.session_id().to_owned();
     let fork = append(&mut log, "prompt");
     let first = append(&mut log, "the first branch");
-    log.append_subagent_spawn(1, first.clone(), "task", "agent", None, true, &settings)
-        .unwrap();
+    log.append_subagent_spawn(
+        1,
+        first.clone(),
+        "task",
+        "agent",
+        None,
+        true,
+        &settings,
+        false,
+    )
+    .unwrap();
     switch(&mut log, &fork);
     let second = append(&mut log, "the second branch");
-    log.append_subagent_spawn(1, second.clone(), "task", "agent", None, true, &settings)
-        .unwrap();
+    log.append_subagent_spawn(
+        1,
+        second.clone(),
+        "task",
+        "agent",
+        None,
+        true,
+        &settings,
+        false,
+    )
+    .unwrap();
     // The spawn records left both runs working. Idle is the state a
     // switch finds.
     log.set_turn(Sub(1), TurnState::Idle).unwrap();
@@ -2822,8 +2859,17 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
             speed: "default".into(),
             verbosity: "default".into(),
         };
-        log.append_subagent_spawn(1, fork_at.clone(), "task", "agent", None, true, &settings)
-            .unwrap();
+        log.append_subagent_spawn(
+            1,
+            fork_at.clone(),
+            "task",
+            "agent",
+            None,
+            true,
+            &settings,
+            false,
+        )
+        .unwrap();
         journal
             .start_task(&TaskRecord {
                 id: 1,
@@ -2920,6 +2966,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
         };
         journal
             .sub_agent_start(&SubAgentStart {
+                parent_context: None,
                 child: 1,
                 task: "task".into(),
                 tool_name: "agent".into(),

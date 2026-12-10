@@ -243,13 +243,13 @@ async fn run_stream_inner(
     .with_extra_header("OpenAI-Beta", OPENAI_BETA)
     .with_extra_header("User-Agent", user_agent());
 
-    // session-correlation headers mirror the Responses provider's.
-    // Codex is always hosted at chatgpt.com so we don't gate on
-    // hostname here.
+    // ChatGPT uses session_id for cache affinity. Correlation keeps the
+    // actual agent identity, even when an inherited fork shares routing.
+    if let Some(key) = options.effective_prompt_cache_key() {
+        client = client.with_extra_header("session_id", key);
+    }
     if let Some(sid) = options.session_id.as_deref() {
-        client = client
-            .with_extra_header("session_id", sid)
-            .with_extra_header("x-client-request-id", sid);
+        client = client.with_extra_header("x-client-request-id", sid);
     }
 
     let request = build_request(model, context, options, reasoning);
@@ -679,9 +679,9 @@ fn build_request(
         (None, Vec::new())
     };
 
-    // `prompt_cache_key` comes from session_id. `prompt_cache_retention` is
-    // never sent for Codex (the backend doesn't expose retention tuning).
-    let prompt_cache_key = options.session_id.clone();
+    // The backend does not expose retention tuning. Cache affinity and
+    // request correlation are separate, as in the headers above.
+    let prompt_cache_key = options.effective_prompt_cache_key().map(str::to_owned);
 
     let service_tier = effective_service_tier(model, options, true);
 
@@ -766,6 +766,7 @@ mod tests {
             base_url: DEFAULT_BASE_URL.into(),
             reasoning,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

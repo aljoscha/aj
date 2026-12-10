@@ -2393,6 +2393,7 @@ mod tests {
             thread: aj_session::ThreadKind::Sub,
             agent_id: Some(1),
             entry: aj_session::LogEntryKind::SubAgentSpawn {
+                inherit_context: false,
                 task: "look into it".into(),
                 tool_name: "agent".into(),
                 call_id: Some(call.to_string()),

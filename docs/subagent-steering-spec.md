@@ -23,7 +23,65 @@ in every respect except which agent it is wired to.
 5. **A sub-agent is its thread.** Its spawning Main thread owns its work,
    whichever host runs it. Inherited history is readable on a fork, but does
    not give the fork control of the child. See section 4.
-6. **Sub-agents do not nest.** A sub-agent has no `agent` tool.
+6. **Sub-agents do not nest.** The runtime refuses child calls to `agent` and
+   `oracle`, even when inherited tool declarations include them.
+
+### Conversation inheritance
+
+The `agent` tool accepts `fork_turns: "all" | "none"`. Its default comes from
+the calling model's `inherit_parent_context` property: true selects `"all"`,
+otherwise `"none"`. The parameter schema advertises the effective default.
+Explicit arguments override it. See [model defaults](models-spec.md#14-sub-agent-context-defaults).
+With `"all"`, a child inherits the parent's model context through the assistant response that
+requested the spawn, including compatible provider metadata and existing
+compaction. It then receives a child-role boundary and its assignment.
+`"none"` starts with only the assignment and the usual system instructions.
+Oracle always starts fresh. Old spawn records retain their fresh-context behavior.
+
+The snapshot is fixed for the entire spawning response. Sibling results and
+later parent messages cannot enter it. A Code Mode cell keeps the endpoint of
+its original `exec` response even if it yields and spawns after later turns.
+Inherited unresolved tool calls are historical records. Provider request
+normalization supplies missing outputs without executing them or writing
+synthetic results into the parent's or child's history.
+
+The child owns only its new entries, usage and work. Inheritance grants no live
+processes, task handles, pending input, goals, Code Mode values or extra tool
+permissions. Existing shared-filesystem behavior is unchanged.
+
+The spawn transaction stores an inheritance flag and the thread's parent anchor.
+Initial creation and reopening derive the same model context from that ancestry.
+Parent continuation and compaction do not change it. Child compaction records a
+checkpoint on the child's own thread and leaves the parent unchanged.
+
+### Shared declarations and cache routing
+
+Inherited ordinary children retain the parent's tool declarations, including
+Code Mode's generated `exec` description and direct controls. The base system
+prompt is unchanged. Child-role instructions follow the inherited prefix.
+The boundary uses Codex's preserved-prefix paragraph verbatim, followed by AJ's
+clarifications about pending calls, task handles, Code Mode values and execution
+restrictions.
+
+Declarations do not grant authority. The common tool dispatcher refuses child
+calls to delegation, Oracle, goal controls and parent input-wait (`wait` outside
+Code Mode, `yield` inside it). The spawn capability also refuses child callers.
+Code Mode's own `exec` and cell-collection `wait` remain permitted. Fresh children
+and Oracle continue to receive restricted declarations.
+
+Agent/session identity remains child-specific. A separate `prompt_cache_key`
+can share the parent's routing hint when the frozen parent endpoint was produced
+by the child's provider/API/model. Fresh children, Oracle and incompatible
+model selections route independently. A child model override drops the shared
+routing hint. Reopening derives eligibility from the existing ancestry, without
+storing tool schemas or copying prompts. Current tools are rebuilt under the
+host's configuration, so upgrades or changed settings can cause cache misses.
+
+The Responses API receives that hint in `prompt_cache_key`. The Codex backend
+also uses it for its `session_id` affinity header, while `x-client-request-id`
+retains the child's correlation identity. Neither hint changes ownership or
+restores server-side conversation state. Cache reuse remains a provider choice,
+not a correctness guarantee.
 
 ## 2. Foreground assignments
 

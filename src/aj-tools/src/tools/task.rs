@@ -677,6 +677,7 @@ mod production_identity_tests {
             base_url: "scripted://internal".to_string(),
             reasoning: false,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),
@@ -811,7 +812,7 @@ mod production_identity_tests {
         let mut agent = Agent::with_provider(
             std::env::temp_dir(),
             vec![
-                AgentTool.into(),
+                AgentTool::default().into(),
                 BashTool::new(false, Some(dir.path().to_path_buf())).into(),
                 TaskStopTool.into(),
             ],

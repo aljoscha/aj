@@ -34,6 +34,7 @@ fn model_info() -> ModelInfo {
         base_url: "scripted://internal".to_string(),
         reasoning: false,
         reasoning_options: Vec::new(),
+        inherit_parent_context: false,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: Vec::new(),
@@ -252,7 +253,7 @@ async fn spawned_sub_agents_bash_child_inherits_the_parent_session_env() {
     let (mut agent, outputs, _) = agent_with(
         dir.path(),
         vec![
-            AgentTool.into(),
+            AgentTool::default().into(),
             BashTool::new(false, Some(dir.path().to_path_buf())).into(),
         ],
         scripts,

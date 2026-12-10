@@ -562,6 +562,19 @@ impl BranchView {
             .iter()
             .position(|entry| &entry.id == first_kept);
         let k = first.unwrap_or_else(|| {
+            if self.entries.iter().any(|entry| {
+                matches!(
+                    entry.entry,
+                    LogEntryKind::SubAgentSpawn {
+                        inherit_context: true,
+                        ..
+                    }
+                )
+            }) {
+                // An owned-only view omits the ancestor containing the cut.
+                // All entries owned by the child follow that ancestor.
+                return 0;
+            }
             tracing::warn!(
                 "compaction first_kept_entry_id {first_kept} missing from linearized view; \
                  projecting from the compaction marker so nothing extra is dropped"
@@ -811,12 +824,12 @@ enum Scope {
     /// With `users`, also every message the user sent before it. A
     /// compaction chooses the ones to keep among all of them (see
     /// [`crate::compaction::prepare_compaction`]).
-    Context { users: bool },
+    Context { users: bool, runs: bool },
     /// What settings, the goal and the environment at the head are read
     /// from: the state entries and the main agent's last response.
     State,
     /// The runs of one sub-agent on the branch, whole.
-    Runs(usize),
+    Runs { agent: usize, users: bool },
     /// The whole session: every branch and every run.
     Whole,
 }
@@ -873,8 +886,9 @@ impl BranchRead {
     /// Also read every message the user sent on the branch, for a caller
     /// that plans a compaction.
     pub fn with_user_messages(mut self) -> Self {
-        if let Scope::Context { users } = &mut self.scope {
-            *users = true;
+        match &mut self.scope {
+            Scope::Context { users, .. } | Scope::Runs { users, .. } => *users = true,
+            _ => {}
         }
         self
     }
@@ -945,7 +959,7 @@ impl BranchPlan {
             entries,
             sub_usage,
         };
-        if let Scope::Runs(n) = scope {
+        if let Scope::Runs { agent: n, users } = scope {
             let mut entries = BTreeMap::new();
             let runs = threads.iter().enumerate();
             let owner = AgentId::Sub(n);
@@ -957,6 +971,70 @@ impl BranchPlan {
                         entries.insert(seq, (index, entry));
                     }
                 }
+            }
+            let own_tail = !users
+                && entries
+                    .values()
+                    .rev()
+                    .find_map(|(_, entry)| {
+                        if let LogEntryKind::Compaction {
+                            first_kept_entry_id,
+                            ..
+                        } = &entry.entry
+                        {
+                            Some(
+                                entries
+                                    .values()
+                                    .any(|(_, candidate)| candidate.id == *first_kept_entry_id),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+            let endpoints: Vec<_> = entries
+                .values()
+                .filter_map(|(_, entry)| {
+                    matches!(
+                        entry.entry,
+                        LogEntryKind::SubAgentSpawn {
+                            inherit_context: true,
+                            ..
+                        }
+                    )
+                    .then(|| entry.parent_id.clone())
+                    .flatten()
+                })
+                .collect();
+            for endpoint in endpoints.into_iter().filter(|_| !own_tail) {
+                let at = store.locate(session, &endpoint)?.ok_or_else(|| {
+                    SqliteError::Invalid("inherited context endpoint is missing".into())
+                })?;
+                let thread = threads.thread_of(at.thread).expect("parent thread is held");
+                let parent = BranchPlan {
+                    session_id: session.clone(),
+                    threads: threads.clone(),
+                    head: (endpoint, thread, at.seq),
+                    count: self.count,
+                }
+                .read(store, Scope::Context { users, runs: false })?;
+                entries.extend(parent.entries);
+            }
+            // Child checkpoints can retain original ancestor users that the
+            // parent's checkpoint did not retain.
+            let end = threads
+                .run_of(Some(head), n)
+                .map(|i| (i, threads.get(i).unwrap().tip));
+            let inherited_ancestry = threads.ancestry(end);
+            let wanted = kept_messages(
+                store,
+                session,
+                threads,
+                &inherited_ancestry,
+                entries.values().map(|(_, entry)| entry),
+            )?;
+            for (seq, thread, entry) in read_entries(store, session, wanted)? {
+                entries.insert(seq, (thread, entry));
             }
             return Ok(loaded(self, entries, Window::default(), BTreeMap::new()));
         }
@@ -1017,7 +1095,7 @@ impl BranchPlan {
         let mut sub_usage = BTreeMap::new();
         if scope == Scope::Window {
             sub_usage = runs_in_window(store, session, threads, &path, from..end, &mut entries)?;
-        } else {
+        } else if !matches!(scope, Scope::Context { runs: false, .. }) {
             for index in runs_reaching(threads, &path, from..end) {
                 let run = threads.get(index).expect("a thread of the plan");
                 if let Some(span) = span(threads, index, run.tip) {
@@ -1037,7 +1115,7 @@ impl BranchPlan {
             wanted = kept_messages(store, session, threads, &ancestry, window)?;
         }
         wanted.extend(last_response(store, threads, &ancestry, from)?);
-        if scope == (Scope::Context { users: true }) {
+        if matches!(scope, Scope::Context { users: true, .. }) {
             let spans = spans_before(threads, &ancestry, from);
             store.walk(&spans, false, Some("user"), |row| {
                 if let Some(thread) = threads.thread_of(row.thread) {
@@ -2332,6 +2410,37 @@ impl LogSnapshot {
         end.map(|end| self.linearize(&end, agent))
     }
 
+    /// Model context, including a child's frozen parent prefix. Owned history
+    /// remains available through `agent_branch` for recovery and accounting.
+    pub fn model_branch(&self, agent: AgentId) -> Option<BranchView> {
+        let own = self.agent_branch(agent)?;
+        let inherited = own.entries().iter().find(|entry| {
+            matches!(
+                entry.entry,
+                LogEntryKind::SubAgentSpawn {
+                    inherit_context: true,
+                    ..
+                }
+            )
+        });
+        let Some(spawn) = inherited else {
+            return Some(own);
+        };
+        // The child's held spawn resolves the ancestry even when a sparse read
+        // retained only selected parent users, not the parent endpoint body.
+        let mut entries = self.linearize(&spawn.id, AgentId::Main).entries;
+        // The spawn itself is the durable identity of this derived boundary.
+        // It is not a second stored message and imports no parent-owned state.
+        let mut boundary = spawn.clone();
+        let mut message = aj_agent::inherited_context_boundary();
+        message.set_id(spawn.id.clone());
+        boundary.entry = LogEntryKind::Message { message };
+        entries.push(boundary);
+        let spawn_id = spawn.id.clone();
+        entries.extend(own.entries.into_iter().filter(|entry| entry.id != spawn_id));
+        Some(BranchView::from_entries(self.session_id.clone(), entries))
+    }
+
     /// What `agent`'s operations on the selected branch reported as usage,
     /// in total: its completed responses and its compactions. A client
     /// sums the same from the entries it is given, so an agent that
@@ -2565,7 +2674,10 @@ impl BranchRead {
             plan,
             stored: true,
             count,
-            scope: Scope::Context { users: false },
+            scope: Scope::Context {
+                users: false,
+                runs: true,
+            },
             head,
             draft: None,
         })
@@ -3545,8 +3657,20 @@ impl SessionLog {
     /// the log, so a caller can run it off the async threads.
     pub fn branch_read(&self, agent: AgentId) -> BranchRead {
         let (scope, draft) = match agent {
-            AgentId::Main => (Scope::Context { users: false }, self.draft_read()),
-            AgentId::Sub(n) => (Scope::Runs(n), None),
+            AgentId::Main => (
+                Scope::Context {
+                    users: false,
+                    runs: true,
+                },
+                self.draft_read(),
+            ),
+            AgentId::Sub(n) => (
+                Scope::Runs {
+                    agent: n,
+                    users: false,
+                },
+                None,
+            ),
         };
         BranchRead {
             database: self.path.clone(),
@@ -3578,7 +3702,10 @@ impl SessionLog {
             plan: Some(self.plan(id, at)),
             stored: true,
             count: self.count,
-            scope: Scope::Context { users: false },
+            scope: Scope::Context {
+                users: false,
+                runs: true,
+            },
             head: Some(id.clone()),
             draft: None,
         }
@@ -4257,6 +4384,37 @@ impl SessionLog {
                 "compaction first_kept_entry_id {first_kept_entry_id} not found in log"
             )));
         };
+        let child = match agent {
+            AgentId::Sub(_) => Some(self.branch(agent)?),
+            AgentId::Main => None,
+        };
+        let inherited = child
+            .as_ref()
+            .and_then(|read| read.agent_branch(agent))
+            .is_some_and(|branch| {
+                branch.entries().iter().any(|entry| {
+                    matches!(
+                        entry.entry,
+                        LogEntryKind::SubAgentSpawn {
+                            inherit_context: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        if let Some(read) = &child
+            && !read.model_branch(agent).is_some_and(|branch| {
+                branch
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == first_kept_entry_id)
+            })
+        {
+            return Err(SessionError::InvalidAppend(
+                "child compaction cut must belong to its own context or frozen parent context"
+                    .into(),
+            ));
+        }
         if !retained_user_entry_ids.is_empty() {
             // Each is looked up in the store's index. No entry is read.
             let head = self.head_at();
@@ -4273,7 +4431,8 @@ impl SessionLog {
             let place = |id: &EntryId, found: &Found| match found.at {
                 _ if found.meta => None,
                 Some((thread, seq)) => {
-                    let owned = self.threads.get(thread).map(|thread| thread.owner) == Some(agent);
+                    let owned = self.threads.get(thread).map(|thread| thread.owner) == Some(agent)
+                        || (matches!(agent, AgentId::Sub(_)) && inherited);
                     (owned && on_branch(&ancestry, thread, seq)).then_some(seq)
                 }
                 None if agent == AgentId::Main => {
@@ -4326,6 +4485,7 @@ impl SessionLog {
         call_id: Option<&str>,
         background: bool,
         settings: &AgentSettings,
+        inherit_context: bool,
     ) -> Result<EntryRef, SessionError> {
         let mut settings = settings.clone();
         // Thinking display is session-live state. It follows the creator on
@@ -4336,6 +4496,7 @@ impl SessionLog {
             agent_id,
             parent_head,
             LogEntryKind::SubAgentSpawn {
+                inherit_context,
                 task: task.to_string(),
                 tool_name: tool_name.to_string(),
                 call_id: call_id.map(str::to_owned),
@@ -4819,6 +4980,7 @@ mod tests {
                 None,
                 true,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn")
             .id;
@@ -6714,8 +6876,17 @@ mod tests {
         // 5 tokens, and 10 seconds since the record.
         let first = said(&mut log, AgentId::Main, 5);
         at(20);
-        log.append_subagent_spawn(1, first, "task", "agent", None, false, &spawn_settings())
-            .expect("spawn");
+        log.append_subagent_spawn(
+            1,
+            first,
+            "task",
+            "agent",
+            None,
+            false,
+            &spawn_settings(),
+            false,
+        )
+        .expect("spawn");
         at(22);
         // 8 tokens of the sub-agent, 8 seconds after its spawn, which the
         // main agent's call took 2 seconds to store.
@@ -7582,6 +7753,7 @@ mod tests {
                 None,
                 true,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn entry");
             {
@@ -7615,6 +7787,7 @@ mod tests {
         // Spawn entries buffer like the other meta entries: they
         // must not materialize the log file on their own.
         let spawn = LogEntryKind::SubAgentSpawn {
+            inherit_context: false,
             task: "t".to_string(),
             tool_name: "agent".into(),
             call_id: None,
@@ -7644,6 +7817,7 @@ mod tests {
             None,
             false,
             &spawn_settings(),
+            false,
         )
         .expect("spawn entry");
 
@@ -7793,6 +7967,51 @@ mod tests {
             )
             .expect_err("must reject unknown first_kept id");
         assert!(matches!(err, SessionError::InvalidAppend(_)));
+    }
+
+    #[test]
+    fn child_compaction_cannot_cut_into_later_parent_work() {
+        let dir = fresh_sessions_dir();
+        let persistence = ProjectSessions::new(dir.path().to_path_buf());
+        let mut log = SessionLog::create(&persistence).unwrap();
+        let endpoint = AgentLog::main(&mut log)
+            .add_message(user_text("parent context"))
+            .unwrap()
+            .id;
+        log.append_subagent_spawn(
+            1,
+            endpoint.clone(),
+            "task",
+            "agent",
+            None,
+            false,
+            &spawn_settings(),
+            true,
+        )
+        .unwrap();
+        let later = AgentLog::main(&mut log)
+            .add_message(user_text("later parent work"))
+            .unwrap()
+            .id;
+        let before = fingerprint(&log);
+        let checkpoint = |log: &mut SessionLog, cut| {
+            log.append_compaction(
+                AgentId::Sub(1),
+                "summary".into(),
+                cut,
+                vec![],
+                0,
+                None,
+                None,
+                Default::default(),
+            )
+        };
+        assert!(matches!(
+            checkpoint(&mut log, later),
+            Err(SessionError::InvalidAppend(_))
+        ));
+        assert_eq!(fingerprint(&log), before);
+        checkpoint(&mut log, endpoint).unwrap();
     }
 
     #[test]
@@ -8088,6 +8307,7 @@ mod tests {
                 None,
                 false,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn root");
         refs.push(spawn.clone());
@@ -8163,6 +8383,7 @@ mod tests {
                 None,
                 false,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn root");
 
@@ -8300,6 +8521,7 @@ mod tests {
                 None,
                 false,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn")
             .id;
@@ -8377,6 +8599,7 @@ mod tests {
                 None,
                 false,
                 &spawn_settings(),
+                false,
             )
             .expect("spawn")
             .id;

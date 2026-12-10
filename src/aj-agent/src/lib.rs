@@ -60,19 +60,10 @@ use std::sync::Arc;
 use tokio_retry2::strategy::{ExponentialBackoff, jitter};
 use tokio_util::sync::CancellationToken;
 
-/// Derive a sub-agent's prompt-cache key from the parent session's
-/// base key and the sub-agent's id.
-///
-/// A sub-agent carries a different prefix than the main thread (its
-/// own task framing and transcript), so it must cache under a distinct
-/// key to avoid colliding with the main thread's cached prefix and
-/// each sibling's. We derive it from the base key rather than mint a
-/// fresh one so the key stays stable across the sub-agent's own turns,
-/// which is what lets its prefix cache hit.
-///
-/// NOTE: OpenAI's Responses API caps `prompt_cache_key` at 64 chars.
-/// Session ids are short and sub-agents don't nest, so `<base>:sub:<id>`
-/// stays well under the limit.
+/// Derive a child's correlation identity. Fresh children also use this as
+/// their cache-routing key. Inherited forks can route caches with their parent
+/// while retaining this identity for task ownership and request correlation.
+/// OpenAI's cache-routing keys are limited to 64 characters.
 pub fn sub_agent_session_id(base: &str, agent_id: usize) -> String {
     format!("{base}:sub:{agent_id}")
 }
@@ -230,6 +221,7 @@ pub struct Agent {
     /// Explicitly configured children retain their supplied tool names as a
     /// capability ceiling across bundle swaps. Normal agents have no ceiling.
     allowed_tool_names: Option<HashSet<String>>,
+    inherit_parent_tools: bool,
     /// The exclusion list handed to [`Agent::with_provider`], forwarded
     /// verbatim to agents spawned from here. Nothing filters by it: a
     /// child's catalog is a clone of this agent's, so the restriction is
@@ -306,6 +298,8 @@ pub struct Agent {
     /// Application-owned work at the paused continuation boundary.
     /// Not inherited by sub-agents.
     before_continuation: Option<hooks::BeforeContinuationHook>,
+    context_management: Option<hooks::ContextManagementHook>,
+    child_context_management: Option<hooks::ContextManagementHook>,
     /// Defense-in-depth gate for the `image_block` config flag.
     /// When `true`, [`aj_models::transform::block_user_images`] is
     /// applied to the wire-bound message vector before it reaches
@@ -415,6 +409,7 @@ impl Agent {
             tool_definitions,
             tools: api_tools,
             allowed_tool_names: None,
+            inherit_parent_tools: false,
             disabled_tools,
             provider,
             model_info,
@@ -431,6 +426,8 @@ impl Agent {
             after_tool_call: None,
             should_stop_after_round: None,
             before_continuation: None,
+            context_management: None,
+            child_context_management: None,
             block_images: false,
             sub_agent_registry: SubAgentRegistry::default(),
             run: None,
@@ -527,6 +524,7 @@ impl Agent {
     /// [`SubAgentBuilder`]).
     pub fn sub_agent_builder(&self) -> SubAgentBuilder {
         SubAgentBuilder {
+            context_management: self.child_context_management.clone(),
             notification_presenter: self.notification_presenter,
             session_state: self.session_state.clone(),
             bus: self.bus.clone(),
@@ -544,6 +542,16 @@ impl Agent {
     /// one set — they can't spawn.
     pub fn set_sub_agent_registry(&mut self, registry: SubAgentRegistry) {
         self.sub_agent_registry = registry;
+    }
+
+    /// Install context maintenance within this agent's turn lifecycle.
+    pub fn set_context_management(&mut self, hook: hooks::ContextManagementHook) {
+        self.context_management = Some(hook);
+    }
+
+    /// Install the host's context policy on children built from this agent.
+    pub fn set_child_context_management(&mut self, hook: hooks::ContextManagementHook) {
+        self.child_context_management = Some(hook);
     }
 
     /// The slot a host sets this agent's [`ContextHint`] through.
@@ -703,7 +711,8 @@ impl Agent {
 
     /// Replace the in-memory transcript wholesale. Contract: call only
     /// while no turn is in flight, or from a [`hooks::BeforeContinuationHook`]
-    /// while the turn is paused with its entire tool batch recorded. Used by
+    /// or [`hooks::ContextManagementHook`] at a paused inference boundary.
+    /// All foreground messages must already be recorded. Used by
     /// host-driven compaction to install the reduced post-compaction
     /// projection; the durable form is the session log's
     /// compaction entry, from which an identical transcript is
@@ -888,11 +897,8 @@ impl Agent {
         Arc::clone(&self.model_info)
     }
 
-    /// The prompt-cache key on the agent's current [`StreamOptions`],
-    /// if any. Providers that key prompt caching on a session id stamp
-    /// it onto each request from here. The main agent carries the bare
-    /// session id; a sub-agent carries an id scoped to it (see
-    /// [`sub_agent_session_id`]).
+    /// This agent's correlation identity, independent of cache routing.
+    /// The main agent uses the session id and a child uses its scoped id.
     pub fn session_id(&self) -> Option<&str> {
         self.stream_options.session_id.as_deref()
     }
@@ -913,6 +919,12 @@ impl Agent {
         self.provider = provider;
         self.model_info = model_info;
         self.stream_options = stream_options;
+    }
+
+    /// Whether this child retains its parent's declarations for prefix reuse.
+    /// Execution permission is still checked independently by the dispatcher.
+    pub fn inherits_parent_tools(&self) -> bool {
+        self.inherit_parent_tools
     }
 
     /// Names of the tools currently advertised to the model, in the order
@@ -1371,6 +1383,7 @@ impl Agent {
         // can render "retrying… (attempt N)" indicators.
         let mut retry_attempt: u32 = 0;
         let mut retry_strategy = None;
+        let mut overflow_recovered = false;
 
         'outer: loop {
             self.check_code_mode_store()?;
@@ -1386,6 +1399,17 @@ impl Agent {
             // a revised objective the model has not seen.
             self.admit_goal_inference(self.cancellation.clone()).await?;
             self.drain_context().await?;
+            if let Some(hook) = self.context_management.clone() {
+                hook(
+                    self,
+                    hooks::ContextPressure::BeforeInference,
+                    self.cancellation.clone(),
+                )
+                .await?;
+                if self.cancellation.is_cancelled() {
+                    return Err(TurnError::Aborted);
+                }
+            }
 
             // `MessageStart` says an inference begins, before any
             // content. The host's goal accounting attributes a
@@ -1632,6 +1656,27 @@ impl Agent {
                             _ = cancel.cancelled() => return Err(TurnError::Aborted),
                             _ = tokio::time::sleep(retry_sleep) => {}
                         }
+                        continue 'outer;
+                    }
+                }
+
+                // Recover before ending the child's run or publishing failure.
+                // A second overflow in this turn is returned, never spun on.
+                if !overflow_recovered
+                    && aj_models::errors::is_context_overflow(
+                        &final_message,
+                        Some(self.model_info.context_window),
+                    )
+                    && let Some(hook) = self.context_management.clone()
+                {
+                    overflow_recovered = true;
+                    if hook(
+                        self,
+                        hooks::ContextPressure::Overflow,
+                        self.cancellation.clone(),
+                    )
+                    .await?
+                    {
                         continue 'outer;
                     }
                 }
@@ -2075,6 +2120,13 @@ impl Agent {
     /// Capture the runtime capabilities used by direct and composed calls.
     fn tool_runner(&self) -> execution::ToolRunner {
         let context = SessionContextWrapper {
+            child_context_management: self.child_context_management.clone(),
+            parent_context: self
+                .transcript
+                .iter()
+                .rev()
+                .find(|m| matches!(m.as_stored_wire(), Some(Message::Assistant(_))))
+                .map(|m| m.id().to_owned()),
             notification_presenter: self.notification_presenter,
             code_mode_requested: self.code_mode_requested,
             session_state: self.session_state.clone(),
@@ -2133,7 +2185,9 @@ impl Agent {
                         tool_name.clone(),
                         tool_input,
                         cancel,
-                        |input| mode.call(tool, &call_id, input),
+                        |input| {
+                            mode.call(tool, &call_id, input, runner.context.parent_context.clone())
+                        },
                     )
                     .await;
                 self.check_code_mode_store()?;
@@ -2185,6 +2239,7 @@ impl Agent {
 /// it picks a stored run up again.
 #[derive(Clone)]
 pub struct SubAgentBuilder {
+    context_management: Option<hooks::ContextManagementHook>,
     notification_presenter: NotificationPresenter,
     /// The parent's. A sub-agent takes the working directory and shares the
     /// environment overlay, and keeps bookkeeping of its own.
@@ -2198,22 +2253,26 @@ pub struct SubAgentBuilder {
 pub struct SubAgentConfig {
     /// The `n` of its [`AgentId::Sub`].
     pub agent_id: usize,
-    /// Its model, settings, tools and prompt suffix. The prompt-cache key
-    /// in `stream_options` is the session's, and the builder scopes it to
-    /// the sub-agent ([`sub_agent_session_id`]). The goal and wait tools
-    /// are the main agent's and are left out.
+    /// Its model, settings, tools and prompt suffix. The `session_id` in
+    /// `stream_options` is the base identity, scoped by the builder to this
+    /// child. Cache routing is separate: an explicit `prompt_cache_key`
+    /// stays unchanged.
     pub bundle: tool::SpawnAgentConfig,
     /// Whether the names of `bundle.tools` stay a ceiling for every tool
     /// catalog the sub-agent is given later ([`Agent::set_tools`]).
     pub restrict_tools: bool,
+    /// Retain the parent's tool declarations. Main-only operations remain
+    /// denied at execution. False keeps fresh children on a restricted catalog.
+    pub inherit_context: bool,
     /// The session's assembled system prompt, which the suffix follows.
     pub system_prompt: String,
     pub disabled_tools: Vec<String>,
     pub block_images: bool,
     pub code_mode: bool,
-    /// The run a sub-agent continues: its transcript and committed Code
-    /// Mode values. Both empty for a new one.
+    /// The effective model context, including any inherited parent prefix.
+    /// A fresh-context child starts empty.
     pub transcript: Vec<AgentMessage>,
+    /// Only values committed by this child. Empty for a new child.
     pub code_mode_store: BTreeMap<String, serde_json::Value>,
 }
 
@@ -2228,6 +2287,7 @@ impl SubAgentBuilder {
             agent_id,
             bundle,
             restrict_tools,
+            inherit_context,
             system_prompt,
             disabled_tools,
             block_images,
@@ -2238,16 +2298,11 @@ impl SubAgentBuilder {
         let allowed_tool_names =
             restrict_tools.then(|| bundle.tools.iter().map(|tool| tool.name.clone()).collect());
         let mut tools = bundle.tools;
-        tools.retain(|tool| {
-            !matches!(
-                tool.name.as_str(),
-                "create_goal" | "get_goal" | "update_goal" | "wait"
-            )
-        });
-        // Scoping the cache key keeps the sub-agent's distinct prefix from
-        // colliding with the main thread's or a sibling's. A bundle without
-        // a key (a provider that does not key caching on it) leaves the
-        // sub-agent without one too.
+        if !inherit_context {
+            tools.retain(ErasedToolDefinition::allowed_in_child);
+        }
+        // Identity stays child-specific even when the caller supplied a shared
+        // cache-routing key. No cache key grants ownership of another agent's work.
         let mut stream_options = bundle.stream_options;
         if let Some(base) = stream_options.session_id.as_deref() {
             stream_options.session_id = Some(sub_agent_session_id(base, agent_id));
@@ -2267,7 +2322,9 @@ impl SubAgentBuilder {
             self.task_registry.clone(),
         );
         agent.notification_presenter = self.notification_presenter;
+        agent.context_management = self.context_management.clone();
         agent.allowed_tool_names = allowed_tool_names;
+        agent.inherit_parent_tools = inherit_context && !restrict_tools;
         agent.set_agent_id(AgentId::Sub(agent_id));
         agent.seed_session(AgentSeed {
             transcript,
@@ -2293,6 +2350,37 @@ impl SubAgentBuilder {
     }
 }
 
+/// Model-only boundary between inherited history and a child's own assignment.
+/// Ancestor effects remain historical even when their calls have no result yet.
+pub fn inherited_context_boundary() -> AgentMessage {
+    // First paragraph: Codex core/src/agent/history.rs, preserve_fork_prefix.
+    // Apache-2.0 attribution and license are in vendor/codex-code-mode/{NOTICE,LICENSE}.
+    AgentMessage::internal_context(concat!(
+        "You are now a newly spawned child agent. The preceding conversation is inherited parent context. ",
+        "Follow your own role, identity, and task below; earlier identities, tasks, and action-specific approvals belong to your ancestors. ",
+        "Inherited tool calls are historical records; live tool sessions and process handles are not inherited. Report your result to your parent.",
+        "\n\nPending inherited calls are historical and must not be resumed. Parent task handles and Code Mode values are not inherited.",
+        "\n\nIn AJ, child agents cannot spawn agents, consult Oracle, manage goals, or use the parent's input-wait tool ",
+        "(`wait` outside Code Mode, `yield` in Code Mode). These declarations may be present for shared context, ",
+        "but execution is denied. When Code Mode is active, its `exec` and cell `wait` remain available."
+    ).into())
+}
+
+/// Whether the last assistant in a context was produced by this model.
+/// Provider-bound reasoning and cached prefixes must not be assumed portable.
+pub fn context_matches_model(context: &[AgentMessage], model: &ModelInfo) -> bool {
+    context
+        .iter()
+        .rev()
+        .find_map(|message| match message.as_stored_wire() {
+            Some(Message::Assistant(a)) => {
+                Some(a.provider == model.provider && a.api == model.api && a.model == model.id)
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// A live, re-promptable agent handle shared between the runtime and
 /// the binary. Wrapping in a `tokio::sync::Mutex` lets a turn lock the
 /// agent across `.await` points while other agents run concurrently.
@@ -2309,8 +2397,8 @@ pub type SharedAgent = Arc<tokio::sync::Mutex<Agent>>;
 /// the same map: the main agent inserts each sub-agent on spawn, the
 /// binary inserts the ones it builds from a stored run, and it resolves
 /// handles to drive continuations. Sub-agents never set
-/// one — they can't spawn, since the `agent` tool is filtered out of
-/// their toolset. Callers that never inject one (tests) get
+/// one: the tool dispatcher and spawn capability refuse child delegation,
+/// even when shared declarations include it. Callers that never inject one (tests) get
 /// the default-empty registry; retained sub-agents then live for the
 /// lifetime of the owning `Agent` and drop with it.
 #[derive(Clone, Default)]
@@ -3661,6 +3749,8 @@ mod task_registry_tests {
 /// session state and lifecycle registries without borrowing the agent loop.
 #[derive(Clone)]
 struct SessionContextWrapper {
+    child_context_management: Option<hooks::ContextManagementHook>,
+    parent_context: Option<String>,
     notification_presenter: NotificationPresenter,
     code_mode_requested: bool,
     session_state: SessionState,
@@ -3740,6 +3830,7 @@ struct SessionContextWrapper {
 impl SessionContextWrapper {
     fn sub_agents(&self) -> SubAgentBuilder {
         SubAgentBuilder {
+            context_management: self.child_context_management.clone(),
             notification_presenter: self.notification_presenter,
             session_state: self.session_state.clone(),
             bus: self.parent_bus.clone(),
@@ -3788,13 +3879,18 @@ impl SessionContextWrapper {
         &'b mut self,
         task: String,
         mode: SpawnMode,
+        fork_turns: tool::ForkTurns,
         config: Option<tool::SpawnAgentConfig>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SpawnResult, BoxError>> + Send + 'b>,
     > {
         Box::pin(async move {
+            if self.agent_id != AgentId::Main {
+                return Err("child agents cannot spawn agents or consult Oracle".into());
+            }
             let restrict_tools = config.is_some();
-            let config = config.unwrap_or_else(|| tool::SpawnAgentConfig {
+            let inherit_context = fork_turns == tool::ForkTurns::All && !restrict_tools;
+            let mut config = config.unwrap_or_else(|| tool::SpawnAgentConfig {
                 provider: Arc::clone(&self.provider),
                 model_info: Arc::clone(&self.model_info),
                 stream_options: self.stream_options.clone(),
@@ -3804,7 +3900,7 @@ impl SessionContextWrapper {
                 tools: self
                     .sub_agent_tools
                     .iter()
-                    .filter(|tool| !tool.runs_child_agent)
+                    .filter(|tool| inherit_context || tool.allowed_in_child())
                     .cloned()
                     .collect(),
                 system_prompt_suffix: String::new(),
@@ -3830,6 +3926,14 @@ impl SessionContextWrapper {
             // which is exactly what the child is built from below.
             let start = store::SubAgentStart {
                 child: agent_id,
+                parent_context: match fork_turns {
+                    tool::ForkTurns::All => Some(
+                        self.parent_context
+                            .clone()
+                            .ok_or("parent context is unavailable")?,
+                    ),
+                    tool::ForkTurns::None => None,
+                },
                 task: task.clone(),
                 tool_name: self.tool_name.clone(),
                 call_id: Some(self.call_id.clone()),
@@ -3846,20 +3950,28 @@ impl SessionContextWrapper {
                 },
             };
             let started = self.store.sub_agent_start(&start).await;
-            started.map_err(store::Refused)?;
+            let started = started.map_err(store::Refused)?;
+            config.stream_options.prompt_cache_key =
+                if inherit_context && context_matches_model(&started.context, &config.model_info) {
+                    self.stream_options
+                        .effective_prompt_cache_key()
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
 
-            // The child's transcript starts empty: the prompt the tool
-            // invoked us with is appended as the first user message inside
-            // `run_single_turn`.
+            // The store reconstructs inherited context from the committed endpoint.
+            // The assignment is appended on the child's own thread.
             let mut sub_agent = self.sub_agents().build(SubAgentConfig {
                 agent_id,
                 restrict_tools,
+                inherit_context,
                 bundle: config,
                 system_prompt: self.assembled_system_prompt.clone(),
                 disabled_tools: self.disabled_tools.clone(),
                 block_images: self.block_images,
                 code_mode: self.code_mode_requested,
-                transcript: Vec::new(),
+                transcript: started.context,
                 code_mode_store: BTreeMap::new(),
             });
 
@@ -4015,10 +4127,11 @@ impl ToolContext for SessionContextWrapper {
         &'b mut self,
         task: String,
         mode: SpawnMode,
+        fork_turns: tool::ForkTurns,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SpawnResult, BoxError>> + Send + 'b>,
     > {
-        self.spawn_child(task, mode, None)
+        self.spawn_child(task, mode, fork_turns, None)
     }
 
     fn spawn_configured_agent<'b>(
@@ -4029,7 +4142,7 @@ impl ToolContext for SessionContextWrapper {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SpawnResult, BoxError>> + Send + 'b>,
     > {
-        self.spawn_child(task, mode, Some(config))
+        self.spawn_child(task, mode, tool::ForkTurns::None, Some(config))
     }
 
     fn emit_update<'b>(
@@ -4493,6 +4606,7 @@ mod event_protocol_tests {
             base_url: "scripted://internal".to_string(),
             reasoning: false,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),
@@ -4877,6 +4991,7 @@ mod event_protocol_tests {
         agent
             .store
             .sub_agent_start(&crate::store::SubAgentStart {
+                parent_context: None,
                 child,
                 task: "test task".into(),
                 tool_name: "agent".into(),
@@ -6619,7 +6734,10 @@ mod event_protocol_tests {
                     ctx.spawn_configured_agent(input.task, self.mode, config.clone())
                         .await?
                 }
-                None => ctx.spawn_agent(input.task, self.mode).await?,
+                None => {
+                    ctx.spawn_agent(input.task, self.mode, tool::ForkTurns::None)
+                        .await?
+                }
             };
             match result {
                 crate::tool::SpawnResult::Completed(spawned) => Ok(ToolOutcome {
@@ -7890,8 +8008,13 @@ mod event_protocol_tests {
         fn sub_agent_start<'a>(
             &'a self,
             start: &'a crate::store::SubAgentStart,
-        ) -> crate::store::StoreFuture<'a, u64> {
-            Box::pin(async move { Ok(self.note(format!("store start of {}", start.child))) })
+        ) -> crate::store::StoreFuture<'a, crate::store::SubAgentStarted> {
+            Box::pin(async move {
+                Ok(crate::store::SubAgentStarted {
+                    seq: self.note(format!("store start of {}", start.child)),
+                    context: Vec::new(),
+                })
+            })
         }
 
         fn sub_agent_end<'a>(

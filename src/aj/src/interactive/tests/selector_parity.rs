@@ -134,6 +134,7 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
                 None,
                 false,
                 &model.settings(),
+                false,
             )
             .unwrap();
         }

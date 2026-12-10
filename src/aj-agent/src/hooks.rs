@@ -114,6 +114,26 @@ pub type BeforeContinuationHook = Arc<
         + Sync,
 >;
 
+/// Why the runtime asks the host to maintain a child's context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextPressure {
+    BeforeInference,
+    Overflow,
+}
+
+/// Maintain context before inference or recover one overflow within the turn.
+/// Returns whether context was reduced. The hook must not re-enter the loop.
+/// A failed commit must return a fatal error, never authorize a retry.
+pub type ContextManagementHook = Arc<
+    dyn for<'a> Fn(
+            &'a mut crate::Agent,
+            ContextPressure,
+            tokio_util::sync::CancellationToken,
+        ) -> HookFuture<'a, Result<bool, crate::TurnError>>
+        + Send
+        + Sync,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

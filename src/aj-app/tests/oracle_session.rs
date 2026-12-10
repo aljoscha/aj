@@ -302,6 +302,7 @@ fn model(id: &str) -> ModelInfo {
                 vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High]
             },
         }],
+        inherit_parent_context: false,
         supports_verbosity: true,
         default_verbosity: None,
         speed_modes: vec![SpeedMode {

@@ -457,7 +457,7 @@ fn build_request(
     // fields are routing/retention hints.
     let prompt_cache_key = match (
         options.cache_retention.clone(),
-        options.session_id.as_deref(),
+        options.effective_prompt_cache_key(),
     ) {
         (CacheRetention::None, _) | (_, None) => None,
         (_, Some(sid)) => Some(sid.to_string()),
@@ -2067,6 +2067,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             reasoning,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

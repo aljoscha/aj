@@ -122,6 +122,7 @@ impl ToolContext for DummyToolContext {
         &'a mut self,
         _task: String,
         _mode: SpawnMode,
+        _fork_turns: aj_agent::tool::ForkTurns,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SpawnResult, aj_agent::BoxError>> + Send + 'a>,
     > {

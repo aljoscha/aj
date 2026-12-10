@@ -35,31 +35,26 @@ use crate::session_setup::{RunConfigSnapshot, builtin_tool_options};
 fn tools_for_turn(
     options: &aj_tools::BuiltinToolOptions,
     disabled: &[String],
-    family: Option<&str>,
+    model: &aj_models::registry::ModelInfo,
     include_agent_tool: bool,
 ) -> Vec<aj_agent::tool::ErasedToolDefinition> {
-    let mut tools = builtin_tools_for_model(options, disabled, family);
+    let mut tools = builtin_tools_for_model(options, disabled, model);
     if !include_agent_tool {
-        tools.retain(|tool| {
-            let mains = matches!(
-                tool.name.as_str(),
-                "create_goal" | "get_goal" | "update_goal" | "wait"
-            );
-            !tool.runs_child_agent && !mains
-        });
+        tools.retain(aj_agent::tool::ErasedToolDefinition::allowed_in_child);
     }
     tools
 }
 
 /// What the `agent` tool builds a sub-agent running `model` from under
-/// `config`: the main agent's tools without the ones that are the main
-/// agent's alone, and no prompt suffix. `session_id` is the session's
-/// prompt-cache key.
+/// `config`: inherited children retain the full declarations, while fresh
+/// children omit main-only operations. Both remain restricted at execution.
+/// `session_id` is the base identity, scoped by the child builder.
 pub(crate) fn sub_agent_config(
     config: &Config,
     model: &crate::session_setup::ModelConfig,
     session_id: Option<String>,
     tasks_dir: Option<&std::path::Path>,
+    inherit_context: bool,
 ) -> aj_agent::tool::SpawnAgentConfig {
     let mut stream_options = model.stream_options.clone();
     stream_options.session_id = session_id;
@@ -73,8 +68,8 @@ pub(crate) fn sub_agent_config(
         tools: tools_for_turn(
             &builtin_tool_options(config, tasks_dir),
             &config.disabled_tools,
-            model.model_info.family.as_deref(),
-            false,
+            &model.model_info,
+            inherit_context,
         ),
         system_prompt_suffix: String::new(),
     }
@@ -113,41 +108,30 @@ pub enum TurnStart {
     },
 }
 
-/// Automatic compaction at the boundaries driven by [`drive_turn`].
-///
-/// Constructed per agent: Main enables overflow recovery and threshold
-/// compaction. A sub-agent continuation enables neither (compaction
-/// operates on the log's Main thread).
+/// Application compaction policy. Main is driven by the host. Child pressure
+/// is handled inside its runtime turn, before an error can end its assignment.
 #[derive(Clone, Copy)]
 pub struct TurnPolicy {
-    /// Compact and retry once when a turn fails with a context overflow.
     pub recover_overflow: bool,
-    /// `Some(t)`: after a successful turn whose occupancy crossed `t` of
-    /// the model's context window, compact (no re-drive). `None`
-    /// disables the threshold trigger (sub-agents).
     pub auto_threshold: Option<f64>,
-    /// `Some(t)`: compact after a completed tool batch before continuing
-    /// inference, without ending the turn. `None` disables this boundary.
     pub during_turn_threshold: Option<f64>,
-    /// Shared verbatim budget for original user messages and the recent tail.
     pub keep_recent: u64,
 }
 
-/// Build the per-agent [`TurnPolicy`]. The Main agent gets reactive
-/// overflow recovery and threshold compaction (both gated on
-/// `auto_compact`); a sub-agent continuation gets neither, since
-/// compaction operates on the log's USER (Main) thread. Pending-work
-/// delivery is not a policy knob — the loop wakes idle agents directly.
-fn turn_policy(target: AgentId, config: &Arc<std::sync::Mutex<Config>>) -> TurnPolicy {
-    let c = config.lock().expect("config mutex poisoned");
-    let main = target == AgentId::Main;
-    TurnPolicy {
-        recover_overflow: main && c.auto_compact,
-        auto_threshold: (main && c.auto_compact).then_some(c.compact_threshold),
-        during_turn_threshold: (main && c.auto_compact && c.auto_compact_during_turn)
-            .then_some(c.compact_threshold),
-        keep_recent: c.compact_keep_recent,
+impl TurnPolicy {
+    pub(crate) fn from_config(c: &Config) -> Self {
+        Self {
+            recover_overflow: c.auto_compact,
+            auto_threshold: c.auto_compact.then_some(c.compact_threshold),
+            during_turn_threshold: (c.auto_compact && c.auto_compact_during_turn)
+                .then_some(c.compact_threshold),
+            keep_recent: c.compact_keep_recent,
+        }
     }
+}
+
+fn turn_policy(_target: AgentId, config: &Arc<std::sync::Mutex<Config>>) -> TurnPolicy {
+    TurnPolicy::from_config(&config.lock().expect("config mutex poisoned"))
 }
 
 /// Apply the loop-side staged settings to the agent about to run a
@@ -191,7 +175,7 @@ pub(crate) fn apply_turn_config(
     match target {
         AgentId::Main => {
             let cfg = run_config.lock().expect("run config mutex poisoned");
-            // Re-stamp the session's prompt-cache key every turn: a
+            // Re-stamp the session's correlation identity every turn: a
             // mid-session model swap rebuilds `stream_options` from
             // registry defaults, which carry none, so we restore it
             // from the durable `session_id`.
@@ -207,12 +191,8 @@ pub(crate) fn apply_turn_config(
             // and that prompt is frozen for the life of the session. So
             // disabling `read_file` here leaves the listing in place, and
             // enabling it does not make a missing listing appear.
-            let mut tools = tools_for_turn(
-                &tool_options,
-                disabled_tools,
-                cfg.main.model_info.family.as_deref(),
-                true,
-            );
+            let mut tools =
+                tools_for_turn(&tool_options, disabled_tools, &cfg.main.model_info, true);
             crate::oracle::configure_tool(&mut tools, &config, &cfg);
             agent.set_tools(tools);
             agent.set_default_thinking(cfg.main.thinking.clone());
@@ -222,21 +202,21 @@ pub(crate) fn apply_turn_config(
             // Base session key used to scope the sub-agent's bundle
             // below. Cloned out so we don't hold the run-config lock
             // while taking the sub-overrides lock.
-            let base_session_id = {
-                let cfg = run_config.lock().expect("run config mutex poisoned");
-                cfg.session_id.clone()
-            };
+            let cfg = run_config
+                .lock()
+                .expect("run config mutex poisoned")
+                .clone();
+            let base_session_id = cfg.session_id.clone();
             let overrides = sub_overrides.lock().expect("sub overrides mutex poisoned");
             let Some(entry) = overrides.get(&n) else {
                 return;
             };
             if let Some((provider, model_info, stream_options, _)) = &entry.bundle {
-                // The override bundle came from `from_model_info`
-                // (registry defaults, no cache key), so re-scope it to
-                // this sub-agent's id, matching what the spawn path
-                // stamps. A sub-agent with no bundle override keeps the
-                // scoped key it was spawned with.
+                // Model overrides keep child-specific identity and drop shared
+                // cache affinity. An unchanged child retains its spawn routing.
                 let mut stream_options = stream_options.clone();
+                // An explicit child model override need not share the old prefix.
+                stream_options.prompt_cache_key = None;
                 if let Some(base) = &base_session_id {
                     stream_options.session_id = Some(sub_agent_session_id(base, n));
                 }
@@ -246,12 +226,16 @@ pub(crate) fn apply_turn_config(
                 // live exclusion list. A sub whose model the user changed
                 // therefore also picks up a `disabled_tools` change, while
                 // one without an override keeps what it inherited.
-                agent.set_tools(tools_for_turn(
+                let mut tools = tools_for_turn(
                     &tool_options,
                     disabled_tools,
-                    model_info.family.as_deref(),
-                    false,
-                ));
+                    model_info,
+                    agent.inherits_parent_tools(),
+                );
+                if agent.inherits_parent_tools() {
+                    crate::oracle::configure_tool(&mut tools, &config, &cfg);
+                }
+                agent.set_tools(tools);
             }
             if let Some(thinking) = &entry.thinking {
                 agent.set_default_thinking(thinking.clone());
@@ -549,6 +533,16 @@ pub async fn drive_turn(
 ) -> Result<(), TurnError> {
     reconfigure(agent);
     let policy = Arc::new(policy);
+    let child = agent.agent_id() != AgentId::Main;
+    let context_policy = crate::compaction::child_context_policy(journal.clone(), {
+        let policy = Arc::clone(&policy);
+        move || policy()
+    });
+    if child {
+        agent.set_context_management(context_policy);
+    } else {
+        agent.set_child_context_management(context_policy);
+    }
     // The hook owns only application resources, never an agent lock. It is
     // replaced for every driven turn and is not inherited by spawned agents.
     // Install it even when disabled so a settings edit can enable it mid-turn.
@@ -559,7 +553,7 @@ pub async fn drive_turn(
             let journal = journal.clone();
             let policy = policy();
             Box::pin(async move {
-                if let Some(threshold) = policy.during_turn_threshold {
+                if !child && let Some(threshold) = policy.during_turn_threshold {
                     compact_over_threshold(
                         agent,
                         &journal,
@@ -613,6 +607,11 @@ pub async fn drive_turn(
         }
         TurnStart::Wake => agent.wake(cancel.clone()).await.map(|_| ()),
     };
+
+    // Children recover inside the runtime turn, before ending their run.
+    if child {
+        return result;
+    }
 
     // One reactive overflow recovery per sequence; a repeat overflow
     // surfaces the wrapped error instead of looping.
@@ -873,13 +872,16 @@ mod tests {
     #[test]
     fn turn_tools_switch_editors_without_restoring_agent_to_subagents() {
         let options = aj_tools::BuiltinToolOptions::default();
-        let gpt = tools_for_turn(&options, &[], Some("gpt-codex"), true);
+        let mut model = crate::test_support::scripted_model_info();
+        model.family = Some("gpt-codex".into());
+        let gpt = tools_for_turn(&options, &[], &model, true);
         assert!(gpt.iter().any(|tool| tool.name == "agent"));
         assert!(gpt.iter().any(|tool| tool.name == "wait"));
         assert!(gpt.iter().any(|tool| tool.name == "apply_patch"));
         assert!(gpt.iter().all(|tool| tool.name != "edit_file"));
 
-        let sub = tools_for_turn(&options, &[], Some("claude-sonnet"), false);
+        model.family = Some("claude-sonnet".into());
+        let sub = tools_for_turn(&options, &[], &model, false);
         assert!(sub.iter().all(|tool| tool.name != "agent"));
         assert!(sub.iter().all(|tool| tool.name != "wait"));
         assert!(sub.iter().all(|tool| tool.name != "apply_patch"));

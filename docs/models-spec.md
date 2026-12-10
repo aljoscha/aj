@@ -19,8 +19,9 @@ The catalog is assembled when AJ starts, in this order:
 2. **Bundled model lists** for models that models.dev does not index:
    `data/codex.json` for the `openai-codex` provider and
    `data/anthropic.json` for restricted Anthropic models.
-3. **Bundled overrides** (`data/overrides.json`), section 1.2.
-4. **User-defined models** (`~/.aj/models-custom.json`), section 2.
+3. **Delegation defaults** from the pinned Codex catalog, section 1.4.
+4. **Bundled overrides** (`data/overrides.json`), section 1.2.
+5. **User-defined models** (`~/.aj/models-custom.json`), section 2.
 
 A catalog whose `updated_at` is more than 90 days old logs a warning that
 recommends `aj update-models`. AJ never refreshes the catalog by itself.
@@ -94,6 +95,50 @@ model does not support falls back to standard, and the stored preference is
 not changed. The catalog does not establish that an account is eligible for
 a mode. Each response records the speed the provider reported, and usage is
 priced at that mode's rates.
+
+### 1.4 Sub-agent context defaults
+
+`inherit_parent_context` controls the default of the `agent` tool's
+`fork_turns` parameter. True advertises and selects `"all"`. False or absent
+selects `"none"`. Explicit tool arguments override either default. This is a
+harness default, not a claim that a model cannot use the other mode.
+
+For known OpenAI model identities, AJ derives this property from
+`multi_agent_version` in the pinned `vendor/codex-code-mode/models.json`:
+`v2` and `v3` default to inherited context. Legacy, disabled and unspecified
+interfaces default fresh. This includes GPT-6 Sol/Astra, GPT-6.1 Sol and both
+GPT-6.2 models, and also older entries that advertise v2. Code Mode eligibility
+and the `gpt` family alone do not imply inheritance.
+
+The mapping applies to exact model IDs under `openai` and `openai-codex`, and
+canonical `openai/<model-id>` entries under `openrouter`. Other models remain
+fresh unless their metadata explicitly selects inheritance. No version-number
+or model-name-prefix heuristic is used.
+
+Enrichment runs during refresh and catalog loading, before bundled overrides.
+Existing caches missing the field acquire the known defaults without a manual
+refresh. Custom models are merged last and can explicitly set
+`"inherit_parent_context": true` or false. An omitted custom field means fresh,
+even if the custom model uses a known OpenAI name.
+
+The tool's parameter description and schema default reflect the selected model.
+Switching models updates both the advertisement and execution. A spawned
+child stores the resolved choice, so later model changes do not reinterpret its
+history. Oracle remains fresh regardless of the model property.
+
+### 1.5 Prompt-cache routing
+
+`StreamOptions.session_id` identifies the agent for correlation. Its optional
+`prompt_cache_key` is an independent routing hint, falling back to `session_id`
+when absent. OpenAI Responses uses the effective key in the request body. The
+Codex adapter also uses it in the backend's `session_id` affinity header, while
+keeping `x-client-request-id` agent-specific. Other providers retain their
+existing cache behavior. A key never substitutes for matching prompt content.
+
+Compatible inherited children can share the parent's routing while retaining
+separate identities, task ownership and accounting. Fresh children and Oracle
+use their own routing. No provider-side conversation identifier is reused to
+resume another agent's work.
 
 ## 2. User-defined models
 

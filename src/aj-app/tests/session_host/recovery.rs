@@ -42,7 +42,7 @@ pub(super) async fn mid_turn(
     // The parent's next inference and the sub-agent's first, in either
     // order. The sub-agent's stays open.
     let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let parents = |inference: &Inference| said(inference).contains(&"kick it off".to_string());
+    let parents = |inference: &Inference| inference.cache_key.as_deref() == Some(session.as_str());
     let parent = if parents(&first) { first } else { second };
     parent.answer(calling(
         "backgrounding",
@@ -123,10 +123,15 @@ async fn a_second_recovery_equals_the_first() {
     assert!(handles.task_registry.snapshot().is_empty());
     let mut client = Client::attach(&revived.host, &session).await;
     command(&revived, &session, Command::Continue).await;
-    let child = next(&mut requests).await;
+    let a = next(&mut requests).await;
+    let b = next(&mut requests).await;
+    let (child, inference) = if a.cache_key == Some(format!("{session}:sub:1")) {
+        (a, b)
+    } else {
+        (b, a)
+    };
     assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
     assert!(said(&child).contains(&"look into it".to_owned()));
-    let inference = next(&mut requests).await;
     let told = said(&inference);
     let count = |needle: &str| told.iter().filter(|text| text.contains(needle)).count();
     assert_eq!(count("Background agent 1 was interrupted"), 0, "{told:?}");

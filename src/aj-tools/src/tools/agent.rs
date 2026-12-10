@@ -32,7 +32,7 @@
 
 use aj_agent::events::SubAgentConclusion;
 use aj_agent::tool::{
-    SpawnMode, SpawnResult, ToolContext, ToolDefinition, ToolDetails, ToolOutcome,
+    ForkTurns, SpawnMode, SpawnResult, ToolContext, ToolDefinition, ToolDetails, ToolOutcome,
 };
 use aj_models::types::UserContent;
 use schemars::JsonSchema;
@@ -40,15 +40,18 @@ use serde::{Deserialize, Serialize};
 
 const DESCRIPTION: &str = r#"
 Give a sub-agent a bounded research, analysis, or implementation task and receive
-its final report. Each call creates a new sub-agent. It inherits your model,
-system instructions, and tools except agent and oracle, but cannot see your
-conversation or another sub-agent's report. Include any decisions and previous
-findings the assignment depends on. It shares your working directory and can
-edit files and run commands. The user can steer or continue it from its view,
-but this tool cannot message or resume an existing sub-agent.
+its final report. Each call creates a new sub-agent. It inherits your model
+and system instructions. 
 
-Do not use it for a known file read, an exact text search, a localized edit, or
-routine reassurance about your own work. Use direct tools for those.
+With fork_turns: "all" it inherits your conversation up to the point where it is spawned.
+
+With fork_turns: "none" it starts fresh and needs a self-contained assignment. In this case,
+include any decisions and previous findings the assignment depends on.
+
+The spawned sub-agent shares your working directory and can edit files and run commands.
+
+Do not use it for a known file read, an exact text search, a localized edit, or routine reassurance
+about your own work. Use direct tools for those.
 
 Say whether the task is researching, coding, or verifying. Request files changed
 or inspected, checks run, and blockers, plus any exact quotes, numbers, paths,
@@ -68,14 +71,45 @@ between them.
 "#;
 
 #[derive(Debug, Clone)]
-pub struct AgentTool;
+pub struct AgentTool {
+    default_fork_turns: ForkTurns,
+}
+
+impl AgentTool {
+    pub fn new(inherit_parent_context: bool) -> Self {
+        Self {
+            default_fork_turns: if inherit_parent_context {
+                ForkTurns::All
+            } else {
+                ForkTurns::None
+            },
+        }
+    }
+}
+
+impl Default for AgentTool {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+fn deserialize_fork_turns<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ForkTurns>, D::Error> {
+    ForkTurns::deserialize(d).map(Some)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentInput {
-    /// A self-contained assignment with the goal, scope, relevant context,
-    /// constraints, verification, and expected evidence in the final report.
-    /// The sub-agent does not see the parent conversation.
+    /// The task, scope, constraints, verification, and expected evidence.
+    /// Include all necessary context when fork_turns is "none".
     pub task: String,
+
+    /// Parent history to inherit. "all" shares the conversation up to the spawn point, "none"
+    /// starts fresh.
+    #[serde(default, deserialize_with = "deserialize_fork_turns")]
+    #[schemars(with = "ForkTurns")]
+    pub fork_turns: Option<ForkTurns>,
 
     /// Optional description of the task that can be displayed to the user while
     /// the sub-agent is working. If not provided, a generic description will be
@@ -104,6 +138,21 @@ impl ToolDefinition for AgentTool {
         DESCRIPTION
     }
 
+    fn input_schema(&self) -> serde_json::Value {
+        let mut schema = aj_agent::tool::derive_schema::<AgentInput>();
+        let value = match self.default_fork_turns {
+            ForkTurns::All => "all",
+            ForkTurns::None => "none",
+        };
+        schema["properties"]["fork_turns"]["default"] = serde_json::json!(value);
+        let description = schema["properties"]["fork_turns"]["description"]
+            .as_str()
+            .expect("fork_turns has a field description");
+        schema["properties"]["fork_turns"]["description"] =
+            serde_json::json!(format!("{description} Defaults to `{value}`."));
+        schema
+    }
+
     async fn execute(
         &self,
         ctx: &mut dyn ToolContext,
@@ -120,7 +169,13 @@ impl ToolDefinition for AgentTool {
         } else {
             SpawnMode::Blocking
         };
-        let result = ctx.spawn_agent(task.clone(), mode).await?;
+        let result = ctx
+            .spawn_agent(
+                task.clone(),
+                mode,
+                input.fork_turns.unwrap_or(self.default_fork_turns),
+            )
+            .await?;
         Ok(spawn_outcome(task, result))
     }
 }
@@ -184,6 +239,7 @@ mod tests {
     struct StubSpawnContext {
         last_task: Option<String>,
         last_mode: Option<SpawnMode>,
+        last_fork: Option<ForkTurns>,
         response: SpawnResult,
         tasks: crate::testing::DummyToolContext,
     }
@@ -197,6 +253,7 @@ mod tests {
             &'a mut self,
             task: String,
             mode: SpawnMode,
+            fork_turns: aj_agent::tool::ForkTurns,
         ) -> Pin<
             Box<
                 dyn std::future::Future<Output = Result<SpawnResult, aj_agent::BoxError>>
@@ -206,6 +263,7 @@ mod tests {
         > {
             self.last_task = Some(task);
             self.last_mode = Some(mode);
+            self.last_fork = Some(fork_turns);
             let response = self.response.clone();
             Box::pin(async move { Ok(response) })
         }
@@ -236,6 +294,31 @@ mod tests {
             output: Arc<dyn TaskOutputSource>,
         ) -> Result<StartedTask, aj_agent::BoxError> {
             self.tasks.start_background_task(kind, label, output)
+        }
+    }
+
+    #[test]
+    fn fork_turns_preserves_omission_and_accepts_only_all_or_none() {
+        let parse = |value| serde_json::from_value::<AgentInput>(value);
+        assert_eq!(
+            parse(serde_json::json!({"task":"check"}))
+                .unwrap()
+                .fork_turns,
+            None
+        );
+        assert_eq!(
+            parse(serde_json::json!({"task":"check","fork_turns":"none"}))
+                .unwrap()
+                .fork_turns,
+            Some(ForkTurns::None)
+        );
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(3),
+            serde_json::json!("recent"),
+            serde_json::Value::Null,
+        ] {
+            assert!(parse(serde_json::json!({"task":"check","fork_turns":value})).is_err());
         }
     }
 
@@ -331,13 +414,15 @@ mod tests {
             let mut ctx = StubSpawnContext {
                 last_task: None,
                 last_mode: None,
+                last_fork: None,
                 response,
                 tasks: Default::default(),
             };
-            let outcome = AgentTool
+            let outcome = AgentTool::default()
                 .execute(
                     &mut ctx,
                     AgentInput {
+                        fork_turns: Some(ForkTurns::All),
                         task: "scan the codebase".into(),
                         description: None,
                         run_in_background: background,
@@ -347,6 +432,7 @@ mod tests {
                 .unwrap();
             assert_eq!(ctx.last_task.as_deref(), Some("scan the codebase"));
             assert_eq!(ctx.last_mode, Some(mode));
+            assert_eq!(ctx.last_fork, Some(ForkTurns::All));
             assert!(!outcome.is_error);
             assert!(matches!(
                 (background, outcome.details),
@@ -356,11 +442,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn advertised_defaults_match_execution_and_explicit_choices_override_them() {
+        for inherit in [false, true] {
+            let tool = AgentTool::new(inherit);
+            let default = if inherit {
+                ForkTurns::All
+            } else {
+                ForkTurns::None
+            };
+            let schema = tool.input_schema();
+            assert_eq!(
+                schema["properties"]["fork_turns"]["default"],
+                serde_json::to_value(default).unwrap()
+            );
+            let property = &schema["properties"]["fork_turns"];
+            let derived = aj_agent::tool::derive_schema::<AgentInput>();
+            let description = derived["properties"]["fork_turns"]["description"]
+                .as_str()
+                .unwrap();
+            let value = property["default"].as_str().unwrap();
+            assert_eq!(
+                property["description"],
+                format!("{description} Defaults to `{value}`.")
+            );
+            let definition = property["$ref"]
+                .as_str()
+                .map(|reference| {
+                    schema
+                        .pointer(reference.strip_prefix('#').unwrap())
+                        .unwrap()
+                })
+                .unwrap_or(property);
+            assert_eq!(definition["enum"], serde_json::json!(["all", "none"]));
+            assert_eq!(definition["type"], "string");
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("fork_turns"))
+            );
+            for choice in [None, Some(ForkTurns::All), Some(ForkTurns::None)] {
+                let mut ctx = StubSpawnContext {
+                    last_task: None,
+                    last_mode: None,
+                    last_fork: None,
+                    response: SpawnResult::Completed(SpawnedAgent {
+                        agent_id: 1,
+                        report: "done".into(),
+                        conclusion: SubAgentConclusion::Completed,
+                    }),
+                    tasks: Default::default(),
+                };
+                let mut input = serde_json::json!({"task":"check"});
+                if let Some(choice) = choice {
+                    input["fork_turns"] = serde_json::to_value(choice).unwrap();
+                }
+                tool.execute(&mut ctx, serde_json::from_value(input).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(ctx.last_fork, Some(choice.unwrap_or(default)));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn spawn_failure_bubbles_up_as_error() {
-        let error = AgentTool
+        let error = AgentTool::default()
             .execute(
                 &mut crate::testing::DummyToolContext::default(),
                 AgentInput {
+                    fork_turns: Some(ForkTurns::All),
                     task: "scan".into(),
                     description: None,
                     run_in_background: false,

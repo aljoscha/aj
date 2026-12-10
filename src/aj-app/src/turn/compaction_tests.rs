@@ -510,7 +510,7 @@ async fn nothing_to_compact_continues_once_instead_of_looping() {
 }
 
 #[test]
-fn during_turn_policy_requires_main_auto_compact_and_explicit_opt_in() {
+fn during_turn_policy_requires_auto_compact_and_explicit_opt_in() {
     assert!(!aj_conf::Config::default().auto_compact_during_turn);
     for target in [AgentId::Main, AgentId::Sub(1)] {
         for auto_compact in [false, true] {
@@ -523,7 +523,7 @@ fn during_turn_policy_requires_main_auto_compact_and_explicit_opt_in() {
                 }));
                 assert_eq!(
                     turn_policy(target, &config).during_turn_threshold,
-                    (target == AgentId::Main && auto_compact && opt_in).then_some(0.75)
+                    (auto_compact && opt_in).then_some(0.75)
                 );
             }
         }

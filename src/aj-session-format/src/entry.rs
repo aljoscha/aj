@@ -188,6 +188,10 @@ pub enum LogEntryKind {
     /// so the log is self-describing about what each sub-agent ran with and
     /// a client can open the run's box without look-ahead.
     SubAgentSpawn {
+        /// Inherit model context through this thread's immutable parent anchor.
+        /// Absent in older sessions, whose children start fresh.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inherit_context: bool,
         task: String,
         /// Originating tool name for display identity. Empty is unspecified.
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -476,6 +480,7 @@ mod tests {
             thread: ThreadKind::Sub,
             agent_id: Some(1),
             entry: LogEntryKind::SubAgentSpawn {
+                inherit_context: false,
                 task: "t".to_string(),
                 tool_name: "oracle".into(),
                 call_id: Some("call-9".into()),
@@ -503,10 +508,15 @@ mod tests {
         match restored.entry {
             LogEntryKind::SubAgentSpawn {
                 background,
+                inherit_context,
                 tool_name,
                 call_id,
                 ..
             } => {
+                assert!(
+                    !inherit_context,
+                    "old sessions must retain fresh-context behavior"
+                );
                 assert!(!background, "missing background must default to foreground");
                 assert!(tool_name.is_empty(), "missing origin is unspecified");
                 assert_eq!(call_id, None, "a missing call names no call");

@@ -136,3 +136,12 @@ repeatable full-revision upgrades. Source licenses and notices are included.
 Native binary redistribution is not cleared by this experiment. See the
 [native licensing evidence](../third-party/codex-code-mode/NATIVE-LICENSES.md)
 for the remaining notice and provenance work before distributing binaries.
+
+## Child tool declarations
+
+An inherited child may see the same tool declarations as its parent so their
+prompt prefixes can be cached together. The shared dispatcher still denies
+nested `agent`/`oracle` calls and direct goal or input-yield controls from a
+child. This does not block native `exec` or `wait` for the child's own cells.
+A declaration is not an execution permission. See
+[sub-agent steering](subagent-steering-spec.md#shared-declarations-and-cache-routing).

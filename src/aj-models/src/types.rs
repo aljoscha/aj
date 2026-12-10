@@ -753,9 +753,14 @@ pub struct StreamOptions {
     pub api_key_resolver: Option<ApiKeyResolver>,
     /// Prompt cache retention preference.
     pub cache_retention: CacheRetention,
-    /// Session ID for providers that support session-based caching.
+    /// Agent/session correlation identity. Also the default cache-routing key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Cache-routing override, independent of agent identity. Compatible forks
+    /// can share a key without sharing messages, tasks or provider state.
+    /// None falls back to `session_id`. Ignored by providers without this hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     /// Extra HTTP headers merged with provider defaults.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
@@ -830,6 +835,13 @@ pub struct SimpleStreamOptions {
 }
 
 impl StreamOptions {
+    /// Routing hint only, not the identity or contents of a cached prompt.
+    pub fn effective_prompt_cache_key(&self) -> Option<&str> {
+        self.prompt_cache_key
+            .as_deref()
+            .or(self.session_id.as_deref())
+    }
+
     /// Install a per-call API key resolver. Replaces any previous
     /// resolver; passing `None` clears it so providers fall back to
     /// the static [`StreamOptions::api_key`] value on the next

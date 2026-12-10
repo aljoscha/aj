@@ -11,7 +11,6 @@
 
 use super::interruptions::{Inference, command, held, held_with_panic, next};
 use super::recovery::stored_state;
-use super::sub_agents::said;
 use super::tasks::{eventually, gated};
 use super::*;
 use aj_agent::events::SubAgentConclusion;
@@ -294,7 +293,7 @@ async fn a_cancel_leaves_a_background_sub_agent_running() {
     // The parent's next inference and the sub-agent's first, in either
     // order. Both stay open.
     let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let parents = |inference: &Inference| said(inference).contains(&"kick it off".to_string());
+    let parents = |inference: &Inference| inference.cache_key.as_deref() == Some(session.as_str());
     let child = if parents(&first) { second } else { first };
 
     command(&harness, &session, MAIN_CANCEL).await;

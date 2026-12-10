@@ -334,7 +334,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
         verbosity: "default".into(),
     };
     let head = log.head().cloned().unwrap();
-    log.append_subagent_spawn(1, head, "task", "agent", None, false, &settings)
+    log.append_subagent_spawn(1, head, "task", "agent", None, false, &settings, false)
         .unwrap();
     let sub = |log: &mut SessionLog, message: Message| {
         let message = AgentMessage::wire(message);
@@ -469,8 +469,17 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
         tool_turn(&mut log, 0);
         add(&mut log, call("delegate"));
         let head = log.head().cloned().unwrap();
-        log.append_subagent_spawn(1, head, "task", "agent", Some("delegate"), false, &settings)
-            .unwrap();
+        log.append_subagent_spawn(
+            1,
+            head,
+            "task",
+            "agent",
+            Some("delegate"),
+            false,
+            &settings,
+            false,
+        )
+        .unwrap();
         sub(&mut log, 1, Message::User(UserMessage::text("task")));
         sub(&mut log, 1, said("found it", 1000));
         let completed = aj_agent::events::SubAgentConclusion::Completed;
@@ -535,7 +544,7 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
         sub(&mut log, 1, Message::User(UserMessage::text("and another")));
         sub(&mut log, 1, said("looked once more", 250));
         let head = log.head().cloned().unwrap();
-        log.append_subagent_spawn(2, head, "other", "agent", None, true, &settings)
+        log.append_subagent_spawn(2, head, "other", "agent", None, true, &settings, false)
             .unwrap();
         sub(&mut log, 2, Message::User(UserMessage::text("other")));
         // The host says a sub-agent runs before it stores what it did.

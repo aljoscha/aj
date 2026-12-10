@@ -87,6 +87,9 @@ pub struct RecoveredSubAgent {
     pub agent: RecoveredAgent,
     /// The tool that spawned it, which decides its tools and model.
     pub spawned_by_oracle: bool,
+    pub inherit_context: bool,
+    /// Provider, API and model of the frozen parent endpoint, when still in context.
+    pub parent_model: Option<(String, String, String)>,
     /// A run still owes its parent one report. No process-local caller survives.
     pub(crate) pending_run: Option<PendingRun>,
 }
@@ -250,13 +253,46 @@ fn read_sub_agent(
         matches!(&entry.entry,
             LogEntryKind::SubAgentSpawn { tool_name, .. } if tool_name == "oracle")
     });
-    agent.transcript = run.agent_messages();
+    let spawn = run
+        .entries()
+        .iter()
+        .find(|entry| matches!(entry.entry, LogEntryKind::SubAgentSpawn { .. }))?;
+    let inherit_context = matches!(
+        spawn.entry,
+        LogEntryKind::SubAgentSpawn {
+            inherit_context: true,
+            ..
+        }
+    ) && !spawned_by_oracle;
+    let parent_model = inherit_context
+        .then(|| runs.linearize(&spawn.id, AgentId::Main))
+        .and_then(|parent| {
+            parent
+                .entries()
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.entry {
+                    LogEntryKind::Message { message } => match message.as_stored_wire() {
+                        Some(Message::Assistant(a)) => {
+                            Some((a.provider.clone(), a.api.clone(), a.model.clone()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+        });
+    agent.transcript = runs
+        .model_branch(AgentId::Sub(n))
+        .expect("owned run exists")
+        .agent_messages();
     agent.code_mode_store = run.code_mode_store();
     agent.settings = run.settings();
     agent.usage = runs.usage_reported(AgentId::Sub(n));
     Some(RecoveredSubAgent {
         agent,
         spawned_by_oracle,
+        inherit_context,
+        parent_model,
         pending_run: pending_run(&run, turn),
     })
 }
@@ -265,7 +301,10 @@ fn read_sub_agent(
 /// from (see [`SessionLog::branch_read`]).
 fn read_agent(read: &LogSnapshot, agent: AgentId, into: &mut RecoveredAgent) {
     if let Some(branch) = read.agent_branch(agent) {
-        into.transcript = branch.agent_messages();
+        into.transcript = read
+            .model_branch(agent)
+            .expect("owned branch exists")
+            .agent_messages();
         into.code_mode_store = branch.code_mode_store();
         into.settings = branch.settings();
         into.usage = read.usage_reported(agent);

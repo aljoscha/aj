@@ -453,19 +453,26 @@ impl SessionStore for Journal {
         })
     }
 
-    /// The run starts at the main thread's current head. A sub-agent
-    /// cannot spawn a sub-agent (the `agent` tool is removed from its
-    /// toolset), so the parent is always the main thread.
-    fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, u64> {
+    /// The run starts at the frozen context endpoint when inheriting, or
+    /// the main thread's current head when fresh. Children cannot delegate,
+    /// so both anchors belong to the main agent.
+    fn sub_agent_start<'a>(
+        &'a self,
+        start: &'a SubAgentStart,
+    ) -> StoreFuture<'a, aj_agent::store::SubAgentStarted> {
         Box::pin(async move {
-            let seq = self
+            let started = self
                 .record(|log| {
-                    let parent_head = log.head().cloned().ok_or_else(|| {
-                        SessionError::InvalidAppend(format!(
-                            "the main thread has no head entry to start sub-agent {} at",
-                            start.child
-                        ))
-                    })?;
+                    let parent_head = start
+                        .parent_context
+                        .clone()
+                        .or_else(|| log.head().cloned())
+                        .ok_or_else(|| {
+                            SessionError::InvalidAppend(format!(
+                                "the main thread has no head entry to start sub-agent {} at",
+                                start.child
+                            ))
+                        })?;
                     let entry = log.append_subagent_spawn(
                         start.child,
                         parent_head,
@@ -474,11 +481,23 @@ impl SessionStore for Journal {
                         start.call_id.as_deref(),
                         start.background,
                         &start.settings,
+                        start.parent_context.is_some(),
                     )?;
-                    Ok(entry.seq)
+                    let context = if start.parent_context.is_some() {
+                        log.branch(AgentId::Sub(start.child))?
+                            .model_branch(AgentId::Sub(start.child))
+                            .expect("committed child has a branch")
+                            .agent_messages()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(aj_agent::store::SubAgentStarted {
+                        seq: entry.seq,
+                        context,
+                    })
                 })
                 .await?;
-            Ok(seq)
+            Ok(started)
         })
     }
 
@@ -573,7 +592,10 @@ mod tests {
         }
 
         async fn start(&self, start: SubAgentStart) -> Result<u64, BoxError> {
-            self.journal.sub_agent_start(&start).await
+            self.journal
+                .sub_agent_start(&start)
+                .await
+                .map(|started| started.seq)
         }
     }
 
@@ -815,6 +837,7 @@ mod tests {
     /// identity.
     fn sub_start(n: usize, task: &str) -> SubAgentStart {
         SubAgentStart {
+            parent_context: None,
             child: n,
             task: task.to_string(),
             tool_name: "agent".into(),

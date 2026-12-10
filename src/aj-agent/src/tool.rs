@@ -819,6 +819,16 @@ pub enum SpawnMode {
     Background,
 }
 
+/// Parent conversation inherited by a new child. Matches Codex's spawn contract.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ForkTurns {
+    All,
+    None,
+}
+
 /// Result of [`ToolContext::spawn_agent`], shaped by the requested
 /// [`SpawnMode`].
 #[derive(Clone, Debug)]
@@ -1153,8 +1163,8 @@ pub trait ToolDefinition: Send + Sync {
     /// and has entries of its own to store before the call returns: a
     /// result for each of its open tool calls, its stopped turn, and the
     /// end of its run. So the tool must return promptly once its context
-    /// is cancelled. A sub-agent spawned with the default bundle is given
-    /// no such tool.
+    /// is cancelled. The child dispatcher refuses calls to these tools even
+    /// when their declarations are retained for prefix reuse.
     fn runs_child_agent(&self) -> bool {
         false
     }
@@ -1180,7 +1190,7 @@ pub trait ToolDefinition: Send + Sync {
 ///
 /// Held behind an `Arc` so [`ErasedToolDefinition`] is cheaply
 /// cloneable: the agent clones the parent's tool list for each
-/// ordinary sub-agent it spawns (without delegation tools),
+/// ordinary sub-agent it spawns (with execution restricted by agent role),
 /// and bumping a refcount per tool keeps that path allocation-free.
 pub type ErasedToolFn = Arc<
     dyn for<'a> Fn(
@@ -1219,6 +1229,16 @@ pub struct FreeformTool {
 }
 
 impl ErasedToolDefinition {
+    /// Whether a child may execute this operation, irrespective of whether
+    /// its declaration is retained to share a parent's prompt prefix.
+    pub fn allowed_in_child(&self) -> bool {
+        !self.runs_child_agent
+            && !matches!(
+                self.name.as_str(),
+                "create_goal" | "get_goal" | "update_goal" | "wait"
+            )
+    }
+
     pub(crate) fn for_provider(&self, provider: &dyn Provider) -> aj_models::types::ToolDefinition {
         let freeform = self
             .freeform
@@ -1323,11 +1343,13 @@ pub trait ToolContext: Send {
     /// to [`SpawnResult::Completed`]. With [`SpawnMode::Background`]
     /// the run continues on a detached task whose cancellation is the
     /// background task's token, and the call resolves to
-    /// [`SpawnResult::Started`] immediately.
+    /// [`SpawnResult::Started`] immediately. `fork_turns` chooses a frozen
+    /// parent-context prefix or a fresh conversation. It never inherits work.
     fn spawn_agent<'a>(
         &'a mut self,
         task: String,
         mode: SpawnMode,
+        fork_turns: ForkTurns,
     ) -> Pin<Box<dyn Future<Output = Result<SpawnResult, BoxError>> + Send + 'a>>;
 
     /// Spawn with an explicit execution bundle and the same lifecycle as

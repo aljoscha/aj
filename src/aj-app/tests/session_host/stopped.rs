@@ -275,7 +275,8 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     command(&revived, &session, Command::Continue).await;
     let inference = next(&mut requests).await;
     let told = said(&inference);
-    assert_eq!(told.first().map(String::as_str), Some("look into it"));
+    assert_eq!(told.first().map(String::as_str), Some("first thought"));
+    assert!(told.contains(&"look into it".to_owned()));
     assert!(told.contains(&"what did you find?".to_string()), "{told:?}");
     assert_eq!(handles.journal.interrupted(), []);
     drop(handles);

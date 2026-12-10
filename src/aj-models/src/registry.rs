@@ -206,6 +206,11 @@ pub struct ModelInfo {
     /// the adaptive thinking API.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_options: Vec<ReasoningOption>,
+    /// Default parent-context policy for the agent tool. This is a harness
+    /// default, not proof of a training requirement. Unknown models start fresh.
+    /// Enriched from Codex's multi-agent metadata for known OpenAI models.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_parent_context: bool,
     /// Whether the model honours OpenAI's `text.verbosity` parameter
     /// (the answer-length knob, see [`crate::types::Verbosity`]). The
     /// gpt-5 family on the Responses / Codex wire supports it; older
@@ -341,6 +346,8 @@ pub struct OverridePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_verbosity: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit_parent_context: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_verbosity: Option<Verbosity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_modes: Option<Vec<SpeedMode>>,
@@ -439,6 +446,7 @@ impl ModelRegistry {
         // additive for `(provider, id)` keys that aren't there yet.
         splice_seed(&mut models, bundled_codex_seed());
         splice_seed(&mut models, bundled_anthropic_seed());
+        apply_agent_context_defaults(&mut models);
         // Apply overrides in declared order. Each entry shallow-merges
         // its patch onto the first matching `(provider, id)`.
         for entry in &overrides.overrides {
@@ -785,6 +793,47 @@ fn load_active_catalog(user_dir: Option<&Path>) -> (Catalog, String) {
     (seed, "bundled seed".to_string())
 }
 
+/// Apply the pinned Codex catalog's delegation defaults to its known model
+/// identities. Run on refresh and load, before authored overrides, so older
+/// caches gain the property and catalog-only upstream updates take effect.
+/// Custom models are merged afterwards and keep their explicit/default value.
+pub(crate) fn apply_agent_context_defaults(models: &mut [ModelInfo]) {
+    #[derive(Deserialize)]
+    struct Source {
+        models: Vec<SourceModel>,
+    }
+    #[derive(Deserialize)]
+    struct SourceModel {
+        slug: String,
+        multi_agent_version: Option<String>,
+    }
+    static DEFAULTS: std::sync::LazyLock<HashMap<String, bool>> = std::sync::LazyLock::new(|| {
+        let source: Source =
+            serde_json::from_str(include_str!("../../../vendor/codex-code-mode/models.json"))
+                .expect("vendored Codex model catalog must be valid");
+        source
+            .models
+            .into_iter()
+            .map(|m| {
+                (
+                    m.slug,
+                    matches!(m.multi_agent_version.as_deref(), Some("v2" | "v3")),
+                )
+            })
+            .collect()
+    });
+    for model in models {
+        let id = match model.provider.as_str() {
+            "openai" | CODEX_PROVIDER_ID => Some(model.id.as_str()),
+            "openrouter" => model.id.strip_prefix("openai/"),
+            _ => None,
+        };
+        if let Some(inherit) = id.and_then(|id| DEFAULTS.get(id)) {
+            model.inherit_parent_context = *inherit;
+        }
+    }
+}
+
 /// Parse the bundled overrides. Failure here is non-fatal: we log a
 /// warning and proceed with no overrides, so a malformed file at most
 /// degrades cost/capability accuracy without bricking the registry.
@@ -918,6 +967,9 @@ pub(crate) fn apply_override(models: &mut [ModelInfo], entry: &OverrideEntry) {
     if let Some(v) = p.supports_verbosity {
         model.supports_verbosity = v;
     }
+    if let Some(v) = p.inherit_parent_context {
+        model.inherit_parent_context = v;
+    }
     if let Some(v) = p.default_verbosity {
         model.default_verbosity = Some(v);
     }
@@ -971,6 +1023,7 @@ mod tests {
             base_url: "https://example.invalid".into(),
             reasoning: false,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),
@@ -990,6 +1043,104 @@ mod tests {
 
     fn empty_overrides() -> OverridesFile {
         OverridesFile { overrides: vec![] }
+    }
+
+    #[test]
+    fn delegation_defaults_follow_codex_metadata_not_model_names_or_code_mode() {
+        let registry = ModelRegistry::load(None);
+        for id in [
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-5.6-sol",
+        ] {
+            for provider in ["openai", CODEX_PROVIDER_ID] {
+                assert!(
+                    registry.get(provider, id).unwrap().inherit_parent_context,
+                    "{provider}/{id}"
+                );
+            }
+        }
+        assert!(
+            !registry
+                .get("anthropic", "claude-sonnet-4-6")
+                .unwrap()
+                .inherit_parent_context
+        );
+        // Luna has Code Mode but the legacy v1 agent interface, not v2.
+        assert!(
+            !registry
+                .get(CODEX_PROVIDER_ID, "gpt-5.6-luna")
+                .unwrap()
+                .inherit_parent_context
+        );
+        let mut models = vec![
+            sample_model("openai", "gpt-6.999-sol"),
+            sample_model("other", "gpt-6.2-sol"),
+            sample_model("openrouter", "openai/gpt-6.2-sol"),
+            sample_model("openai", "gpt-5.5"),
+        ];
+        apply_agent_context_defaults(&mut models);
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| m.inherit_parent_context)
+                .collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn delegation_metadata_enriches_old_catalogs_and_authored_overrides_win() {
+        let mut value = serde_json::to_value(sample_model("openai", "gpt-6.2-sol")).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("inherit_parent_context");
+        let model: ModelInfo = serde_json::from_value(value).unwrap();
+        assert!(!model.inherit_parent_context);
+        let catalog = Catalog {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            updated_at: 0,
+            source: "old cache".into(),
+            models: vec![model],
+        };
+        let defaults = ModelRegistry::from_catalog_with_overrides(
+            catalog.clone(),
+            OverridesFile { overrides: vec![] },
+            "test",
+        );
+        assert!(
+            defaults
+                .get("openai", "gpt-6.2-sol")
+                .unwrap()
+                .inherit_parent_context
+        );
+        let patched = ModelRegistry::from_catalog_with_overrides(
+            catalog,
+            OverridesFile {
+                overrides: vec![OverrideEntry {
+                    target: OverrideTarget {
+                        provider: "openai".into(),
+                        id: "gpt-6.2-sol".into(),
+                    },
+                    patch: OverridePatch {
+                        inherit_parent_context: Some(false),
+                        ..Default::default()
+                    },
+                    reason: "explicit fresh-context policy".into(),
+                }],
+            },
+            "test",
+        );
+        assert!(
+            !patched
+                .get("openai", "gpt-6.2-sol")
+                .unwrap()
+                .inherit_parent_context
+        );
     }
 
     #[test]
@@ -1824,6 +1975,7 @@ mod tests {
             base_url: "https://chatgpt.com/backend-api".into(),
             reasoning: true,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),
@@ -1879,6 +2031,7 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             reasoning: false,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

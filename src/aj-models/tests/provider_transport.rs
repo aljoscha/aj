@@ -35,6 +35,7 @@ fn model(api: &str, listener: &TcpListener) -> ModelInfo {
         base_url: format!("http://{}", listener.local_addr().unwrap()),
         reasoning: false,
         reasoning_options: Vec::new(),
+        inherit_parent_context: false,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: Vec::new(),
@@ -432,5 +433,38 @@ async fn custom_openai_toggle_and_effort_reach_the_wire() {
             .await
             .unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn cache_affinity_is_separate_from_child_correlation_and_not_retained_by_transport() {
+    for (api, path) in &APIS[2..] {
+        tokio::time::timeout(BOUND, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let model = model(api, &listener);
+            let provider = provider_for(api).unwrap();
+            let mut connection = None;
+            for shared in [true, false] {
+                let mut opts = options(api, 0);
+                opts.session_id = Some("parent:sub:1".into());
+                opts.prompt_cache_key = shared.then(|| "parent".into());
+                let stream = provider.stream(&model, &Context::new("test"), &opts);
+                if connection.is_none() {
+                    connection = Some(listener.accept().await.unwrap().0);
+                }
+                let socket = connection.as_mut().unwrap();
+                let request = read_request(socket, path).await;
+                let expected = if shared { "parent" } else { "parent:sub:1" };
+                assert_eq!(request.body["prompt_cache_key"], expected);
+                if *api == "openai-codex-responses" {
+                    assert_eq!(request.headers["session_id"], expected);
+                    assert_eq!(request.headers["x-client-request-id"], "parent:sub:1");
+                }
+                reject(socket).await;
+                assert_rejected(stream.result().await);
+            }
+        })
+        .await
+        .unwrap();
     }
 }

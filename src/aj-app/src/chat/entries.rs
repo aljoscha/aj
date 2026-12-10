@@ -427,6 +427,7 @@ impl Fold {
         }
         let spawn = match &entry.entry {
             LogEntryKind::SubAgentSpawn {
+                inherit_context: _,
                 task,
                 tool_name,
                 call_id,

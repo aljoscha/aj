@@ -353,7 +353,10 @@ internally tagged with `kind`:
   `context_window` is the capacity in tokens of the host's resolved model bundle.
   Clients use it for context occupancy and warning thresholds, never a client
   catalog lookup. Missing or zero capacity suppresses the indicator. A
-  sub-agent's spawn entry carries the same metadata, and its model and
+  sub-agent's spawn entry carries the same metadata. Its optional
+  `inherit_context` flag (absent means false) says whether its model context
+  includes parent history through the thread's frozen parent anchor. Inherited
+  messages are not duplicated in the child's transcript or usage. Its model and
   thinking entries change it. Main's footer settings come from `state`,
   not from settings entries.
   `draft_context` is the notice a session that is not stored yet opens
@@ -797,7 +800,8 @@ Queued input and task notifications, including ones already queued at
 yield, retain their ordinary wake paths. A new turn clears the wait. Explicit user
 goal creation, replacement, objective editing or resume also releases it.
 Running background processes alone do not suppress goal continuation. The wait
-is not stored, and the tool is unavailable to sub-agents.
+is not stored, and sub-agent calls to the tool are refused, even when its
+declaration is retained for a shared prompt prefix.
 A record that ends an active stretch closes the goal's accounting, whoever
 asked for it: a pause, block, completion, spent budget or clear. What is
 stored after it is outside that subtotal, the turn's closing response and

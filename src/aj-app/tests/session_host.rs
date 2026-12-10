@@ -5796,10 +5796,10 @@ fn detached_sub_harness() -> Harness {
             context: &aj_models::types::Context,
             options: &aj_models::types::StreamOptions,
         ) -> aj_models::streaming::AssistantMessageEventStream {
-            let child = matches!(context.messages.first(),
-                Some(aj_models::types::Message::User(user))
-                    if user.content.iter().any(|content| matches!(content,
-                        UserContent::Text(text) if text.text == TASK)));
+            let child = options
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(":sub:1"));
             let provider = if child { &self.child } else { &self.parent };
             provider.stream(model, context, options)
         }
@@ -8704,7 +8704,7 @@ async fn attaching_with_a_cursor_inside_a_live_sub_run_keeps_its_box_open() {
         Duration::ZERO,
     );
     let is_child = |_: usize, context: &aj_models::types::Context| {
-        matches!(context.messages.first(),
+        matches!(context.messages.last(),
             Some(aj_models::types::Message::User(user))
                 if user.content.iter().any(|content| matches!(content,
                     UserContent::Text(text) if text.text == "look into it")))
@@ -13469,8 +13469,17 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
         // of every page boundary.
         if turn == 10 {
             let anchor = log.head().cloned().unwrap();
-            log.append_subagent_spawn(1, anchor, "long task", "agent", None, true, &settings())
-                .unwrap();
+            log.append_subagent_spawn(
+                1,
+                anchor,
+                "long task",
+                "agent",
+                None,
+                true,
+                &settings(),
+                false,
+            )
+            .unwrap();
         }
         if [10, 100, 190].contains(&turn) {
             let step = Message::Assistant(finalized_text_message(&format!("step {turn}")));

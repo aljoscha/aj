@@ -1563,6 +1563,7 @@ mod tests {
                     ThinkingLevel::Max,
                 ],
             }],
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),
@@ -2017,6 +2018,7 @@ mod tests {
     fn budget_model() -> ModelInfo {
         ModelInfo {
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

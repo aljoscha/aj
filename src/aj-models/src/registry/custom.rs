@@ -240,6 +240,42 @@ mod tests {
         parse(Path::new("models-custom.json"), &value.to_string()).unwrap()
     }
 
+    #[test]
+    fn custom_models_can_choose_either_context_default_without_name_inference() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models-custom.json");
+        let mut registry = ModelRegistry::load(None);
+        assert!(
+            registry
+                .get("openai", "gpt-6.2-sol")
+                .unwrap()
+                .inherit_parent_context
+        );
+        let mut value = config();
+        value["models"][0]["provider"] = json!("openai");
+        value["models"][0]["id"] = json!("gpt-6.2-sol");
+        for inherit in [false, true] {
+            value["models"][0]["inherit_parent_context"] = json!(inherit);
+            std::fs::write(&path, value.to_string()).unwrap();
+            registry.load_custom_file(&path).unwrap();
+            assert_eq!(
+                registry
+                    .get("openai", "gpt-6.2-sol")
+                    .unwrap()
+                    .inherit_parent_context,
+                inherit
+            );
+        }
+        value["models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inherit_parent_context");
+        assert!(
+            !parsed(value)[0].inherit_parent_context,
+            "custom models default fresh even with an OpenAI model name"
+        );
+    }
+
     const CONFIG: &str = r#"
 {
   "models": [

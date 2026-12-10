@@ -1368,10 +1368,11 @@ async fn goal_budget_includes_descendants_excludes_cache_reads_and_steers_wrapup
     );
     let contexts = provider.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
-    assert!(contexts[1].tools.iter().all(|tool| !matches!(
-        tool.name.as_str(),
-        "get_goal" | "create_goal" | "update_goal"
-    )));
+    assert_eq!(
+        serde_json::to_value(&contexts[1].tools).unwrap(),
+        serde_json::to_value(&contexts[0].tools).unwrap(),
+        "inherited declarations preserve the prefix without granting goal authority"
+    );
     assert!(
         serde_json::to_string(&contexts[2])
             .unwrap()

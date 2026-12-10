@@ -522,3 +522,193 @@ async fn a_prompt_to_a_waiting_parent_is_accepted_before_the_child_continues() {
     client.pump_until_idle().await;
     revived.host.shutdown().await;
 }
+
+/// A yielded cell can spawn after later parent turns. It retains the context
+/// of its original exec response, not the current runner's refreshed context.
+#[tokio::test]
+async fn yielded_cell_inherits_its_original_spawning_context() {
+    let (harness, mut requests, _) = held_in_code_mode();
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    handles.agent.lock().await.set_before_tool_call(Some({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Arc::new(move |call, args| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if call.tool_name == "read_file" {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                aj_agent::hooks::BeforeToolCallOutcome::Proceed { args }
+            })
+        })
+    }));
+    let path = harness._dir.path().join("evidence.txt");
+    std::fs::write(&path, "Evidence.").unwrap();
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness
+        .prompt(&session, "Original constraint: keep the schema.")
+        .await;
+    next(&mut requests).await.answer(exec("original-exec", &format!(
+        "yield_control(); await tools.read_file({{path: {}}}); text(await tools.agent({{task: 'Check retries.'}}));",
+        serde_json::to_string(&path).unwrap()
+    )));
+    bounded("nested tool entered", entered.notified()).await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("Waiting for the cell."));
+    client.pump_until_idle().await;
+    harness
+        .prompt(
+            &session,
+            "Later parent context must not enter that snapshot.",
+        )
+        .await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("Later parent answer."));
+    client.pump_until_idle().await;
+    release.notify_one();
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    let text = said(&child).join("\n");
+    assert!(text.contains("Original constraint"));
+    assert!(!text.contains("Later parent"), "{text}");
+    assert!(
+        child
+            .context
+            .messages
+            .iter()
+            .any(|message| matches!(message,
+        aj_models::types::Message::Assistant(assistant) if assistant.content.iter().any(|content|
+            matches!(content, AssistantContent::ToolCall(call) if call.id == "original-exec"))))
+    );
+    child.answer(finalized_text_message("Checked."));
+    frames_until(&mut client.stream, "child completed", |frame| {
+        matches!(frame,
+        Frame::Event { event, .. } if matches!(event.known(),
+            Some(AgentEvent::AgentEnd { agent_id: AgentId::Sub(1), .. })))
+    })
+    .await;
+    harness.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn code_mode_advertises_and_uses_each_models_delegation_default() {
+    let registry = aj_models::registry::ModelRegistry::load(None);
+    for (id, inherit) in [("gpt-6.2-sol", true), ("gpt-5.6-luna", false)] {
+        let (harness, mut requests, _) = held_in_code_mode();
+        let session = harness.create().await;
+        let model = registry.get("openai-codex", id).unwrap().clone();
+        assert_eq!(model.inherit_parent_context, inherit);
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        {
+            let mut run = handles.run_config.lock().unwrap();
+            run.main.model_key = (model.provider.clone(), model.id.clone());
+            run.main.model_info = Arc::new(model);
+        }
+        let mut client = Client::attach(&harness.host, &session).await;
+        harness
+            .prompt(&session, "The parent-only constraint.")
+            .await;
+        let parent = next(&mut requests).await;
+        assert!(parent.context.tools.iter().any(|tool| tool.name == "exec"));
+        parent.answer(exec("spawn-with-default", "text(ALL_TOOLS.find(t => t.name === 'agent').description); text(await tools.agent({task: 'Check retries.'}));"));
+        let child = next(&mut requests).await;
+        assert_eq!(
+            said(&child).contains(&"The parent-only constraint.".to_owned()),
+            inherit
+        );
+        child.answer(finalized_text_message("Checked."));
+        let parent = next(&mut requests).await;
+        let default = if inherit { "all" } else { "none" };
+        assert!(
+            serde_json::to_string(&parent.context.messages)
+                .unwrap()
+                .contains(&format!("Defaults to `{default}`."))
+        );
+        parent.answer(finalized_text_message("Done."));
+        client.pump_until_idle().await;
+        harness.host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn inherited_child_can_collect_its_own_code_mode_cell() {
+    let (harness, mut requests, _) = held_in_code_mode();
+    let session = harness.create().await;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "Delegate a check.").await;
+    next(&mut requests).await.answer(exec(
+        "parent-exec",
+        "text(await tools.agent({task:'Run a cell.'}));",
+    ));
+    next(&mut requests).await.answer(exec(
+        "child-exec",
+        "yield_control(); text('child cell result');",
+    ));
+    let child = next(&mut requests).await;
+    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    let (_, opened) = result_of(&entries(&harness, &session), "child-exec");
+    let cell = opened.split("cell ID ").nth(1).expect("yielded child cell");
+    let cell: String = cell
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    child.answer(calling(
+        "collect",
+        "child-wait",
+        "wait",
+        serde_json::json!({"cell_id":cell}),
+    ));
+    let child = next(&mut requests).await;
+    let collected = child
+        .context
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            aj_models::types::Message::ToolResult(result) if result.tool_name == "wait" => {
+                Some(result)
+            }
+            _ => None,
+        })
+        .expect("native cell wait result");
+    assert!(!collected.is_error);
+    assert!(
+        serde_json::to_string(collected)
+            .unwrap()
+            .contains("child cell result")
+    );
+    child.answer(finalized_text_message("Collected."));
+    let mut parent_answers = 0;
+    let mut child_notices = 0;
+    bounded("cell completion and parent report", async {
+        loop {
+            tokio::select! {
+                _ = client.pump_until_idle() => break,
+                request = requests.recv() => {
+                    let request = request.expect("provider request");
+                    if request.cache_key == Some(format!("{session}:sub:1")) {
+                        // Cell completion can arrive after the reporting turn,
+                        // causing a separate child turn to consume its notice.
+                        child_notices += 1;
+                        assert_eq!(child_notices, 1);
+                        let messages = serde_json::to_string(&request.context.messages).unwrap();
+                        assert!(messages.contains(&format!("Code Mode cell {cell} completed.")), "{messages}");
+                    } else {
+                        assert_eq!(request.cache_key.as_deref(), Some(session.as_str()));
+                        parent_answers += 1;
+                        assert_eq!(parent_answers, 1);
+                    }
+                    request.answer(finalized_text_message("Done."));
+                }
+            }
+        }
+    }).await;
+    assert_eq!(parent_answers, 1);
+    harness.host.shutdown().await;
+}

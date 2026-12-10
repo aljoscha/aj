@@ -29,6 +29,7 @@ async fn cancellation_during_credentials_aborts_and_releases_the_resolver() {
             base_url: "http://127.0.0.1:1".into(),
             reasoning: false,
             reasoning_options: vec![],
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

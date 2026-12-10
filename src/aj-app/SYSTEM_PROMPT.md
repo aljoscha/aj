@@ -28,7 +28,7 @@ Do the work yourself by default. Delegate when a bounded search or analysis woul
 
 Keep ownership of the design and user-facing decisions. Read enough code to specify the outcome, scope, and constraints before delegating. Resolve decisions that need the user before delegating work that depends on them.
 
-Brief a worker as a capable colleague who has not seen the conversation. State the goal, relevant evidence, what is already known or ruled out, scope, constraints, and how to verify completion. Include relevant facts and decisions that exist only in the conversation. Point to files for facts the worker can discover itself. Distinguish observations from proposed solutions. Request the evidence you need back, not a transcript.
+Brief a worker with its task, scope, constraints, expected result, and how to verify completion. With inherited context, do not repeat the conversation. When starting fresh, provide the relevant evidence, decisions, and approaches already ruled out. Point to files for facts the worker can discover itself. Distinguish observations from proposed solutions. Request the evidence you need back, not a transcript.
 
 For a review, give the reviewer the diff, branch, or commit, what the change is meant to do, and what you are unsure about. Do not tell it the change works or what you expect it to find. It reviews as a skeptic, and a reviewer given your conclusion hands it back.
 

@@ -310,6 +310,8 @@ pub struct SessionCore {
 struct SubAgentRun {
     pending_run: Option<crate::recovery::PendingRun>,
     spawned_by_oracle: bool,
+    inherit_context: bool,
+    parent_model: Option<(String, String, String)>,
     settings: aj_session::SessionSettings,
     transcript: Vec<AgentMessage>,
     code_mode_store: BTreeMap<String, serde_json::Value>,
@@ -495,6 +497,11 @@ impl SessionCore {
         };
 
         journal.forward(&agent.event_subscriptions());
+        let child_policy = crate::turn::TurnPolicy::from_config(config);
+        agent.set_child_context_management(crate::compaction::child_context_policy(
+            journal.clone(),
+            move || child_policy,
+        ));
         let sub_agents = agent.sub_agent_builder();
 
         let core = SessionCore {
@@ -543,11 +550,15 @@ impl SessionCore {
             let RecoveredSubAgent {
                 mut agent,
                 spawned_by_oracle,
+                inherit_context,
+                parent_model,
                 pending_run,
             } = sub;
             let run = SubAgentRun {
                 pending_run,
                 spawned_by_oracle,
+                inherit_context,
+                parent_model,
                 settings: std::mem::take(&mut agent.settings),
                 transcript: std::mem::take(&mut agent.transcript),
                 code_mode_store: std::mem::take(&mut agent.code_mode_store),
@@ -616,6 +627,8 @@ impl SessionCore {
         let run = SubAgentRun {
             pending_run: sub.pending_run,
             spawned_by_oracle: sub.spawned_by_oracle,
+            inherit_context: sub.inherit_context,
+            parent_model: sub.parent_model,
             settings: sub.agent.settings,
             transcript: sub.agent.transcript,
             code_mode_store: sub.agent.code_mode_store,
@@ -670,16 +683,44 @@ impl SessionCore {
             let provider = model.model_info.provider.clone();
             accounts.install(&mut model.stream_options, &restore.auth, &provider);
         }
-        let bundle = if oracle {
+        let mut bundle = if oracle {
             crate::oracle::child_config(config, &model, session_id, tasks_dir.as_deref())
         } else {
-            crate::turn::sub_agent_config(config, &model, session_id, tasks_dir.as_deref())
+            crate::turn::sub_agent_config(
+                config,
+                &model,
+                session_id,
+                tasks_dir.as_deref(),
+                run.inherit_context,
+            )
         };
+        if run.inherit_context {
+            let cfg = self.run_config.lock().expect("run config mutex poisoned");
+            crate::oracle::configure_tool(&mut bundle.tools, config, &cfg);
+        }
+        bundle.stream_options.prompt_cache_key =
+            if run
+                .parent_model
+                .as_ref()
+                .is_some_and(|(provider, api, id)| {
+                    *provider == model.model_info.provider
+                        && *api == model.model_info.api
+                        && *id == model.model_info.id
+                })
+            {
+                bundle
+                    .stream_options
+                    .effective_prompt_cache_key()
+                    .map(str::to_owned)
+            } else {
+                None
+            };
         let usage = run.usage;
         let mut agent = self.sub_agents.build(SubAgentConfig {
             agent_id: n,
             bundle,
             restrict_tools: oracle,
+            inherit_context: run.inherit_context,
             system_prompt: system_prompt.to_string(),
             disabled_tools: config.disabled_tools.clone(),
             block_images: config.image_block,

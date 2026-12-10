@@ -83,6 +83,7 @@ fn setup_with_interface(
         base_url: String::new(),
         reasoning: false,
         reasoning_options: vec![],
+        inherit_parent_context: false,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: vec![],

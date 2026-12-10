@@ -1348,6 +1348,7 @@ fn log_with_two_aborted_subs(grouped: bool) -> (TempDir, SessionLog) {
             None,
             false,
             &sub_settings(),
+            false,
         )
         .expect("spawn 1")
         .id,
@@ -1359,6 +1360,7 @@ fn log_with_two_aborted_subs(grouped: bool) -> (TempDir, SessionLog) {
             None,
             false,
             &other_sub_settings(),
+            false,
         )
         .expect("spawn 2")
         .id,
@@ -2238,6 +2240,7 @@ fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
         Some("delegate"),
         true,
         &settings,
+        false,
     )
     .expect("spawn entry");
     {
@@ -2291,8 +2294,10 @@ fn a_foreground_spawn_entry_shows_as_foreground() {
         speed: "fast".into(),
         verbosity: "high".into(),
     };
-    log.append_subagent_spawn(1, user_head, "subtask", "agent", None, false, &settings)
-        .expect("spawn entry");
+    log.append_subagent_spawn(
+        1, user_head, "subtask", "agent", None, false, &settings, false,
+    )
+    .expect("spawn entry");
     {
         let sub_head = log.latest_leaf(AgentId::Sub(1)).expect("sub leaf");
         let mut view = AgentLog::sub(&mut log, sub_head, 1);
@@ -2439,8 +2444,10 @@ fn log_with_foreground_sub() -> (TempDir, SessionLog) {
         speed: "fast".into(),
         verbosity: "default".into(),
     };
-    log.append_subagent_spawn(1, user_head, "subtask", "agent", None, false, &settings)
-        .expect("spawn");
+    log.append_subagent_spawn(
+        1, user_head, "subtask", "agent", None, false, &settings, false,
+    )
+    .expect("spawn");
     {
         let sub_leaf = log.latest_leaf(AgentId::Sub(1)).expect("sub leaf");
         let mut view = AgentLog::sub(&mut log, sub_leaf, 1);
@@ -2506,6 +2513,7 @@ fn log_with_background_sub() -> (TempDir, SessionLog) {
             None,
             true,
             &settings,
+            false,
         )
         .expect("spawn")
         .id;
@@ -2682,6 +2690,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn 1")
         .id;
@@ -2715,6 +2724,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn 2")
         .id;
@@ -2781,6 +2791,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn A")
         .id;
@@ -2815,6 +2826,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn B")
         .id;
@@ -2989,6 +3001,7 @@ fn open_sub_log() -> (TempDir, SessionLog) {
             None,
             true,
             &sub_settings(),
+            false,
         )
         .expect("spawn root");
     {
@@ -3071,6 +3084,7 @@ fn log_with_two_background_subs() -> (TempDir, SessionLog) {
             None,
             true,
             &sub_settings(),
+            false,
         )
         .expect("spawn 1")
         .id;
@@ -3083,6 +3097,7 @@ fn log_with_two_background_subs() -> (TempDir, SessionLog) {
             None,
             true,
             &other_sub_settings(),
+            false,
         )
         .expect("spawn 2")
         .id;
@@ -3313,6 +3328,7 @@ fn log_with_settings_after_an_unrecorded_run() -> (TempDir, SessionLog) {
             None,
             false,
             &sub_settings(),
+            false,
         )
         .expect("spawn root")
         .id;
@@ -3366,6 +3382,7 @@ fn log_with_sub_settings_change() -> (TempDir, SessionLog) {
             None,
             false,
             &sub_settings(),
+            false,
         )
         .expect("spawn root")
         .id;
@@ -3780,6 +3797,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn 1")
         .id;
@@ -3813,6 +3831,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
             None,
             false,
             &fallback_settings(),
+            false,
         )
         .expect("spawn 2")
         .id;
@@ -3898,7 +3917,16 @@ fn sub_settings_converge_before_messages_and_across_reopened_runs() {
                 .unwrap()
                 .id;
             let spawn = log
-                .append_subagent_spawn(1, parent, "subtask", "agent", None, true, &sub_settings())
+                .append_subagent_spawn(
+                    1,
+                    parent,
+                    "subtask",
+                    "agent",
+                    None,
+                    true,
+                    &sub_settings(),
+                    false,
+                )
                 .unwrap();
             if !before_first_message {
                 AgentLog::sub(&mut log, spawn.id, 1)

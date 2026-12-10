@@ -43,6 +43,9 @@ pub struct SubAgentStart {
     pub call_id: Option<String>,
     pub background: bool,
     pub settings: AgentSettings,
+    /// Frozen parent message endpoint, including the spawning response.
+    /// None starts a fresh conversation.
+    pub parent_context: Option<String>,
 }
 
 /// How a sub-agent's run ended, as it is stored.
@@ -68,9 +71,14 @@ pub enum TurnEnd {
     Cancelled,
 }
 
+/// The committed spawn and the context the new child starts from.
+pub struct SubAgentStarted {
+    pub seq: u64,
+    pub context: Vec<AgentMessage>,
+}
+
 /// What an agent stores, one method per kind. Every method returns once
-/// its commit landed. A position it returns is the entry's place in the
-/// session's order of commits.
+/// its commit landed. Positions identify the session's order of commits.
 pub trait SessionStore: Send + Sync {
     /// Note that `agent` runs a turn from now on. This stores nothing: the
     /// turn's first entry stores it as open.
@@ -86,7 +94,7 @@ pub trait SessionStore: Send + Sync {
     fn message<'a>(&'a self, agent: AgentId, message: &'a AgentMessage) -> StoreFuture<'a, u64>;
 
     /// Store the start of a sub-agent run, which starts the run's thread.
-    fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, u64>;
+    fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, SubAgentStarted>;
 
     /// Store that sub-agent `child`'s run ended, and how, with
     /// `notification` waiting for the agent that spawned it, in one commit.
@@ -131,7 +139,7 @@ mod memory {
 
     use aj_models::types::{Message, ToolResultMessage, UserContent};
 
-    use super::{RunEnd, SessionStore, StoreFuture, SubAgentStart, TurnEnd};
+    use super::{RunEnd, SessionStore, StoreFuture, SubAgentStart, SubAgentStarted, TurnEnd};
     use crate::error::BoxError;
     use crate::events::{AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, AgentMessageKind, TaskNotification};
@@ -315,8 +323,31 @@ mod memory {
             Box::pin(async move { Ok(self.store(Stored::Message { agent, message })) })
         }
 
-        fn sub_agent_start<'a>(&'a self, start: &'a SubAgentStart) -> StoreFuture<'a, u64> {
-            Box::pin(async move { Ok(self.store(Stored::SubAgentStart(start.clone()))) })
+        fn sub_agent_start<'a>(
+            &'a self,
+            start: &'a SubAgentStart,
+        ) -> StoreFuture<'a, SubAgentStarted> {
+            Box::pin(async move {
+                let mut context = Vec::new();
+                if let Some(endpoint) = &start.parent_context {
+                    let stored = self.stored();
+                    for entry in &stored {
+                        if let Stored::Message {
+                            agent: AgentId::Main,
+                            message,
+                        } = entry
+                        {
+                            context.push(message.clone());
+                            if message.id() == endpoint {
+                                break;
+                            }
+                        }
+                    }
+                    context.push(crate::inherited_context_boundary());
+                }
+                let seq = self.store(Stored::SubAgentStart(start.clone()));
+                Ok(SubAgentStarted { seq, context })
+            })
         }
 
         fn sub_agent_end<'a>(

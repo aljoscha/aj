@@ -740,6 +740,7 @@ mod tests {
             None,
             true,
             &spawn_settings(),
+            false,
         )
         .unwrap();
         log.append(

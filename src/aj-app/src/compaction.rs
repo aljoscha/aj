@@ -14,6 +14,61 @@ use aj_session::Journal;
 use aj_session::compaction as planning;
 use tokio_util::sync::CancellationToken;
 
+/// Child context maintenance runs inside the runtime turn, including initial
+/// foreground/background runs, before a failure can end their assignment.
+pub(crate) fn child_context_policy(
+    journal: Journal,
+    policy: impl Fn() -> crate::turn::TurnPolicy + Send + Sync + 'static,
+) -> aj_agent::hooks::ContextManagementHook {
+    std::sync::Arc::new(move |agent, pressure, cancel| {
+        let journal = journal.clone();
+        let policy = policy();
+        Box::pin(async move {
+            let overflow = pressure == aj_agent::hooks::ContextPressure::Overflow;
+            if overflow && !policy.recover_overflow {
+                return Ok(false);
+            }
+            if !overflow {
+                if agent.model_info().context_window == 0 {
+                    return Ok(false);
+                }
+                let Some(threshold) = policy.auto_threshold else {
+                    return Ok(false);
+                };
+                // The store's projection knows whether a retained usage anchor
+                // predates the last checkpoint. It must not trigger on stale usage.
+                let read = journal.lock().await.branch_read(agent.agent_id());
+                let target = agent.agent_id();
+                let present = agent.notification_presenter();
+                let tokens = tokio::task::spawn_blocking(move || {
+                    let read = read.read()?;
+                    Ok::<_, aj_session::SessionError>(
+                        read.model_branch(target).map_or(0, |branch| {
+                            planning::estimate_branch_context(&branch, present).tokens
+                        }),
+                    )
+                })
+                .await
+                .map_err(|error| TurnError::Fatal(Box::new(error)))?
+                .map_err(|error| TurnError::Fatal(Box::new(error)))?;
+                if !planning::should_compact(tokens, agent.model_info().context_window, threshold) {
+                    return Ok(false);
+                }
+            }
+            let reason = if overflow {
+                CompactionReason::Overflow
+            } else {
+                CompactionReason::Threshold
+            };
+            let outcome =
+                run_compaction(agent, &journal, reason, None, policy.keep_recent, cancel).await;
+            let reduced = matches!(outcome, CompactionOutcome::Compacted { .. });
+            outcome.into_turn_result()?;
+            Ok(reduced)
+        })
+    })
+}
+
 /// Upper bound on summary output tokens, clamped against the model's
 /// own `max_tokens`.
 const SUMMARY_OUTPUT_CAP: u64 = 8192;
@@ -61,6 +116,8 @@ pub enum CompactionOutcome {
     /// Compaction failed. History was not replaced, and the error was emitted
     /// for persistence and display.
     Failed(String),
+    /// Storage or runtime integrity failed. No further inference is safe.
+    Fatal(aj_agent::BoxError),
 }
 
 /// A failed compaction is not a failed inference of a turn. The turn
@@ -77,6 +134,7 @@ impl CompactionOutcome {
             Self::Compacted { .. } | Self::NothingToDo => Ok(()),
             Self::Canceled => Err(TurnError::Aborted),
             Self::Failed(error) => Err(TurnError::Recoverable(Box::new(CompactionFailure(error)))),
+            Self::Fatal(error) => Err(TurnError::Fatal(error)),
         }
     }
 }
@@ -109,42 +167,41 @@ pub async fn run_compaction(
     // branch's, so the read is of the model context and of those. It is
     // planned under the log lock and run off it: the agent is idle, so
     // nothing is appended to its thread meanwhile.
+    let target = agent.agent_id();
     let present = agent.notification_presenter();
     let read = {
         let log = journal.lock().await;
-        let read = log.branch_read(AgentId::Main).with_user_messages();
+        let read = log.branch_read(target).with_user_messages();
         log.head().is_some().then_some(read)
     };
-    let plan = match read {
+    let planned = match read {
         Some(read) => match tokio::task::spawn_blocking(move || read.read()).await {
-            Ok(Ok(read)) => Ok(read.agent_branch(AgentId::Main).and_then(|branch| {
+            Ok(Ok(read)) => read.model_branch(target).and_then(|branch| {
                 let plan = planning::prepare_compaction(&branch, keep_recent_tokens, present)?;
                 Some((plan, branch))
-            })),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(error.to_string()),
+            }),
+            Ok(Err(error)) => return CompactionOutcome::Fatal(Box::new(error)),
+            Err(error) => return CompactionOutcome::Fatal(Box::new(error)),
         },
-        None => Ok(None),
+        None => None,
     };
-    // The branch is kept to estimate what the checkpoint leaves, once its
-    // summary is written.
-    let (plan, branch) = match plan {
-        Ok(Some(planned)) => planned,
-        Ok(None) => return finish_nothing(agent, reason, keep_recent_tokens).await,
-        Err(error) => return finish_failed(journal, reason, 0, error).await,
+    let Some((plan, branch)) = planned else {
+        return finish_nothing(agent, reason, keep_recent_tokens).await;
     };
 
     match agent.admit_goal_inference(cancel.clone()).await {
         Ok(()) => {}
         Err(TurnError::Aborted) => return finish_canceled(agent).await,
+        Err(TurnError::Fatal(error)) => return CompactionOutcome::Fatal(error),
         Err(err) => {
-            return finish_failed(journal, reason, plan.tokens_before, err.to_string()).await;
+            return finish_failed(journal, target, reason, plan.tokens_before, err.to_string())
+                .await;
         }
     }
 
     agent
         .emit_event(AgentEvent::CompactionStart {
-            agent_id: AgentId::Main,
+            agent_id: agent.agent_id(),
         })
         .await;
 
@@ -181,14 +238,22 @@ pub async fn run_compaction(
             match summary_text(&message) {
                 Ok(text) => text,
                 Err(error) => {
-                    return finish_failed(journal, reason, plan.tokens_before, error.to_string())
-                        .await;
+                    return finish_failed(
+                        journal,
+                        target,
+                        reason,
+                        plan.tokens_before,
+                        error.to_string(),
+                    )
+                    .await;
                 }
             }
         }
         Err(TurnError::Aborted) => return finish_canceled(agent).await,
+        Err(TurnError::Fatal(error)) => return CompactionOutcome::Fatal(error),
         Err(err) => {
-            return finish_failed(journal, reason, plan.tokens_before, err.to_string()).await;
+            return finish_failed(journal, target, reason, plan.tokens_before, err.to_string())
+                .await;
         }
     };
 
@@ -215,6 +280,7 @@ pub async fn run_compaction(
                     Err(error) => {
                         return finish_failed(
                             journal,
+                            target,
                             reason,
                             plan.tokens_before,
                             error.to_string(),
@@ -226,8 +292,10 @@ pub async fn run_compaction(
             Err(TurnError::Aborted) => {
                 return finish_canceled(agent).await;
             }
+            Err(TurnError::Fatal(error)) => return CompactionOutcome::Fatal(error),
             Err(err) => {
-                return finish_failed(journal, reason, plan.tokens_before, err.to_string()).await;
+                return finish_failed(journal, target, reason, plan.tokens_before, err.to_string())
+                    .await;
             }
         };
         summary = format!("{summary}\n\n---\n\n**Turn context (split turn):**\n\n{prefix}");
@@ -257,7 +325,7 @@ pub async fn run_compaction(
                 return Ok(None);
             }
             log.append_compaction(
-                AgentId::Main,
+                target,
                 summary.clone(),
                 plan.first_kept_entry_id.clone(),
                 plan.retained_user_entry_ids.clone(),
@@ -268,8 +336,8 @@ pub async fn run_compaction(
             )?;
             // What the checkpoint leaves is small, so it is read in
             // place: the agent is reseeded in the step that commits.
-            let read = log.branch(AgentId::Main)?;
-            let branch = read.agent_branch(AgentId::Main);
+            let read = log.branch(target)?;
+            let branch = read.model_branch(target);
             let branch = branch.expect("head exists after append");
             let mut messages = branch.agent_messages();
             // Drop a trailing failed-assistant message. The log records the
@@ -289,9 +357,7 @@ pub async fn run_compaction(
     match committed {
         Ok(Some(())) => {}
         Ok(None) => return finish_canceled(agent).await,
-        Err(err) => {
-            return finish_failed(journal, reason, tokens_before, err.to_string()).await;
-        }
+        Err(err) => return CompactionOutcome::Fatal(Box::new(err)),
     }
 
     CompactionOutcome::Compacted {
@@ -330,7 +396,7 @@ fn trim_trailing_failed_assistant(messages: &mut Vec<AgentMessage>) {
 async fn emit_progress(agent: &Agent, phase: CompactionPhase) {
     agent
         .emit_event(AgentEvent::CompactionProgress {
-            agent_id: AgentId::Main,
+            agent_id: agent.agent_id(),
             phase,
         })
         .await;
@@ -383,7 +449,7 @@ async fn finish_nothing(
         );
         agent
             .emit_event(AgentEvent::Notice {
-                agent_id: AgentId::Main,
+                agent_id: agent.agent_id(),
                 text,
             })
             .await;
@@ -396,17 +462,18 @@ async fn finish_nothing(
 /// tells every reader that the compaction ended.
 async fn finish_failed(
     journal: &Journal,
+    target: AgentId,
     reason: CompactionReason,
     tokens_before: u64,
     error: String,
 ) -> CompactionOutcome {
     let stored = journal
-        .compaction_failed(AgentId::Main, reason, tokens_before, &error)
+        .compaction_failed(target, reason, tokens_before, &error)
         .await;
-    if let Err(err) = stored {
-        tracing::warn!("failed to record a failed compaction: {err}");
+    match stored {
+        Ok(_) => CompactionOutcome::Failed(error),
+        Err(err) => CompactionOutcome::Fatal(Box::new(err)),
     }
-    CompactionOutcome::Failed(error)
 }
 
 /// Announce the end of a cancelled compaction, which wrote nothing, so a
@@ -414,7 +481,7 @@ async fn finish_failed(
 async fn finish_canceled(agent: &Agent) -> CompactionOutcome {
     agent
         .emit_event(AgentEvent::CompactionEnd {
-            agent_id: AgentId::Main,
+            agent_id: agent.agent_id(),
         })
         .await;
     CompactionOutcome::Canceled
@@ -426,6 +493,58 @@ mod tests {
 
     use super::*;
     use aj_models::types::{AssistantMessage, ToolCall, UserMessage};
+
+    #[tokio::test]
+    async fn a_refused_checkpoint_is_fatal_and_never_reseeds() {
+        use crate::test_support::{build_test_agent, finalized_text_message, scripted_run_config};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = aj_session::ProjectSessions::new(dir.path().join("sessions"));
+        let config = scripted_run_config(vec![
+            finalized_text_message(&"old work ".repeat(2000)),
+            finalized_text_message("recent work"),
+            finalized_text_message("summary"),
+        ]);
+        let (mut agent, log, journal) = build_test_agent(&store, &config);
+        agent
+            .prompt("earlier".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        agent
+            .prompt("latest".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        let before = serde_json::to_value(agent.messages()).unwrap();
+        let fault_log = Arc::clone(&log);
+        let _fault = agent.subscribe(Arc::new(move |event| {
+            let log = Arc::clone(&fault_log);
+            Box::pin(async move {
+                if matches!(
+                    event,
+                    AgentEvent::CompactionProgress {
+                        phase: CompactionPhase::Saving,
+                        ..
+                    }
+                ) {
+                    aj_session::fail_sqlite_commits(&mut *log.lock().await);
+                }
+            })
+        }));
+        let outcome = run_compaction(
+            &mut agent,
+            &journal,
+            CompactionReason::Manual,
+            None,
+            100,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            outcome.into_turn_result(),
+            Err(TurnError::Fatal(_))
+        ));
+        assert_eq!(serde_json::to_value(agent.messages()).unwrap(), before);
+        assert_eq!(log.lock().await.stats().unwrap().compactions, 0);
+    }
 
     #[tokio::test]
     async fn compaction_keeps_original_requests_across_repeated_compaction_and_session_resume() {

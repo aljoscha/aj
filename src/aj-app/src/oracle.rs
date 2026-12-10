@@ -50,7 +50,7 @@ pub(crate) fn child_config(
     let mut child_tools = builtin_tools_for_model(
         &builtin_tool_options(config, tasks_dir),
         &config.disabled_tools,
-        model.model_info.family.as_deref(),
+        &model.model_info,
     );
     // No tool that runs a child agent, as for any sub-agent, and none that
     // edits a file, which is what makes the Oracle read-only.

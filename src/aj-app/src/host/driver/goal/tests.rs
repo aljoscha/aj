@@ -113,7 +113,7 @@ fn the_driver_counts_what_the_log_sums() {
     log.append(main, said(1000)).unwrap();
     log.append(main, record("g", GoalStatus::Active)).unwrap();
     let spawning = log.append(main, said(5)).unwrap().id;
-    log.append_subagent_spawn(1, spawning, "task", "agent", None, false, &settings)
+    log.append_subagent_spawn(1, spawning, "task", "agent", None, false, &settings, false)
         .unwrap();
     log.append(sub, prompt()).unwrap();
     log.append(sub, said(8)).unwrap();

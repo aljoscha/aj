@@ -60,6 +60,8 @@ pub fn scripted_model_info() -> ModelInfo {
         base_url: "scripted://internal".to_string(),
         reasoning: false,
         reasoning_options: Vec::new(),
+        // Host delegation fixtures exercise inherited-context models.
+        inherit_parent_context: true,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: Vec::new(),
@@ -199,8 +201,9 @@ pub fn sub_agent_turn() -> Vec<AssistantMessage> {
 /// A request a [`HeldProvider`] handed to its test instead of answering it.
 pub struct Inference {
     pub context: Context,
-    /// The prompt-cache key the request carries.
+    /// The agent's correlation identity (historically also its cache key).
     pub cache_key: Option<String>,
+    pub prompt_cache_key: Option<String>,
     /// What the agent that asked reads. It carries only what the test pushes.
     pub stream: AssistantMessageEventStream,
     /// The cancellation of the turn that asked.
@@ -370,6 +373,7 @@ impl Provider for HeldProvider {
                 .send(Inference {
                     context: context.clone(),
                     cache_key: options.base.session_id.clone(),
+                    prompt_cache_key: options.base.effective_prompt_cache_key().map(str::to_owned),
                     stream: stream.clone(),
                     cancel: options.base.cancel.clone().expect("turn cancellation"),
                     _end: source.is_some().then(|| EndsOnDrop(stream.clone())),
@@ -895,6 +899,7 @@ impl Sent {
     /// tool call `call_id` of the main agent.
     pub fn spawn(child: AgentId, call_id: &str, start: SpawnOf) -> Self {
         let spawn = LogEntryKind::SubAgentSpawn {
+            inherit_context: false,
             task: start.task,
             tool_name: start.tool_name,
             call_id: Some(call_id.to_string()),
@@ -2044,6 +2049,7 @@ mod tests {
         }
         host.message(&mut chat, AgentId::Main, delegating("call-agent"));
         let spawn = LogEntryKind::SubAgentSpawn {
+            inherit_context: false,
             task: "look into it".to_string(),
             tool_name: "agent".into(),
             call_id: Some("call-agent".into()),

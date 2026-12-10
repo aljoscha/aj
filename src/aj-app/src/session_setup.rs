@@ -708,7 +708,7 @@ pub fn agent_parts(config: &Config, run: &RunConfigSnapshot) -> AgentParts {
     let mut tools = builtin_tools_for_model(
         &builtin_tool_options(config, run.tasks_dir.as_deref()),
         &config.disabled_tools,
-        run.main.model_info.family.as_deref(),
+        &run.main.model_info,
     );
     crate::oracle::configure_tool(&mut tools, config, run);
     let include_skills = tools.iter().any(|tool| tool.name == "read_file");

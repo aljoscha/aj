@@ -868,6 +868,7 @@ async fn restore_context(root: &TempDir, url: String) -> RestoreContext {
         reasoning_options: vec![ReasoningOption::Effort {
             values: vec![ThinkingLevel::Low, ThinkingLevel::High],
         }],
+        inherit_parent_context: false,
         supports_verbosity: true,
         default_verbosity: None,
         max_tokens: 4096,

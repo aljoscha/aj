@@ -35,6 +35,7 @@ fn model() -> ModelInfo {
         base_url: "https://openrouter.ai/api/v1".into(),
         reasoning: true,
         reasoning_options: Vec::new(),
+        inherit_parent_context: false,
         supports_verbosity: false,
         default_verbosity: None,
         speed_modes: Vec::new(),

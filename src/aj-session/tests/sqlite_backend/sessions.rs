@@ -135,7 +135,7 @@ pub fn a_long_uncompacted_session(store: &ProjectSessions, helper: bool) -> Stri
                 speed: "default".into(),
                 verbosity: "default".into(),
             };
-            log.append_subagent_spawn(1, head, "help", "agent", None, true, &settings)
+            log.append_subagent_spawn(1, head, "help", "agent", None, true, &settings, false)
                 .unwrap();
             sub(&mut log, Message::User(UserMessage::text("help")));
         }
@@ -246,8 +246,10 @@ pub fn a_generated_session(log: &mut SessionLog, seed: u64) -> Vec<String> {
                 spawned += 1;
                 let head = log.head().cloned().unwrap();
                 let task = format!("task {spawned}");
-                log.append_subagent_spawn(spawned, head, &task, "agent", None, true, &settings)
-                    .unwrap();
+                log.append_subagent_spawn(
+                    spawned, head, &task, "agent", None, true, &settings, false,
+                )
+                .unwrap();
                 sub(log, spawned, Message::User(UserMessage::text(task)));
                 running.push((spawned, None));
             }

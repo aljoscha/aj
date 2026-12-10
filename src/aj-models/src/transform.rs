@@ -537,6 +537,7 @@ mod tests {
             base_url: "https://example.test".into(),
             reasoning: false,
             reasoning_options: Vec::new(),
+            inherit_parent_context: false,
             supports_verbosity: false,
             default_verbosity: None,
             speed_modes: Vec::new(),

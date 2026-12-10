@@ -364,6 +364,7 @@ impl CodeMode {
         tool: Tool,
         call_id: &str,
         input: Value,
+        parent_context: Option<String>,
     ) -> Result<ToolOutcome, BoxError> {
         self.shared.check_store()?;
         let response = match tool {
@@ -400,6 +401,7 @@ impl CodeMode {
                         Arc::new(Delegate {
                             shared: Arc::clone(&self.shared),
                             closed: closed.clone(),
+                            parent_context,
                         }),
                         None,
                     )
@@ -641,6 +643,7 @@ impl Shared {
 }
 
 struct Delegate {
+    parent_context: Option<String>,
     shared: Arc<Shared>,
     closed: CancellationToken,
 }
@@ -700,12 +703,13 @@ impl protocol::CodeModeSessionDelegate for Delegate {
     ) -> protocol::ToolInvocationFuture<'a> {
         Box::pin(async move {
             self.shared.check_store()?;
-            let runner = self
+            let mut runner = self
                 .shared
                 .runner
                 .read()
                 .expect("code mode runner lock poisoned")
                 .clone();
+            runner.context.parent_context = self.parent_context.clone();
             let name = invocation.tool_name.name;
             if !runner.tools.get(&name).is_some_and(|tool| {
                 tool.code_mode_exposure == crate::tool::CodeModeExposure::Nested

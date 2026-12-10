@@ -3,6 +3,7 @@
 
 mod cancelled_turns;
 mod cost_aggregation;
+mod inherited_cache;
 mod openai_stream_terminals;
 mod outbound;
 mod priced_exits;

@@ -592,6 +592,7 @@ fn assemble_catalog(mut models: Vec<ModelInfo>, source: &str) -> Catalog {
 /// catalog metadata. Shared by the full refresh and the models.dev-only
 /// seed build; does not splice the Codex seed.
 fn finalize_catalog(mut models: Vec<ModelInfo>, source: &str) -> Catalog {
+    crate::registry::apply_agent_context_defaults(&mut models);
     // Stable sort: provider then id. Catalog ordering should not depend
     // on HashMap iteration order, otherwise diffs against the seed are
     // noisy.
@@ -923,6 +924,7 @@ fn map_model(fixed: &ProviderFixedValues, id: &str, m: &RawModel) -> ModelInfo {
         base_url: fixed.base_url.to_string(),
         reasoning: m.reasoning.unwrap_or(false),
         reasoning_options: reasoning_options_from_models_dev(m.reasoning_options.as_deref()),
+        inherit_parent_context: false,
         // `supports_verbosity` is not in models.dev. The
         // OpenAI gpt-5 family on the Responses wire honours
         // `text.verbosity`; older OpenAI models and other providers
@@ -969,6 +971,7 @@ fn map_openrouter_model(m: &OpenRouterModel, family: Option<String>) -> ModelInf
         base_url: OPENROUTER_BASE_URL.to_string(),
         reasoning: m.supported_parameters.iter().any(|p| p == "reasoning"),
         reasoning_options: reasoning_options_from_openrouter(m.reasoning.as_ref()),
+        inherit_parent_context: false,
         // OpenRouter publishes per-model accepted params; `"verbosity"`
         // there means the model honours OpenAI's `text.verbosity`.
         supports_verbosity: m.supported_parameters.iter().any(|p| p == "verbosity"),
@@ -1258,6 +1261,30 @@ mod tests {
         update_codex_speed_metadata(&mut models, &body.to_string(), &[]).unwrap();
         assert_eq!(models[0].default_speed, Some(Speed::Named("turbo".into())));
         assert!(models[0].speed_modes[0].cost.is_none());
+    }
+
+    #[test]
+    fn refresh_persists_model_specific_delegation_defaults() {
+        let body = serde_json::json!({"openai": {"id":"openai", "models": {
+            "gpt-6.2-sol": {"id":"gpt-6.2-sol", "name":"Sol", "tool_call":true},
+            "gpt-5.5": {"id":"gpt-5.5", "name":"GPT", "tool_call":true}
+        }}});
+        let catalog = build_catalog_from_json(&body.to_string(), None).unwrap();
+        for (provider, id, expected) in [
+            ("openai", "gpt-6.2-sol", true),
+            ("openai-codex", "gpt-6.2-astra", true),
+            ("openai", "gpt-5.5", false),
+        ] {
+            let model = catalog
+                .models
+                .iter()
+                .find(|m| m.provider == provider && m.id == id)
+                .unwrap();
+            assert_eq!(model.inherit_parent_context, expected);
+            let restored: ModelInfo =
+                serde_json::from_value(serde_json::to_value(model).unwrap()).unwrap();
+            assert_eq!(restored.inherit_parent_context, expected);
+        }
     }
 
     #[test]

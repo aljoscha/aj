@@ -557,6 +557,7 @@ mod tests {
                 None,
                 false,
                 &settings,
+                false,
             )
             .expect("spawn root")
             .id;

@@ -172,7 +172,7 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
     resume(&revived, &session, 1, "what did you find?").await;
     let inference = next(&mut requests).await;
     assert_eq!(
-        said(&inference),
+        &said(&inference)[3..],
         [
             "look into it",
             "the sub found nothing",
@@ -185,6 +185,10 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
         Some(system_prompt.as_str())
     );
     assert_eq!(inference.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        inference.prompt_cache_key.as_deref(),
+        Some(session.as_str())
+    );
     let tools: Vec<_> = inference
         .context
         .tools
@@ -192,7 +196,7 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
         .map(|tool| &tool.name)
         .collect();
     assert!(
-        tools.iter().any(|name| *name == "bash") && !tools.iter().any(|name| *name == "agent"),
+        tools.iter().any(|name| *name == "bash") && tools.iter().any(|name| *name == "agent"),
         "a sub-agent's tools: {tools:?}"
     );
     inference.answer(finalized_text_message("nothing, as I said"));
@@ -205,7 +209,7 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
     // The next prompt goes to the agent that was built.
     resume(&revived, &session, 1, "sure?").await;
     let inference = next(&mut requests).await;
-    assert_eq!(said(&inference).len(), 5, "{:?}", said(&inference));
+    assert_eq!(said(&inference).len(), 8, "{:?}", said(&inference));
     inference.answer(finalized_text_message("sure"));
     sub_idle(&revived, &mut client, 1).await;
     revived.host.shutdown().await;
@@ -355,7 +359,7 @@ async fn a_sub_agent_is_prompted_after_a_head_switch_away_and_back() {
     resume(&revived, &session, 1, "still there?").await;
     let inference = next(&mut requests).await;
     assert_eq!(
-        said(&inference),
+        &said(&inference)[3..],
         [
             "look into it",
             "the sub found nothing",
@@ -434,7 +438,8 @@ async fn a_sub_agents_queued_message_survives_a_reopen() {
         said.last().map(String::as_str),
         Some("also check the logs\ngo on")
     );
-    assert_eq!(said.first().map(String::as_str), Some("look into it"));
+    assert_eq!(said.first().map(String::as_str), Some("delegate it"));
+    assert!(said.contains(&"look into it".to_owned()));
     inference.answer(finalized_text_message("checked"));
     sub_idle(&revived, &mut client, 1).await;
     assert_eq!(queued(&handles), "");
@@ -554,7 +559,7 @@ async fn background_run() -> (Harness, String, Inference) {
     // The parent's next inference and the sub-agent's first, in either
     // order. The parent's turn ends and the sub-agent's stays open.
     let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let parents = |inference: &Inference| said(inference).contains(&"kick it off".to_string());
+    let parents = |inference: &Inference| inference.cache_key.as_deref() == Some(session.as_str());
     let (parent, running) = if parents(&first) {
         (first, second)
     } else {
@@ -1165,7 +1170,8 @@ async fn a_sub_agents_interrupted_turn_waits_for_continue_as_the_main_agents_doe
     command(&fourth, &session, Command::Continue).await;
     let inference = next(&mut requests).await;
     let said = said(&inference);
-    assert_eq!(said.first().map(String::as_str), Some("look into it"));
+    assert_eq!(said.first().map(String::as_str), Some("delegate it"));
+    assert!(said.contains(&"look into it".to_owned()));
     assert!(said.contains(&"what did you find?".to_string()), "{said:?}");
     inference.answer(finalized_text_message("found it"));
     sub_idle(&fourth, &mut client, 1).await;
@@ -1548,59 +1554,63 @@ async fn continue_resumes_foreground_and_background_children_together() {
 
 #[tokio::test]
 async fn continue_recovers_a_spawn_before_its_first_prompt() {
-    let (harness, _) = held();
-    let session = harness.create().await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
-    {
-        let mut log = handles.log.lock().await;
-        let entry = log
-            .append(
-                AgentId::Main,
-                aj_session::LogEntryKind::Message {
-                    message: aj_agent::message::AgentMessage::wire(Message::User(
-                        aj_models::types::UserMessage::text("delegate"),
-                    )),
-                },
+    for inherit in [false, true] {
+        let (harness, _) = held();
+        let session = harness.create().await;
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        {
+            let mut log = handles.log.lock().await;
+            let entry = log
+                .append(
+                    AgentId::Main,
+                    aj_session::LogEntryKind::Message {
+                        message: aj_agent::message::AgentMessage::wire(Message::User(
+                            aj_models::types::UserMessage::text("delegate"),
+                        )),
+                    },
+                )
+                .unwrap();
+            log.append_subagent_spawn(
+                1,
+                entry.id,
+                "original assignment",
+                "agent",
+                None,
+                true,
+                &settings(),
+                inherit,
             )
             .unwrap();
-        log.append_subagent_spawn(
-            1,
-            entry.id,
-            "original assignment",
-            "agent",
-            None,
-            true,
-            &settings(),
-        )
-        .unwrap();
+        }
+        harness.host.shutdown().await;
+        let (revived, mut requests) = held_over(&harness);
+        let handles = revived.host.local_handles(&session).await.unwrap();
+        assert_eq!(
+            handles.journal.turn(AgentId::Sub(1)),
+            aj_session::TurnState::Interrupted
+        );
+        assert!(requests.try_recv().is_err());
+        command(&revived, &session, Command::Continue).await;
+        let first = next(&mut requests).await;
+        let second = next(&mut requests).await;
+        let (child, parent) = if first.cache_key == Some(format!("{session}:sub:1")) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(said(&child).contains(&"original assignment".to_owned()));
+        assert_eq!(said(&child).contains(&"delegate".to_owned()), inherit);
+        parent.answer(finalized_text_message("waiting for child"));
+        child.answer(finalized_text_message("assignment done"));
+        let report = next(&mut requests).await;
+        assert!(
+            said(&report)
+                .iter()
+                .any(|text| text.contains("assignment done"))
+        );
+        report.answer(finalized_text_message("done"));
+        revived.host.shutdown().await;
     }
-    harness.host.shutdown().await;
-    let (revived, mut requests) = held_over(&harness);
-    let handles = revived.host.local_handles(&session).await.unwrap();
-    assert_eq!(
-        handles.journal.turn(AgentId::Sub(1)),
-        aj_session::TurnState::Interrupted
-    );
-    assert!(requests.try_recv().is_err());
-    command(&revived, &session, Command::Continue).await;
-    let first = next(&mut requests).await;
-    let second = next(&mut requests).await;
-    let (child, parent) = if first.cache_key == Some(format!("{session}:sub:1")) {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    assert!(said(&child).contains(&"original assignment".to_owned()));
-    parent.answer(finalized_text_message("waiting for child"));
-    child.answer(finalized_text_message("assignment done"));
-    let report = next(&mut requests).await;
-    assert!(
-        said(&report)
-            .iter()
-            .any(|text| text.contains("assignment done"))
-    );
-    report.answer(finalized_text_message("done"));
-    revived.host.shutdown().await;
 }
 
 /// A run ends in the commit that ends its last turn, so an idle sub-agent
@@ -1895,5 +1905,528 @@ async fn cancelling_manual_compaction_keeps_restored_foreground_assignments() {
     );
     assert_eq!(stored_count(&revived, &session, "sub_agent_end"), 0);
     assert!(requests.try_recv().is_err());
+    revived.host.shutdown().await;
+}
+
+/// The provider boundary sees exactly the frozen prefix, including the spawning
+/// response, and reopening does not import later parent work or compaction.
+#[tokio::test]
+async fn fork_turns_freezes_context_and_reconstructs_it_after_reopen() {
+    for inherit in [true, false] {
+        let (harness, mut requests) = held();
+        let session = harness.create().await;
+        let mut client = Client::attach(&harness.host, &session).await;
+        command(
+            &harness,
+            &session,
+            Command::Prompt {
+                agent: AgentId::Main,
+                content: vec![
+                    Content::text("Do not change the database schema."),
+                    Content::Image(aj_models::types::ImageContent {
+                        data: "aW1hZ2U=".into(),
+                        mime_type: "image/png".into(),
+                    }),
+                ],
+            },
+        )
+        .await;
+        let mut evidence = finalized_text_message("Ruled out a schema change.");
+        evidence.content.push(AssistantContent::Thinking(
+            aj_models::types::ThinkingContent {
+                thinking: String::new(),
+                thinking_signature: Some("opaque-provider-payload".into()),
+                redacted: true,
+            },
+        ));
+        next(&mut requests).await.answer(evidence);
+        client.pump_until_idle().await;
+        harness.prompt(&session, "Investigate the transport.").await;
+        let parent = next(&mut requests).await;
+        let mut args = serde_json::json!({"task": "Check retries."});
+        if !inherit {
+            args["fork_turns"] = serde_json::json!("none");
+        }
+        let spawning = calling("Delegate the retry check.", "fork-call", "agent", args);
+        let mut expected = parent.context.messages.clone();
+        expected.push(Message::Assistant(spawning.clone()));
+        parent.answer(spawning);
+        let child = next(&mut requests).await;
+        assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+        let routing = if inherit {
+            session.clone()
+        } else {
+            format!("{session}:sub:1")
+        };
+        assert_eq!(child.prompt_cache_key.as_deref(), Some(routing.as_str()));
+        if inherit {
+            assert_eq!(
+                serde_json::to_value(&child.context.messages[..expected.len()]).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            assert!(
+                said(&child)
+                    .iter()
+                    .any(|text| text.contains("newly spawned child"))
+            );
+        } else {
+            assert_eq!(said(&child), ["Check retries."]);
+        }
+        let initial = serde_json::to_value(&child.context.messages).unwrap();
+        child.answer(finalized_text_message("Retries checked."));
+        next(&mut requests)
+            .await
+            .answer(finalized_text_message("Parent finished."));
+        client.pump_until_idle().await;
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        {
+            let mut log = handles.log.lock().await;
+            let owned = log
+                .branch(AgentId::Sub(1))
+                .unwrap()
+                .agent_branch(AgentId::Sub(1))
+                .unwrap();
+            assert_eq!(
+                owned.agent_messages().len(),
+                2,
+                "inherited messages are not child-owned"
+            );
+            later_compacted(&mut log);
+        }
+        harness.host.shutdown().await;
+        let (revived, mut requests) = held_over(&harness);
+        let mut client = Client::attach(&revived.host, &session).await;
+        resume(&revived, &session, 1, "Check again.").await;
+        let reopened = next(&mut requests).await;
+        assert_eq!(reopened.prompt_cache_key.as_deref(), Some(routing.as_str()));
+        let prefix = &reopened.context.messages[..initial.as_array().unwrap().len()];
+        assert_eq!(serde_json::to_value(prefix).unwrap(), initial);
+        assert!(
+            !said(&reopened)
+                .iter()
+                .any(|text| text.contains("SUMMARY") || text.contains("Parent finished"))
+        );
+        reopened.answer(finalized_text_message("Checked again."));
+        sub_idle(&revived, &mut client, 1).await;
+        revived.host.shutdown().await;
+    }
+}
+
+/// The initial child turn, not just a user-driven continuation, can compact.
+/// Overflow recovery happens before the assignment can be failed or reported.
+#[tokio::test]
+async fn inherited_children_compact_locally_on_threshold_and_overflow() {
+    for overflow in [false, true] {
+        let (harness, mut requests) = held();
+        {
+            let mut config = harness.config.lock().unwrap();
+            config.auto_compact = true;
+            config.compact_threshold = if overflow { 1.0 } else { 0.25 };
+            config.compact_keep_recent = 100;
+        }
+        let session = harness.create().await;
+        let handles = harness.host.local_handles(&session).await.unwrap();
+        {
+            let mut run = handles.run_config.lock().unwrap();
+            Arc::make_mut(&mut run.main.model_info).context_window = 20_000;
+        }
+        let mut client = Client::attach(&harness.host, &session).await;
+        harness
+            .prompt(&session, "Investigate without changing the schema.")
+            .await;
+        next(&mut requests)
+            .await
+            .answer(finalized_text_message(&"old investigation ".repeat(2000)));
+        client.pump_until_idle().await;
+        harness.prompt(&session, "Delegate the fix.").await;
+        next(&mut requests).await.answer(calling(
+            "Delegate.",
+            "compact-child",
+            "agent",
+            serde_json::json!({"task": "Fix retries without schema changes."}),
+        ));
+        if overflow {
+            let child = next(&mut requests).await;
+            assert!(said(&child).contains(&"Fix retries without schema changes.".into()));
+            let mut error = finalized_text_message("");
+            error.stop_reason = StopReason::Error;
+            error.error = Some(AssistantError::new(
+                ErrorCategory::ContextOverflow,
+                "context window exceeded",
+            ));
+            child.answer(error);
+        }
+        let summary = next(&mut requests).await;
+        assert_eq!(summary.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(
+            summary.context.system_prompt.as_deref(),
+            Some(aj_session::compaction::SUMMARIZATION_SYSTEM_PROMPT)
+        );
+        assert_eq!(stored_count(&harness, &session, "sub_agent_end"), 0);
+        summary.answer(finalized_text_message(
+            "Investigated transport. Do not change the schema.",
+        ));
+        let child = next(&mut requests).await;
+        assert!(
+            said(&child)
+                .iter()
+                .any(|text| text.contains("Investigated transport"))
+        );
+        assert!(said(&child).contains(&"Fix retries without schema changes.".into()));
+        assert!(
+            !said(&child)
+                .iter()
+                .any(|text| text.contains(&"old investigation ".repeat(20)))
+        );
+        child.answer(finalized_text_message("Fixed retries."));
+        let parent = next(&mut requests).await;
+        assert!(
+            said(&parent)
+                .iter()
+                .any(|text| text.contains(&"old investigation ".repeat(20))),
+            "child compaction must not change the parent's context"
+        );
+        parent.answer(finalized_text_message("Done."));
+        client.pump_until_idle().await;
+        let checkpoints: Vec<_> = harness
+            .persistence
+            .read_entries(&session)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| matches!(entry.entry, aj_session::LogEntryKind::Compaction { .. }))
+            .collect();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].agent_id, Some(1));
+        harness.host.shutdown().await;
+        let (revived, mut requests) = held_over(&harness);
+        let mut client = Client::attach(&revived.host, &session).await;
+        resume(&revived, &session, 1, "Verify the fix.").await;
+        let child = next(&mut requests).await;
+        assert!(
+            said(&child)
+                .iter()
+                .any(|text| text.contains("Investigated transport"))
+        );
+        assert!(
+            !said(&child)
+                .iter()
+                .any(|text| text.contains(&"old investigation ".repeat(20)))
+        );
+        assert!(
+            said(&child).contains(&"Investigate without changing the schema.".to_owned()),
+            "the child checkpoint must retain the original parent instruction after reopening: {:?}",
+            said(&child)
+        );
+        child.answer(finalized_text_message("Verified."));
+        sub_idle(&revived, &mut client, 1).await;
+        revived.host.shutdown().await;
+    }
+}
+
+/// Completing an earlier sibling cannot move the snapshot for a later spawn
+/// in the same response, even though its result is already committed.
+#[tokio::test]
+async fn sibling_completion_cannot_move_the_parent_context_endpoint() {
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    handles.agent.lock().await.set_before_tool_call(Some({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Arc::new(move |call, args| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if call.call_id == "second-child" {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                aj_agent::hooks::BeforeToolCallOutcome::Proceed { args }
+            })
+        })
+    }));
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness
+        .prompt(&session, "Compare two independent components.")
+        .await;
+    let mut calls = calling(
+        "Delegate both.",
+        "first-child",
+        "agent",
+        serde_json::json!({"task":"First component."}),
+    );
+    calls.content.push(AssistantContent::ToolCall(ToolCall {
+        id: "second-child".into(),
+        name: "agent".into(),
+        is_raw: false,
+        arguments: serde_json::json!({"task":"Second component."}),
+    }));
+    next(&mut requests).await.answer(calls);
+    bounded("second spawn gated", entered.notified()).await;
+    let first = next(&mut requests).await;
+    let prefix =
+        serde_json::to_value(&first.context.messages[..first.context.messages.len() - 1]).unwrap();
+    first.answer(finalized_text_message(
+        "First sibling report must not leak.",
+    ));
+    frames_until(&mut client.stream, "first report committed", |frame| {
+        placed(std::slice::from_ref(frame)).iter().any(|entry| {
+            matches!(&entry.entry.entry,
+            aj_session::LogEntryKind::Message { message } if matches!(message.as_stored_wire(),
+                Some(Message::ToolResult(result)) if result.tool_call_id == "first-child"))
+        })
+    })
+    .await;
+    release.notify_one();
+    let second = next(&mut requests).await;
+    assert_eq!(
+        serde_json::to_value(&second.context.messages[..second.context.messages.len() - 1])
+            .unwrap(),
+        prefix
+    );
+    assert!(
+        !said(&second)
+            .iter()
+            .any(|text| text.contains("First sibling report"))
+    );
+    second.answer(finalized_text_message("Second component checked."));
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("Both checked."));
+    client.pump_until_idle().await;
+    harness.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_background_child_reports_a_repeated_overflow_without_retrying_again() {
+    let (harness, mut requests) = held();
+    {
+        let mut config = harness.config.lock().unwrap();
+        config.auto_compact = true;
+        config.compact_threshold = 1.0;
+        config.compact_keep_recent = 100;
+    }
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    Arc::make_mut(&mut handles.run_config.lock().unwrap().main.model_info).context_window = 20_000;
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "Prepare evidence.").await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message(&"old investigation ".repeat(2000)));
+    client.pump_until_idle().await;
+    harness.prompt(&session, "Delegate.").await;
+    next(&mut requests).await.answer(calling(
+        "Delegate.",
+        "background-overflow",
+        "agent",
+        serde_json::json!({"task":"Check retries.", "run_in_background":true}),
+    ));
+    let first = next(&mut requests).await;
+    let second = next(&mut requests).await;
+    let (parent, child) = if first.cache_key.as_deref() == Some(session.as_str()) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    parent.answer(finalized_text_message("Child is working."));
+    let overflow = || {
+        let mut message = finalized_text_message("");
+        message.stop_reason = StopReason::Error;
+        message.error = Some(AssistantError::new(
+            ErrorCategory::ContextOverflow,
+            "context window exceeded",
+        ));
+        message
+    };
+    child.answer(overflow());
+    let summary = next(&mut requests).await;
+    assert_eq!(
+        summary.context.system_prompt.as_deref(),
+        Some(aj_session::compaction::SUMMARIZATION_SYSTEM_PROMPT)
+    );
+    summary.answer(finalized_text_message("Evidence summarized."));
+    let retry = next(&mut requests).await;
+    assert_eq!(retry.cache_key, Some(format!("{session}:sub:1")));
+    assert!(
+        said(&retry)
+            .iter()
+            .any(|text| text.contains("Evidence summarized"))
+    );
+    retry.answer(overflow());
+    let report = next(&mut requests).await;
+    assert_eq!(
+        report.cache_key.as_deref(),
+        Some(session.as_str()),
+        "the child must not infer a third time"
+    );
+    assert!(
+        said(&report)
+            .iter()
+            .any(|text| text.contains("context window exceeded"))
+    );
+    assert_eq!(stored_count(&harness, &session, "compaction"), 1);
+    assert_eq!(stored_count(&harness, &session, "sub_agent_end"), 1);
+    report.answer(finalized_text_message("Reported child failure."));
+    client.pump_until_idle().await;
+    harness.host.shutdown().await;
+}
+
+/// Model changes rebuild both the model-visible default and its implementation.
+/// Explicit choices remain available for either kind of model.
+#[tokio::test]
+async fn delegation_defaults_follow_the_selected_model_and_persist_the_resolved_choice() {
+    let registry = aj_models::registry::ModelRegistry::load(None);
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let mut client = Client::attach(&harness.host, &session).await;
+    let cases = [
+        ("openai", "gpt-6.2-sol", None, true),
+        ("anthropic", "claude-sonnet-4-6", None, false),
+        ("openai-codex", "gpt-6.2-astra", Some("none"), false),
+        ("anthropic", "claude-sonnet-4-6", Some("all"), true),
+        ("openai", "gpt-6.2-sol", None, true),
+    ];
+    for (index, (provider, id, choice, expected)) in cases.into_iter().enumerate() {
+        let model = registry.get(provider, id).unwrap().clone();
+        let advertised = if model.inherit_parent_context {
+            "all"
+        } else {
+            "none"
+        };
+        {
+            let mut run = handles.run_config.lock().unwrap();
+            run.main.model_key = (model.provider.clone(), model.id.clone());
+            run.main.model_info = Arc::new(model);
+        }
+        let prompt = format!("Parent constraint for model selection {index}.");
+        harness.prompt(&session, &prompt).await;
+        let parent = next(&mut requests).await;
+        let tool = parent
+            .context
+            .tools
+            .iter()
+            .find(|tool| tool.name == "agent")
+            .unwrap();
+        assert_eq!(
+            tool.parameters["properties"]["fork_turns"]["default"],
+            advertised
+        );
+        assert!(
+            tool.parameters["properties"]["fork_turns"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("Defaults to `{advertised}`"))
+        );
+        let mut args = serde_json::json!({"task":"Check the component."});
+        if let Some(choice) = choice {
+            args["fork_turns"] = serde_json::json!(choice);
+        }
+        parent.answer(calling(
+            "Delegate.",
+            &format!("delegate-{index}"),
+            "agent",
+            args,
+        ));
+        let child = next(&mut requests).await;
+        assert_eq!(
+            said(&child).contains(&prompt),
+            expected,
+            "{provider}/{id}, {choice:?}"
+        );
+        child.answer(finalized_text_message("Checked."));
+        next(&mut requests)
+            .await
+            .answer(finalized_text_message("Done."));
+        client.pump_until_idle().await;
+        let records = harness.persistence.read_entries(&session).unwrap();
+        let inherited = records.iter().rev().find_map(|entry| match entry.entry {
+            aj_session::LogEntryKind::SubAgentSpawn {
+                inherit_context, ..
+            } => Some(inherit_context),
+            _ => None,
+        });
+        assert_eq!(inherited, Some(expected));
+    }
+    harness.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn child_model_overrides_and_incompatible_reopen_do_not_share_parent_cache_routing() {
+    let (harness, mut requests) = held();
+    let session = harness.create().await;
+    let handles = harness.host.local_handles(&session).await.unwrap();
+    let mut client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "Delegate.").await;
+    next(&mut requests).await.answer(calling(
+        "Delegate.",
+        "spawn",
+        "agent",
+        serde_json::json!({"task":"Check."}),
+    ));
+    let child = next(&mut requests).await;
+    assert_eq!(child.prompt_cache_key.as_deref(), Some(session.as_str()));
+    child.answer(finalized_text_message("Checked."));
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("Done."));
+    client.pump_until_idle().await;
+    {
+        let mut bundle = handles.run_config.lock().unwrap().main.clone();
+        Arc::make_mut(&mut bundle.model_info).id = "another-model".into();
+        // A bundle swap must not accidentally carry an earlier routing hint.
+        bundle.stream_options.prompt_cache_key = Some(session.clone());
+        handles.sub_overrides.lock().unwrap().insert(
+            1,
+            aj_app::session::SubAgentOverrides {
+                bundle: Some((
+                    bundle.provider,
+                    bundle.model_info,
+                    bundle.stream_options,
+                    ("scripted".into(), "another-model".into()),
+                )),
+                ..Default::default()
+            },
+        );
+    }
+    resume(&harness, &session, 1, "Use the new model.").await;
+    let changed = next(&mut requests).await;
+    assert_eq!(changed.prompt_cache_key, Some(format!("{session}:sub:1")));
+    assert!(
+        changed
+            .context
+            .tools
+            .iter()
+            .any(|tool| tool.name == "agent"),
+        "declarations remain separate from execution rights"
+    );
+    changed.answer(finalized_text_message("Checked again."));
+    sub_idle(&harness, &mut client, 1).await;
+    harness.host.shutdown().await;
+
+    let (revived, mut requests) = held_over(&harness);
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    // A host without the original model resolves the child to its current bundle.
+    Arc::make_mut(&mut handles.run_config.lock().unwrap().main.model_info).id =
+        "another-model".into();
+    let mut client = Client::attach(&revived.host, &session).await;
+    resume(
+        &revived,
+        &session,
+        1,
+        "Continue with the replacement model.",
+    )
+    .await;
+    let reopened = next(&mut requests).await;
+    assert_eq!(reopened.prompt_cache_key, Some(format!("{session}:sub:1")));
+    assert!(
+        said(&reopened).contains(&"Delegate.".to_owned()),
+        "incompatibility changes cache routing, not inherited history"
+    );
+    reopened.answer(finalized_text_message("Continued."));
+    sub_idle(&revived, &mut client, 1).await;
     revived.host.shutdown().await;
 }

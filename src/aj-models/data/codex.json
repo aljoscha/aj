@@ -66,7 +66,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -128,7 +129,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -190,7 +192,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -282,7 +285,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -374,7 +378,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -437,7 +442,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -509,7 +515,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -632,7 +639,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,
@@ -694,7 +702,8 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000
+      "max_tokens": 128000,
+      "inherit_parent_context": true
     },
     {
       "supports_tools": true,

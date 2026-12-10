@@ -977,6 +977,7 @@ esac
             &'a mut self,
             task: String,
             mode: aj_agent::tool::SpawnMode,
+            fork_turns: aj_agent::tool::ForkTurns,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
@@ -985,7 +986,7 @@ esac
                     + 'a,
             >,
         > {
-            self.inner.spawn_agent(task, mode)
+            self.inner.spawn_agent(task, mode, fork_turns)
         }
 
         fn emit_update<'a>(
