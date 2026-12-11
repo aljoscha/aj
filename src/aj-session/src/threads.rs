@@ -257,20 +257,15 @@ impl Threads {
         Some(last)
     }
 
-    /// The newest of the main agent's threads that hold no entry of its
-    /// yet and that `waits` says hold pending work: one created for an
-    /// input that has not become a message. [`Self::last_main`] never
-    /// answers such a thread.
-    pub(crate) fn unstarted_main(
-        &self,
-        first_is_main: bool,
-        waits: impl Fn(ThreadId) -> bool,
-    ) -> Option<usize> {
-        self.threads.iter().rposition(|thread| {
-            thread.owner == AgentId::Main
-                && !thread.holds_main_entry(first_is_main)
-                && thread.id.is_some_and(&waits)
-        })
+    /// The original stored Main thread, even if its first input has not
+    /// become a message. Legacy sessions can start with a sub-agent.
+    pub(crate) fn original_main(&self) -> Option<usize> {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.owner == AgentId::Main && thread.id.is_some())
+            .min_by_key(|(_, thread)| thread.id)
+            .map(|(index, _)| index)
     }
 
     /// The thread of every sub-agent's run on `path`, by sub-agent

@@ -149,6 +149,8 @@ const ID_TAG_GAP: usize = 1;
 pub(crate) enum RowStatus {
     /// The peer cannot reach the host this session lives on.
     Unreachable,
+    /// A turn was cut short and needs the user's attention.
+    Interrupted,
     /// An agent, compaction, or background task is running in the session.
     Working,
     /// Idle, and it has produced output since the user last looked at it.
@@ -185,7 +187,7 @@ impl RowStatus {
         match self {
             RowStatus::Unreachable => "!",
             RowStatus::Working => "*",
-            RowStatus::Unseen => "•",
+            RowStatus::Interrupted | RowStatus::Unseen => "•",
             RowStatus::Idle => " ",
         }
     }
@@ -254,9 +256,9 @@ impl SidebarRow {
 
     /// Whether the per-group cap may hold this row back (see [`GROUP_CAP`]).
     ///
-    /// The four exemptions are the strip's standing promises, read off the two
+    /// The exemptions are the strip's standing promises, read off the two
     /// axes a row already encodes: the working set (focused, attached) and
-    /// what the session is doing (working, unseen output).
+    /// what the session is doing (working, interrupted, unseen output).
     ///
     /// A row on a host the peer cannot reach is boring, which is deliberate:
     /// its glyph says the peer cannot answer for it at all, so there is no
@@ -266,7 +268,10 @@ impl SidebarRow {
     fn boring(&self) -> bool {
         !self.focused
             && !self.attached
-            && !matches!(self.status, RowStatus::Working | RowStatus::Unseen)
+            && !matches!(
+                self.status,
+                RowStatus::Working | RowStatus::Interrupted | RowStatus::Unseen
+            )
     }
 
     /// Whether the strip leaves this row out of the default view.
@@ -626,7 +631,10 @@ pub(crate) fn rows_for_threads(
                 host: session.host.clone(),
                 status: if session.unreachable {
                     RowStatus::Unreachable
-                } else if thread.working {
+                } else if thread.interrupted {
+                    // Main's interruption needs attention even while a sibling works.
+                    RowStatus::Interrupted
+                } else if thread.working || (index == 0 && session.working) {
                     RowStatus::Working
                 } else if directory.is_thread_unseen(&session.id, thread) {
                     RowStatus::Unseen
@@ -652,7 +660,20 @@ pub(crate) fn rows_for_threads(
     rows
 }
 
-/// Walk the rendered order, preserving the selected thread address.
+/// The thread a next/previous step lands on, walking the displayed order and
+/// wrapping at the ends.
+///
+/// The displayed order is the layout's, so a step skips the rows the cap holds
+/// back and crosses group boundaries where the strip does. That is the point:
+/// stepping is orientation across hosts, and a step that walked the hidden
+/// rows would attach a stale session per press without showing anything. A
+/// host's tail is reached by unfolding it or by opening the session selector,
+/// whose connected row source is not subject to the strip's cap.
+///
+/// `None` when there is nothing to move to: fewer than two displayed rows, or
+/// no row claiming focus (the directory and the rows disagree, so any answer
+/// would be a guess). A focused row is never one the cap holds back, so it is
+/// always in the order this walks.
 pub(crate) fn step_target(state: &SidebarState, forward: bool) -> Option<StripGesture> {
     let layout = Layout::of(&state.rows, &state.hosts, &state.unfolded);
     let order = &layout.order;
@@ -676,36 +697,6 @@ fn row_gesture(row: &SidebarRow) -> StripGesture {
         }),
         None => StripGesture::Focus(row.id.clone()),
     }
-}
-
-/// The session a next/previous step lands on, walking the displayed order and
-/// wrapping at the ends.
-///
-/// The displayed order is the layout's, so a step skips the rows the cap holds
-/// back and crosses group boundaries where the strip does. That is the point:
-/// stepping is orientation across hosts, and a step that walked the hidden
-/// rows would attach a stale session per press without showing anything. A
-/// host's tail is reached by unfolding it or by opening the session selector,
-/// whose connected row source is not subject to the strip's cap.
-///
-/// `None` when there is nothing to move to: fewer than two displayed rows, or
-/// no row claiming focus (the directory and the rows disagree, so any answer
-/// would be a guess). A focused row is never one the cap holds back, so it is
-/// always in the order this walks.
-#[cfg(test)]
-pub(crate) fn step_session(state: &SidebarState, forward: bool) -> Option<String> {
-    let layout = Layout::of(&state.rows, &state.hosts, &state.unfolded);
-    let order = &layout.order;
-    if order.len() < 2 {
-        return None;
-    }
-    let at = order.iter().position(|&index| state.rows[index].focused)?;
-    let next = if forward {
-        (at + 1) % order.len()
-    } else {
-        (at + order.len() - 1) % order.len()
-    };
-    Some(state.rows[order[next]].id.clone())
 }
 
 /// One drawn line of the strip.
@@ -1544,7 +1535,7 @@ impl SessionSidebar {
         match status {
             RowStatus::Unreachable => self.styles.error,
             RowStatus::Working => self.styles.success,
-            RowStatus::Unseen => self.styles.warning,
+            RowStatus::Interrupted | RowStatus::Unseen => self.styles.warning,
             RowStatus::Idle => self.styles.dim,
         }
     }
@@ -1875,6 +1866,7 @@ mod tests {
         for status in [
             RowStatus::Working,
             RowStatus::Unseen,
+            RowStatus::Interrupted,
             RowStatus::Unreachable,
         ] {
             assert_ne!(status.glyph(), " ", "{status:?} needs a mark");
@@ -2096,6 +2088,11 @@ mod tests {
     }
 
     impl Build {
+        fn thread(mut self, thread: i64) -> Self {
+            self.row.thread = Some(thread);
+            self
+        }
+
         fn tag(mut self, tag: &str) -> Self {
             self.row.tag = Some(tag.to_string());
             self
@@ -2166,7 +2163,7 @@ mod tests {
             visible: true,
             rows: (0..len)
                 .map(|i| {
-                    let built = row(&format!("session-{i}"));
+                    let built = row(&format!("session-{i}")).thread(7);
                     if i == focused_at {
                         built.focused()
                     } else {
@@ -2185,21 +2182,39 @@ mod tests {
     #[test]
     fn stepping_walks_the_displayed_order_both_ways() {
         let state = state_of(1, 3);
-        assert_eq!(step_session(&state, true).as_deref(), Some("session-2"));
-        assert_eq!(step_session(&state, false).as_deref(), Some("session-0"));
+        assert_eq!(
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session-2".into(),
+                thread: 7
+            }))
+        );
+        assert_eq!(
+            step_target(&state, false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session-0".into(),
+                thread: 7
+            }))
+        );
     }
 
     /// Both ends wrap, so a step never dead-ends.
     #[test]
     fn stepping_wraps_at_both_ends() {
         assert_eq!(
-            step_session(&state_of(2, 3), true).as_deref(),
-            Some("session-0"),
+            step_target(&state_of(2, 3), true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session-0".into(),
+                thread: 7
+            })),
             "forward off the bottom wraps to the top",
         );
         assert_eq!(
-            step_session(&state_of(0, 3), false).as_deref(),
-            Some("session-2"),
+            step_target(&state_of(0, 3), false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "session-2".into(),
+                thread: 7
+            })),
             "backward off the top wraps to the bottom",
         );
     }
@@ -2208,14 +2223,17 @@ mod tests {
     /// focused session would make any answer a guess.
     #[test]
     fn stepping_needs_somewhere_to_go() {
-        assert_eq!(step_session(&state_of(0, 1), true), None);
-        assert_eq!(step_session(&SidebarState::default(), true), None);
+        assert_eq!(step_target(&state_of(0, 1), true), None);
+        assert_eq!(step_target(&SidebarState::default(), true), None);
         let unfocused = SidebarState {
             visible: true,
-            rows: rows_named(&["session-0", "session-1"]),
+            rows: vec![
+                row("session-0").thread(7).build(),
+                row("session-1").thread(7).build(),
+            ],
             ..SidebarState::default()
         };
-        assert_eq!(step_session(&unfocused, true), None);
+        assert_eq!(step_target(&unfocused, true), None);
     }
 
     /// A plain host holding eight rows, of which the cap holds two back.
@@ -2236,7 +2254,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, minutes)| {
-            let built = row(id).active(minutes);
+            let built = row(id).thread(7).active(minutes);
             if id == focused {
                 built.focused()
             } else {
@@ -2264,23 +2282,38 @@ mod tests {
             "the fixture folds two rows away, or this test measures nothing",
         );
         assert_eq!(
-            step_session(&state, true).as_deref(),
-            Some("s-5"),
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-5".into(),
+                thread: 7
+            })),
             "forward past the two folded rows",
         );
         assert_eq!(
-            step_session(&state, false).as_deref(),
-            Some("s-1"),
+            step_target(&state, false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-1".into(),
+                thread: 7
+            })),
             "and backward off the top wraps to the last drawn row",
         );
 
         let state = stepping_state("s-5");
         assert_eq!(
-            step_session(&state, false).as_deref(),
-            Some("s-8"),
+            step_target(&state, false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-8".into(),
+                thread: 7
+            })),
             "backward past them too",
         );
-        assert_eq!(step_session(&state, true).as_deref(), Some("s-4"));
+        assert_eq!(
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-4".into(),
+                thread: 7
+            }))
+        );
     }
 
     /// Unfolding a group puts its rows back in the walk, because stepping and
@@ -2289,11 +2322,20 @@ mod tests {
     fn stepping_walks_a_group_the_user_unfolded() {
         let mut state = stepping_state("s-8");
         state.toggle_fold(None);
-        assert_eq!(step_session(&state, true).as_deref(), Some("s-7"));
+        assert_eq!(
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-7".into(),
+                thread: 7
+            }))
+        );
         state.toggle_fold(None);
         assert_eq!(
-            step_session(&state, true).as_deref(),
-            Some("s-5"),
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-5".into(),
+                thread: 7
+            })),
             "and folding it again takes them back out",
         );
     }
@@ -2306,9 +2348,9 @@ mod tests {
         let state = SidebarState {
             visible: true,
             rows: vec![
-                row("s-3").host("laptop").focused().build(),
-                row("s-2").host("builder-1").build(),
-                row("s-1").host("laptop").build(),
+                row("s-3").thread(7).host("laptop").focused().build(),
+                row("s-2").thread(7).host("builder-1").build(),
+                row("s-1").thread(7).host("laptop").build(),
             ],
             ..SidebarState::default()
         };
@@ -2318,13 +2360,19 @@ mod tests {
             "the strip groups them, and the fixture interleaves the hosts",
         );
         assert_eq!(
-            step_session(&state, true).as_deref(),
-            Some("s-1"),
+            step_target(&state, true),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-1".into(),
+                thread: 7
+            })),
             "forward is the row below the focused one on screen",
         );
         assert_eq!(
-            step_session(&state, false).as_deref(),
-            Some("s-2"),
+            step_target(&state, false),
+            Some(StripGesture::FocusBranch(ThreadAddress {
+                session: "s-2".into(),
+                thread: 7
+            })),
             "and backward the row above it",
         );
     }
@@ -3288,6 +3336,10 @@ mod tests {
             ("a row the client holds open", row("s-0").attached()),
             ("a working row", row("s-0").status(RowStatus::Working)),
             (
+                "an interrupted row",
+                row("s-0").status(RowStatus::Interrupted),
+            ),
+            (
                 "a row with unseen output",
                 row("s-0").status(RowStatus::Unseen),
             ),
@@ -3923,6 +3975,101 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|cell| cell.char.grapheme()).collect())
             .collect()
+    }
+
+    #[test]
+    fn interrupted_threads_keep_attention_and_main_group_work() {
+        use aj_agent::events::AgentSettings;
+        use aj_app::{chat::ChatState, directory::SessionDirectory};
+        use aj_wire::{Frame, ThreadSummary};
+
+        let address = ThreadAddress {
+            session: "session-1".into(),
+            thread: 9,
+        };
+        let chat = Rc::new(RefCell::new(ChatState::new(AgentSettings {
+            context_window: 0,
+            provider: "scripted".into(),
+            model_id: "scripted".into(),
+            thinking: "off".into(),
+            thinking_display: "default".into(),
+            speed: "standard".into(),
+            verbosity: "default".into(),
+        })));
+        let mut directory = SessionDirectory::for_thread(address.clone(), chat);
+        let thread = |id, interrupted, working, archived| ThreadSummary {
+            id,
+            parent: None,
+            tag: None,
+            archived,
+            live: working,
+            working,
+            interrupted,
+            last_seq: None,
+            last_activity: DateTime::UNIX_EPOCH,
+        };
+        let mut session = summary(true, false);
+        session.tag = Some("topic".into());
+        session.threads = vec![
+            thread(3, true, false, false),
+            thread(9, true, false, true),
+            thread(12, false, true, false),
+            thread(15, true, false, true),
+        ];
+        let _ = directory.apply(Frame::List {
+            sessions: vec![session.clone()],
+            hosts: vec![],
+        });
+        let rows = rows_for_threads(&directory, false);
+        assert_eq!(
+            rows.iter().map(|row| row.thread).collect::<Vec<_>>(),
+            [Some(3), Some(9), Some(12)]
+        );
+        assert_eq!(rows[0].status, RowStatus::Interrupted);
+        assert_eq!(rows[1].status, RowStatus::Interrupted);
+        assert_eq!(rows[2].status, RowStatus::Working);
+        assert!(!rows[0].boring(), "interruption stays above the cap");
+        assert!(
+            rows[1].focused && rows[1].archived,
+            "current archived thread stays"
+        );
+        assert_eq!(rows[0].tag.as_deref(), Some("topic"));
+        let lines = painted(rows, vec![], 5);
+        println!("{}", lines.join("\n"));
+        assert!(
+            lines[0].starts_with(" •") && lines[0].contains("topic"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("▌•") && lines[1].contains("↳ #9"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].starts_with(" *") && lines[2].contains("↳ #12"),
+            "{lines:?}"
+        );
+
+        session.threads[0].interrupted = false;
+        let _ = directory.apply(Frame::List {
+            sessions: vec![session.clone()],
+            hosts: vec![],
+        });
+        assert_eq!(
+            rows_for_threads(&directory, false)[0].status,
+            RowStatus::Working,
+            "Main retains the session's group work signal"
+        );
+
+        session.unreachable = true;
+        let _ = directory.apply(Frame::List {
+            sessions: vec![session],
+            hosts: vec![],
+        });
+        assert!(
+            rows_for_threads(&directory, true)
+                .iter()
+                .all(|row| row.status == RowStatus::Unreachable)
+        );
     }
 
     #[test]

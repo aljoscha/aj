@@ -1,6 +1,6 @@
-//! The session-tag overlay: name the focused session.
+//! The thread-tag overlay: name a thread or a nondurable session draft.
 //!
-//! A one-line editor prefilled with the label the session carries, so an edit
+//! A one-line editor prefilled with the label the thread carries, so an edit
 //! starts from what is on screen rather than from nothing. Submitting parks a
 //! [`TagEdit`] for the drive loop, which is the only place that can reach the
 //! host, so a local session and a connected one take the same path.
@@ -25,29 +25,20 @@ use crate::toasts::show_toast;
 /// `None` to clear it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TagEdit {
+    pub(crate) session: String,
+    /// `None` addresses the captured session draft, not the current selection.
+    pub(crate) thread: Option<i64>,
     pub(crate) tag: Option<String>,
 }
 
-/// Open the tag editor for the focused session, prefilled with `current`.
-///
-/// A confirmed edit is terminal, so it tears the whole stack down (the palette
-/// included) rather than popping back to it. A refusal keeps the overlay open
-/// and raises a toast: the label the store would not keep never becomes a
-/// silent no-op, and the editor is still there to fix it in.
-///
-/// `current` is what the peer's row says, so it is `None` both for a session
-/// with no label and for one the peer has published no row for. An empty
-/// submit therefore only travels as a clear when there was a label to clear
-/// (see below).
-pub(crate) fn open_session_tag(handles: &OverlayHandles, current: Option<&str>) {
-    open_tag(handles, current, "Session tag");
-}
-
-pub(crate) fn open_thread_tag(handles: &OverlayHandles, current: Option<&str>) {
-    open_tag(handles, current, "Thread tag");
-}
-
-fn open_tag(handles: &OverlayHandles, current: Option<&str>, title: &str) {
+/// Open an editor bound to this address, independent of subsequent focus changes.
+/// `None` for `thread` names the nondurable draft identified by `session`.
+pub(crate) fn open_thread_tag(
+    handles: &OverlayHandles,
+    session: String,
+    thread: Option<i64>,
+    current: Option<&str>,
+) {
     let overlay = Rc::new(RefCell::new(TextEditOverlay::new(current.unwrap_or(""))));
     let focus = overlay.borrow().focus_target();
     {
@@ -66,7 +57,11 @@ fn open_tag(handles: &OverlayHandles, current: Option<&str>, title: &str) {
                     // because that is all the client knows, and confirming it
                     // would delete a label the user was never shown.
                     if tag.is_some() || showed_a_label {
-                        *slot.borrow_mut() = Some(TagEdit { tag });
+                        *slot.borrow_mut() = Some(TagEdit {
+                            session: session.clone(),
+                            thread,
+                            tag,
+                        });
                     }
                     close_all(&stack, ctx, &editor);
                 }
@@ -86,7 +81,7 @@ fn open_tag(handles: &OverlayHandles, current: Option<&str>, title: &str) {
     push_window(
         &handles.stack,
         &handles.chrome,
-        title,
+        "Thread tag",
         subtitle(),
         to_widget_ref(overlay),
         focus,

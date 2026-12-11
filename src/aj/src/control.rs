@@ -201,6 +201,18 @@ impl Control {
         Self::Remote(RemoteControl { client })
     }
 
+    /// Resolve a stored target before constructing its client. None confirms a draft.
+    pub(crate) async fn open_target(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<Option<i64>, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local.host.open_target(session, thread).await?),
+            Self::Remote(remote) => Ok(remote.client.open_target(session, thread).await?),
+        }
+    }
+
     /// The host's credential metadata: providers, status rows and stored
     /// labels, never the credentials themselves.
     pub(crate) async fn credential_overview(

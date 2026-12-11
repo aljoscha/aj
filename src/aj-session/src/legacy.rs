@@ -127,6 +127,32 @@ pub(crate) fn import_on_resume(
 }
 
 impl ProjectSessions {
+    /// Resolve an opening to its original Main thread without recovering any
+    /// agent or settling a turn. The caller holds the session's writer lock.
+    /// Legacy history is imported atomically. An empty legacy draft remains
+    /// unstored and returns `None`; its sidecars remain available to its first
+    /// durable action. This operation is not a read or a reservation.
+    pub fn resolve_open(&self, session_id: &str) -> Result<Option<i64>, SessionError> {
+        if !crate::is_valid_session_id(session_id) {
+            return Err(crate::sqlite::SqliteError::InvalidSessionId(session_id.into()).into());
+        }
+        if !self.in_database(session_id)? {
+            if !holds(self, session_id)? {
+                return Err(SessionError::NotStored(session_id.into()));
+            }
+            let (_, draft) = import_on_resume(self, session_id)?;
+            if draft.is_some() {
+                return Ok(None);
+            }
+        }
+        self.branches(session_id)?
+            .into_iter()
+            .map(|branch| branch.id)
+            .min()
+            .map(Some)
+            .ok_or_else(|| SessionError::Corrupt("stored session has no Main thread".into()))
+    }
+
     /// Import a session file under the ordinary session lock. Commit switches
     /// authority for entries and annotations together. The file and its
     /// sidecars remain untouched. A session file is never written after its

@@ -16,6 +16,10 @@ pub struct BranchSummary {
     pub head: Option<String>,
     pub tag: Option<String>,
     pub archived: bool,
+    /// This Main thread or an owned child has a stored working turn.
+    /// It is interrupted only when no live host runtime owns that turn.
+    /// This read neither opens runtimes nor changes recovery state.
+    pub has_open_turn: bool,
     /// Latest position on this Main thread or a child it owns, zero for an empty root.
     pub last_seq: u64,
     /// Latest owned activity timestamp, falling back to the session's first entry.
@@ -25,6 +29,15 @@ pub struct BranchSummary {
 }
 
 impl crate::ProjectSessions {
+    /// All durable Main threads in this project, paired with session identity.
+    /// One store query, with no runtime opens or legacy imports.
+    pub fn branch_directory(&self) -> Result<Vec<(String, BranchSummary)>, crate::SessionError> {
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.branch_directory(None)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// List stored branches without importing a legacy session or opening an
     /// agent. An absent session has no branches. Existing database migrations
     /// follow the same upgrade policy as other store reads.
@@ -70,7 +83,8 @@ impl crate::ProjectSessions {
 
     /// Set a normalized branch tag. The caller holds the session's writer
     /// lock. A missing session or a thread that is not its Main thread is
-    /// refused. This does not change the session's tag or activity time.
+    /// refused. Original Main's tag is also the session display tag.
+    /// This does not change activity time.
     pub fn write_branch_tag(
         &self,
         session: &str,

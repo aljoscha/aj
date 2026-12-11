@@ -34,6 +34,63 @@ async fn transcript(h: &Harness, address: &ThreadAddress) -> String {
 }
 
 #[tokio::test]
+async fn fork_prompt_from_unanswered_history_is_not_a_continue_gesture() {
+    let (h, mut requests) = held();
+    let session = h.create().await;
+    h.prompt(&session, "source question still awaiting an answer")
+        .await;
+    let source_request = next(&mut requests).await;
+    let original = address(&h, &session).await;
+    let handles = h.host.thread_local_handles(&original).await.unwrap();
+    let at = {
+        let log = handles.journal.lock().await;
+        let snapshot = log.branch_read(AgentId::Main).read().unwrap();
+        assert!(aj_session::turn_unanswered(
+            &snapshot.agent_branch(AgentId::Main).unwrap()
+        ));
+        log.head().unwrap().clone()
+    };
+    let fork = complete(
+        h.host
+            .fork(
+                &original,
+                ForkRequest {
+                    at: ForkPoint::Entry(at),
+                    changes: Default::default(),
+                    start: ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "answer this different question instead".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let fork_request = next(&mut requests).await;
+    let said = super::sub_agents::said(&fork_request);
+    assert!(
+        said.iter()
+            .any(|text| text.contains("source question still awaiting an answer"))
+    );
+    assert!(
+        said.iter()
+            .any(|text| text.contains("answer this different question instead"))
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|text| text.contains("The previous turn was interrupted before it finished")),
+        "{said:?}"
+    );
+    assert_ne!(original.thread, fork.thread);
+    assert!(!source_request.cancel.is_cancelled());
+    fork_request.answer(finalized_text_message("fork answer"));
+    source_request.answer(finalized_text_message("source answer"));
+    h.host.shutdown().await;
+}
+
+#[tokio::test]
 async fn fork_and_original_run_concurrently_without_moving_either_owner() {
     let (h, mut requests) = held();
     let session = h.create().await;
@@ -124,9 +181,14 @@ async fn fork_and_original_run_concurrently_without_moving_either_owner() {
     assert!(!original_request.cancel.is_cancelled());
     assert!(
         h.host
-            .threads(&session)
+            .sessions()
             .await
             .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.id == session)
+            .unwrap()
+            .threads
             .iter()
             .any(|row| row.id == original.thread && row.working)
     );
@@ -395,7 +457,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     );
     let rows = h.host.sessions().await.unwrap();
     let row = rows.sessions.iter().find(|row| row.id == session).unwrap();
-    assert_eq!(row.tag.as_deref(), Some("session group"));
+    assert_eq!(row.tag.as_deref(), Some("original"));
     assert!(!row.archived);
     assert!(
         row.threads.iter().any(|row| row.id == a.thread
@@ -430,7 +492,16 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     assert!(running.iter().all(|request| request.cancel.is_cancelled()));
 
     let (reopened, mut requests) = super::interruptions::held_over(&h);
-    let rows = reopened.host.threads(&session).await.unwrap();
+    let rows = reopened
+        .host
+        .sessions()
+        .await
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == session)
+        .unwrap()
+        .threads;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| !row.live));
     let _ = reopened
@@ -441,9 +512,14 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     assert!(
         reopened
             .host
-            .threads(&session)
+            .sessions()
             .await
             .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.id == session)
+            .unwrap()
+            .threads
             .iter()
             .all(|row| !row.live),
         "reading history must not materialize a thread"
@@ -551,8 +627,9 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
     assert_ne!(created.address.thread, source.thread);
     assert_eq!(h.persistence.branches(&session).unwrap().len(), 2);
     h.host.shutdown().await;
-    let stored = aj_session::SessionLog::resume(&h.persistence, &session).unwrap();
-    assert_eq!(stored.current_branch_id(), Some(created.address.thread));
+    let mut stored = aj_session::SessionLog::resume(&h.persistence, &session).unwrap();
+    assert_eq!(stored.current_branch_id(), Some(source.thread));
+    let stored = stored.bind_branch(created.address.thread).unwrap();
     assert_eq!(
         stored.waiting(AgentId::Main).input().unwrap().1.text(),
         "accepted fork input"
@@ -727,4 +804,199 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
     fork_next.answer(finalized_text_message("fork used its values"));
     original_request.answer(finalized_text_message("source still owns its cell"));
     h.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_original_main() {
+    let (h, mut requests) = held();
+    let session = h.create().await;
+    h.prompt(&session, "original history").await;
+    let base = next(&mut requests).await;
+    let mut client = Client::attach(&h.host, &session).await;
+    base.answer(finalized_text_message("original answer"));
+    client.pump_until_idle().await;
+    let original = address(&h, &session).await;
+    let handles = h.host.thread_local_handles(&original).await.unwrap();
+    let at = handles.journal.lock().await.head().unwrap().clone();
+    let fork = complete(
+        h.host
+            .fork(
+                &original,
+                ForkRequest {
+                    at: ForkPoint::Entry(at),
+                    changes: Default::default(),
+                    start: ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "fork-only history".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let mut fork_client = Client::attach_branch(&h.host, &fork).await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("fork answer"));
+    fork_client.pump_until_idle().await;
+    h.host
+        .thread_command(
+            &original,
+            Command::Prompt {
+                agent: AgentId::Main,
+                content: vec![UserContent::text("unfinished original turn")],
+            },
+        )
+        .await
+        .unwrap();
+    let _unfinished = next(&mut requests).await;
+    h.host.shutdown().await;
+    let cold = h.revive(Vec::new());
+    assert_eq!(
+        cold.host.open_target(&session, None).await.unwrap(),
+        Some(original.thread)
+    );
+    assert_eq!(
+        cold.host
+            .open_target(&session, Some(fork.thread))
+            .await
+            .unwrap(),
+        Some(fork.thread)
+    );
+    for thread in [0, -1, i64::MAX] {
+        let invalid = ThreadAddress {
+            session: session.clone(),
+            thread,
+        };
+        let expected = if thread <= 0 {
+            "invalid_request"
+        } else {
+            "unknown_thread"
+        };
+        assert_eq!(
+            cold.host
+                .open_target(&session, Some(thread))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        assert_eq!(
+            cold.host
+                .thread_environment(&invalid)
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        assert_eq!(
+            cold.host
+                .thread_command(&invalid, Command::Continue)
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+    }
+    assert!(
+        cold.host
+            .command(&session, Command::Continue)
+            .await
+            .is_err()
+    );
+    cold.host
+        .thread_command(
+            &original,
+            Command::Tag {
+                tag: Some("main name".into()),
+            },
+        )
+        .await
+        .unwrap();
+    cold.host
+        .thread_command(
+            &fork,
+            Command::Tag {
+                tag: Some("fork name".into()),
+            },
+        )
+        .await
+        .unwrap();
+    cold.host
+        .thread_command(&fork, Command::Archive { archived: true })
+        .await
+        .unwrap();
+    cold.host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .unwrap();
+    let row = summary(&cold.host, &session).await.unwrap();
+    assert!(!row.live);
+    assert!(
+        row.threads
+            .iter()
+            .all(|thread| !thread.live && !thread.working)
+    );
+    assert_eq!(row.tag.as_deref(), Some("main name"));
+    assert!(row.archived);
+    assert!(
+        row.threads
+            .iter()
+            .find(|thread| thread.id == fork.thread)
+            .unwrap()
+            .archived
+    );
+
+    let _fork_first = Client::attach_branch(&cold.host, &fork).await;
+    assert!(
+        cold.persistence
+            .branches(&session)
+            .unwrap()
+            .iter()
+            .find(|row| row.id == original.thread)
+            .unwrap()
+            .has_open_turn
+    );
+    cold.host
+        .thread_command(
+            &original,
+            Command::Tag {
+                tag: Some("main name".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        cold.persistence
+            .branches(&session)
+            .unwrap()
+            .iter()
+            .find(|row| row.id == original.thread)
+            .unwrap()
+            .has_open_turn,
+        "metadata must not settle an unmaterialized sibling's turn"
+    );
+
+    assert_eq!(
+        cold.host.open_target(&session, None).await.unwrap(),
+        Some(original.thread)
+    );
+    let history = cold
+        .host
+        .history(&session, AgentId::Main, u64::MAX, 100)
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("fork-only history")
+    );
+    let root = cold.host.local_handles(&session).await.unwrap();
+    assert_eq!(root.journal.id(), Some(original.thread));
+    assert_eq!(
+        summary(&cold.host, &session).await.unwrap().tag.as_deref(),
+        Some("main name")
+    );
+    cold.host.shutdown().await;
 }

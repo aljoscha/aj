@@ -1833,7 +1833,7 @@ pub struct TranscriptView {
     /// single writer). Kept so [`set_styles`](Self::set_styles) can rebuild the
     /// builder on a theme swap without losing the handle.
     branch_armed: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
-    /// Called from the Esc thread of transcript-focus mode to hand focus
+    /// Called when Esc exits transcript-focus mode to hand focus
     /// back to the editor. `None` until the host wires it in `Shell::new`.
     /// The resulting `FocusOut` clears the focus flag, exiting the mode.
     on_exit_focus: Option<Box<dyn FnMut(&mut EventContext)>>,

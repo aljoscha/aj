@@ -44,6 +44,11 @@ pub(crate) enum Request {
         command: Command,
         reply: oneshot::Sender<Result<CommandOutcome, HostError>>,
     },
+    /// Deliver input already accepted with a newly created thread. This is
+    /// not a request to resume an interrupted turn in its inherited history.
+    Wake {
+        reply: oneshot::Sender<Result<CommandOutcome, HostError>>,
+    },
     /// Stop the session as a host that died stops it: close it for
     /// writing, abort its turns, let its task drivers go. The driver
     /// returns afterwards, which is what releases the session lock.

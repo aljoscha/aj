@@ -54,6 +54,20 @@ pub(crate) struct Interchange {
 }
 
 impl Interchange {
+    /// Older exports carried a separate session tag. Its visible name takes
+    /// precedence over a hidden original-thread tag, as in the database upgrade.
+    fn normalize_tags(&mut self) {
+        if let Some(session_tag) = self.header.annotations.tag.take() {
+            let original = self
+                .header
+                .threads
+                .iter()
+                .position(|thread| thread.kind == "main")
+                .expect("validated Main thread");
+            self.header.threads[original].tag = Some(session_tag);
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), SessionError> {
         let bad = |message: &str| SessionError::Corrupt(message.into());
         if self.header.format != "aj-session" || self.header.version != 1 {
@@ -95,6 +109,14 @@ impl Interchange {
         }
         if threads.is_empty() {
             return Err(bad("session has no root thread"));
+        }
+        if !self
+            .header
+            .threads
+            .iter()
+            .any(|thread| thread.kind == "main")
+        {
+            return Err(bad("session history has no Main thread"));
         }
         let mut order = Vec::new();
         let mut entries = HashMap::new();
@@ -218,8 +240,9 @@ fn read_interchange(path: &Path) -> Result<Option<Interchange>, SessionError> {
         }
         entries.push(owned);
     }
-    let result = Interchange { header, entries };
+    let mut result = Interchange { header, entries };
     result.validate()?;
+    result.normalize_tags();
     Ok(Some(result))
 }
 

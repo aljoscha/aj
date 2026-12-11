@@ -133,7 +133,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     ("003-entry-text", ENTRY_TEXT_003),
     ("004-branch-annotations", BRANCH_ANNOTATIONS_004),
+    ("005-thread-tags", THREAD_TAGS_005),
 ];
+
+const THREAD_TAGS_005: &str = r#"
+INSERT INTO threads (session, kind, last_seq)
+SELECT id, 'main', 0 FROM sessions s
+WHERE label IS NOT NULL AND NOT EXISTS (SELECT 1 FROM threads WHERE session = s.id);
+UPDATE threads SET label = COALESCE((SELECT label FROM sessions WHERE id = threads.session), label)
+WHERE id = (SELECT root.id FROM threads root WHERE root.session = threads.session ORDER BY (root.kind = 'main') DESC, root.id LIMIT 1);
+DROP INDEX sessions_annotated;
+ALTER TABLE sessions DROP COLUMN label;
+"#;
 
 const BRANCH_ANNOTATIONS_004: &str = r#"
 ALTER TABLE threads ADD COLUMN label TEXT
@@ -341,6 +352,7 @@ pub(crate) struct Write<'a> {
     metadata: SessionMetadata,
     updated_at: DateTime<Utc>,
     appended: bool,
+    initial_tag: Option<String>,
 }
 
 /// A stretch of one thread: its entries at the positions
@@ -422,6 +434,8 @@ pub(crate) struct TaskRow {
 /// Session-scoped display state, independent of branch selection and history.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionAnnotations {
+    /// Original root thread tag, projected for session-level callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub archived: bool,
 }
@@ -630,7 +644,7 @@ impl SqliteStore {
             .session(id)?
             .ok_or_else(|| SqliteError::SessionNotFound(id.into()))?;
         let annotations = self.connection.query_row(
-            "SELECT label, archived FROM sessions WHERE id = ?1",
+            "SELECT NULL, archived FROM sessions WHERE id = ?1",
             [session],
             |r| {
                 Ok(SessionAnnotations {
@@ -705,8 +719,15 @@ impl SqliteStore {
         if session_row(&tx, &self.project_id, id)?.is_some() {
             return Err(SqliteError::SessionExists(id.into()));
         }
-        tx.execute("INSERT INTO sessions (project, name, label, archived, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.project_id, id, data.header.annotations.tag, data.header.annotations.archived, timestamp(updated_at)])?;
+        tx.execute(
+            "INSERT INTO sessions (project, name, archived, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                self.project_id,
+                id,
+                data.header.annotations.archived,
+                timestamp(updated_at)
+            ],
+        )?;
         let session = tx.last_insert_rowid();
         let mut remap = std::collections::HashMap::new();
         for thread in &data.header.threads {
@@ -782,18 +803,38 @@ impl SqliteStore {
             return Err(SqliteError::SessionExists(session_id.to_owned()));
         }
         tx.execute(
-            "INSERT INTO sessions (project, name, label, archived, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sessions (project, name, archived, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 self.project_id,
                 session_id,
-                annotations.tag,
                 annotations.archived,
                 timestamp(updated_at)
             ],
         )?;
         let session = tx.last_insert_rowid();
         import_entries(&tx, session, session_id, entries, &stored, updated_at)?;
+        if !entries.is_empty()
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE session = ?1 AND kind = 'main')",
+                [session],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(SqliteError::Invalid(
+                "session history has no Main thread".into(),
+            ));
+        }
+        if entries.is_empty() && annotations.tag.is_some() {
+            tx.execute(
+                "INSERT INTO threads (session, kind, last_seq) VALUES (?1, 'main', 0)",
+                [session],
+            )?;
+        }
+        tx.execute(
+            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 ORDER BY (kind = 'main') DESC, id LIMIT 1)",
+            params![session, annotations.tag],
+        )?;
         tx.commit()?;
         *self.resolved.borrow_mut() = Some((session_id.to_owned(), session));
         Ok(())
@@ -820,6 +861,7 @@ impl SqliteStore {
             metadata,
             updated_at,
             appended: false,
+            initial_tag: None,
         })
     }
 
@@ -842,12 +884,11 @@ impl SqliteStore {
             return Err(SqliteError::SessionExists(session_id.to_owned()));
         }
         tx.execute(
-            "INSERT INTO sessions (project, name, label, archived, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sessions (project, name, archived, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 self.project_id,
                 session_id,
-                annotations.tag,
                 annotations.archived,
                 timestamp(updated_at)
             ],
@@ -865,6 +906,7 @@ impl SqliteStore {
             metadata,
             updated_at,
             appended: false,
+            initial_tag: annotations.tag.clone(),
         })
     }
 
@@ -887,8 +929,9 @@ impl SqliteStore {
     /// are one snapshot. No entries are decoded.
     pub fn list_sessions(&self) -> Result<Vec<(SessionMetadata, SessionAnnotations)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
-            "SELECT id, name, last_seq, updated_at, label, archived FROM sessions
-             WHERE project = ?1 ORDER BY name",
+            "SELECT id, name, last_seq, updated_at,
+                    (SELECT label FROM threads WHERE session = sessions.id ORDER BY (kind = 'main') DESC, id LIMIT 1),
+                    archived FROM sessions WHERE project = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([&self.project_id], |row| {
             let annotations = SessionAnnotations {
@@ -923,7 +966,8 @@ impl SqliteStore {
         let annotations = self
             .connection
             .query_row(
-                "SELECT label, archived FROM sessions WHERE project = ?1 AND name = ?2",
+                "SELECT (SELECT label FROM threads WHERE session = sessions.id ORDER BY (kind = 'main') DESC, id LIMIT 1),
+                        archived FROM sessions WHERE project = ?1 AND name = ?2",
                 params![self.project_id, session_id],
                 |row| {
                     Ok(SessionAnnotations {
@@ -943,7 +987,16 @@ impl SqliteStore {
     /// lock.
     pub fn set_tag(&self, session_id: &str, tag: Option<&str>) -> Result<(), SqliteError> {
         validate_tag(tag)?;
-        self.annotate(session_id, "label", &tag)
+        let (tx, session) = self.write(session_id)?;
+        let changed = tx.execute(
+            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 ORDER BY (kind = 'main') DESC, id LIMIT 1)",
+            params![session, tag],
+        )?;
+        if changed == 0 {
+            return Err(SqliteError::NoThread(session_id.into()));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Set archiving of a stored session, without changing the label or the
@@ -976,13 +1029,22 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<crate::BranchSummary>, SqliteError> {
-        let Some(session) = self.session(session_id)? else {
-            return Ok(Vec::new());
-        };
+        validate_session_id(session_id)?;
+        Ok(self
+            .branch_directory(Some(session_id))?
+            .into_iter()
+            .map(|(_, branch)| branch)
+            .collect())
+    }
+
+    pub(crate) fn branch_directory(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<(String, crate::BranchSummary)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
             "WITH child_activity AS (
-                 SELECT parent, MAX(last_seq) AS tip FROM threads
-                 WHERE session = ?1 AND kind = 'sub' GROUP BY parent
+                 SELECT parent, MAX(last_seq) AS tip, MAX(turn = 'working') AS working FROM threads
+                 WHERE kind = 'sub' AND session IN (SELECT id FROM sessions WHERE project = ?1 AND (?2 IS NULL OR name = ?2)) GROUP BY parent
              )
              SELECT th.id, th.parent, th.forked_at, head.entry_id,
                     th.label, th.archived, COALESCE(e.seq, th.last_seq),
@@ -990,16 +1052,18 @@ impl SqliteStore {
                         (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first INDEXED BY entries_directory
                          WHERE first.session = th.session ORDER BY first.seq LIMIT 1),
                         CASE WHEN s.last_seq = 0 THEN s.updated_at
-                             ELSE '1970-01-01T00:00:00Z' END)
+                             ELSE '1970-01-01T00:00:00Z' END),
+                    s.name,
+                    th.turn = 'working' OR COALESCE(child.working, 0)
              FROM threads th INDEXED BY threads_session
              JOIN sessions s ON s.id = th.session
              LEFT JOIN child_activity child ON child.parent = th.id
              LEFT JOIN entries head INDEXED BY entries_directory ON head.session = th.session AND head.seq = th.last_seq
              LEFT JOIN entries e INDEXED BY entries_directory ON e.session = th.session
                  AND e.seq = MAX(th.last_seq, COALESCE(child.tip, 0))
-             WHERE th.session = ?1 AND th.kind = 'main' ORDER BY th.id",
+             WHERE s.project = ?1 AND (?2 IS NULL OR s.name = ?2) AND th.kind = 'main' ORDER BY s.name, th.id",
         )?;
-        let mut rows = stmt.query([session])?;
+        let mut rows = stmt.query(params![self.project_id, session_id])?;
         let mut branches = Vec::new();
         while let Some(row) = rows.next()? {
             let parent = row
@@ -1008,15 +1072,19 @@ impl SqliteStore {
                 .transpose()?;
             let tag: Option<String> = row.get(4)?;
             validate_tag(tag.as_deref())?;
-            branches.push(crate::BranchSummary {
-                id: row.get(0)?,
-                parent,
-                head: row.get(3)?,
-                tag,
-                archived: row.get(5)?,
-                last_seq: unsigned_column(row, 6)?,
-                last_activity: time_column(row, 7)?,
-            });
+            branches.push((
+                row.get(8)?,
+                crate::BranchSummary {
+                    id: row.get(0)?,
+                    parent,
+                    head: row.get(3)?,
+                    tag,
+                    archived: row.get(5)?,
+                    last_seq: unsigned_column(row, 6)?,
+                    last_activity: time_column(row, 7)?,
+                    has_open_turn: row.get(9)?,
+                },
+            ));
         }
         Ok(branches)
     }
@@ -1051,7 +1119,8 @@ impl SqliteStore {
         Ok(annotations)
     }
 
-    /// Set branch metadata without changing its activity or the session tag.
+    /// Set thread metadata without changing activity. Original Main also
+    /// supplies the session display tag.
     pub(crate) fn set_branch_tag(
         &self,
         session: &str,
@@ -1834,7 +1903,9 @@ impl SqliteStore {
     pub(crate) fn refuse_annotation_writes(&self) {
         self.connection
             .execute_batch(
-                "CREATE TRIGGER refuse_annotations BEFORE UPDATE OF label, archived ON sessions
+                "CREATE TRIGGER refuse_annotations BEFORE UPDATE OF archived ON sessions
+                 BEGIN SELECT RAISE(ABORT, 'injected annotation write failure'); END;
+                 CREATE TRIGGER refuse_thread_annotations BEFORE UPDATE OF label, archived ON threads
                  BEGIN SELECT RAISE(ABORT, 'injected annotation write failure'); END;",
             )
             .expect("install the annotation fault");
@@ -1971,7 +2042,7 @@ impl SqliteStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn allow_annotation_writes(&self) {
         self.connection
-            .execute_batch("DROP TRIGGER IF EXISTS refuse_annotations;")
+            .execute_batch("DROP TRIGGER IF EXISTS refuse_annotations; DROP TRIGGER IF EXISTS refuse_thread_annotations;")
             .expect("remove the annotation fault");
     }
 
@@ -2312,7 +2383,7 @@ pub(crate) fn validate_tag(tag: Option<&str>) -> Result<(), SqliteError> {
         && crate::tag::normalize_tag(tag).ok().flatten().as_deref() != Some(tag)
     {
         return Err(SqliteError::Invalid(
-            "tag is not a normalized session label".into(),
+            "tag is not a normalized thread label".into(),
         ));
     }
     Ok(())
@@ -2491,8 +2562,8 @@ impl Write<'_> {
     /// thread of a session. It holds no entry yet.
     pub(crate) fn root(&self) -> Result<ThreadId, SqliteError> {
         self.tx.execute(
-            "INSERT INTO threads (session, kind, last_seq) VALUES (?1, 'main', 0)",
-            [self.session],
+            "INSERT INTO threads (session, kind, last_seq, label) VALUES (?1, 'main', 0, ?2)",
+            params![self.session, self.initial_tag],
         )?;
         Ok(self.tx.last_insert_rowid())
     }
@@ -3185,7 +3256,7 @@ mod tests {
         let branches = store.branches("s").unwrap();
         assert_eq!(branches.len(), 2, "children are not sidebar branches");
         assert_eq!(branches[0].id, main);
-        assert_eq!(branches[0].tag, None);
+        assert_eq!(branches[0].tag.as_deref(), Some("session group"));
         assert!(!branches[0].archived);
         assert_eq!(branches[1].id, branch);
         assert_eq!(branches[1].parent, Some((main, 1)));
@@ -3202,7 +3273,7 @@ mod tests {
         assert_eq!(store.session_metadata("s").unwrap(), original_metadata);
         assert_eq!(
             store.annotations("s").unwrap().tag.as_deref(),
-            Some("session group")
+            Some("original")
         );
         let after = store.branches("s").unwrap();
         assert_eq!(after[0].tag.as_deref(), Some("original"));
@@ -4114,6 +4185,8 @@ mod tests {
                 "DROP TRIGGER entry_text_insert; DROP TRIGGER entry_text_delete;
                  DROP TABLE entry_text;
                  DROP INDEX entries_directory;
+                 ALTER TABLE sessions ADD COLUMN label TEXT;
+                 CREATE INDEX sessions_annotated ON sessions(project, name) WHERE label IS NOT NULL OR archived;
                  ALTER TABLE threads DROP COLUMN label;
                  ALTER TABLE threads DROP COLUMN archived;",
             )
@@ -4139,6 +4212,51 @@ mod tests {
         assert_eq!(indexed(&store), 1);
     }
 
+    #[test]
+    fn thread_tag_migration_preserves_visible_names() {
+        for (old, root, expected) in [
+            (Some("session"), None, Some("session")),
+            (Some("visible"), Some("hidden"), Some("visible")),
+            (None, Some("thread"), Some("thread")),
+            (Some("same"), Some("same"), Some("same")),
+            (None, None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.sqlite3");
+            let mut connection = Connection::open(&path).unwrap();
+            for (_, sql) in &MIGRATIONS[..4] {
+                connection.execute_batch(sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 4).unwrap();
+            connection
+                .pragma_update(None, "application_id", fingerprint(&MIGRATIONS[..4]))
+                .unwrap();
+            connection.execute(
+                "INSERT INTO sessions (project, name, label, archived, updated_at) VALUES ('p', 's', ?1, 1, '2026-01-01T00:00:00Z')",
+                [old],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO threads (session, kind, last_seq, label) VALUES (1, 'main', 0, ?1)",
+                [root],
+            ).unwrap();
+            migrate(&mut connection).unwrap();
+            drop(connection);
+            let store = SqliteStore::open_project(&path, "p").unwrap();
+            assert_eq!(store.annotations("s").unwrap().tag.as_deref(), expected);
+            assert!(store.annotations("s").unwrap().archived);
+            assert_eq!(store.branches("s").unwrap()[0].tag.as_deref(), expected);
+            let columns: i64 = store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'label'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(columns, 0, "no duplicate tag fact");
+        }
+    }
+
     /// The fingerprint a database carries after each released migration.
     /// A released migration that is edited, in a byte, fails here and not
     /// when a user opens a database. A new migration adds a line. No line
@@ -4150,6 +4268,7 @@ mod tests {
             ("002-run-end-index", 1983080975),
             ("003-entry-text", 1061672697),
             ("004-branch-annotations", 1321727795),
+            ("005-thread-tags", 739180031),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

@@ -138,6 +138,8 @@ const HOST_ID_FILE: &str = "host-id";
 pub enum HostError {
     #[error("unknown session {0}")]
     UnknownSession(String),
+    #[error("unknown thread {0}")]
+    UnknownThread(i64),
     #[error("unknown background task {0}")]
     UnknownTask(TaskId),
     #[error("unknown log entry {0}")]
@@ -190,6 +192,7 @@ impl HostError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownSession(_) => "unknown_session",
+            Self::UnknownThread(_) => "unknown_thread",
             Self::UnknownTask(_) => "unknown_task",
             Self::UnknownEntry(_) => "unknown_entry",
             Self::Conflict { .. } => "conflict",
@@ -384,12 +387,9 @@ pub enum Command {
         key: String,
         value: Option<String>,
     },
-    /// Set the session's label, `None` clears it.
-    ///
-    /// The value is expected to have been through
-    /// [`aj_session::normalize_tag`] already: a trimmed single line, or `None`
-    /// for anything that clears. Validating at the edge is what keeps a
-    /// refused label from costing a materialization.
+    /// Name the addressed thread, or the original Main for internal
+    /// session creation and captured drafts. `None` clears the label.
+    /// The host normalizes and validates the label before opening a writer.
     Tag {
         tag: Option<String>,
     },
@@ -1207,52 +1207,35 @@ impl SessionHost {
         session: &str,
         command: Command,
     ) -> Result<CommandOutcome, HostError> {
+        if matches!(command, Command::Tag { .. } | Command::Archive { .. }) {
+            return self.metadata(session, None, command).await;
+        }
+        // A legacy import may reveal multiple Main threads. Resolve it without
+        // recovery before deciding whether this session-only execution is safe.
+        self.open_target(session, None).await?;
         let (reply, outcome) = oneshot::channel();
         {
-            let (_sessions, live) = self.live_locked(session).await?;
-            match command {
-                Command::Tag { tag } => {
-                    let tag = normalize_tag(tag.as_deref().unwrap_or_default())
-                        .map_err(|error| HostError::Invalid(error.to_string()))?;
-                    live.core
-                        .journal
-                        .record(|log| log.set_session_tag(tag.as_deref()))
-                        .await
-                        .map_err(internal)?;
-                    live.status().tag = tag;
-                    self.enumerate().await?;
-                    self.inner.shared.fanout.request_list_publish();
-                    return Ok(CommandOutcome::Accepted);
-                }
-                Command::Archive { archived } => {
-                    live.core
-                        .journal
-                        .record(|log| log.set_session_archived(archived))
-                        .await
-                        .map_err(internal)?;
-                    live.status().archived = archived;
-                    self.enumerate().await?;
-                    self.inner.shared.fanout.request_list_publish();
-                    return Ok(CommandOutcome::Accepted);
-                }
-                command => {
-                    if self
-                        .inner
-                        .persistence
-                        .branches(session)
-                        .map_err(internal)?
-                        .len()
-                        > 1
-                    {
-                        return Err(HostError::Invalid(
-                            "This session has multiple threads. Address the thread explicitly."
-                                .into(),
-                        ));
-                    }
-                    if !live.send(Request::Command { command, reply }) {
-                        return Err(HostError::Internal("session driver is gone".into()));
-                    }
-                }
+            // Refuse ambiguity before acquiring a writer or recovering any thread.
+            let mut sessions = self.inner.sessions.lock().await;
+            self.alive()?;
+            self.validate_target(session, None, sessions.contains_key(session))?;
+            if self
+                .inner
+                .persistence
+                .branches(session)
+                .map_err(internal)?
+                .len()
+                > 1
+            {
+                return Err(HostError::Invalid(
+                    "This session has multiple threads. Address the thread explicitly.".into(),
+                ));
+            }
+            let live = self
+                .materialize(&mut sessions, Some(session), None, (None, None, None))
+                .await?;
+            if !live.send(Request::Command { command, reply }) {
+                return Err(HostError::Internal("session driver is gone".into()));
             }
         }
         outcome
@@ -1267,32 +1250,10 @@ impl SessionHost {
         address: &aj_wire::ThreadAddress,
         command: Command,
     ) -> Result<CommandOutcome, HostError> {
-        let command = match command {
-            Command::Tag { tag } => Command::Tag {
-                tag: normalize_tag(tag.as_deref().unwrap_or_default())
-                    .map_err(|error| HostError::Invalid(error.to_string()))?,
-            },
-            command => command,
-        };
         if matches!(command, Command::Tag { .. } | Command::Archive { .. }) {
-            let (_sessions, initial) = self.live_locked(&address.session).await?;
-            let journal = initial
-                .core
-                .journal
-                .branch(address.thread)
-                .await
-                .map_err(internal)?;
-            journal
-                .record(|log| match &command {
-                    Command::Tag { tag } => log.set_tag(tag.as_deref()),
-                    Command::Archive { archived } => log.set_archived(*archived),
-                    _ => unreachable!(),
-                })
-                .await
-                .map_err(internal)?;
-            self.enumerate().await?;
-            self.inner.shared.fanout.request_list_publish();
-            return Ok(CommandOutcome::Accepted);
+            return self
+                .metadata(&address.session, Some(address.thread), command)
+                .await;
         }
         let (reply, outcome) = oneshot::channel();
         {
@@ -1304,6 +1265,96 @@ impl SessionHost {
         outcome
             .await
             .map_err(|_| HostError::Internal("thread driver dropped the request".into()))?
+    }
+
+    async fn metadata(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        command: Command,
+    ) -> Result<CommandOutcome, HostError> {
+        self.alive()?;
+        let command = match command {
+            Command::Tag { tag } => Command::Tag {
+                tag: normalize_tag(tag.as_deref().unwrap_or_default())
+                    .map_err(|error| HostError::Invalid(error.to_string()))?,
+            },
+            command => command,
+        };
+        let sessions = self.inner.sessions.lock().await;
+        let target = self.validate_target(session, thread, sessions.contains_key(session))?;
+        if let Some(group) = sessions.get(session) {
+            // Metadata uses the shared writer, not a branch binding: binding
+            // an unopened sibling can settle its interrupted turn. The same
+            // log lock also makes the draft check atomic with its first commit.
+            let mut log = group.initial.session.core.log.lock().await;
+            if thread.is_none() && matches!(command, Command::Tag { .. }) && log.is_durable() {
+                return Err(HostError::Conflict {
+                    reason: "the draft is already stored; address its thread explicitly".into(),
+                });
+            }
+            match &command {
+                Command::Tag { tag } => match target {
+                    Some(target) => log.set_branch_tag(target, tag.as_deref()),
+                    None => log.set_tag(tag.as_deref()),
+                },
+                Command::Archive { archived } if thread.is_none() => log.set_archived(*archived),
+                Command::Archive { archived } => {
+                    log.set_branch_archived(target.expect("validated thread"), *archived)
+                }
+                _ => unreachable!(),
+            }
+            .map_err(internal)?;
+            drop(log);
+            if thread.is_none() {
+                let mut status = group.initial.session.status();
+                match &command {
+                    Command::Tag { tag } => status.tag = tag.clone(),
+                    Command::Archive { archived } => status.archived = *archived,
+                    _ => unreachable!(),
+                }
+            }
+        } else {
+            if thread.is_none() && matches!(command, Command::Tag { .. }) {
+                return Err(HostError::Conflict { reason: "there is no live draft to name; open the draft or address its stored thread explicitly".into() });
+            }
+            let lock = self.acquire(session)?;
+            let store = self.inner.persistence.clone();
+            let session = session.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                let target = match target {
+                    Some(target) => Some(target),
+                    None => store.resolve_open(&session).map_err(internal)?,
+                };
+                match command {
+                    Command::Tag { tag } => store.write_branch_tag(
+                        &session,
+                        target.ok_or_else(|| {
+                            HostError::Unsupported(
+                                "attach the empty legacy draft before naming it".into(),
+                            )
+                        })?,
+                        tag.as_deref(),
+                    ),
+                    Command::Archive { archived } if thread.is_none() => {
+                        store.write_archived(&session, archived)
+                    }
+                    Command::Archive { archived } => store.write_branch_archived(
+                        &session,
+                        target.expect("validated thread"),
+                        archived,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map_err(internal)
+            })
+            .await
+            .map_err(internal)??;
+        }
+        self.enumerate().await?;
+        self.inner.shared.fanout.request_list_publish();
+        Ok(CommandOutcome::Accepted)
     }
 
     /// Create a distinct thread with its first durable action. Source work
@@ -1390,19 +1441,22 @@ impl SessionHost {
             let live = self
                 .materialize_branch(&mut sessions, &address, Some(prepared))
                 .await?;
-            let command = if let Some(id) = goal_to_resume {
-                Some(Command::Goal(aj_agent::goal::GoalRequest::for_goal(
-                    id,
-                    aj_agent::goal::GoalAction::Resume,
-                )))
+            let (reply, outcome) = oneshot::channel();
+            let request = if let Some(id) = goal_to_resume {
+                Some(Request::Command {
+                    command: Command::Goal(aj_agent::goal::GoalRequest::for_goal(
+                        id,
+                        aj_agent::goal::GoalAction::Resume,
+                    )),
+                    reply,
+                })
             } else if starts_prompt {
-                Some(Command::Continue)
+                Some(Request::Wake { reply })
             } else {
                 None
             };
-            if let Some(command) = command {
-                let (reply, outcome) = oneshot::channel();
-                if !live.send(Request::Command { command, reply }) {
+            if let Some(request) = request {
+                if !live.send(request) {
                     return Err(HostError::Internal("thread driver is gone".into()));
                 }
                 drop(sessions);
@@ -1446,6 +1500,8 @@ impl SessionHost {
     ) -> Result<(T, String), HostError> {
         self.alive()?;
         validate_session_id(&address.session)?;
+        self.open_target(&address.session, Some(address.thread))
+            .await?;
         let live = self
             .inner
             .sessions
@@ -1500,6 +1556,8 @@ impl SessionHost {
         address: &aj_wire::ThreadAddress,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, HostError> {
+        self.open_target(&address.session, Some(address.thread))
+            .await?;
         let live = self
             .inner
             .sessions
@@ -1535,17 +1593,6 @@ impl SessionHost {
             }
         };
         self.accounts_for_run(run, provider).await
-    }
-
-    /// List the durable threads without starting their agents.
-    pub async fn threads(&self, session: &str) -> Result<Vec<aj_wire::ThreadSummary>, HostError> {
-        validate_session_id(session)?;
-        let rows = self.sessions().await?;
-        rows.sessions
-            .into_iter()
-            .find(|row| row.id == session)
-            .map(|row| row.threads)
-            .ok_or_else(|| HostError::UnknownSession(session.into()))
     }
 
     /// Every session of the host's working directory, on-disk ones as well
@@ -1618,11 +1665,16 @@ impl SessionHost {
         for runtimes in &live {
             let initial = &runtimes[0];
             let id = initial.id();
-            let threads = summaries
-                .remove(id)
-                .map(|row| row.threads)
+            let stored = summaries.remove(id);
+            let threads = stored
+                .as_ref()
+                .map(|row| row.threads.clone())
                 .unwrap_or_default();
             let mut summary = summarize(initial, threads);
+            if let Some(stored) = stored {
+                summary.tag = stored.tag;
+                summary.archived = stored.archived;
+            }
             for runtime in runtimes.iter().skip(1) {
                 let thread = summarize(runtime, std::mem::take(&mut summary.threads));
                 summary.threads = thread.threads;
@@ -2259,6 +2311,67 @@ impl SessionHost {
         Ok(())
     }
 
+    /// Resolve a navigation target without starting an agent or repairing turns.
+    /// None denotes an unsaved original-session draft only.
+    pub async fn open_target(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<Option<i64>, HostError> {
+        self.alive()?;
+        validate_session_id(session)?;
+        let sessions = self.inner.sessions.lock().await;
+        let target = self.validate_target(session, thread, sessions.contains_key(session))?;
+        if target.is_some() || sessions.contains_key(session) {
+            return Ok(target);
+        }
+        let lock = self.acquire(session)?;
+        let store = self.inner.persistence.clone();
+        let session = session.to_owned();
+        let target = tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            store.resolve_open(&session)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        self.enumerate().await?;
+        self.inner.shared.fanout.request_list_publish();
+        Ok(target)
+    }
+
+    fn validate_target(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        live: bool,
+    ) -> Result<Option<i64>, HostError> {
+        validate_session_id(session)?;
+        if thread.is_some_and(|id| id <= 0) {
+            return Err(HostError::Invalid("thread must be positive".into()));
+        }
+        if !live && !self.on_disk(session)? {
+            return Err(HostError::UnknownSession(session.into()));
+        }
+        let branches = self.inner.persistence.branches(session).map_err(internal)?;
+        if branches.is_empty()
+            && self
+                .inner
+                .persistence
+                .in_database(session)
+                .map_err(internal)?
+        {
+            return Err(HostError::Internal(
+                "stored session has no Main thread".into(),
+            ));
+        }
+        match thread {
+            Some(id) if branches.iter().any(|branch| branch.id == id) => Ok(Some(id)),
+            Some(id) => Err(HostError::UnknownThread(id)),
+            None => Ok(branches.iter().map(|branch| branch.id).min()),
+        }
+    }
+
     /// The live session for `session`, materializing it when it is only on
     /// disk. For an attach and for the requests that need the running
     /// session. A request that only reads the session uses [`Self::read`].
@@ -2280,9 +2393,22 @@ impl SessionHost {
         self.alive()?;
         validate_session_id(session)?;
         let mut sessions = self.inner.sessions.lock().await;
-        let live = self
+        let target = self.validate_target(session, None, sessions.contains_key(session))?;
+        let mut live = self
             .materialize(&mut sessions, Some(session), None, (None, None, None))
             .await?;
+        if let Some(thread) = target {
+            live = self
+                .materialize_branch(
+                    &mut sessions,
+                    &aj_wire::ThreadAddress {
+                        session: session.into(),
+                        thread,
+                    },
+                    None,
+                )
+                .await?;
+        }
         Ok((sessions, live))
     }
 
@@ -2293,6 +2419,11 @@ impl SessionHost {
         self.alive()?;
         validate_session_id(&address.session)?;
         let mut sessions = self.inner.sessions.lock().await;
+        self.validate_target(
+            &address.session,
+            Some(address.thread),
+            sessions.contains_key(&address.session),
+        )?;
         self.materialize(
             &mut sessions,
             Some(&address.session),
@@ -2321,12 +2452,17 @@ impl SessionHost {
         let initial = Arc::clone(&group.initial.session);
         let lock = Arc::clone(&group.lock);
         let stopped = group.stopped.clone();
-        let journal = initial
-            .core
-            .journal
-            .branch(address.thread)
-            .await
-            .map_err(internal)?;
+        let journal = initial.core.journal.clone();
+        let thread = address.thread;
+        let guard = Arc::clone(&lock);
+        let handle = tokio::runtime::Handle::current();
+        let journal = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            handle.block_on(journal.branch(thread))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
         let config = self
             .inner
             .shared
@@ -2356,15 +2492,25 @@ impl SessionHost {
             &address.session,
             address.thread,
         )?;
-        let core = SessionCore::build_branch(
-            &config,
-            run,
-            Arc::clone(&initial.core.log),
-            journal,
-            initial.core.sub_agent_ids.clone(),
-            self.inner.shared.restore.as_ref(),
-        )
+        let log = Arc::clone(&initial.core.log);
+        let ids = initial.core.sub_agent_ids.clone();
+        let restore = self.inner.shared.restore.clone();
+        let guard = Arc::clone(&lock);
+        let handle = tokio::runtime::Handle::current();
+        let core = tokio::task::spawn_blocking(move || {
+            // Blocking recovery cannot be cancelled. Keep writer ownership until it ends.
+            let _guard = guard;
+            handle.block_on(SessionCore::build_branch(
+                &config,
+                run,
+                log,
+                journal,
+                ids,
+                restore.as_ref(),
+            ))
+        })
         .await
+        .map_err(internal)?
         .map_err(|error| HostError::Internal(error.into()))?;
         let summary = self
             .inner
@@ -2373,7 +2519,7 @@ impl SessionHost {
             .map_err(internal)?
             .into_iter()
             .find(|thread| thread.id == address.thread)
-            .ok_or_else(|| HostError::Invalid("unknown thread".into()))?;
+            .ok_or_else(|| HostError::UnknownThread(address.thread))?;
         let runtime = self
             .drive_branch(
                 core,
@@ -2417,7 +2563,11 @@ impl SessionHost {
         self.alive()?;
         validate_session_id(session)?;
         if let Some(entry) = self.inner.sessions.lock().await.get(session) {
-            return Ok(Some(Arc::clone(&entry.initial.session)));
+            let target = self.validate_target(session, None, true)?;
+            return Ok(match target {
+                Some(thread) => entry.thread(thread),
+                None => Some(Arc::clone(&entry.initial.session)),
+            });
         }
         if !self.on_disk(session)? {
             return Err(HostError::UnknownSession(session.to_string()));
@@ -2594,7 +2744,7 @@ impl SessionHost {
         // id by an atomic `create_new` claim on that id's lock-file path,
         // so no other writer can be holding the lock it takes below.
         let claimed = match id {
-            Some(id) => Some(self.acquire(id)?),
+            Some(id) => Some(Arc::new(self.acquire(id)?)),
             None => None,
         };
         let spec = match id {
@@ -2645,23 +2795,48 @@ impl SessionHost {
         let core = if let Some(thread) = requested_branch {
             let session = id.expect("a thread belongs to a stored session").to_owned();
             let store = persistence.clone();
-            let log = tokio::task::spawn_blocking(move || SessionLog::resume(&store, &session))
-                .await
-                .map_err(internal)?
-                .map_err(internal)?;
+            let guard = claimed.clone();
+            let log = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                SessionLog::resume_branch(&store, &session, thread)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
             let ids = aj_agent::SubAgentIds::new(log.max_agent_id().unwrap_or_default());
             let log = Arc::new(TokioMutex::new(log));
-            let journal = aj_session::Journal::new(Arc::clone(&log))
-                .branch(thread)
-                .await
-                .map_err(internal)?;
+            let journal = aj_session::Journal::new(Arc::clone(&log));
+            let guard = claimed.clone();
+            let handle = tokio::runtime::Handle::current();
+            let journal = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                handle.block_on(journal.branch(thread))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
             let mut run = run_config;
             stamp_branch_run(&mut run, &persistence, id.unwrap(), thread)?;
-            SessionCore::build_branch(&config, run, log, journal, ids, restore.as_ref())
-                .await
-                .map_err(|error| HostError::Internal(error.into()))?
-        } else {
+            let guard = claimed.clone();
+            let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                handle.block_on(SessionCore::build_branch(
+                    &config,
+                    run,
+                    log,
+                    journal,
+                    ids,
+                    restore.as_ref(),
+                ))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|error| HostError::Internal(error.into()))?
+        } else {
+            let guard = claimed.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
                 SessionCore::build(&config, run_config, &persistence, &spec, restore.as_ref())
             })
             .await
@@ -2672,7 +2847,7 @@ impl SessionHost {
         let session_id = core.session_id.clone();
         let lock = match claimed {
             Some(lock) => lock,
-            None => self.acquire(&session_id)?,
+            None => Arc::new(self.acquire(&session_id)?),
         };
 
         // One small read, on a path that has just opened the session. From
@@ -2685,7 +2860,7 @@ impl SessionHost {
             Ok(None) if id.is_none() && create_tag.is_some() => {
                 let set = core
                     .journal
-                    .record(|log| log.set_session_tag(create_tag.as_deref()));
+                    .record(|log| log.set_tag(create_tag.as_deref()));
                 let set = set.await;
                 set.map_err(|err| HostError::Internal(Box::new(err)))?;
                 create_tag
@@ -2749,7 +2924,6 @@ impl SessionHost {
         // The map remains locked through insertion. If shutdown starts after
         // this check, its drain still includes this owner.
         self.alive()?;
-        let lock = Arc::new(lock);
         let stopped = CancellationToken::new();
         let initial = self
             .drive_branch(
@@ -3020,12 +3194,12 @@ impl SessionHost {
             Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 return self
-                    .refuse_block(id, session, block, stopped, Box::new(error))
+                    .refuse_block(id, session, request.thread, block, stopped, Box::new(error))
                     .await;
             }
             Err(error) => {
                 return self
-                    .refuse_block(id, session, block, stopped, Box::new(error))
+                    .refuse_block(id, session, request.thread, block, stopped, Box::new(error))
                     .await;
             }
         };
@@ -3205,6 +3379,7 @@ impl SessionHost {
         &self,
         id: fanout::SubscriberId,
         session: &Arc<LiveSession>,
+        requested_thread: Option<i64>,
         block: &Sender<Frame>,
         stopped: &CancellationToken,
         error: aj_agent::error::BoxError,
@@ -3215,7 +3390,7 @@ impl SessionHost {
             .fanout
             .detach_branch(id, session.id(), session.thread());
         let frame = Frame::Error {
-            thread: session.thread(),
+            thread: requested_thread,
             session: session.id().to_string(),
             code: error.code().to_string(),
             message: error.to_string(),
@@ -3466,6 +3641,7 @@ fn summarize(
     session: &Arc<LiveSession>,
     mut threads: Vec<aj_wire::ThreadSummary>,
 ) -> SessionSummary {
+    let interrupted = !session.core.journal.interrupted().is_empty();
     let status = session.status();
     if let Some(id) = status.thread {
         let index = threads.iter().position(|thread| thread.id == id);
@@ -3477,6 +3653,7 @@ fn summarize(
                 archived: false,
                 live: false,
                 working: false,
+                interrupted: false,
                 last_seq: None,
                 last_activity: status.last_activity,
             });
@@ -3485,6 +3662,7 @@ fn summarize(
         let thread = &mut threads[index];
         thread.live = true;
         thread.working = status.session_working;
+        thread.interrupted = interrupted;
         thread.last_seq = Some(status.last_seq);
         thread.last_activity = status.branch_activity;
     }
@@ -3768,6 +3946,7 @@ mod tests {
             host.refuse_block(
                 subscriber,
                 &live,
+                Some(thread),
                 &block,
                 &stopped,
                 std::io::Error::other("block read failed").into()
@@ -3929,13 +4108,13 @@ fn stamp_branch_run(
     session: &str,
     thread: i64,
 ) -> Result<(), HostError> {
-    let row = store
-        .branches(session)
-        .map_err(internal)?
-        .into_iter()
-        .find(|row| row.id == thread)
-        .ok_or_else(|| HostError::Invalid("unknown thread".into()))?;
-    let key = if row.parent.is_none() {
+    let rows = store.branches(session).map_err(internal)?;
+    if !rows.iter().any(|row| row.id == thread) {
+        return Err(HostError::UnknownThread(thread));
+    }
+    // Legacy history can begin with a sub-agent, so original Main need not
+    // be parentless. Use the same stored identity as navigation and naming.
+    let key = if rows.iter().map(|row| row.id).min() == Some(thread) {
         session.to_owned()
     } else {
         format!("{session}:thread:{thread}")

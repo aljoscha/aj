@@ -1806,7 +1806,6 @@ async fn a_resumed_jsonl_session_is_imported_and_leaves_its_source_unchanged() {
         "legacy answer"
     );
     let before = client.canonical();
-    let cursor = client.client.cursor().expect("legacy cursor");
     harness.host.shutdown().await;
     let written = SessionLog::resume(&harness.persistence, &session).expect("written log");
     let legacy_entries = serde_json::to_value(written.all().entries_in_order()).unwrap();
@@ -1848,7 +1847,9 @@ async fn a_resumed_jsonl_session_is_imported_and_leaves_its_source_unchanged() {
     );
     assert!(!revived.persistence.in_database(&session).unwrap());
 
-    client.reattach(&revived.host, cursor).await;
+    // Import assigns new database thread IDs. Resolve Main afresh rather
+    // than addressing the thread ID from the database that was removed.
+    let mut client = Client::attach(&revived.host, &session).await;
     assert!(revived.persistence.in_database(&session).unwrap());
     assert_eq!(bytes(), source_bytes);
     let row = summary(&revived.host, &session).await.expect("listed");
@@ -2078,9 +2079,7 @@ async fn a_tag_the_store_will_not_take_leaves_the_label_as_it_was() {
     let retag = || Command::Tag {
         tag: Some("renamed".to_string()),
     };
-    harness
-        .host
-        .command(&session, retag())
+    initial_command(&harness.host, &session, retag())
         .await
         .expect_err("the label write cannot land");
     assert_eq!(
@@ -2091,9 +2090,7 @@ async fn a_tag_the_store_will_not_take_leaves_the_label_as_it_was() {
     assert_eq!(stored().as_deref(), Some("fix-auth"));
 
     harness.persistence.allow_sqlite_annotation_writes();
-    harness
-        .host
-        .command(&session, retag())
+    initial_command(&harness.host, &session, retag())
         .await
         .expect("the session takes the label once the store does");
     assert_eq!(stored().as_deref(), Some("renamed"));
@@ -4838,10 +4835,17 @@ async fn a_released_session_keeps_its_stamp_label_and_archived_bit() {
         .await
         .expect("thinking change");
     let tag = Some("fix-auth".to_string());
-    for change in [Command::Tag { tag }, Command::Archive { archived: true }] {
-        let changed = harness.host.command(&session, change).await;
-        changed.expect("the change is accepted");
-    }
+    let main = branch_address(&harness.host, &session).await;
+    harness
+        .host
+        .thread_command(&main, Command::Tag { tag })
+        .await
+        .expect("Main is named");
+    harness
+        .host
+        .command(&session, Command::Archive { archived: true })
+        .await
+        .expect("the session is archived");
     let live = summary(&harness.host, &session)
         .await
         .expect("listed")
@@ -9455,11 +9459,12 @@ async fn user_directory_changes_bypass_a_pending_background_window() {
                 2 => Command::Archive { archived: true },
                 _ => Command::Archive { archived: false },
             };
-            harness
-                .host
-                .command(&session, command)
-                .await
-                .expect("metadata accepted");
+            let accepted = if matches!(command, Command::Tag { .. }) {
+                initial_command(&harness.host, &session, command).await
+            } else {
+                harness.host.command(&session, command).await
+            };
+            accepted.expect("metadata accepted");
             None
         };
         frames_until(&mut stream, "immediate user directory", |frame| {
@@ -9844,9 +9849,7 @@ async fn an_unchanged_directory_is_not_published_again() {
 
     for _ in 0..3 {
         let before = harness.host.list_builds();
-        harness
-            .host
-            .command(&session, Command::Tag { tag: None })
+        initial_command(&harness.host, &session, Command::Tag { tag: None })
             .await
             .expect("reapply the same tag");
         assert_eq!(
@@ -10269,16 +10272,15 @@ async fn a_tag_and_an_archive_reach_the_row_and_the_directory() {
     // can only be one the tag earned.
     list_publisher_windows(&mut stream).await;
 
-    harness
-        .host
-        .command(
-            &session,
-            Command::Tag {
-                tag: Some("fix-auth".to_string()),
-            },
-        )
-        .await
-        .expect("the tag is accepted");
+    initial_command(
+        &harness.host,
+        &session,
+        Command::Tag {
+            tag: Some("fix-auth".to_string()),
+        },
+    )
+    .await
+    .expect("the tag is accepted");
     tokio::time::pause();
     let mut frames = frames_until(&mut stream, "the label to be published", |frame| {
         matches!(frame, Frame::List { sessions, .. }
@@ -10343,9 +10345,7 @@ async fn a_tag_and_an_archive_reach_the_row_and_the_directory() {
     );
 
     list_publisher_windows(&mut stream).await;
-    harness
-        .host
-        .command(&session, Command::Tag { tag: None })
+    initial_command(&harness.host, &session, Command::Tag { tag: None })
         .await
         .expect("clearing is accepted");
     tokio::time::pause();
@@ -10426,16 +10426,15 @@ async fn a_tag_and_an_archived_bit_survive_a_release_and_a_restart() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
     let session = harness.create().await;
     harness.prompt(&session, "hi").await;
-    harness
-        .host
-        .command(
-            &session,
-            Command::Tag {
-                tag: Some("fix-auth".to_string()),
-            },
-        )
-        .await
-        .expect("the tag is accepted");
+    initial_command(
+        &harness.host,
+        &session,
+        Command::Tag {
+            tag: Some("fix-auth".to_string()),
+        },
+    )
+    .await
+    .expect("the tag is accepted");
     harness
         .host
         .command(&session, Command::Archive { archived: true })
@@ -10492,16 +10491,15 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
     client.pump_until_idle().await;
-    harness
-        .host
-        .command(
-            &session,
-            Command::Tag {
-                tag: Some("fix-auth".to_string()),
-            },
-        )
-        .await
-        .expect("the tag is accepted");
+    initial_command(
+        &harness.host,
+        &session,
+        Command::Tag {
+            tag: Some("fix-auth".to_string()),
+        },
+    )
+    .await
+    .expect("the tag is accepted");
     harness.host.shutdown().await;
     harness.demote_to_jsonl(&session);
 
@@ -10549,27 +10547,27 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
     revived.host.shutdown().await;
 }
 
-/// Session-group annotations and thread annotations have distinct owners.
-/// Naming or archiving one thread changes neither its group nor siblings.
+/// A fork owns its name and archive marker. Changing them preserves
+/// original Main's name and the separate session-group archive marker.
 #[tokio::test]
-async fn forking_and_branch_metadata_leave_session_group_annotations_unchanged() {
+async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
     let harness = Harness::new(vec![
         finalized_text_message("first"),
         finalized_text_message("second"),
+        finalized_text_message("fork"),
     ]);
     let session = harness.create().await;
     harness.prompt(&session, "one").await;
     harness.prompt(&session, "two").await;
-    harness
-        .host
-        .command(
-            &session,
-            Command::Tag {
-                tag: Some("fix-auth".to_string()),
-            },
-        )
-        .await
-        .expect("the tag is accepted");
+    initial_command(
+        &harness.host,
+        &session,
+        Command::Tag {
+            tag: Some("fix-auth".to_string()),
+        },
+    )
+    .await
+    .expect("the tag is accepted");
     harness
         .host
         .command(&session, Command::Archive { archived: true })
@@ -10615,14 +10613,14 @@ async fn forking_and_branch_metadata_leave_session_group_annotations_unchanged()
         .iter()
         .find(|thread| thread.id == fork.thread)
         .unwrap();
-    assert!(original.tag.is_none());
+    assert_eq!(original.tag.as_deref(), Some("fix-auth"));
     assert!(!original.archived);
     assert_eq!(alternative.tag.as_deref(), Some("experiment"));
     assert!(alternative.archived);
     assert_eq!(
         tag_of(&harness.host, &session).await.as_deref(),
         Some("fix-auth"),
-        "the label is the session's, not the thread's",
+        "naming a fork leaves original Main's name unchanged",
     );
     assert_eq!(
         harness
@@ -10630,7 +10628,7 @@ async fn forking_and_branch_metadata_leave_session_group_annotations_unchanged()
             .read_tag(&session)
             .expect("read the metadata"),
         Some("fix-auth".to_string()),
-        "and the stored metadata the switch could not touch still holds it",
+        "the stored original metadata is unchanged",
     );
     assert_eq!(
         archived_of(&harness.host, &session).await,
@@ -10642,7 +10640,7 @@ async fn forking_and_branch_metadata_leave_session_group_annotations_unchanged()
             .persistence
             .read_archived(&session)
             .expect("read the metadata"),
-        "and the stored metadata the switch could not touch still holds it",
+        "the stored original metadata is unchanged",
     );
     harness.host.shutdown().await;
 }
@@ -12943,7 +12941,9 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
         .unwrap()
         .id;
     harness.host.shutdown().await;
-    let reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
+    let mut reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
+    assert_eq!(reopened.head(), Some(&original));
+    let reopened = reopened.bind_branch(fork.thread).unwrap();
     assert_eq!(reopened.head(), Some(&first));
     assert_eq!(reopened.all().parent_of(&first), Some(&new_head));
     let replayed = reopened
@@ -13667,23 +13667,23 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
     }
     // A second thread forks off turn 20 and is written last but one, so its
     // tip sits at the end of the log, far from the turns before it.
-    let main_tip = log.head().cloned().unwrap();
-    let mut branch_tip = String::new();
-    for (head, message) in [
-        (
-            early_head,
-            Message::User(UserMessage::text("thread prompt")),
-        ),
-        (main_tip, Message::Assistant(finalized_text_message("on"))),
-    ] {
-        log.set_head(head.clone()).unwrap();
-        let message = AgentMessage::wire(message);
-        let entry = aj_session::LogEntryKind::Message { message };
-        let appended = log.append(AgentId::Main, entry);
-        if branch_tip.is_empty() {
-            branch_tip = appended.unwrap().id;
-        }
-    }
+    let fork = log
+        .fork_branch(
+            &early_head,
+            vec![aj_session::LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text("thread prompt"))),
+            }],
+            None,
+        )
+        .unwrap();
+    let branch_tip = log.bind_branch(fork).unwrap().head().cloned().unwrap();
+    log.append(
+        AgentId::Main,
+        aj_session::LogEntryKind::Message {
+            message: AgentMessage::wire(Message::Assistant(finalized_text_message("on"))),
+        },
+    )
+    .unwrap();
     // The sub-agent's turn ended in the process that ran it.
     log.set_turn(AgentId::Sub(1), aj_session::TurnState::Idle)
         .unwrap();
@@ -13922,5 +13922,112 @@ async fn a_reopened_session_sends_the_model_its_whole_context() {
             _ => false,
         });
         assert_eq!(synthesized.count(), 1);
+    }
+}
+
+/// Exercise interruption repair through the application's recovery path, not
+/// a second writer in the storage crate.
+#[test]
+fn recovery_answers_only_unfinished_executions_and_is_idempotent() {
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, ToolResultMessage, UserMessage};
+    use aj_session::LogEntryKind;
+
+    for case in ["text", "resolved", "open", "error", "aborted"] {
+        let root = tempfile::tempdir().unwrap();
+        let persistence = ProjectSessions::new(root.path().join("sessions"));
+        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut add = |message| {
+            log.append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(message),
+                },
+            )
+            .unwrap()
+        };
+        add(Message::User(UserMessage::text("hi")));
+        let call = |id: &str, stop_reason| {
+            Message::Assistant(AssistantMessage {
+                content: vec![AssistantContent::ToolCall(ToolCall {
+                    is_raw: false,
+                    id: id.into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "missing"}),
+                })],
+                stop_reason,
+                ..AssistantMessage::empty()
+            })
+        };
+        match case {
+            "text" => {
+                add(Message::Assistant(finalized_text_message("done")));
+            }
+            "resolved" => {
+                add(call("resolved", StopReason::ToolUse));
+                add(Message::ToolResult(ToolResultMessage::text(
+                    "resolved", "read", "ok", false,
+                )));
+            }
+            "open" => {
+                add(call("unfinished", StopReason::ToolUse));
+            }
+            _ => {
+                let stop = if case == "error" {
+                    StopReason::Error
+                } else {
+                    StopReason::Aborted
+                };
+                add(call("abandoned", stop.clone()));
+                let mut partial = call("abandoned-partial", stop);
+                if let Message::Assistant(assistant) = &mut partial {
+                    let AssistantContent::ToolCall(call) = &mut assistant.content[0] else {
+                        unreachable!()
+                    };
+                    call.arguments = serde_json::json!({});
+                }
+                add(partial);
+                add(Message::Assistant(finalized_text_message(
+                    "recovered after retry",
+                )));
+                add(call("unfinished", StopReason::ToolUse));
+            }
+        }
+        let id = log.session_id().to_owned();
+        let before = persistence.read_entries(&id).unwrap();
+        drop(log);
+        let mut log = SessionLog::resume(&persistence, &id).unwrap();
+        aj_app::recovery::recover(&mut log).unwrap();
+        let after = persistence.read_entries(&id).unwrap();
+        let expected = usize::from(matches!(case, "open" | "error" | "aborted"));
+        assert_eq!(after.len(), before.len() + expected, "{case}");
+        assert_eq!(
+            serde_json::to_value(&after[..before.len()]).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        for entry in &after[before.len()..] {
+            let LogEntryKind::Message { message } = &entry.entry else {
+                panic!("repair must write a message")
+            };
+            assert!(!message.id().is_empty());
+            assert_eq!(entry.id, message.id());
+            let Some(Message::ToolResult(result)) = message.as_stored_wire() else {
+                panic!("repair must answer the call")
+            };
+            assert_eq!(result.tool_call_id, "unfinished");
+            assert_eq!(result.tool_name, "read");
+            assert!(result.is_error);
+        }
+        // Both the raw initial-resume path and the thread-bound path converge.
+        let main = log.current_branch_id().unwrap();
+        aj_app::recovery::recover(&mut log.bind_branch(main).unwrap()).unwrap();
+        drop(log);
+        let mut log = SessionLog::resume(&persistence, &id).unwrap();
+        aj_app::recovery::recover(&mut log).unwrap();
+        assert_eq!(
+            serde_json::to_value(persistence.read_entries(&id).unwrap()).unwrap(),
+            serde_json::to_value(after).unwrap(),
+            "{case}: repeat recovery wrote again"
+        );
     }
 }

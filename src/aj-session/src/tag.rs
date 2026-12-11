@@ -1,14 +1,14 @@
-//! Session tags: user-set display metadata independent of the log.
+//! Thread tags: user-set display metadata independent of conversation entries.
 //!
-//! A tag is session-scoped, not branch-scoped. SQLite stores it as an annotation,
-//! while JSONL uses a sidecar. A head switch must not move the label.
+//! SQLite stores each tag on its thread. The session row projects original
+//! Main's tag. Legacy JSONL sidecars are read only when importing old history.
 
 use std::fmt;
 
 /// Longest tag we store, in bytes.
 ///
 /// A tag is a sidebar label in a 24-column strip, so anything near this is
-/// already truncated on screen. The cap exists to bound the sidecar and the
+/// already truncated on screen. The cap exists to bound stored metadata and the
 /// row payload, not to fit the display.
 pub const MAX_TAG_BYTES: usize = 80;
 
@@ -22,8 +22,7 @@ pub const MAX_TAG_BYTES: usize = 80;
 pub enum TagError {
     /// Longer than [`MAX_TAG_BYTES`] after trimming.
     TooLong { bytes: usize },
-    /// Carries a control character, which includes the newline that would
-    /// make the sidecar ambiguous to read back.
+    /// Carries a control character, including a newline in a single-line label.
     Control,
 }
 
@@ -49,7 +48,7 @@ impl std::error::Error for TagError {}
 ///
 /// Rejects control characters rather than stripping them: a tag is a label the
 /// user typed, and silently rewriting it would leave them with something they
-/// did not ask for. The newline matters most, since the sidecar is one line.
+/// did not ask for. Labels must remain safe to show as a single line.
 pub fn normalize_tag(tag: &str) -> Result<Option<String>, TagError> {
     let trimmed = tag.trim();
     if trimmed.is_empty() {

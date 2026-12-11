@@ -1167,7 +1167,7 @@ mod tests {
             other => panic!("unexpected kind: {other:?}"),
         }
         // The notice lands as a typed `TaskNotification` entry, not a
-        // user prompt, so navigation and export can fork on it.
+        // user prompt, so navigation and export can distinguish the two.
         match &rows[1].kind {
             EntryKind::TaskNotification(n) => {
                 assert_eq!(n.label, "cargo build");

@@ -6,9 +6,8 @@
 //! The modules:
 //!
 //! - [`log`] owns `SessionLog`, the handle of one open session: its
-//!   append API (`AgentLog`), and the read-only
-//!   `BranchView` view used to build inference requests. It holds in
-//!   memory the part of the session its reads need.
+//!   branch-bound append API and the read-only `BranchView` used to build
+//!   inference requests. The writer holds thread indexes, not stored entries.
 //! - `sqlite` is the store: the schema, its migrations, and every query
 //!   and transaction. Nothing outside this crate sees it.
 //! - `threads` files entries into threads in memory, by the rule
@@ -25,7 +24,7 @@
 //!   compaction: token estimation, cut-point selection, summary
 //!   prompt templates, and file-op extraction over log entries.
 //! - [`repair`] finds the tool calls an interrupted turn left without a
-//!   result, and answers them.
+//!   result. Recovery writes belong to the application.
 //! - [`stats`] is the digest behind a session-info view, [`prompt_history`]
 //!   the prompts a user submitted, and [`tag`] the rules for a label.
 //! - [`lock`] is the advisory single-writer lock a host takes while it
@@ -75,10 +74,7 @@ pub use log::{
 };
 pub use persistence::{ProjectSessions, SessionListing, SessionMetadata, SessionPreview};
 pub use prompt_history::PromptEntry;
-pub use repair::{
-    answer_tool_call, repair_interrupted_tool_uses, turn_unanswered, unanswered_spawns,
-    unanswered_tool_calls,
-};
+pub use repair::{turn_unanswered, unanswered_spawns, unanswered_tool_calls};
 pub use stats::{SessionStats, UsageBucket};
 pub use tag::{MAX_TAG_BYTES, TagError, normalize_tag};
 pub use tool_details::{compact_tool_details, resolve_tool_details};

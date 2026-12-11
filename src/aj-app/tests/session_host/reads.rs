@@ -247,3 +247,40 @@ async fn the_accounts_of_a_stored_session_are_those_an_open_gives() {
     assert_eq!(running, stored);
     harness.host.shutdown().await;
 }
+
+#[tokio::test]
+async fn navigation_and_cold_metadata_leave_an_open_turn_unrecovered() {
+    let (h, mut requests) = super::interruptions::held();
+    let session = h.create().await;
+    h.prompt(&session, "leave this turn open").await;
+    let _request = super::interruptions::next(&mut requests).await;
+    let original = branch_address(&h.host, &session).await;
+    h.host.shutdown().await;
+    let cold = h.revive(Vec::new());
+    let before = stored_state(&cold, &session);
+    assert!(cold.persistence.branches(&session).unwrap()[0].has_open_turn);
+    assert_eq!(
+        cold.host.open_target(&session, None).await.unwrap(),
+        Some(original.thread)
+    );
+    assert_eq!(stored_state(&cold, &session), before);
+    cold.host
+        .thread_command(
+            &original,
+            Command::Tag {
+                tag: Some("interrupted".into()),
+            },
+        )
+        .await
+        .unwrap();
+    cold.host
+        .thread_command(&original, Command::Archive { archived: true })
+        .await
+        .unwrap();
+    let row = summary(&cold.host, &session).await.unwrap();
+    assert!(!row.live);
+    assert!(row.threads[0].interrupted);
+    assert!(!row.threads[0].working);
+    assert!(cold.persistence.branches(&session).unwrap()[0].has_open_turn);
+    cold.host.shutdown().await;
+}

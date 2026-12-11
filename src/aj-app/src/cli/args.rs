@@ -137,8 +137,8 @@ pub struct Args {
     #[arg(long, env = "AJ_ALLOW", value_delimiter = ',')]
     pub allow: Vec<String>,
 
-    /// Name the session this run creates. The name is shown in place of
-    /// the session id wherever sessions are listed.
+    /// Name original Main in the session this run creates. Its name is
+    /// shown on the session's sidebar row.
     ///
     /// Ignored with a notice when the run opens an existing session.
     #[arg(long)]
@@ -607,11 +607,11 @@ pub enum ConnectSession<'a> {
 
 /// What a run says when `--tag` named a session it never created.
 ///
-/// The flag labels the session a run mints. A resumed session already carries
+/// The flag labels original Main in a new session. A resumed thread keeps
 /// whatever label it was given, and relabelling it from the launch line would
 /// be a second meaning for one flag, so the run reports instead.
 pub const TAG_WITHOUT_A_CREATE: &str = "--tag has nothing to name: this run resumed a session rather than creating one. \
-     Use the session-tag command to relabel it.";
+     Use the thread tag action to relabel it.";
 
 /// What a run says when `--host` named a host for a session it never created.
 ///
@@ -674,13 +674,13 @@ pub enum Command {
     },
     /// Write a session to a directory as JSONL.
     ///
-    /// Writes a session of this project as `ID.jsonl`, with its tag and
-    /// archived state under `meta/`. Fails if `ID.jsonl` already exists in
-    /// the directory.
+    /// Writes `ID.jsonl` with the session's thread structure, history,
+    /// thread tags and archive state. Pending work is omitted. Fails if
+    /// `ID.jsonl` already exists in the directory.
     ExportSession {
         /// Session ID from `aj list-sessions`.
         session_id: String,
-        /// Directory to write `ID.jsonl` and `meta/` into.
+        /// Directory to write the self-contained `ID.jsonl` into.
         directory: PathBuf,
     },
     /// Import a JSONL session file into this project.
@@ -688,8 +688,8 @@ pub enum Command {
     /// The session keeps the ID in its file name. The file is left
     /// unchanged. Fails if this project already has a session with that ID.
     ImportSession {
-        /// Path to an `ID.jsonl` file. Its tag and archived state are read
-        /// from `meta/` beside it.
+        /// Path to a self-contained `ID.jsonl` file. Older entry-only files
+        /// may supply their tag and archive state through adjacent `meta/` sidecars.
         file: PathBuf,
     },
     /// Check the session store and list commands still recorded as running.

@@ -512,17 +512,23 @@ mod tests {
                 },
             )
             .expect("named");
-        log.set_head(fork.clone()).expect("branch");
-        let unnamed = log
-            .append(
-                AgentId::Main,
-                LogEntryKind::AccountChange {
+        let branch = log
+            .fork_branch(
+                &fork,
+                vec![LogEntryKind::AccountChange {
                     provider: "anthropic".into(),
                     account: Some("".into()),
-                },
+                }],
+                None,
             )
-            .expect("unnamed");
-        let reset = log
+            .unwrap();
+        let mut branch = log.bind_branch(branch).unwrap();
+        let unnamed_id = branch.head().cloned().unwrap();
+        let unnamed = aj_session::EntryRef {
+            id: unnamed_id,
+            seq: branch.last_seq(),
+        };
+        let reset = branch
             .append(
                 AgentId::Main,
                 LogEntryKind::AccountChange {
@@ -531,7 +537,7 @@ mod tests {
                 },
             )
             .expect("reset");
-        let html = render_session_html(&log.all());
+        let html = render_session_html(&branch.all());
         assert!(!data_island(&html).contains('<'));
         let data: serde_json::Value =
             serde_json::from_str(&decoded_island(&html)).expect("export JSON");

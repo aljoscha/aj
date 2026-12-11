@@ -7,6 +7,146 @@ use aj_models::types::{AssistantContent, Message, ToolCall, ToolResultMessage, U
 
 const TURNS: usize = 300;
 
+#[tokio::test]
+async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
+    let h = Harness::new(Vec::new());
+    let mut log = SessionLog::create(&h.persistence).unwrap();
+    let message = |text| aj_session::LogEntryKind::Message {
+        message: AgentMessage::wire(Message::Assistant(finalized_text_message(text))),
+    };
+    let at = log
+        .append(AgentId::Main, message("Main finished"))
+        .unwrap()
+        .id;
+    let main = log.current_branch_id().unwrap();
+    let fork = log
+        .fork_branch(&at, vec![message("fork finished")], None)
+        .unwrap();
+    log.set_turn(AgentId::Main, aj_session::TurnState::Working)
+        .unwrap();
+    log.bind_branch(fork)
+        .unwrap()
+        .set_turn(AgentId::Main, aj_session::TurnState::Working)
+        .unwrap();
+    let id = log.session_id().to_owned();
+    drop(log);
+    assert!(
+        h.persistence
+            .branches(&id)
+            .unwrap()
+            .iter()
+            .all(|row| row.has_open_turn)
+    );
+    let address = aj_wire::ThreadAddress {
+        session: id.clone(),
+        thread: fork,
+    };
+    let handles = h.host.thread_local_handles(&address).await.unwrap();
+    assert_eq!(
+        handles.journal.lock().await.turn(AgentId::Main),
+        aj_session::TurnState::Idle
+    );
+    let rows = h.host.sessions().await.unwrap();
+    let threads = &rows
+        .sessions
+        .iter()
+        .find(|row| row.id == id)
+        .unwrap()
+        .threads;
+    let main = threads.iter().find(|row| row.id == main).unwrap();
+    assert!(!main.live);
+    assert!(
+        main.interrupted,
+        "opening a sibling must leave Main's working marker untouched"
+    );
+    h.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
+    let h = Harness::new(Vec::new());
+    let mut log = SessionLog::create(&h.persistence).unwrap();
+    let message = |message| aj_session::LogEntryKind::Message {
+        message: AgentMessage::wire(message),
+    };
+    let root = log
+        .append(
+            AgentId::Main,
+            message(Message::User(UserMessage::text("root"))),
+        )
+        .unwrap()
+        .id;
+    let fork = log
+        .fork_branch(
+            &root,
+            vec![
+                message(Message::User(UserMessage::text("fork"))),
+                message(Message::Assistant(finalized_text_message(
+                    "finished answer",
+                ))),
+            ],
+            None,
+        )
+        .unwrap();
+    // A real crash can leave a Working marker after the final response.
+    // Binding would settle this completed transcript to Idle.
+    log.bind_branch(fork)
+        .unwrap()
+        .set_turn(AgentId::Main, aj_session::TurnState::Working)
+        .unwrap();
+    let id = log.session_id().to_owned();
+    drop(log);
+    let _main = h.host.local_handles(&id).await.unwrap();
+    let address = aj_wire::ThreadAddress {
+        session: id.clone(),
+        thread: fork,
+    };
+    for command in [
+        Command::Tag {
+            tag: Some("cold sibling".into()),
+        },
+        Command::Archive { archived: true },
+    ] {
+        assert!(
+            h.persistence
+                .branches(&id)
+                .unwrap()
+                .iter()
+                .find(|row| row.id == fork)
+                .unwrap()
+                .has_open_turn
+        );
+        h.host.thread_command(&address, command).await.unwrap();
+        assert!(
+            h.persistence
+                .branches(&id)
+                .unwrap()
+                .iter()
+                .find(|row| row.id == fork)
+                .unwrap()
+                .has_open_turn
+        );
+        let rows = h.host.sessions().await.unwrap();
+        let row = rows
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|row| row.id == fork)
+            .unwrap();
+        assert!(!row.live);
+        assert!(row.interrupted);
+    }
+    assert_eq!(
+        h.persistence.read_branch_tag(&id, fork).unwrap().as_deref(),
+        Some("cold sibling")
+    );
+    assert!(h.persistence.read_branch_archived(&id, fork).unwrap());
+    h.host.shutdown().await;
+}
+
 /// A saved session whose last compaction is older than its display tail.
 /// Each turn is a prompt, a tool call and its output. Reopened from SQLite,
 /// the turns before the compaction's first kept one stay in the store.
@@ -547,4 +687,56 @@ async fn an_interrupted_turn_belongs_to_its_branch() {
         Some(&tip)
     );
     revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolving_a_legacy_open_imports_annotations_without_starting_runtime() {
+    let mut h = Harness::new(vec![finalized_text_message("answer")]);
+    let session = h
+        .host
+        .create_with(None, None, Some("legacy name".into()), None)
+        .await
+        .unwrap();
+    let mut client = Client::attach(&h.host, &session).await;
+    h.prompt(&session, "legacy prompt").await;
+    client.pump_until_idle().await;
+    h.host.shutdown().await;
+    let file = h.demote_to_jsonl(&session);
+    let bytes = std::fs::read(&file).unwrap();
+    let cold = h.revive(Vec::new());
+    assert!(!cold.persistence.in_database(&session).unwrap());
+    assert!(matches!(
+        cold.host.open_target(&session, Some(99)).await,
+        Err(HostError::UnknownThread(99))
+    ));
+    assert!(!cold.persistence.in_database(&session).unwrap());
+    let thread = cold
+        .host
+        .open_target(&session, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold.persistence.branches(&session).unwrap()[0].id, thread);
+    let row = summary(&cold.host, &session).await.unwrap();
+    assert!(!row.live);
+    assert_eq!(row.tag.as_deref(), Some("legacy name"));
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    cold.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolving_an_empty_legacy_open_keeps_it_unsaved() {
+    let h = Harness::new(Vec::new());
+    let session = "20261210-120000";
+    let file = h
+        .persistence
+        .sessions_dir()
+        .join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(h.persistence.sessions_dir()).unwrap();
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(h.host.open_target(session, None).await.unwrap(), None);
+    assert!(!h.persistence.in_database(session).unwrap());
+    assert!(!summary(&h.host, session).await.unwrap().live);
+    assert!(std::fs::read(file).unwrap().is_empty());
+    h.host.shutdown().await;
 }

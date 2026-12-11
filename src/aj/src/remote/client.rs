@@ -63,12 +63,12 @@ pub(crate) enum RemoteError {
     #[error("could not reach the host: {0}")]
     Transport(#[source] reqwest::Error),
     /// The host refused. `code` is the protocol's stable token when the body
-    /// carried one, which is what a caller threads on.
+    /// carried one, which is what a caller branches on.
     ///
     /// `body` is that body as it arrived, because a gateway re-emits a refusal it
     /// did not author and every field of it is the host's to keep. `code` and
     /// `message` are the two fields this protocol names inside it, read out for
-    /// callers that thread or display.
+    /// callers that branch on or display the failure.
     #[error("the host answered {status}: {message}")]
     Status {
         status: StatusCode,
@@ -156,7 +156,7 @@ impl RemoteCommand {
             Self::Env(_) => "env".to_string(),
             Self::Account(_) => "account".to_string(),
             Self::Settings(_) => "settings".to_string(),
-            Self::Tag(_) => "tag".to_string(),
+            Self::Tag(_) => "draft/tag".to_string(),
             Self::Archive(_) => "archive".to_string(),
             Self::KillTask(task) => format!("tasks/{task}/kill"),
             Self::Continue => "continue".to_string(),
@@ -340,6 +340,27 @@ impl RemoteClient {
     ) -> Result<SessionCreated, RemoteError> {
         let response = self.post("/v1/sessions", encode(&request)?).await?;
         decode(response).await
+    }
+
+    pub(crate) async fn open_target(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<Option<i64>, RemoteError> {
+        let response = self
+            .post(
+                &format!("/v1/sessions/{session}/open"),
+                encode(&aj_wire::OpenTargetRequest { thread })?,
+            )
+            .await?;
+        let target: aj_wire::OpenTargetResponse = decode(response).await?;
+        if target.thread.is_some_and(|id| id <= 0) || (thread.is_some() && target.thread != thread)
+        {
+            return Err(RemoteError::Decode(serde::de::Error::custom(
+                "the host returned an invalid or different thread address",
+            )));
+        }
+        Ok(target.thread)
     }
 
     pub(crate) async fn models(
@@ -608,11 +629,14 @@ impl RemoteClient {
         address: &aj_wire::ThreadAddress,
         command: &RemoteCommand,
     ) -> Result<CommandOutcome, RemoteError> {
-        let path = format!(
-            "/v1/sessions/{}/threads/{}/{}",
-            address.session,
-            address.thread,
+        let route = if matches!(command, RemoteCommand::Tag(_)) {
+            "tag".to_owned()
+        } else {
             command.route()
+        };
+        let path = format!(
+            "/v1/sessions/{}/threads/{}/{route}",
+            address.session, address.thread,
         );
         let response = self.post(&path, command.body()?).await?;
         Self::command_response(command, response).await

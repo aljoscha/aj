@@ -13,21 +13,19 @@
 //! first entry of the turn the user then starts stores it as working.
 //!
 //! A process that dies mid-turn leaves working behind, which is how a
-//! later process knows the turn was cut short. A log that comes to be on
-//! such a thread without running its turn reports it as
-//! [`TurnState::Interrupted`] (see [`crate::SessionLog::set_head`] and
-//! [`crate::SessionLog::pick_up_turn`]). That reading is not stored, so
-//! it is made again by every open and every return to the branch until a
-//! turn starts there. An interrupted agent waits for the user as a
-//! stopped one does.
+//! later process knows the turn was cut short. Opening its owning runtime
+//! reports it as [`TurnState::Interrupted`]. That reading is not stored,
+//! so every reopen derives it again until a turn starts there. An
+//! interrupted agent waits for the user as a stopped one does.
 //!
-//! The main agent's state belongs to the thread it is on. On a
-//! draft it has none: the first entry of work creates the thread.
+//! The main agent's state belongs to its bound thread, not to a client's
+//! selection. An initial session draft has none: its first durable action
+//! creates the thread.
 //!
-//! A sub-agent's state belongs to its own thread, its run on the
-//! selected branch, which its spawn
-//! entry starts. The run that entry opens is a turn, so the thread
-//! is stored as `working` with the entry.
+//! A sub-agent's state belongs to its own thread, owned by the Main thread
+//! that spawned it. A fork may display that history without owning or
+//! resuming the run. The spawn entry starts a turn, so its commit stores
+//! the child thread as working.
 
 use aj_agent::events::{AgentId, SubAgentConclusion};
 

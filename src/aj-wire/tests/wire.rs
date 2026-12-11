@@ -51,8 +51,8 @@ const FRAME_KINDS: &[&str] = &[
 ];
 
 #[test]
-fn the_current_hello_is_protocol_generation_six() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+fn the_current_hello_is_protocol_generation_seven() {
+    assert_eq!(PROTOCOL_VERSION, 7);
 }
 
 /// Frames in the shapes that make the session reader's and the rewrite's rules

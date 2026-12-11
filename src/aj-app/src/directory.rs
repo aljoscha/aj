@@ -402,6 +402,7 @@ impl SessionDirectory {
         let previous_key = attached.key();
         // Read off the envelope before the fold consumes the frame.
         let delivered = delivered_seq(&frame);
+        let activity = activity_seq(&frame);
         // What the client was waiting on before this frame, so the notice below
         // can be raised on the transition rather than latched beside it. A flag
         // recording "already said" is a second copy of this fact, and it drifts
@@ -448,7 +449,7 @@ impl SessionDirectory {
                 self.viewed.insert(key.clone(), viewed);
             }
             if self.unseen.remove(&previous_key) {
-                self.unseen.insert(key);
+                self.unseen.insert(key.clone());
             }
         }
         if let Some(seq) = delivered {
@@ -458,9 +459,13 @@ impl SessionDirectory {
             // restarts the numbering below the old one, which a maximum would
             // never come back down from.
             attached.delivered = Some(seq);
-            // A frame folded into a background session is first-hand evidence
-            // that it moved, and it arrives whether or not a row follows.
-            self.latch_unseen();
+        }
+        // Delivery includes inherited history and CaughtUp coverage. Neither
+        // is evidence of owned activity, even when a later list arrives.
+        if let Some(seq) = activity
+            && self.viewed.get(&key).is_some_and(|viewed| seq > *viewed)
+        {
+            self.unseen.insert(key);
         }
         // A background transcript is off screen. Its row updates separately.
         Redraw(redraw.0 && index == 0)
@@ -749,13 +754,8 @@ impl SessionDirectory {
             // `is_unseen` answers no for it whatever this holds, and leaving it
             // runs `mark_viewed`, which discharges the mark on the way out.
             //
-            // Both kinds of evidence of a durable position count: frames folded
-            // while attached, and a live row's own position while not.
-            let applied = self
-                .attached
-                .iter()
-                .find(|attached| attached.key() == *session)
-                .and_then(|attached| attached.delivered);
+            // Stream evidence is latched when entries arrive. Delivery
+            // coverage is only a read boundary, never attention evidence.
             let listed = self
                 .rows
                 .iter()
@@ -768,11 +768,7 @@ impl SessionDirectory {
                         .and_then(|thread| thread.last_seq),
                     None => row.last_seq,
                 });
-            if [applied, listed]
-                .into_iter()
-                .flatten()
-                .any(|seq| seq > *viewed)
-            {
+            if listed.is_some_and(|seq| seq > *viewed) {
                 moved.push(session.clone());
             }
         }
@@ -874,6 +870,35 @@ impl SessionDirectory {
     pub fn rename_focused(&mut self, session: String) -> String {
         std::mem::replace(&mut self.attached[0].session, session)
     }
+}
+
+/// Main history and directly owned children share the branch's attention
+/// signal. The envelope supplies ownership even on a fresh backfill.
+fn activity_seq(frame: &Frame) -> Option<u64> {
+    let Frame::Entries {
+        thread, entries, ..
+    } = frame
+    else {
+        return None;
+    };
+    entries
+        .entries
+        .iter()
+        .filter(|placed| {
+            entries
+                .threads
+                .iter()
+                .find(|info| info.id == placed.thread)
+                .is_some_and(|info| {
+                    (info.sub_agent.is_none() && thread.is_none_or(|owner| owner == placed.thread))
+                        || info.sub_agent.is_some()
+                            && info
+                                .parent
+                                .is_some_and(|(parent, _)| Some(parent) == *thread)
+                })
+        })
+        .map(|placed| placed.seq)
+        .max()
 }
 
 /// The position of the last entry a frame carries into a transcript, `None`
@@ -1080,6 +1105,16 @@ mod tests {
 
     fn scoped(mut frame: Frame, thread: i64) -> Frame {
         frame.set_thread(thread);
+        if let Frame::Entries { entries, .. } = &mut frame {
+            // These fixtures contain only this branch's Main entries.
+            for info in &mut entries.threads {
+                assert!(info.sub_agent.is_none());
+                info.id = thread;
+            }
+            for placed in &mut entries.entries {
+                placed.thread = thread;
+            }
+        }
         frame
     }
 
@@ -1099,6 +1134,7 @@ mod tests {
             archived: false,
             live: true,
             working: false,
+            interrupted: false,
             last_seq: Some(1),
             last_activity: DateTime::from_timestamp(0, 0).unwrap(),
         };
@@ -1163,6 +1199,150 @@ mod tests {
     }
 
     #[test]
+    fn owned_child_attention_survives_reconnect_without_marking_its_fork() {
+        use aj_session::{Entries, LogEntry, LogEntryKind, PlacedEntry, ThreadInfo, ThreadKind};
+        use std::sync::Arc;
+
+        let (mut directory, owner, fork) = two_branches();
+        let threads = vec![
+            ThreadInfo {
+                id: owner.thread,
+                sub_agent: None,
+                parent: None,
+            },
+            ThreadInfo {
+                id: fork.thread,
+                sub_agent: None,
+                parent: Some((owner.thread, 1)),
+            },
+            ThreadInfo {
+                id: 13,
+                sub_agent: Some(1),
+                parent: Some((owner.thread, 1)),
+            },
+        ];
+        let entry = |seq, thread, agent_id: Option<usize>, kind| PlacedEntry {
+            seq,
+            thread,
+            entry: Arc::new(LogEntry {
+                id: format!("owned-{seq}"),
+                parent_id: None,
+                timestamp: None,
+                thread: if agent_id.is_some() {
+                    ThreadKind::Sub
+                } else {
+                    ThreadKind::Main
+                },
+                agent_id,
+                entry: kind,
+            }),
+        };
+        let notice = |text: &str| LogEntryKind::Message {
+            message: AgentMessage::internal_context_with_notice(
+                String::new(),
+                Some(text.to_owned()),
+            ),
+        };
+        let root = entry(1, owner.thread, None, notice("root"));
+        let spawn = entry(
+            2,
+            13,
+            Some(1),
+            LogEntryKind::SubAgentSpawn {
+                inherit_context: false,
+                task: "inspect".into(),
+                tool_name: "agent".into(),
+                call_id: None,
+                background: true,
+                settings: settings(),
+            },
+        );
+        let child = entry(3, 13, Some(1), notice("child output"));
+        let frame = |address: &ThreadAddress, entries: Vec<PlacedEntry>| Frame::Entries {
+            session: address.session.clone(),
+            thread: Some(address.thread),
+            epoch: EPOCH.into(),
+            start: None,
+            entries: Entries {
+                threads: threads.clone(),
+                entries,
+            }
+            .sent(),
+        };
+        let summary = |id| ThreadSummary {
+            id,
+            parent: None,
+            tag: None,
+            archived: false,
+            live: false,
+            working: false,
+            interrupted: false,
+            last_seq: None,
+            last_activity: DateTime::from_timestamp(0, 0).unwrap(),
+        };
+        let owner_row = summary(owner.thread);
+        let fork_row = summary(fork.thread);
+        for address in [&owner, &fork] {
+            let _ = directory.apply(frame(address, vec![root.clone(), spawn.clone()]));
+            directory.focus_thread(address, || panic!("retained"));
+        }
+        directory.focus(OTHER, chat);
+        for address in [&owner, &fork] {
+            let _ = directory.apply(frame(address, vec![child.clone()]));
+        }
+        assert!(directory.is_thread_unseen(FOCUSED, &owner_row));
+        assert!(!directory.is_thread_unseen(FOCUSED, &fork_row));
+        for address in [&owner, &fork] {
+            let model = directory.thread_chat(address).unwrap();
+            assert!(model.borrow().transcript(AgentId::Sub(1)).is_some());
+            assert!(!directory.thread_client(address).unwrap().needs_reattach());
+            directory.focus_thread(address, || panic!("retained"));
+        }
+        directory.focus(OTHER, || panic!("retained"));
+
+        // A fresh reconnect replays seen owned entries and carries newer
+        // inherited output. Neither that output nor CaughtUp creates attention
+        // on the fork. The owner still learns about output missed offline.
+        let missed = entry(4, 13, Some(1), notice("missed offline"));
+        directory.attach_requested();
+        for address in [&owner, &fork] {
+            let _ = directory.apply(scoped(opening(FOCUSED), address.thread));
+            let _ = directory.apply(scoped(
+                crate::test_support::fresh_block(FOCUSED, EPOCH),
+                address.thread,
+            ));
+            let _ = directory.apply(frame(
+                address,
+                vec![root.clone(), spawn.clone(), child.clone()],
+            ));
+            assert!(!directory.is_thread_unseen(FOCUSED, &summary(address.thread)));
+            let _ = directory.apply(frame(address, vec![missed.clone()]));
+            let _ = directory.apply(scoped(caught_up(FOCUSED, 4), address.thread));
+        }
+        assert!(directory.is_thread_unseen(FOCUSED, &owner_row));
+        assert!(!directory.is_thread_unseen(FOCUSED, &fork_row));
+        let inherited = directory.thread_chat(&fork).unwrap();
+        let inherited = inherited.borrow();
+        let transcript = inherited.transcript(AgentId::Sub(1)).unwrap();
+        assert!(transcript.entries().iter().any(|entry| {
+            matches!(&entry.kind, EntryKind::Notice(notice) if notice.text == "missed offline")
+        }));
+        drop(inherited);
+
+        // A list arriving after CaughtUp must not reinterpret coverage as
+        // activity. Cold summaries deliberately carry no position.
+        let mut session = cold_row(FOCUSED);
+        session.threads = vec![owner_row.clone(), fork_row.clone()];
+        let _ = directory.apply(list(vec![session]));
+        assert!(!directory.is_thread_unseen(FOCUSED, &fork_row));
+        let _ = directory.apply(frame(
+            &fork,
+            vec![entry(5, fork.thread, None, notice("fork main output"))],
+        ));
+        assert!(directory.is_thread_unseen(FOCUSED, &fork_row));
+    }
+
+    #[test]
     fn sibling_activity_does_not_mark_the_other_branch_unseen() {
         let (mut directory, a, b) = two_branches();
         let thread = |id, last_seq| ThreadSummary {
@@ -1172,6 +1352,7 @@ mod tests {
             archived: false,
             live: true,
             working: false,
+            interrupted: false,
             last_seq: Some(last_seq),
             last_activity: DateTime::from_timestamp(0, 0).unwrap(),
         };

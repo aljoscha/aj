@@ -419,13 +419,23 @@ mod tests {
             .add_message(AgentMessage::wire(user("hello")))
             .expect("message");
         assert_eq!(log.stats().unwrap().session_env, Some(expected.clone()));
-        log.set_head(root.id).expect("root head");
-
-        let stats = log.stats().unwrap();
+        let stats = log
+            .branch_read_at(&root.id)
+            .unwrap()
+            .unwrap()
+            .stats()
+            .unwrap();
         assert_eq!(stats.settings, SessionSettings::default());
         assert_eq!(stats.session_env, None);
-        log.set_head(env.id).expect("env head");
-        assert_eq!(log.stats().unwrap().session_env, Some(expected));
+        assert_eq!(
+            log.branch_read_at(&env.id)
+                .unwrap()
+                .unwrap()
+                .stats()
+                .unwrap()
+                .session_env,
+            Some(expected)
+        );
     }
 
     /// Build an assistant message carrying explicit token usage and a
@@ -675,50 +685,59 @@ mod tests {
         )
         .unwrap();
 
-        log.set_head(root.clone()).unwrap();
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for(
-                    "anthropic",
-                    "high",
-                    measured_usage_with_total([0, 0, 0, 0], 50, [1.0, 1.0, 1.0, 1.0, 0.0]),
-                )),
-            },
-        )
-        .unwrap();
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for("anthropic", "high", Usage::default())),
-            },
-        )
-        .unwrap();
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for_account(
-                    "anthropic",
-                    "high",
-                    Some("personal"),
-                    measured_usage([10, 20, 30, 40], [0.4, 0.6, 1.0, 2.0, 4.0]),
-                )),
-            },
-        )
-        .unwrap();
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for_account(
-                    "anthropic",
-                    "high",
-                    Some("work"),
-                    measured_usage([20, 20, 20, 20], [0.3, 0.5, 0.7, 1.5, 3.0]),
-                )),
-            },
-        )
-        .unwrap();
-        let active_head = log
+        let branch = log
+            .fork_branch(
+                &root,
+                vec![LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for(
+                        "anthropic",
+                        "high",
+                        measured_usage_with_total([0, 0, 0, 0], 50, [1.0, 1.0, 1.0, 1.0, 0.0]),
+                    )),
+                }],
+                None,
+            )
+            .unwrap();
+        let mut branch = log.bind_branch(branch).unwrap();
+        branch
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for(
+                        "anthropic",
+                        "high",
+                        Usage::default(),
+                    )),
+                },
+            )
+            .unwrap();
+        branch
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for_account(
+                        "anthropic",
+                        "high",
+                        Some("personal"),
+                        measured_usage([10, 20, 30, 40], [0.4, 0.6, 1.0, 2.0, 4.0]),
+                    )),
+                },
+            )
+            .unwrap();
+        branch
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for_account(
+                        "anthropic",
+                        "high",
+                        Some("work"),
+                        measured_usage([20, 20, 20, 20], [0.3, 0.5, 0.7, 1.5, 3.0]),
+                    )),
+                },
+            )
+            .unwrap();
+        let active_head = branch
             .append(
                 AgentId::Main,
                 LogEntryKind::Message {
@@ -732,39 +751,42 @@ mod tests {
             .unwrap()
             .id;
 
-        log.append_subagent_spawn(
-            7,
-            active_head,
-            "measure",
-            "agent",
-            None,
-            true,
-            &spawn_settings(),
-            false,
-        )
-        .unwrap();
-        log.append(
-            AgentId::Sub(7),
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for(
-                    "alpha",
-                    "tie-z",
-                    measured_usage([60, 70, 80, 90], [0.5, 0.5, 0.5, 0.5, 2.0]),
-                )),
-            },
-        )
-        .unwrap();
-        log.append(
-            AgentId::Sub(7),
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for(
-                    "zeta",
-                    "tie-a",
-                    measured_usage([90, 80, 70, 60], [0.8, 0.6, 0.4, 0.2, 2.0]),
-                )),
-            },
-        )
-        .unwrap();
+        branch
+            .append_subagent_spawn(
+                7,
+                active_head,
+                "measure",
+                "agent",
+                None,
+                true,
+                &spawn_settings(),
+                false,
+            )
+            .unwrap();
+        branch
+            .append(
+                AgentId::Sub(7),
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for(
+                        "alpha",
+                        "tie-z",
+                        measured_usage([60, 70, 80, 90], [0.5, 0.5, 0.5, 0.5, 2.0]),
+                    )),
+                },
+            )
+            .unwrap();
+        branch
+            .append(
+                AgentId::Sub(7),
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(assistant_for(
+                        "zeta",
+                        "tie-a",
+                        measured_usage([90, 80, 70, 60], [0.8, 0.6, 0.4, 0.2, 2.0]),
+                    )),
+                },
+            )
+            .unwrap();
 
         let stats = log.stats().unwrap();
         assert_eq!(

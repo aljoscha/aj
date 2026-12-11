@@ -697,7 +697,16 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         .is_err()
     );
     let head = fork_handles.journal.lock().await.head().cloned();
-    let threads = host.threads(&session).await.unwrap().len();
+    let threads = host
+        .sessions()
+        .await
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == session)
+        .unwrap()
+        .threads
+        .len();
     assert!(
         host.fork(
             &fork,
@@ -720,7 +729,18 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         .await
         .is_err()
     );
-    assert_eq!(host.threads(&session).await.unwrap().len(), threads);
+    assert_eq!(
+        host.sessions()
+            .await
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.id == session)
+            .unwrap()
+            .threads
+            .len(),
+        threads
+    );
     assert_eq!(fork_handles.journal.lock().await.head().cloned(), head);
     assert_bundle(
         &fork_handles.run_config.lock().unwrap().oracle,

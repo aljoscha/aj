@@ -35,6 +35,9 @@ pub struct ThreadSummary {
     pub live: bool,
     #[serde(default)]
     pub working: bool,
+    /// A turn was cut short and waits for the user to restart it.
+    #[serde(default)]
+    pub interrupted: bool,
     pub last_seq: Option<u64>,
     pub last_activity: DateTime<Utc>,
 }
@@ -75,6 +78,22 @@ pub struct ForkRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_interruption_defaults_for_older_hosts_and_round_trips() {
+        let value = serde_json::json!({
+            "id": 3, "parent": null, "tag": null,
+            "last_seq": null, "last_activity": "2026-01-01T00:00:00Z"
+        });
+        let mut thread: ThreadSummary = serde_json::from_value(value).unwrap();
+        assert!(!thread.interrupted);
+        thread.interrupted = true;
+        assert_eq!(
+            serde_json::from_value::<ThreadSummary>(serde_json::to_value(&thread).unwrap())
+                .unwrap(),
+            thread
+        );
+    }
 
     #[test]
     fn fork_requires_an_explicit_first_action() {

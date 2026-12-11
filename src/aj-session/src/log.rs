@@ -32,38 +32,22 @@
 //!
 //! # Drafts
 //!
-//! A new session and a new branch are drafts until their first durable
-//! action: the store holds nothing of them. The log holds a draft as a
-//! plain value (see [`Draft`]): the stored entry it continues from, none
-//! for a session, and the entries its creation will write, in order. They
-//! are the entries that precede the first message: the system prompt and
-//! settings of a session, what a head switch to an earlier entry produced
-//! for a branch. A session's draft also holds its label and archive
-//! marker.
+//! A new session's framing, settings, label and archive marker wait in
+//! [`Draft`] until its first durable action. That action commits them and
+//! creates original Main in one transaction. Draft entries have no stored
+//! position, and abandoning the session leaves nothing in the database.
 //!
-//! The first accepted input creates the session or the branch in one
-//! transaction with saving the input (see [`SessionLog::edit_input`]). So
-//! does the first entry of work appended there, a turn's first message
-//! for example. From then on the main agent has a thread: every append
-//! commits, and its pending work, task records and turn state belong
-//! to that thread. A draft that is left, by a head switch or by the
-//! host ending, is forgotten, and the store never knew of it.
-//!
-//! A draft's entries have no position. A read of the branch the main
-//! agent is on returns the stored branch up to the entry the draft
-//! continues from, then the draft's entries.
-//!
-//! A created thread may hold no entry yet. No reader takes it for
-//! a branch (see [`crate::threads::Thread::is_empty`]).
+//! Fork drafts belong to the host, not this writer. [`SessionLog::fork_branch`]
+//! commits a new owner and its initial entries or pending input together.
+//! Even a fork at a thread's tip creates a distinct owner. A stored thread
+//! can have pending input before it has any entries of its own.
 //!
 //! # Which thread a reopen is on
 //!
-//! Nothing stores which main thread is selected. A reopen lands on
-//! the one last appended to (see [`SessionLog::resume`]). A head switch
-//! to another thread's last entry writes nothing, so it lasts as long as
-//! its host unless something is done there. A thread whose first input
-//! has not become a message holds no entry, and a reopen lands on it
-//! while that input waits.
+//! Nothing stores which main thread is selected. A reopen lands on the
+//! original Main thread, the one with the lowest stored ID, including
+//! when it has no messages yet. Fork activity and pending inputs do not
+//! change that default. Other branches are opened explicitly.
 //!
 //! The log names the thread each entry goes to: the one the main agent
 //! is on, a sub-agent's run, or one it creates in the same transaction.
@@ -834,9 +818,8 @@ enum Scope {
     Whole,
 }
 
-/// The draft a read returns after the stored branch: the entry it
-/// continues from and its entries.
-type DraftRead = (Option<ForkPoint>, Vec<Arc<LogEntry>>);
+/// The initial-session entries a read returns before their first commit.
+type DraftRead = Vec<Arc<LogEntry>>;
 
 /// A pending read of a session. Its scope says of what: what an agent's
 /// transcript is built from, the state at an entry, the whole session,
@@ -930,8 +913,8 @@ impl BranchRead {
             (None, _) => LogSnapshot::new(self.session_id),
         };
         snapshot.head = self.head;
-        if let Some((from, entries)) = &self.draft {
-            snapshot.follow_with(from.as_ref(), entries);
+        if let Some(entries) = &self.draft {
+            snapshot.follow_with(entries);
         }
         Ok(snapshot)
     }
@@ -1803,8 +1786,7 @@ pub struct Found {
     /// The entry before it in its thread, as the entry was stored with.
     /// A host moves the head here to branch before the entry.
     pub parent_id: Option<EntryId>,
-    /// Whether the main agent can be moved to it (see
-    /// [`SessionLog::set_head`]).
+    /// Whether this entry can anchor a fork (see [`SessionLog::fork_branch`]).
     can_be_head: bool,
     /// Whether it is a meta entry.
     meta: bool,
@@ -1972,29 +1954,19 @@ impl Held {
     }
 }
 
-/// A session or a branch the store does not have yet (see the
-/// [module docs](self)): what its creation writes, and nothing else. Its
+/// A session the store does not have yet (see the [module docs](self)):
+/// what its creation writes, and nothing else. Its
 /// entries have no position.
 #[derive(Default)]
 struct Draft {
     /// Runtime handles bind to this exact draft. Its first committed action
     /// publishes the thread ID once, even when setup writes through the log.
     binding: Arc<std::sync::OnceLock<i64>>,
-    /// The stored entry a branch continues from. `None` for a session.
-    from: Option<ForkPoint>,
     /// The entries the creation writes to the new thread, in order.
     entries: Vec<Arc<LogEntry>>,
     /// The label and archive marker of a session that is not stored.
     /// Those of a stored session live in the store.
     annotations: crate::sqlite::SessionAnnotations,
-}
-
-/// A stored entry a thread continues from: its id, thread and position.
-#[derive(Clone, Debug)]
-struct ForkPoint {
-    id: EntryId,
-    thread: crate::sqlite::ThreadId,
-    seq: u64,
 }
 
 /// Where a write puts its entry.
@@ -2027,7 +1999,7 @@ pub const DISPLAY_TAIL: u64 = 400;
 /// A write the database was too busy to take changed nothing and can be
 /// made again (see [`SessionError::is_busy`]). A returned
 /// [`SessionError::WriteFailed`] stops the shared writer: no later write or
-/// head mutation can proceed. Recovery belongs to a
+/// metadata mutation can proceed. Recovery belongs to a
 /// newly opened object under the session lock.
 pub struct SessionLog {
     session_id: String,
@@ -2036,11 +2008,9 @@ pub struct SessionLog {
     threads: crate::threads::Threads,
     /// Position of the last entry the store holds.
     count: u64,
-    /// The entry the main agent is at: the last main entry of its thread
-    /// or of its draft, or the entry an empty thread or an empty draft
-    /// continues from. `None` only while the session has no main-thread
-    /// entry. It is not stored: `resume` derives it. No write is placed
-    /// by it (see [`Self::set_head`]).
+    /// Original Main's last main entry, including initial draft settings.
+    /// A resume derives it from stored state. Other branches carry their
+    /// identity in [`BranchAccess`], never by changing this head.
     head: Option<EntryId>,
     /// The session's first stored entry.
     first: Option<First>,
@@ -2056,8 +2026,6 @@ pub struct SessionLog {
     /// thread [`Held::main`]: on this draft. `Some` exactly while
     /// that is `None`.
     draft: Option<Draft>,
-    /// Whether work appended at a draft joins it (see [`Self::in_draft`]).
-    holding: bool,
     #[cfg(any(test, feature = "test-support"))]
     sqlite_commit_fault: bool,
     /// How long a write waits for another connection's lock (see
@@ -2170,17 +2138,14 @@ impl LogSnapshot {
 
     /// Put a draft's `entries` after this snapshot's own, as a read of
     /// the branch the main agent is on returns them. They are filed in
-    /// one more thread, which continues from `from`, in the order their
-    /// creation writes them. The positions they get here order them
-    /// within this value and are no entry's position in the store.
-    fn follow_with(&mut self, from: Option<&ForkPoint>, entries: &[Arc<LogEntry>]) {
+    /// the initial thread, in the order session creation writes them.
+    /// Positions here order this value, not entries in the store.
+    fn follow_with(&mut self, entries: &[Arc<LogEntry>]) {
         if entries.is_empty() {
             return;
         }
-        let parent = from.and_then(|from| Some((self.threads.thread_of(from.thread)?, from.seq)));
-        let parent_id = from.map(|from| from.id.clone()).unwrap_or_default();
         let owner = AgentId::Main;
-        let thread = self.threads.start(owner, None, parent, parent_id);
+        let thread = self.threads.start(owner, None, None, String::new());
         for entry in entries {
             self.land(thread, Arc::clone(entry), self.count + 1);
         }
@@ -2378,7 +2343,7 @@ impl LogSnapshot {
 
     /// The last entry of `agent`'s thread, or `None` if it has none. For
     /// the main agent that is the most recently appended main entry of
-    /// the session, on any branch, which picks the default "current" head
+    /// the session, on any branch. This does not select the default branch
     /// when resuming. For a sub-agent it is the last entry of its run on
     /// the selected branch (see [`crate::threads::Threads::leaf`]).
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
@@ -2596,33 +2561,30 @@ impl LogSnapshot {
     }
 }
 
-/// Which main thread an open lands on, and the head there. Both are read
-/// off stored state.
-///
-/// The thread is the one last appended to. What waits on another thread
-/// does not move it, and is taken when a turn next runs there. The one
-/// exception is a thread that was created for its first input and ended
-/// before that input became a message. No append names it and no entry
-/// leads to it, so the open lands on it for as long as the input waits
-/// (`waits`). The head is then the entry it continues from. Neither is
-/// answered while no thread holds a message of the main agent.
+/// The original stored Main thread and its head. Activity on a fork,
+/// including its first pending input, never changes the default.
 fn landing(
     threads: &crate::threads::Threads,
     first: Option<&First>,
-    waits: impl Fn(crate::sqlite::ThreadId) -> bool,
 ) -> (Option<usize>, Option<EntryId>) {
+    let selected = threads.original_main();
+    (selected, main_head(threads, first, selected))
+}
+
+fn main_head(
+    threads: &crate::threads::Threads,
+    first: Option<&First>,
+    selected: Option<usize>,
+) -> Option<EntryId> {
     let first_is_main = first.is_none_or(|first| first.main);
-    let unstarted = threads.unstarted_main(first_is_main, waits);
-    let selected = unstarted.or_else(|| threads.last_main(first_is_main));
-    let head = selected.and_then(|index| {
+    selected.and_then(|index| {
         let thread = threads.get(index)?;
         let ends = match thread.is_empty() {
             true => thread.parent.is_some(),
             false => thread.tip != 1 || first_is_main,
         };
         ends.then(|| thread.tip_id.clone())
-    });
-    (selected, head)
+    })
 }
 
 impl BranchRead {
@@ -2684,14 +2646,7 @@ impl BranchRead {
                     (!thread.tip_id.is_empty()).then(|| thread.tip_id.clone()),
                 )
             }
-            None => {
-                let waiting: Vec<_> = store
-                    .pending(session_id)?
-                    .into_iter()
-                    .filter_map(|(thread, row)| crate::pending::waiting(row).map(|_| thread))
-                    .collect();
-                landing(&threads, first.as_ref(), |id| waiting.contains(&id))
-            }
+            None => landing(&threads, first.as_ref()),
         };
         let count = metadata.last_seq;
         let plan = selected.zip(head.clone()).and_then(|(index, id)| {
@@ -2802,7 +2757,6 @@ impl SessionLog {
             path: persistence.sqlite_path(),
             project_id: persistence.project_id().to_owned(),
             draft,
-            holding: false,
             #[cfg(any(test, feature = "test-support"))]
             sqlite_commit_fault: false,
             busy_wait: crate::sqlite::BUSY_TIMEOUT,
@@ -2851,7 +2805,7 @@ impl SessionLog {
     }
 
     /// Open an existing session for append. The caller holds the session's
-    /// writer lock.
+    /// writer lock. Selects the original Main thread, not the most active fork.
     ///
     /// A session the database does not hold yet is imported from its JSONL
     /// file first, with its label and archive sidecars, in one transaction
@@ -2871,6 +2825,25 @@ impl SessionLog {
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
     ) -> Result<(Self, Option<TailRepair>), SessionError> {
+        Self::resume_selected(persistence, session_id, None)
+    }
+
+    /// Open the shared writer on one explicit Main thread, settling only that
+    /// thread. Unselected siblings retain their stored turn state. The caller
+    /// holds the session writer lock.
+    pub fn resume_branch(
+        persistence: &crate::persistence::ProjectSessions,
+        session_id: &str,
+        thread: i64,
+    ) -> Result<Self, SessionError> {
+        Self::resume_selected(persistence, session_id, Some(thread)).map(|(log, _)| log)
+    }
+
+    fn resume_selected(
+        persistence: &crate::persistence::ProjectSessions,
+        session_id: &str,
+        requested: Option<i64>,
+    ) -> Result<(Self, Option<TailRepair>), SessionError> {
         let (tail_repair, unstored) = if persistence.in_database(session_id)? {
             (None, None)
         } else {
@@ -2888,16 +2861,26 @@ impl SessionLog {
                 waiting.entry(thread).or_default().put(item);
             }
         }
-        let (selected, head) = landing(&threads, first.as_ref(), |id| waiting.contains_key(&id));
-        let main = match selected {
-            Some(thread) => threads.get(thread).and_then(|thread| thread.id),
-            // No thread has a message, so the session is on its first.
-            None => {
-                let mut threads = threads.iter();
-                let first = threads.find(|thread| thread.owner == AgentId::Main);
-                first.and_then(|thread| thread.id)
+        let (selected, head) = match requested {
+            None => landing(&threads, first.as_ref()),
+            Some(id) => {
+                let selected = threads
+                    .thread_of(id)
+                    .filter(|index| {
+                        threads
+                            .get(*index)
+                            .is_some_and(|thread| thread.owner == AgentId::Main)
+                    })
+                    .ok_or_else(|| {
+                        SessionError::InvalidHead(format!("unknown Main thread {id}"))
+                    })?;
+                (
+                    Some(selected),
+                    main_head(&threads, first.as_ref(), Some(selected)),
+                )
             }
         };
+        let main = selected.and_then(|thread| threads.get(thread)?.id);
         let turn = match main {
             Some(thread_id) => store.turn(session_id, thread_id)?,
             None => crate::TurnState::Idle,
@@ -2959,9 +2942,8 @@ impl SessionLog {
     ///
     /// The entry is committed before this returns. The one exception is
     /// a draft (see the [module docs](self)): framing and settings
-    /// appended there join it, and so does everything appended inside
-    /// [`Self::in_draft`]. Work appended there creates the session or
-    /// branch: one transaction commits the draft's entries and the entry.
+    /// appended there join it. Work appended there creates the session:
+    /// one transaction commits the draft's entries and the entry.
     ///
     /// An append reads no entry back. It is checked against what the log
     /// holds of the session, and the store refuses an entry id the
@@ -2979,8 +2961,8 @@ impl SessionLog {
     /// complete message from a content-truncated one once both are
     /// well-formed JSON.
     /// Two layers keep such a message out of the model's context anyway:
-    /// `repair_interrupted_tool_uses` synthesizes results for dangling
-    /// tool_calls on resume, and `aj_models::transform::transform_messages`
+    /// application recovery synthesizes results for dangling calls on resume,
+    /// and `aj_models::transform::transform_messages`
     /// drops assistant messages whose `stop_reason` is `Error`/`Aborted`
     /// before each inference. The residual hole (a content-truncated message
     /// persisted with a clean `stop_reason`) is narrow, since a truncated
@@ -3190,7 +3172,7 @@ impl SessionLog {
                 "a draft takes one entry at a time".to_string(),
             ));
         }
-        if on_draft && (self.holding || !entry.entry.is_work()) {
+        if on_draft && !entry.entry.is_work() {
             // The store sees this entry only when the draft is created,
             // so an id the entry brought is looked up now. A refusal then
             // would fail whatever creates the draft, every time.
@@ -3266,22 +3248,12 @@ impl SessionLog {
         Ok(self.find(id)?.and_then(|found| found.at))
     }
 
-    /// Where the main agent is among the stored entries, by thread and
-    /// position: the end of its thread, or the entry its draft continues
-    /// from. `None` while the session has no main-thread entry and on the
-    /// draft of a session.
+    /// Original Main's stored tip, by thread and position. `None` before
+    /// its first committed entry.
     fn head_at(&self) -> Option<(usize, u64)> {
         self.head.as_ref()?;
-        match &self.draft {
-            Some(draft) => {
-                let from = draft.from.as_ref()?;
-                Some((self.threads.thread_of(from.thread)?, from.seq))
-            }
-            None => {
-                let thread = self.main_thread()?;
-                Some((thread, self.threads.get(thread)?.tip))
-            }
-        }
+        let thread = self.main_thread()?;
+        Some((thread, self.threads.get(thread)?.tip))
     }
 
     /// Runs owned by the selected Main thread, not merely visible in history.
@@ -3295,11 +3267,9 @@ impl SessionLog {
         self.held().thread(AgentId::Sub(n)).is_some()
     }
 
-    /// Hold the runs owned by the selected Main thread where a read that
-    /// must not wait for the log finds them (see [`Held::owned_runs`]). Called, with the
-    /// connection in hand, by whatever changes which runs the branch
-    /// shows: an open, a head switch, and a write that starts a run or
-    /// creates a branch.
+    /// Hold original Main's owned runs for reads that cannot wait for the
+    /// log (see [`Held::owned_runs`]). Called under the connection lock
+    /// when opening the session or committing a new run.
     fn note_runs(&self, writer: &StoreHandle) {
         let runs = self.runs().into_iter();
         let runs = runs.filter_map(|(agent, thread)| Some((agent, self.threads.get(thread)?.id?)));
@@ -3408,10 +3378,7 @@ impl SessionLog {
         };
         let created = match draft {
             Some(draft) => {
-                let thread = match &draft.from {
-                    Some(from) => write.fork(from.thread, from.seq)?,
-                    None => write.root()?,
-                };
+                let thread = write.root()?;
                 let entries: Vec<&LogEntry> = draft.entries.iter().map(Arc::as_ref).collect();
                 Some((thread, write.append(thread, &entries)?))
             }
@@ -3501,12 +3468,7 @@ impl SessionLog {
         if let Some((thread, landed)) = created {
             let draft = self.draft.take().expect("checked above");
             let threads = &mut self.threads;
-            let parent = draft.from.as_ref().map(|from| {
-                let thread = threads.thread_of(from.thread);
-                (thread.expect("a draft continues a stored thread"), from.seq)
-            });
-            let parent_id = draft.from.map(|from| from.id).unwrap_or_default();
-            let index = threads.start(AgentId::Main, Some(thread), parent, parent_id);
+            let index = threads.start(AgentId::Main, Some(thread), None, String::new());
             shared.stored = true;
             for (entry, landed) in draft.entries.into_iter().zip(landed) {
                 self.land(index, &entry, landed.seq);
@@ -3553,8 +3515,7 @@ impl SessionLog {
         self.count = seq;
     }
 
-    /// Whether the main agent is on a draft: a session or a branch the store
-    /// does not have (see the [module docs](self)).
+    /// Whether the initial session is still a draft the store does not have.
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_draft(&self) -> bool {
         self.draft.is_some()
@@ -3567,8 +3528,8 @@ impl SessionLog {
     /// gone. An error means nothing changed. A database too busy to take
     /// the write reports [`SessionError::is_busy`].
     ///
-    /// The main agent's first input on a draft creates the session or the
-    /// branch and is saved with it, in one transaction.
+    /// Original Main's first input creates the session and is saved with
+    /// its draft entries in one transaction.
     ///
     /// This is the only way an input changes. It needs the log, as a
     /// drain does (see [`Self::next_waiting`]), so neither comes between
@@ -3640,21 +3601,6 @@ impl SessionLog {
         }
     }
 
-    /// Run `write` with every entry it appends at a draft joining the
-    /// draft, work included. For a head switch, whose own entries (an
-    /// answer to an interrupted tool call, a paused goal) precede the
-    /// branch's first input and are stored with it. Where the main agent has
-    /// a thread, appends commit as always.
-    pub fn in_draft<T>(
-        &mut self,
-        write: impl FnOnce(&mut Self) -> Result<T, SessionError>,
-    ) -> Result<T, SessionError> {
-        let was = std::mem::replace(&mut self.holding, true);
-        let result = write(self);
-        self.holding = was;
-        result
-    }
-
     /// Set how long a write of this log waits, blocking its thread, for
     /// another connection's lock on the database before it fails as busy
     /// (see [`SessionError::is_busy`]). Five seconds unless set.
@@ -3674,7 +3620,7 @@ impl SessionLog {
     /// it is on none.
     fn draft_read(&self) -> Option<DraftRead> {
         let draft = self.draft.as_ref()?;
-        Some((draft.from.clone(), draft.entries.clone()))
+        Some(draft.entries.clone())
     }
 
     /// The read that yields the whole session as a snapshot: every stored
@@ -3701,10 +3647,7 @@ impl SessionLog {
     /// a branch by.
     fn head_plan(&self) -> Option<BranchPlan> {
         let at = self.head_at()?;
-        let id = match &self.draft {
-            Some(draft) => draft.from.as_ref()?.id.clone(),
-            None => self.head.clone()?,
-        };
+        let id = self.head.clone()?;
         Some(self.plan(&id, at))
     }
 
@@ -4054,12 +3997,12 @@ impl SessionLog {
             .map(|m| crate::SessionMetadata::new(m.id, m.updated_at, m.last_seq)))
     }
 
-    /// Set or clear the session's label, which is expected to have been
+    /// Set or clear original Main's label, which is expected to have been
     /// through [`crate::tag::normalize_tag`]. The caller holds the session's
     /// writer lock.
     ///
-    /// A stored session's label is committed before this returns. One that
-    /// is not stored yet keeps it in its draft, which is stored with the
+    /// A stored Main's label is committed before this returns. A new session
+    /// keeps it in its draft, which is stored with the
     /// session's first input, so an abandoned session leaves nothing behind.
     pub fn set_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
         let writer = self.store.lock().expect("SQLite mutex poisoned");
@@ -4075,6 +4018,24 @@ impl SessionLog {
             draft.annotations.tag = tag.map(str::to_owned);
         }
         Ok(())
+    }
+
+    /// Name a stored Main thread through this session's writer without
+    /// binding or recovering it. The caller holds the session writer lock.
+    pub fn set_branch_tag(&mut self, id: i64, tag: Option<&str>) -> Result<(), SessionError> {
+        Ok(self
+            .writer()
+            .writable()?
+            .set_branch_tag(&self.session_id, id, tag)?)
+    }
+
+    /// Archive a stored Main thread without settling its turn or pending work.
+    /// The caller holds the session writer lock.
+    pub fn set_branch_archived(&mut self, id: i64, archived: bool) -> Result<(), SessionError> {
+        Ok(self
+            .writer()
+            .writable()?
+            .set_branch_archived(&self.session_id, id, archived)?)
     }
 
     /// Set or clear the session's archive marker. Stored like
@@ -4115,98 +4076,6 @@ impl SessionLog {
                 return id;
             }
         }
-    }
-
-    /// Move the main agent to the stored entry `id`. Used to start a
-    /// branch at an earlier point, or to switch the active branch.
-    /// Nothing is stored either way, so a later process does not know of
-    /// the switch unless something is done after it.
-    ///
-    /// The main agent is then in one of two places. When `id` is the last
-    /// entry of a stored thread, it is at the end of that thread. Its
-    /// turn state, pending work and task records are that thread's from
-    /// then on, and a sub-agent's are those of its run on the branch
-    /// switched to. No turn may be running: one the thread stores as
-    /// working is taken for abandoned, and reads as interrupted or is
-    /// stored idle.
-    ///
-    /// When `id` is any other entry, the agent is on the draft of a
-    /// branch that continues from it (see the [module docs](self)). It
-    /// has no thread until the branch's first input creates one.
-    ///
-    /// A draft the main agent was on is left behind and forgotten. Its
-    /// own entries are no place to move to: a draft is one line. Naming
-    /// the entry it ends at changes nothing.
-    ///
-    /// `id` must exist and be either a main-thread entry or the
-    /// system-prompt meta entry. A sub-agent entry is rejected: the main
-    /// agent has no place on a sub-agent's run. A non-system-prompt meta
-    /// entry and a missing id are rejected for the same "the head must
-    /// be a real branch point" reason. Rejections return
-    /// [`SessionError::InvalidHead`], whose message is fit to
-    /// surface to the user.
-    ///
-    /// Reads one entry's place from the store's index. A thread whose
-    /// turn is stored as working is also read, to tell what that means
-    /// (see [`Self::settle_turn`]).
-    pub fn set_head(&mut self, id: EntryId) -> Result<(), SessionError> {
-        self.ensure_writable()?;
-        let found = self.validated_head(&id)?;
-        let Some((thread, seq)) = found.at else {
-            // An entry of the draft the main agent is on.
-            if self.end_of(AgentId::Main) == Some(id) {
-                return Ok(());
-            }
-            return Err(SessionError::InvalidHead(
-                "a draft has no earlier point to continue from".to_string(),
-            ));
-        };
-        let stored = self.threads.get(thread).and_then(|thread| thread.id);
-        let stored = stored.expect("a stored entry is in a stored thread");
-        // The end of a thread, or a draft that continues from the entry.
-        // No turn has started on a draft.
-        let ends = self.threads.tip(&id).is_some();
-        let (main, draft) = match ends {
-            true => (Some(stored), None),
-            false => {
-                let from = ForkPoint {
-                    id: id.clone(),
-                    thread: stored,
-                    seq,
-                };
-                let draft = Draft {
-                    from: Some(from),
-                    ..Default::default()
-                };
-                (None, Some(draft))
-            }
-        };
-        // What the thread's stored turn means is read before anything
-        // moves, so a refused read leaves the log where it was.
-        let read = self.read_at(&id, (thread, seq));
-        let writer = Arc::clone(&self.store);
-        let writer = writer.lock().expect("SQLite mutex poisoned");
-        writer.ensure_writable()?;
-        let turn = match main {
-            Some(stored) => {
-                let store = writer.store.as_ref().expect("a stored thread");
-                let turn = store.turn(&self.session_id, stored)?;
-                self.settle_turn(&writer, read, AgentId::Main, (turn, stored))?
-            }
-            None => crate::TurnState::Idle,
-        };
-        {
-            let mut held = writer.held();
-            held.main = main;
-            if let Some(main) = main {
-                held.turns.insert(main, turn);
-            }
-        }
-        self.draft = draft;
-        self.head = Some(id);
-        // The sub-agents' runs are the new branch's.
-        self.note_runs(&writer);
-        Ok(())
     }
 
     /// What the `stored` state of `agent`'s turn means for this log, which
@@ -4279,7 +4148,7 @@ impl SessionLog {
         Ok(turn)
     }
 
-    /// Validate the target of [`Self::set_head`] without selecting it or
+    /// Validate a fork point without creating a branch or
     /// requiring a writable log. Preview and mutation share the same rules
     /// for which entries can anchor the main thread.
     pub fn validate_head(&self, id: &EntryId) -> Result<(), SessionError> {
@@ -5064,7 +4933,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn all(&self) -> LogSnapshot {
-        self.log.all()
+        self.whole().read().expect("read the whole session")
     }
     pub fn read(&self, read: BranchRead) -> Result<LogSnapshot, SessionError> {
         self.log.read(read)
@@ -5113,7 +4982,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
         self.log.system_prompt()
     }
     pub fn whole(&self) -> BranchRead {
-        self.log.whole()
+        self.branch_read(AgentId::Main).whole()
     }
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
         if self.id.is_none() {
@@ -5256,23 +5125,8 @@ impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
         writer.set_turn_for(owner.1, turn)
     }
 
-    pub fn set_session_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
-        self.log.set_tag(tag)
-    }
     pub fn set_session_archived(&mut self, archived: bool) -> Result<(), SessionError> {
         self.log.set_archived(archived)
-    }
-    pub fn in_draft<T>(
-        &mut self,
-        write: impl FnOnce(&mut Self) -> Result<T, SessionError>,
-    ) -> Result<T, SessionError> {
-        let previous = self.log.holding;
-        if self.id.is_none() {
-            self.log.holding = true;
-        }
-        let result = write(self);
-        self.log.holding = previous;
-        result
     }
     pub fn append(
         &mut self,
@@ -5365,7 +5219,12 @@ impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
             usage,
         )
     }
+    /// Name this stored thread, or hold original Main's draft name until its
+    /// first durable action. Fork drafts remain unnamed.
     pub fn set_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
+        if self.id.is_none() && !self.log.is_durable() {
+            return self.log.set_tag(tag);
+        }
         let id = self.id.ok_or_else(|| {
             SessionError::InvalidAppend("a branch must exist before naming it".into())
         })?;
@@ -5522,14 +5381,8 @@ impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
     }
 }
 
-/// A handle that appends one agent's entries to a [SessionLog]: to the
-/// thread the main agent is on, or to a sub-agent's run on the selected
-/// branch.
-///
-/// Crate-internal: the append API is an implementation detail behind
-/// [`crate::Journal`] and [`crate::repair_interrupted_tool_uses`],
-/// not a public surface (see [`SessionLog::append`] for when an
-/// entry is committed).
+/// Fixture writer for an agent's messages. Production writers bind a branch.
+#[cfg(test)]
 pub(crate) struct AgentLog<'a> {
     log: &'a mut SessionLog,
     agent: AgentId,
@@ -5537,6 +5390,7 @@ pub(crate) struct AgentLog<'a> {
     start_at: Option<EntryId>,
 }
 
+#[cfg(test)]
 impl<'a> AgentLog<'a> {
     /// The main agent's handle. On a fresh log its first append starts
     /// the session's first thread.
@@ -5688,11 +5542,6 @@ mod tests {
 
     fn say(log: &mut SessionLog, text: &str) -> Result<EntryRef, SessionError> {
         AgentLog::main(log).add_message(user_text(text))
-    }
-
-    /// Move the head to `head`.
-    fn switch(log: &mut SessionLog, head: EntryId) {
-        log.set_head(head).expect("move the head");
     }
 
     fn user_text(text: &str) -> AgentMessage {
@@ -5923,18 +5772,42 @@ mod tests {
             view.add_message(user_text("task")).expect("s1").id
         };
         let u2 = say(log, "u2").expect("u2").id;
-        log.set_head(root.clone()).expect("back to the root");
-        let r1 = say(log, "r1").expect("r1").id;
-        log.set_head(u1.clone()).expect("back to u1");
-        let b1 = say(log, "b1").expect("b1").id;
+        let r = log
+            .fork_branch(
+                &root,
+                vec![LogEntryKind::Message {
+                    message: user_text("r1"),
+                }],
+                None,
+            )
+            .unwrap();
+        let r1 = log.bind_branch(r).unwrap().head().cloned().unwrap();
+        let b = log
+            .fork_branch(
+                &u1,
+                vec![LogEntryKind::Message {
+                    message: user_text("b1"),
+                }],
+                None,
+            )
+            .unwrap();
+        let b1 = log.bind_branch(b).unwrap().head().cloned().unwrap();
         // The run goes on while the session is on the branch that shows it.
-        log.set_head(u2.clone()).expect("back to u2");
         let s2 = {
             let mut view = AgentLog::sub(log, s1.clone(), 1);
             view.add_message(assistant_text("report")).expect("s2").id
         };
-        log.set_head(b1.clone()).expect("back to b1");
-        let b2 = say(log, "b2").expect("b2").id;
+        let b2 = log
+            .bind_branch(b)
+            .unwrap()
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: user_text("b2"),
+                },
+            )
+            .unwrap()
+            .id;
         vec![
             (AgentId::Main, None, vec![root, created, u1, a1, u2]),
             (AgentId::Sub(1), Some((0, 4)), vec![spawn, s1, s2]),
@@ -5946,8 +5819,8 @@ mod tests {
     /// The root thread with its meta entries, the branches and a
     /// sub-agent run are stored as the log filed them, and a reopened log
     /// knows them by the same parent pointers.
-    #[test]
-    fn threads_round_trip_through_the_store_with_their_parent_pointers() {
+    #[tokio::test]
+    async fn threads_round_trip_through_the_store_with_their_parent_pointers() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
@@ -5962,22 +5835,43 @@ mod tests {
         let rows = stored.threads(&id).expect("threads");
         let ids: Vec<_> = rows.iter().map(|row| Some(row.id)).collect();
         assert_eq!(adopted.collect::<Vec<_>>(), ids);
-        let (shapes, head) = (thread_shapes(&log), log.head().cloned());
+        let (shapes, branch_id) = (thread_shapes(&log), *log.branch_ids().last().unwrap());
         drop(log);
 
         // Reopened, it has the same threads, and goes on filing under
         // them.
-        let mut resumed = SessionLog::resume(&persistence, &id).expect("resume");
+        let resumed = SessionLog::resume(&persistence, &id).expect("resume");
         assert_eq!(thread_shapes(&resumed), shapes);
-        assert_eq!(resumed.head(), head.as_ref());
+        assert_eq!(resumed.head(), expected[0].2.last());
         assert_eq!(held_threads(&resumed), expected);
-        let b3 = say(&mut resumed, "b3").expect("b3").id;
-        let (u2, s2) = (expected[0].2[4].clone(), expected[1].2[2].clone());
-        resumed.set_head(u2).expect("to the branch of the run");
-        let s3 = {
-            let mut view = AgentLog::sub(&mut resumed, s2, 1);
-            view.add_message(user_text("more")).expect("s3").id
-        };
+        let shared = Arc::new(tokio::sync::Mutex::new(resumed));
+        let main = crate::Journal::new(Arc::clone(&shared));
+        let branch = main.branch(branch_id).await.unwrap();
+        let b3 = branch
+            .record(|log| {
+                log.append(
+                    AgentId::Main,
+                    LogEntryKind::Message {
+                        message: user_text("b3"),
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .id;
+        let s3 = main
+            .record(|log| {
+                log.append(
+                    AgentId::Sub(1),
+                    LogEntryKind::Message {
+                        message: user_text("more"),
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .id;
+        let resumed = shared.lock().await;
         let mut expected = expected;
         expected[3].2.push(b3);
         expected[1].2.push(s3);
@@ -7689,21 +7583,30 @@ mod tests {
                 },
             )
             .expect("edit");
-        log.set_head(common.id.clone()).expect("fork");
-        let sibling = say(&mut log, "sibling").expect("sibling");
-        assert_eq!(log.all().goal_at(&sibling.id), Some(original.clone()));
-        let cleared = log
+        let branch = log
+            .fork_branch(
+                &common.id,
+                vec![LogEntryKind::Message {
+                    message: user_text("sibling"),
+                }],
+                None,
+            )
+            .unwrap();
+        let mut branch = log.bind_branch(branch).unwrap();
+        let sibling = branch.head().cloned().unwrap();
+        assert_eq!(branch.all().goal_at(&sibling), Some(original.clone()));
+        let cleared = branch
             .append(AgentId::Main, LogEntryKind::GoalChange { goal: None })
             .expect("clear");
-        assert_eq!(log.all().parent_of(&cleared.id), Some(&sibling.id));
-        assert_eq!(log.all().goal_at(&cleared.id), None);
-        assert_eq!(log.all().goal_at(&edited.id), Some(edited_goal.clone()));
+        assert_eq!(branch.all().parent_of(&cleared.id), Some(&sibling));
+        assert_eq!(branch.all().goal_at(&cleared.id), None);
+        assert_eq!(branch.all().goal_at(&edited.id), Some(edited_goal.clone()));
         let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
-        assert_eq!(resumed.head(), Some(&cleared.id));
+        assert_eq!(resumed.head(), Some(&edited.id));
         for (head, expected) in [
             (&root.id, None),
             (&common.id, Some(original.clone())),
-            (&sibling.id, Some(original)),
+            (&sibling, Some(original)),
             (&edited.id, Some(edited_goal)),
             (&cleared.id, None),
         ] {
@@ -8098,38 +8001,56 @@ mod tests {
                 .unwrap()
                 .contains_key("DROP")
         );
-        log.set_head(common.id.clone()).expect("fork");
-        assert_eq!(log.state().unwrap().session_env(), Some(&original));
-        let empty = log
-            .append(
-                AgentId::Main,
-                LogEntryKind::EnvChange {
+        let inherited = log
+            .branch_read_at(&common.id)
+            .unwrap()
+            .unwrap()
+            .state_only()
+            .read()
+            .unwrap();
+        assert_eq!(inherited.session_env(), Some(&original));
+        let branch = log
+            .fork_branch(
+                &common.id,
+                vec![LogEntryKind::EnvChange {
                     env: BTreeMap::new(),
-                },
+                }],
+                None,
             )
-            .expect("clear");
-        assert_eq!(log.all().parent_of(&empty.id), Some(&common.id));
-        assert_eq!(log.state().unwrap().session_env(), Some(&BTreeMap::new()));
-        // The edit waits in the branch's draft. The branch's first message
-        // stores both.
-        let forked = say(&mut log, "forked").expect("publish");
-        let mut resumed =
-            SessionLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
-        assert_eq!(resumed.head(), Some(&forked.id));
+            .unwrap();
+        let mut branch = log.bind_branch(branch).unwrap();
+        let empty = branch.head().cloned().unwrap();
+        assert_eq!(branch.all().parent_of(&empty), Some(&common.id));
         assert_eq!(
-            resumed.state().unwrap().session_env(),
+            branch.state().unwrap().session_env(),
             Some(&BTreeMap::new())
         );
-        // The environment at an entry of another branch is read from the
-        // store, and is what the branch says once the log is on it.
-        let elsewhere = resumed.branch_read_at(&edited.id).expect("plan");
-        let elsewhere = elsewhere.expect("a stored entry").state_only();
-        let elsewhere = elsewhere.read().expect("read");
-        assert_eq!(elsewhere.session_env(), Some(&replacement));
-        switch(&mut resumed, edited.id);
+        let forked = branch
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: user_text("forked"),
+                },
+            )
+            .unwrap();
+        let resumed =
+            SessionLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
+        assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(resumed.state().unwrap().session_env(), Some(&replacement));
-        switch(&mut resumed, root.id);
-        assert_eq!(resumed.state().unwrap().session_env(), None);
+        for (head, expected) in [
+            (&forked.id, Some(BTreeMap::new())),
+            (&edited.id, Some(replacement)),
+            (&root.id, None),
+        ] {
+            let state = resumed
+                .branch_read_at(head)
+                .unwrap()
+                .unwrap()
+                .state_only()
+                .read()
+                .unwrap();
+            assert_eq!(state.session_env(), expected.as_ref());
+        }
     }
 
     #[test]
@@ -8161,18 +8082,40 @@ mod tests {
             resumed.state().unwrap().session_env(),
             Some(&BTreeMap::new())
         );
-        resumed.set_head(common.id).expect("sibling");
-        say(&mut resumed, "sibling").expect("publish edit and sibling");
-        assert_eq!(resumed.state().unwrap().session_env(), Some(&baseline));
-        let mut resumed = SessionLog::resume(&persistence, log.session_id()).expect("mixed resume");
-        assert_eq!(resumed.state().unwrap().session_env(), Some(&baseline));
-        switch(&mut resumed, edited.id);
+        let sibling = resumed
+            .fork_branch(
+                &common.id,
+                vec![LogEntryKind::Message {
+                    message: user_text("sibling"),
+                }],
+                None,
+            )
+            .unwrap();
+        let sibling = resumed.bind_branch(sibling).unwrap();
+        assert_eq!(sibling.state().unwrap().session_env(), Some(&baseline));
+        let sibling = sibling.head().cloned().unwrap();
+        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("mixed resume");
+        assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(
             resumed.state().unwrap().session_env(),
             Some(&BTreeMap::new())
         );
-        switch(&mut resumed, root.id);
-        assert_eq!(resumed.state().unwrap().session_env(), Some(&baseline));
+        let sibling = resumed
+            .branch_read_at(&sibling)
+            .unwrap()
+            .unwrap()
+            .state_only()
+            .read()
+            .unwrap();
+        assert_eq!(sibling.session_env(), Some(&baseline));
+        let root = resumed
+            .branch_read_at(&root.id)
+            .unwrap()
+            .unwrap()
+            .state_only()
+            .read()
+            .unwrap();
+        assert_eq!(root.session_env(), Some(&baseline));
     }
 
     #[test]
@@ -8295,14 +8238,17 @@ mod tests {
                 .id
         };
 
-        log.set_head(common.id.clone())
-            .expect("switch back to fork point");
-        let branch_head = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("other branch"))
-                .expect("branch")
-                .id
-        };
+        let branch = log
+            .fork_branch(
+                &common.id,
+                vec![LogEntryKind::Message {
+                    message: user_text("other branch"),
+                }],
+                None,
+            )
+            .unwrap();
+        let log = log.bind_branch(branch).unwrap();
+        let branch_head = log.head().cloned().unwrap();
         assert_ne!(branch_head, original_tail, "the fixture did not fork");
         assert_eq!(
             log.all().parent_of(&original_tail),
@@ -8443,46 +8389,58 @@ mod tests {
         )
         .expect("reset");
         let reset_tip = say(&mut log, "default branch").expect("reset branch");
-        log.set_head(fork.id.clone()).expect("select fork");
-        let unnamed = log
-            .append(
-                AgentId::Main,
-                LogEntryKind::AccountChange {
+        let branch = log
+            .fork_branch(
+                &fork.id,
+                vec![LogEntryKind::AccountChange {
                     provider: "anthropic".into(),
                     account: Some("".into()),
+                }],
+                None,
+            )
+            .unwrap();
+        let mut branch = log.bind_branch(branch).unwrap();
+        let unnamed = branch.head().cloned().unwrap();
+        assert_eq!(branch.all().parent_of(&unnamed), Some(&fork.id));
+        let unnamed_tip = branch
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: user_text("unnamed branch"),
                 },
             )
-            .expect("unnamed pin");
-        assert_eq!(log.all().parent_of(&unnamed.id), Some(&fork.id));
-        let unnamed_tip = say(&mut log, "unnamed branch").expect("unnamed branch");
-        log.append_compaction(
-            AgentId::Main,
-            "summary".into(),
-            unnamed_tip.id,
-            Vec::new(),
-            100,
-            None,
-            None,
-            aj_models::types::Usage::default(),
-        )
-        .expect("compact branch");
-        let session_id = log.session_id().to_string();
-        let active_tip = log.head().cloned().expect("active tip");
+            .expect("unnamed branch");
+        branch
+            .append_compaction(
+                AgentId::Main,
+                "summary".into(),
+                unnamed_tip.id,
+                Vec::new(),
+                100,
+                None,
+                None,
+                aj_models::types::Usage::default(),
+            )
+            .expect("compact branch");
+        let session_id = branch.session_id().to_string();
+        let active_tip = branch.head().cloned().expect("active tip");
         drop(log);
 
-        let mut resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
-        assert_eq!(resumed.head(), Some(&active_tip));
+        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        assert_eq!(resumed.head(), Some(&reset_tip.id));
         for (head, expected) in [
             (active_tip, vec![("anthropic", ""), ("openai", "shared")]),
             (reset_tip.id, vec![("openai", "shared")]),
             (fork.id, vec![("anthropic", "work"), ("openai", "shared")]),
             (legacy.id, vec![]),
         ] {
-            // A reopened log holds its selected branch. Another is read first.
-            resumed.set_head(head).expect("select branch");
             let settings = resumed
-                .all()
-                .linearize(resumed.head().unwrap(), AgentId::Main)
+                .branch_read_at(&head)
+                .expect("plan branch")
+                .expect("historical branch")
+                .read()
+                .expect("read branch")
+                .linearize(&head, AgentId::Main)
                 .settings();
             assert_eq!(
                 settings.accounts,
@@ -9075,12 +9033,16 @@ mod tests {
             let kept = view.add_message(user_text("TAIL")).unwrap().id;
             (original, assistant, kept)
         };
-        log.set_head(assistant.clone()).unwrap();
-        let sibling = AgentLog::main(&mut log)
-            .add_message(user_text("SIBLING"))
-            .unwrap()
-            .id;
-        log.set_head(kept.clone()).unwrap();
+        let sibling = log
+            .fork_branch(
+                &assistant,
+                vec![LogEntryKind::Message {
+                    message: user_text("SIBLING"),
+                }],
+                None,
+            )
+            .unwrap();
+        let sibling = log.bind_branch(sibling).unwrap().head().cloned().unwrap();
         let before = fingerprint(&log);
         for ids in [
             vec!["missing".into()],
@@ -9490,17 +9452,23 @@ mod tests {
                 ids(&snapshot.linearize(&assistant.id, AgentId::Main)),
                 vec![user.id.clone(), assistant.id.clone()],
             );
-            log.set_head(user.id.clone()).expect("select branch point");
-            let branch = AgentLog::main(&mut log)
-                .add_message(assistant_text("another branch"))
-                .expect("branch message");
-            assert_eq!(log.head(), Some(&branch.id));
+            let branch = log
+                .fork_branch(
+                    &user.id,
+                    vec![LogEntryKind::Message {
+                        message: assistant_text("another branch"),
+                    }],
+                    None,
+                )
+                .unwrap();
+            let branch = log.bind_branch(branch).unwrap().head().cloned().unwrap();
+            assert_eq!(log.head(), Some(&later.id));
             let detached = snapshot.clone();
             drop(snapshot);
             drop(log);
             assert_eq!(detached.head(), Some(&assistant.id));
             assert!(!detached.contains(&later.id));
-            assert!(!detached.contains(&branch.id));
+            assert!(!detached.contains(&branch));
             assert_eq!(
                 serde_json::to_vec(&detached.entries_in_order()).expect("detached contents"),
                 original,
@@ -9587,7 +9555,7 @@ mod tests {
     }
 
     #[test]
-    fn set_head_to_earlier_entry_creates_sibling_branch() {
+    fn fork_at_earlier_entry_creates_sibling_branch() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
@@ -9604,12 +9572,16 @@ mod tests {
                 (u1, tail)
             };
 
-            // Move the head back to the first user message and branch.
-            log.set_head(u1.clone()).expect("set head to u1");
-            let branched = {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("branch")).expect("branch").id
-            };
+            let branch = log
+                .fork_branch(
+                    &u1,
+                    vec![LogEntryKind::Message {
+                        message: user_text("branch"),
+                    }],
+                    None,
+                )
+                .unwrap();
+            let branched = log.bind_branch(branch).unwrap().head().cloned().unwrap();
             // The new entry anchors at the earlier head, not the tail.
             let all = log.all();
             let entry = all.get(&branched).expect("branched entry");
@@ -9628,7 +9600,7 @@ mod tests {
     }
 
     #[test]
-    fn set_head_validates_entry_thread() {
+    fn fork_validates_entry_thread() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
@@ -9656,33 +9628,35 @@ mod tests {
             view.add_message(user_text("subtask")).expect("sub u").id
         };
 
-        // Accepts a user entry and the system-prompt meta entry.
-        log.set_head(user_id.clone())
-            .expect("user entry is a valid head");
+        for at in [&user_id, &sp] {
+            log.fork_branch(
+                at,
+                vec![LogEntryKind::Message {
+                    message: user_text("fork"),
+                }],
+                None,
+            )
+            .unwrap();
+        }
+        let before = fingerprint(&log);
+        for at in [sub_msg, spawn, "does-not-exist".to_string()] {
+            assert!(matches!(
+                log.fork_branch(
+                    &at,
+                    vec![LogEntryKind::Message {
+                        message: user_text("invalid")
+                    }],
+                    None
+                ),
+                Err(SessionError::InvalidHead(_))
+            ));
+            assert_eq!(fingerprint(&log), before);
+        }
         assert_eq!(log.head(), Some(&user_id));
-        log.set_head(sp.clone())
-            .expect("system-prompt entry is a valid head");
-        assert_eq!(log.head(), Some(&sp));
-
-        // Rejects a sub-agent message, its spawn root, and a missing id,
-        // leaving the head unchanged.
-        assert!(matches!(
-            log.set_head(sub_msg),
-            Err(SessionError::InvalidHead(_))
-        ));
-        assert!(matches!(
-            log.set_head(spawn),
-            Err(SessionError::InvalidHead(_))
-        ));
-        assert!(matches!(
-            log.set_head("does-not-exist".to_string()),
-            Err(SessionError::InvalidHead(_))
-        ));
-        assert_eq!(log.head(), Some(&sp), "rejected set_head leaves the head");
     }
 
     #[test]
-    fn resume_initializes_head_and_set_head_shortens_linearize() {
+    fn historical_read_shortens_linearize_without_changing_main() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
@@ -9698,7 +9672,7 @@ mod tests {
             (log.session_id().to_string(), u1, u2)
         };
 
-        let mut resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
         // Resume initializes the head to the latest user leaf.
         assert_eq!(resumed.head(), Some(&u2));
         let head = resumed.head().cloned().expect("head");
@@ -9711,9 +9685,14 @@ mod tests {
         );
 
         // Moving the head back to the first message yields the shorter path.
-        resumed.set_head(u1.clone()).expect("set head to u1");
-        let head = resumed.head().cloned().expect("head");
-        let convo = resumed.all().linearize(&head, AgentId::Main);
+        let snapshot = resumed
+            .branch_read_at(&u1)
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap();
+        let convo = snapshot.linearize(&u1, AgentId::Main);
+        assert_eq!(resumed.head(), Some(&u2));
         assert_eq!(convo.message_count(), 1);
         match &convo.entries()[0].entry {
             LogEntryKind::Message { message } => {

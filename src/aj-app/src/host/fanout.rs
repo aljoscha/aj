@@ -180,8 +180,8 @@ impl Fanout {
         }
     }
 
-    /// Register a subscriber that is about to be served attach blocks for
-    /// `sessions`.
+    /// Register a subscriber before serving each target's attach block.
+    /// Boundaries and snapshots are independent even within one session.
     ///
     /// Registration happens before the blocks are read, which is what
     /// makes an attach atomic with respect to the session's commits:
@@ -189,18 +189,6 @@ impl Fanout {
     /// filtered against its boundary, so none can be missed.
     ///
     /// `list` says whether the subscriber is offered `list` frames at all.
-    #[cfg(test)]
-    pub(crate) fn register(
-        &self,
-        sessions: &[String],
-        list: ListFrames,
-    ) -> (SubscriberId, LiveReceiver, CancellationToken) {
-        let targets: Vec<_> = sessions.iter().cloned().map(|id| (id, None)).collect();
-        self.register_targets(&targets, list)
-    }
-
-    /// Register each thread before reading its block. Boundaries and queued
-    /// snapshots are independent even when two threads share a session.
     pub(crate) fn register_targets(
         &self,
         targets: &[(String, Option<i64>)],
@@ -281,11 +269,6 @@ impl Fanout {
     /// session-scoped frame is undroppable by class, so it would count against
     /// a bound this client never asked to spend and could evict it over traffic
     /// it never asked for.
-    #[cfg(test)]
-    pub(crate) fn detach(&self, id: SubscriberId, session: &str) {
-        self.detach_branch(id, session, None);
-    }
-
     pub(crate) fn detach_branch(&self, id: SubscriberId, session: &str, thread: Option<i64>) {
         if let Some(subscriber) = self.lock().subscribers.get_mut(&id) {
             subscriber.attached.remove(&(session.to_owned(), thread));
@@ -378,16 +361,11 @@ impl Fanout {
         });
     }
 
-    /// Switches a session to live delivery and filters duplicate durables.
+    /// Switch a branch to live delivery and filter duplicate durables.
     ///
     /// Only for a session the subscriber is still attached to: a block whose
     /// session was detached while it was being served ([`Self::detach_all`])
     /// must not reattach it.
-    #[cfg(test)]
-    pub(crate) fn finish_block(&self, id: SubscriberId, session: &str, boundary: u64) {
-        self.finish_branch_block(id, session, None, boundary);
-    }
-
     pub(crate) fn finish_branch_block(
         &self,
         id: SubscriberId,
@@ -630,13 +608,16 @@ mod tests {
     /// The frame of one commit, at position `seq`.
     fn durable(seq: u64) -> Frame {
         let text = format!("entry {seq}");
-        crate::test_support::notice_entry(SESSION, EPOCH, seq, &format!("entry-{seq}"), &text)
+        let mut frame =
+            crate::test_support::notice_entry(SESSION, EPOCH, seq, &format!("entry-{seq}"), &text);
+        frame.set_thread(1);
+        frame
     }
 
     /// A reliable-transient frame: one-shot, never droppable.
     fn reliable(text: &str) -> Frame {
         Frame::Event {
-            thread: None,
+            thread: Some(1),
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             event: AgentEvent::Warning {
@@ -651,7 +632,7 @@ mod tests {
     /// apart from its neighbours by `revision`, carried as the context window.
     fn lossy(revision: u64) -> Frame {
         Frame::State {
-            thread: None,
+            thread: Some(1),
             turn_interrupted: false,
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
@@ -678,7 +659,7 @@ mod tests {
 
     fn caught_up(last_seq: u64) -> Frame {
         Frame::CaughtUp {
-            thread: None,
+            thread: Some(1),
             session: SESSION.to_string(),
             epoch: EPOCH.to_string(),
             last_seq,
@@ -687,10 +668,10 @@ mod tests {
         }
     }
 
-    /// A session-scoped refusal, reliable-transient like every `error` frame.
+    /// A branch-scoped refusal, reliable-transient like every `error` frame.
     fn refusal(code: &str) -> Frame {
         Frame::Error {
-            thread: None,
+            thread: Some(1),
             session: SESSION.to_string(),
             code: code.to_string(),
             message: format!("no {code} here"),
@@ -772,13 +753,13 @@ mod tests {
     fn an_attach_transition_filters_the_bounded_live_queue() {
         let fanout = Fanout::default();
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
 
         fanout.publish(durable(3));
         fanout.publish(reliable("held"));
         fanout.publish(lossy(1));
 
-        fanout.finish_block(id, SESSION, 5);
+        fanout.finish_branch_block(id, SESSION, Some(1), 5);
 
         assert_eq!(
             drained(&mut rx),
@@ -794,8 +775,8 @@ mod tests {
     fn a_live_stream_filters_durable_frames_at_or_below_its_boundary() {
         let fanout = Fanout::default();
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(id, SESSION, 5);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(id, SESSION, Some(1), 5);
 
         fanout.publish(durable(4));
         fanout.publish(durable(5));
@@ -827,7 +808,7 @@ mod tests {
     fn an_unchanged_directory_is_not_offered_twice() {
         let fanout = Fanout::default();
         let (_id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
 
         fanout.publish_list(directory(1));
         fanout.publish_list(directory(1));
@@ -844,8 +825,9 @@ mod tests {
     #[test]
     fn a_dropped_directory_is_offered_again() {
         let fanout = Fanout::new(NonZeroUsize::new(2));
-        let (id, mut rx, cancelled) = fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(id, SESSION, 0);
+        let (id, mut rx, cancelled) =
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
 
         // The client is not reading, so its queue fills with frames that may
         // not be dropped.
@@ -876,11 +858,11 @@ mod tests {
     #[test]
     fn an_attach_snapshot_does_not_republish_an_unseen_change_and_restore() {
         let fanout = Fanout::default();
-        let (_settled, mut settled_rx, _) = fanout.register(&[], ListFrames::Included);
+        let (_settled, mut settled_rx, _) = fanout.register_targets(&[], ListFrames::Included);
         fanout.publish_list(directory(1));
         assert_eq!(drained(&mut settled_rx), vec!["list"]);
 
-        let (fresh, mut fresh_rx, _) = fanout.register(&[], ListFrames::Included);
+        let (fresh, mut fresh_rx, _) = fanout.register_targets(&[], ListFrames::Included);
         fanout.publish_initial_list(fresh, directory(2));
         assert!(drained(&mut settled_rx).is_empty());
         assert_eq!(drained(&mut fresh_rx), vec!["list"]);
@@ -908,7 +890,7 @@ mod tests {
     fn a_restore_is_compared_against_the_latest_accepted_directory() {
         let fanout = Fanout::default();
         let (_id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
 
         let free = directory(1);
         let held = directory(2);
@@ -942,12 +924,12 @@ mod tests {
     fn a_fresh_subscriber_is_offered_a_directory_the_others_have() {
         let fanout = Fanout::default();
         let (_settled, mut settled_rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         fanout.publish_list(directory(1));
         assert_eq!(drained(&mut settled_rx), vec!["list"]);
 
         let (_fresh, mut fresh_rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         fanout.publish_list(directory(1));
         assert_eq!(
             drained(&mut fresh_rx),
@@ -966,13 +948,13 @@ mod tests {
     #[test]
     fn an_unattached_session_produces_nothing_but_the_list() {
         let fanout = Fanout::default();
-        let (_id, mut rx, _cancelled) = fanout.register(&[], ListFrames::Included);
+        let (_id, mut rx, _cancelled) = fanout.register_targets(&[], ListFrames::Included);
 
         fanout.publish(durable(1));
         fanout.publish(reliable("dropped"));
         fanout.publish(lossy(0));
         fanout.publish(Frame::Reset {
-            thread: None,
+            thread: Some(1),
             session: SESSION.to_string(),
         });
         fanout.publish(Frame::List {
@@ -990,15 +972,15 @@ mod tests {
     #[test]
     fn one_stream_gates_each_attached_session_separately() {
         let fanout = Fanout::default();
-        let (id, mut rx, _cancelled) = fanout.register(
-            &[SESSION.to_string(), OTHER.to_string()],
+        let (id, mut rx, _cancelled) = fanout.register_targets(
+            &[(SESSION.to_string(), Some(1)), (OTHER.to_string(), Some(1))],
             ListFrames::Included,
         );
 
         // Two live sessions with different boundaries, which is the case a
         // shared one gets wrong.
-        fanout.finish_block(id, SESSION, 5);
-        fanout.finish_block(id, OTHER, 1);
+        fanout.finish_branch_block(id, SESSION, Some(1), 5);
+        fanout.finish_branch_block(id, OTHER, Some(1), 1);
 
         fanout.publish(durable(5));
         fanout.publish(durable(6));
@@ -1044,17 +1026,17 @@ mod tests {
     #[test]
     fn a_detached_session_leaves_nothing_of_itself_on_the_stream() {
         let fanout = Fanout::default();
-        let (id, mut rx, _cancelled) = fanout.register(
-            &[SESSION.to_string(), OTHER.to_string()],
+        let (id, mut rx, _cancelled) = fanout.register_targets(
+            &[(SESSION.to_string(), Some(1)), (OTHER.to_string(), Some(1))],
             ListFrames::Included,
         );
-        fanout.finish_block(id, SESSION, 0);
-        fanout.finish_block(id, OTHER, 0);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
+        fanout.finish_branch_block(id, OTHER, Some(1), 0);
         // Live before the attach that named it got as far as refusing it.
         fanout.publish(reliable("caught in the window"));
         fanout.publish(other(reliable("someone else's session")));
 
-        fanout.detach(id, SESSION);
+        fanout.detach_branch(id, SESSION, Some(1));
 
         fanout.publish(reliable("after"));
         assert_eq!(
@@ -1079,13 +1061,13 @@ mod tests {
     fn detaching_a_session_everywhere_keeps_what_was_queued_and_admits_nothing_later() {
         let fanout = Fanout::default();
         let (live, mut live_rx, _c1) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(live, SESSION, 0);
-        let (attaching, mut attaching_rx, _c2) = fanout.register(
-            &[SESSION.to_string(), OTHER.to_string()],
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(live, SESSION, Some(1), 0);
+        let (attaching, mut attaching_rx, _c2) = fanout.register_targets(
+            &[(SESSION.to_string(), Some(1)), (OTHER.to_string(), Some(1))],
             ListFrames::Included,
         );
-        fanout.finish_block(attaching, OTHER, 0);
+        fanout.finish_branch_block(attaching, OTHER, Some(1), 0);
         fanout.publish(refusal("persistence_failed"));
 
         fanout.detach_all(SESSION);
@@ -1093,7 +1075,7 @@ mod tests {
         fanout.publish(reliable("after"));
         fanout.publish(other(reliable("someone else's session")));
         // The block for `SESSION` completes late on the attaching stream.
-        fanout.finish_block(attaching, SESSION, 0);
+        fanout.finish_branch_block(attaching, SESSION, Some(1), 0);
         fanout.publish(reliable("after the late block"));
         assert_eq!(drained(&mut live_rx), vec!["error persistence_failed"]);
         assert_eq!(
@@ -1114,10 +1096,10 @@ mod tests {
     fn a_refusal_is_neither_dropped_during_an_attach_nor_at_the_bound() {
         let fanout = Fanout::default();
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         fanout.publish(refusal("unknown_session"));
 
-        fanout.finish_block(id, SESSION, 0);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
 
         assert_eq!(
             drained(&mut rx),
@@ -1126,8 +1108,9 @@ mod tests {
         );
 
         let fanout = Fanout::new(NonZeroUsize::new(2));
-        let (id, mut rx, cancelled) = fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(id, SESSION, 0);
+        let (id, mut rx, cancelled) =
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
         fanout.publish(reliable("one"));
         fanout.publish(reliable("two"));
 
@@ -1145,14 +1128,14 @@ mod tests {
     fn a_reset_during_an_attach_is_delivered_behind_the_block() {
         let fanout = Fanout::default();
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         fanout.publish(reliable("held"));
         fanout.publish(Frame::Reset {
-            thread: None,
+            thread: Some(1),
             session: SESSION.to_string(),
         });
 
-        fanout.finish_block(id, SESSION, 0);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
 
         assert_eq!(drained(&mut rx), vec!["warning held", "reset"]);
     }
@@ -1163,8 +1146,8 @@ mod tests {
     fn lossy_replacement_moves_to_the_queue_tail() {
         let fanout = Fanout::new(NonZeroUsize::new(3));
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(id, SESSION, 0);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
 
         fanout.publish(reliable("before"));
         fanout.publish(lossy(1));
@@ -1182,9 +1165,10 @@ mod tests {
     #[test]
     fn live_overflow_drops_lossy_and_evicts_on_reliable() {
         let fanout = Fanout::new(NonZeroUsize::new(2));
-        let (id, mut rx, cancelled) = fanout.register(&[SESSION.to_string()], ListFrames::Included);
+        let (id, mut rx, cancelled) =
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         let block_stop = rx.block_stop_token();
-        fanout.finish_block(id, SESSION, 0);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
         fanout.publish(reliable("one"));
         fanout.publish(reliable("two"));
         fanout.publish(Frame::List {
@@ -1211,7 +1195,8 @@ mod tests {
     #[test]
     fn attachment_is_producer_paced_and_reads_the_block_before_live() {
         let fanout = Arc::new(Fanout::default());
-        let (id, live, cancelled) = fanout.register(&[SESSION.to_string()], ListFrames::Included);
+        let (id, live, cancelled) =
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         let (mut attachment, block_tx, block_complete) =
             Attachment::new(id, live, cancelled, Arc::clone(&fanout));
         block_tx.try_send(lossy(1)).expect("first block frame");
@@ -1254,8 +1239,8 @@ mod tests {
 
         let fanout = Arc::new(Fanout::default());
         let (id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
-        fanout.finish_block(id, SESSION, 0);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
+        fanout.finish_branch_block(id, SESSION, Some(1), 0);
 
         for closing in [false, true] {
             let woken = Arc::new(Woken(AtomicBool::new(false)));
@@ -1294,7 +1279,7 @@ mod tests {
         fanout.close();
 
         let (_id, mut rx, _cancelled) =
-            fanout.register(&[SESSION.to_string()], ListFrames::Included);
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
 
         assert!(
             fanout.lock().subscribers.is_empty(),
@@ -1311,7 +1296,8 @@ mod tests {
     #[test]
     fn dropping_an_attachment_deregisters_it() {
         let fanout = Arc::new(Fanout::default());
-        let (id, live, cancelled) = fanout.register(&[SESSION.to_string()], ListFrames::Included);
+        let (id, live, cancelled) =
+            fanout.register_targets(&[(SESSION.to_string(), Some(1))], ListFrames::Included);
         let block_stop = live.block_stop_token();
         let (attachment, _block_tx, _block_complete) =
             Attachment::new(id, live, cancelled, Arc::clone(&fanout));
