@@ -208,7 +208,7 @@ carry `{code, message}` (section 5.6 for the envelope rules):
 |---|---|---|
 | 400 | `invalid_request` | Malformed request: bad JSON, unknown field, bad cursor, a body naming two settings axes, an empty prompt, a session named twice in one attach. |
 | 403 | `forbidden` | The identity gate refused the peer (section 5.11). The message never says why. |
-| 404 | `unknown_session`, `unknown_task`, `unknown_entry` | The named thing does not exist. A syntactically invalid session id is `unknown_session`. |
+| 404 | `unknown_session`, `unknown_thread`, `unknown_task`, `unknown_entry` | The named thing does not exist. A syntactically invalid session id is `unknown_session`. |
 | 404 | `unknown_endpoint` | No such route on this peer. A client reads it as the peer lacking the feature (section 5.10). |
 | 409 | `conflict` | Well formed but refused by session state: a turn running, tasks live, a turn stored as working that no turn or task owns. |
 | 409 | `locked` | A rival writer holds the session's lock (section 4). |
@@ -221,8 +221,8 @@ A gateway adds its enrollment codes (section 6.1).
 ### 5.2 Sessions and addressing
 
 A stored thread has an explicit `{session, thread}` address. `thread` is the
-Main thread's integer ID and remains stable as entries are appended. Session
-names label groups. Thread names label their rows. Neither is an address.
+Main thread's integer ID and remains stable as entries are appended. A session groups related threads. Thread names label their rows and are not
+addresses.
 Thread-scoped frames carry `thread` beside `session`, and their epoch belongs
 to that thread runtime. A reset or error without a thread is session-wide. Initial
 session drafts have no stored thread ID yet. Their first durable commit
@@ -232,8 +232,8 @@ No reset or backfill is needed, so the live turn keeps its completion signal. A 
 interpreted as a mutable selection among stored threads.
 
 Directory session rows carry a `threads` list, with each thread's ID, parent
-fork point, tag, archive marker, live/working state, last position and activity
-time. Sibling activity does not mark a quiet thread as unseen. The gateway
+fork point, tag, archive marker, live/working state, interrupted state, last
+position and activity time. Sibling activity does not mark a quiet thread as unseen. The gateway
 namespaces the session component and preserves thread IDs and metadata.
 
 A session is addressed by an opaque string id. On a host this is the
@@ -515,8 +515,9 @@ integer `thread` are required. The old `branch` field, unknown fields, missing
 selectors, and invalid numeric selectors are rejected. Each thread has its own
 backfill boundary, even when several share a session and connection.
 
-The legacy `session=<id>[@<epoch>:<seq>]` parameter opens an initial draft or
-resolves a default branch once. Its opening state supplies the stored branch
+The `session=<id>[@<epoch>:<seq>]` parameter attaches a confirmed original
+draft. Session-only callers resolve the original Main, never a selected branch.
+Its opening state supplies the stored branch
 ID when available. It never follows whichever sibling was most recently used.
 A draft binds its ID on its first committed action without changing epoch.
 The cursor splits at its last `:`, so an opaque epoch may contain colons.
@@ -865,8 +866,9 @@ never changes stored usage.
 Thread execution routes use `/v1/sessions/{session}/threads/{thread}/` followed
 by the command name below. Prompt, steer, cancel, continue, queue, compaction,
 settings, accounts, environment, goals and task control address that thread.
-`tag` and `archive` at this prefix affect only that thread. Their session-level
-routes still name or archive the session group.
+`tag` and `archive` at this prefix affect only that thread. The session-level
+archive and export routes still act on the session group. There is no session
+tag route. Main is a normal thread with its own tag.
 
 `POST .../threads/{thread}/fork` accepts `{at, changes?, start}`. `at` is
 `{"entry": "id"}` or `{"before": "id"}`. `start` is one of:
@@ -885,6 +887,8 @@ explaining what did not start. The client opens the saved thread and does not
 repeat its accepted first action.
 To navigate, attach the existing thread. There is no head-switch operation.
 Session-only execution commands must not guess among multiple stored threads.
+Session-only navigation and default reads resolve the original Main, never
+the last-written thread or the first runtime opened.
 Malformed explicit thread paths are rejected rather than executed against a
 session default. The former `/branches/` routes return 404, with no redirects.
 
@@ -916,7 +920,7 @@ agent" locally take an optional `agent` field (default: the main agent).
 
 | Command | Body | Semantics |
 |---|---|---|
-| `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag is part of the creation and is stored with the session's first input. The first prompt is applied afterwards under the session's own lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
+| `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag names the original Main thread and is stored with its first input. The first prompt is applied afterwards under the session's own lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
 | `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. A sub-agent not owned by the addressed branch is 409 `conflict`, here and for `steer` and `settings`, even when its inherited history is visible. |
 | `.../{id}/steer` | `{text, agent?}` | Queue steering, or promote the waiting follow-up when `text` is empty. |
 | `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. The agent is stopped: a prompt starts its next turn, and inputs queued before the cancel and task notifications wait for one (section 4). A foreground child stays assigned while its parent delegation remains pending. Its final report completes the live original call, or arrives once as a task notification if restart lost that call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
@@ -927,7 +931,8 @@ agent" locally take an optional `agent` field (default: the main agent).
 | `.../{id}/settings` | exactly one of `model`, `thinking`, `thinking_display`, `speed`, `verbosity`, `oracle_model`, `oracle_thinking`, `oracle_verbosity`, optional `agent`, `persist` | The host applies the change, stores a settings entry and publishes `state`. Naming zero or two axes is 400. `account` is rejected, including null, and must use the account route. `persist` defaults to `none`, or is `user`, `project_set`, or `project_clear`, and also writes the value into that host config layer. Oracle axes reject sub-agent targets. Persistence is main-agent only. |
 | `.../{id}/account` | `{provider, account?}` | Select an account for this session and provider from the host-local auth store. Missing or null `account` resets to Provider default, `""` pins the unnamed account, any other string pins that exact label. Does not change the provider's auth-store default. Read the result through `accounts`. |
 | `.../{id}/env` | `{key, value}` | Set one thread environment value, including the empty string. Null or an absent `value` removes the key from the map, not from the inherited process environment. Idle-only: 409 `conflict` while a turn or a task runs. Validates before it changes anything and stores the full resulting map of the branch. |
-| `.../{id}/tag` | `{tag}`, empty or absent clears | Set the session's tag (section 5.8): one trimmed line, length-capped. Opens the session like any command, so the session lock covers the write. |
+| `.../{id}/threads/{thread}/tag` | `{tag}`, empty or absent clears | Name that stored thread with one trimmed, length-capped line. |
+| `.../{id}/draft/tag` | `{tag}`, empty or absent clears | Name only the unsaved original draft. Refused once stored. Does not create a durable thread. |
 | `.../{id}/archive` | `{archived: bool}`, absent reads false | Set or clear the archived bit (section 5.8). Opens the session like any command, so a rival's lock refuses it. Nothing else refuses it: a session working through a turn takes it and goes on working. |
 | `.../{id}/tasks/{task_id}/kill` | `{}` (absent or blank is equivalent) | Kill a background task. Any field or non-object value is refused before the task is touched. |
 
@@ -1044,6 +1049,34 @@ own config, also when the host cannot be reached. An unsupported endpoint
 shows a notice and never falls back to reading or writing the client's config
 for a host setting.
 
+### Target resolution
+
+`POST /v1/sessions/{id}/open` accepts `{thread?: integer}` and returns
+`{thread: integer|null}`. The response field is required. A missing field is
+a protocol error, not confirmation of a draft. With no selector, the host
+resolves the original Main. With a selector, it validates that exact stored
+thread. A positive unknown thread is 404 `unknown_thread`, a nonpositive
+selector is 400 `invalid_request`, and an unknown session is 404
+`unknown_session`. Explicit invalid targets never fall back and are refused
+before runtime startup or work. The same positive-ID rule applies to all
+thread paths and attachments.
+
+A null response confirms an unsaved original draft. Resolution may import a
+nonempty legacy session to obtain its stored identity. An empty legacy session
+remains nondurable. Resolution starts no runtime or inference.
+
+Clients resolve session-only navigation and startup before constructing their
+directory client, including after create because a create with a prompt may
+already be durable. Stored clients start bound to the returned address.
+Only confirmed drafts start unbound. Known explicit sidebar addresses can be
+selected immediately, then validated by attachment. Failed resolution keeps
+the current view and reports the refusal. Failed post-create resolution also
+reports that creation succeeded and preserves any partial-create warning.
+There is no reservation or extra attachment handshake.
+
+A gateway forwards a successful open response unchanged. It contains only the
+thread ID, so the client retains its requested namespaced session ID.
+
 ### 5.7 Reads
 
 - `GET /v1/sessions`: the same payload as a `list` frame, `{sessions,
@@ -1071,7 +1104,7 @@ for a host setting.
   kept across a release or restart.
 - Reads of a session. `tree`, `info`, `history`, `export`, `env` and
   `accounts` below only read, and none of them opens the session. A session the host runs
-  answers for the branch its clients are on, and `tree`, `info`, `export`
+  answers for its original Main, and `tree`, `info`, `export`
   and `env` include what a draft there holds. Any other session is
   answered from the store alone, on the branch an open would land on,
   whoever holds its lock. Such a read settles nothing: an interrupted turn
@@ -1277,13 +1310,9 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   uses its file's modification time.
 - `last_seq`: only on live rows. A cold row never carries one. A
   list-observed position is never a cursor (section 5.5).
-- `tag`: optional user-set label, display metadata, never an id.
-  Session-scoped and independent of branch history. SQLite stores it on the
-  session's row. A session without an entry yet has no row: its label and
-  archived bit live with the host that holds it and are stored with its first
-  entry. A JSONL session not yet imported has none. The import stores the
-  label of its sidecar (`meta/<session id>.tag`, one line of UTF-8).
-  Branch navigation cannot move the session label.
+- `tag`: the original Main thread's optional user-set name, display metadata,
+  never an id or an independent session label. A draft holds its name in memory
+  until its first durable action. Stored names belong to threads.
 - `archived`: user-set bit, display metadata with no lifecycle meaning:
   an archived session keeps its entries, its lock, and any turn it is
   running. Stored on the session's SQLite row. For a JSONL session not yet
@@ -1358,7 +1387,9 @@ never be silently dropped for a connected client.
 
 Both ends of every connection are aj, but versions skew. Rules:
 
-- `GET /v1/hello` carries `protocol`, and the current protocol is 6.
+- `GET /v1/hello` carries `protocol`, and the current protocol is 7. Version 7
+  removes the session tag endpoint and requires target resolution before
+  stored-client attachment.
   Peers check it for exact equality: a client sends no create or command
   after a mismatched hello, and a gateway opens no link to a host whose
   checked hello failed. Mixed generations are unavailable rather than
@@ -1754,7 +1785,7 @@ Local new sessions accept the same settings flags, including `--api-key`.
 Explicit settings flags are rejected on `continue`, `serve`, `gateway`, and
 utility subcommands.
 
-`--tag <label>` names the session a run creates. `--host <id>` names the
+`--tag <label>` names the original Main thread a run creates. `--host <id>` names the
 host a create through a multi-host gateway is for (section 5.6): an id,
 or a prefix only one host answers to, resolved client-side. A value that
 fits none or several is refused with the candidates listed. A run that
@@ -1804,8 +1835,7 @@ Main branch, never the most recently active branch. Additional branches appear
 indented underneath it in creation order. They show stable `#id` identifiers
 and optional user tags, not generated names. Each row has its own working and
 unseen-output indicators. A single-branch session looks unchanged. Renaming
-the main row edits the session tag. Renaming an indented row edits its branch
-tag. A visible fork keeps its main row visible for context even when that row
+any row edits that thread's tag, including Main. A visible fork keeps its main row visible for context even when that row
 would otherwise be archived or capped. The history tree is not a navigation
 surface. Fork-from-message stays in the transcript, where the user chooses
 the point to diverge.

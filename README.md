@@ -100,10 +100,9 @@ Press `Tab` to focus the transcript and move through earlier user messages.
 Press `b` on a focused message to edit it and fork a new thread from that
 point, preserving the original. Its first prompt or goal creates the thread.
 
-**Thread tag** names the selected thread. On the main row it names the
-session instead, without creating a separate main-thread name. **Session tag**
-names the group from any thread. **Session export** exports the whole
-session as shareable HTML.
+**Thread tag** names the selected thread, including original Main. The
+session row displays Main's tag. Sessions have no separate name.
+**Session export** exports the whole session as shareable HTML.
 
 ## Features
 

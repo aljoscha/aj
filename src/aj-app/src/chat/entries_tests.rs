@@ -292,7 +292,16 @@ fn empty_chat() -> ChatState {
 /// a valid position. This selects a display boundary, not an attachment cursor:
 /// cursor acceptance is exercised through the session host.
 fn collect_suffix(log: &SessionLog, after: Option<u64>, live_subs: &BTreeSet<usize>) -> Walked {
-    let block = log.client_read().block(None).expect("read the block");
+    collect_read(log.session_id(), log.client_read(), after, live_subs)
+}
+
+fn collect_read(
+    session: &str,
+    read: aj_session::BranchRead,
+    after: Option<u64>,
+    live_subs: &BTreeSet<usize>,
+) -> Walked {
+    let block = read.block(None).expect("read the block");
     let mut start = block.start.expect("a block that starts afresh");
     if let Some(after) = after {
         assert!(
@@ -301,7 +310,7 @@ fn collect_suffix(log: &SessionLog, after: Option<u64>, live_subs: &BTreeSet<usi
         );
         start.shown_from = start.shown_from.max(after + 1);
     }
-    let mut view = ClientView::new(log.session_id().to_string(), &start);
+    let mut view = ClientView::new(session.to_string(), &start);
     view.hold(block.entries).expect("entries of known threads");
     let (mut chat, mut lifecycle) = (empty_chat(), AgentLifecycle::default());
     let _ = view.show(&mut chat, &mut lifecycle, live_subs);
@@ -448,30 +457,38 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
     let alternate = AgentLog::main(&mut log)
         .add_message(user_msg("alternate"))
         .unwrap();
-    log.set_head(fork.id.clone()).unwrap();
-    log.append(
-        AgentId::Main,
-        LogEntryKind::ModelChange {
-            provider: "main".into(),
-            model_id: "changed".into(),
-            context_window: 0,
-        },
-    )
-    .unwrap();
-    log.append(
-        AgentId::Main,
-        LogEntryKind::OracleThinkingChange {
-            level: "high".into(),
-        },
-    )
-    .unwrap();
-    let selected = AgentLog::main(&mut log)
-        .add_message(user_msg("selected"))
+    let fork_id = log
+        .fork_branch(
+            &fork.id,
+            vec![LogEntryKind::ModelChange {
+                provider: "main".into(),
+                model_id: "changed".into(),
+                context_window: 0,
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = log.bind_branch(fork_id).unwrap();
+    branch
+        .append(
+            AgentId::Main,
+            LogEntryKind::OracleThinkingChange {
+                level: "high".into(),
+            },
+        )
+        .unwrap();
+    let selected = branch
+        .append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: user_msg("selected"),
+            },
+        )
         .unwrap();
     let session = log.session_id().to_string();
     drop(log);
-    let mut log = SessionLog::resume(&persistence, &session).unwrap();
-    assert_eq!(log.head(), Some(&selected.id));
+    let log = SessionLog::resume(&persistence, &session).unwrap();
+    assert_eq!(log.head(), Some(&alternate.id));
     for (head, model, thinking, speed, verbosity) in [
         (&legacy.id, None, None, None, None),
         (
@@ -498,10 +515,10 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
     ] {
         // Settings are read off any thread. Selecting one takes holding it.
         let settings = log.all().linearize(head, AgentId::Main).settings();
-        log.set_head(head.clone()).unwrap();
+        let historical = log.branch_read_at(head).unwrap().unwrap().read().unwrap();
         assert_eq!(
             settings,
-            log.all().linearize(head, AgentId::Main).settings()
+            historical.linearize(head, AgentId::Main).settings()
         );
         assert_eq!(
             settings.oracle_speed.as_deref(),
@@ -531,10 +548,15 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
             ))
         );
         // The last prompt's row keeps what was recorded before it.
-        let shown = collect_suffix(&log, None, &BTreeSet::new());
+        let shown = collect_read(
+            log.session_id(),
+            log.branch_read_at(head).unwrap().unwrap().for_client(),
+            None,
+            &BTreeSet::new(),
+        );
         let (_, recorded) = shown.prompts().pop().unwrap();
         assert_eq!(recorded, super::branch_settings(settings.clone()));
-        let lines = whole(&log.all()).lines(AgentId::Main);
+        let lines = whole(&historical).lines(AgentId::Main);
         let notices = lines
             .iter()
             .filter_map(|line| line.strip_prefix("notice: "));
@@ -694,37 +716,51 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
         .add_message(user_msg("abandoned"))
         .unwrap();
 
-    log.set_head(first.id.clone()).unwrap();
     let recorded = super::branch_settings(expected.clone());
-    let selected = collect_suffix(&log, None, &BTreeSet::new());
+    let selected = collect_read(
+        log.session_id(),
+        log.branch_read_at(&first.id).unwrap().unwrap().for_client(),
+        None,
+        &BTreeSet::new(),
+    );
     assert_eq!(
         selected.prompts(),
         vec![(first.id.clone(), recorded.clone())],
         "selecting an ancestor excludes later settings"
     );
 
-    let checkpoint = log
-        .append_compaction(
-            AgentId::Main,
-            "summary".into(),
-            first.id.clone(),
-            Vec::new(),
-            100,
+    let fork_id = log
+        .fork_branch(
+            &first.id,
+            vec![LogEntryKind::Compaction {
+                summary: "summary".into(),
+                first_kept_entry_id: first.id.clone(),
+                retained_user_entry_ids: Vec::new(),
+                tokens_before: 100,
+                tokens_after: None,
+                details: None,
+                usage: Default::default(),
+            }],
             None,
-            None,
-            aj_models::types::Usage::default(),
         )
         .unwrap();
-    let sibling = AgentLog::main(&mut log)
-        .add_message(user_msg("sibling"))
+    let mut branch = log.bind_branch(fork_id).unwrap();
+    let checkpoint = branch.last_seq();
+    let sibling = branch
+        .append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: user_msg("sibling"),
+            },
+        )
         .unwrap();
-    for cursor in [
-        None,
-        Some(first.seq),
-        Some(abandoned.seq),
-        Some(checkpoint.seq),
-    ] {
-        let projected = collect_suffix(&log, cursor, &BTreeSet::new());
+    for cursor in [None, Some(first.seq), Some(abandoned.seq), Some(checkpoint)] {
+        let projected = collect_read(
+            branch.session_id(),
+            branch.client_read(),
+            cursor,
+            &BTreeSet::new(),
+        );
         let expected_baselines = if cursor.is_none() {
             vec![
                 (first.id.clone(), recorded.clone()),
@@ -737,27 +773,42 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
         assert!(!projected.entry_ids(AgentId::Main).contains(&abandoned.id));
     }
     assert_eq!(
-        log.all().linearize(&first.id, AgentId::Main).settings(),
+        branch.all().linearize(&first.id, AgentId::Main).settings(),
         expected
     );
     assert_eq!(
-        log.all().linearize(&sibling.id, AgentId::Main).settings(),
+        branch
+            .all()
+            .linearize(&sibling.id, AgentId::Main)
+            .settings(),
         expected
     );
     assert_eq!(
-        log.head(),
+        branch.head(),
         Some(&sibling.id),
         "historical reads do not select a head"
     );
 
-    log.set_head(root.id).unwrap();
-    let fresh = AgentLog::main(&mut log)
-        .add_message(user_msg("from root"))
+    let fork_id = log
+        .fork_branch(
+            &root.id,
+            vec![LogEntryKind::Message {
+                message: user_msg("from root"),
+            }],
+            None,
+        )
         .unwrap();
-    let projected = collect_suffix(&log, Some(sibling.seq), &BTreeSet::new());
+    let branch = log.bind_branch(fork_id).unwrap();
+    let fresh = branch.head().cloned().unwrap();
+    let projected = collect_read(
+        branch.session_id(),
+        branch.client_read(),
+        Some(sibling.seq),
+        &BTreeSet::new(),
+    );
     assert_eq!(
         projected.prompts(),
-        vec![(fresh.id.clone(), aj_wire::ThreadSettings::default())],
+        vec![(fresh.clone(), aj_wire::ThreadSettings::default())],
         "sibling seeds are not inherited"
     );
 }
@@ -898,15 +949,23 @@ fn the_recorded_context_opens_every_view_of_the_session() {
 
     // A thread off the root leaves the first thread's messages behind, and
     // the context with neither: it is the session's, not a head's.
-    resumed
-        .set_head(resumed.system_prompt_id().cloned().expect("root"))
-        .expect("thread from the root");
-    {
-        let mut view = AgentLog::main(&mut resumed);
-        view.add_message(user_msg("second thread"))
-            .expect("user message");
-    }
-    let branched = collect_suffix(&resumed, None, &BTreeSet::new());
+    let root = resumed.system_prompt_id().cloned().unwrap();
+    let branch = resumed
+        .fork_branch(
+            &root,
+            vec![LogEntryKind::Message {
+                message: user_msg("second thread"),
+            }],
+            None,
+        )
+        .unwrap();
+    let branch = resumed.bind_branch(branch).unwrap();
+    let branched = collect_read(
+        branch.session_id(),
+        branch.client_read(),
+        None,
+        &BTreeSet::new(),
+    );
     assert_eq!(opening(&branched).0, Some(context_id));
     assert!(
         !branched.entry_ids(AgentId::Main).contains(&first),
@@ -2002,14 +2061,27 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             },
         )
         .expect("sibling");
-    log.set_head(fork.id.clone()).expect("thread");
-    let mut expected = Vec::new();
+    let branch_id = log
+        .fork_branch(
+            &fork.id,
+            vec![LogEntryKind::AccountChange {
+                provider: "openai".into(),
+                account: Some("work <&界>".into()),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = log.bind_branch(branch_id).unwrap();
+    let first = EntryRef {
+        id: branch.head().cloned().unwrap(),
+        seq: branch.last_seq(),
+    };
+    let mut expected = vec![(first, "openai account: work <&界>.".to_string())];
     for (provider, account, label) in [
-        ("openai", Some("work <&界>"), "work <&界>"),
         ("anthropic", Some(""), "Unnamed account"),
         ("openai", None, "Provider default"),
     ] {
-        let at = log
+        let at = branch
             .append(
                 AgentId::Main,
                 LogEntryKind::AccountChange {
@@ -2020,28 +2092,36 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             .expect("change");
         expected.push((at, format!("{provider} account: {label}.")));
     }
-    AgentLog::main(&mut log)
-        .add_message(user_msg("publish"))
+    branch
+        .append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: user_msg("publish"),
+            },
+        )
         .expect("message");
-    // The changes waited in the thread's draft and were stored with
-    // the message, which is when they got their positions.
-    let stored = log.all();
+    // Every fork entry has its final position immediately.
+    let stored = branch.all();
     let stored = stored.entries_in_order();
-    for (at, _) in &mut expected {
-        assert_eq!(at.seq, 0, "an entry of a draft has no position");
-        let index = stored.iter().position(|entry| entry.id == at.id);
-        let index = index.expect("stored with the message");
-        at.seq = u64::try_from(index).expect("fits u64") + 1;
+    for (at, _) in &expected {
+        let index = stored.iter().position(|entry| entry.id == at.id).unwrap();
+        assert_eq!(at.seq, u64::try_from(index).unwrap() + 1);
     }
-    let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
-    let all = whole(&resumed.all());
+    let mut resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+    let branch = resumed.bind_branch(branch_id).unwrap();
+    let all = whole(&branch.all());
     assert!(all.notice_of(&seed.id).is_none());
     assert!(all.notice_of(&abandoned.id).is_none());
     let texts: Vec<_> = expected.iter().map(|(_, text)| text.clone()).collect();
     assert_eq!(all.notices(AgentId::Main), texts);
     // A view that starts after the fork shows them too, each as the
     // notice of its own entry.
-    let suffix = collect_suffix(&resumed, Some(fork.seq), &BTreeSet::new());
+    let suffix = collect_read(
+        branch.session_id(),
+        branch.client_read(),
+        Some(fork.seq),
+        &BTreeSet::new(),
+    );
     assert_eq!(suffix.notices(AgentId::Main), texts);
     for (at, expected_text) in expected {
         assert_eq!(suffix.notice_of(&at.id), Some(expected_text));
@@ -2635,24 +2715,22 @@ fn a_sibling_branch_does_not_show() {
     let alpha = log.head().cloned().expect("alpha head");
 
     // Rewind and grow thread B off the same parent (a sibling on disk).
-    log.set_head(common).expect("rewind to common");
-    {
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(user_msg("beta")).expect("beta");
-    }
-    let beta = log.head().cloned().expect("beta head");
-
-    // Head on thread A: only A's user messages replay.
-    log.set_head(alpha).expect("head to alpha");
+    let beta = log
+        .fork_branch(
+            &common,
+            vec![LogEntryKind::Message {
+                message: user_msg("beta"),
+            }],
+            None,
+        )
+        .unwrap();
     let events = whole(&log.all());
+    assert_eq!(log.head(), Some(&alpha));
     assert_eq!(
         user_texts(&events),
         vec!["common".to_string(), "alpha".to_string()]
     );
-
-    // Head on thread B: only B's user messages replay.
-    log.set_head(beta).expect("head to beta");
-    let events = whole(&log.all());
+    let events = whole(&log.bind_branch(beta).unwrap().all());
     assert_eq!(
         user_texts(&events),
         vec!["common".to_string(), "beta".to_string()]
@@ -2705,17 +2783,21 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
     }
 
     // Branch B off the common parent: another assistant message spawns sub 2.
-    log.set_head(common).expect("rewind to common");
-    let a_b = {
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "thread B".into(),
-            text_signature: None,
-        })]))
-        .expect("b")
-        .id
-    };
-    let spawn_b = log
+    let branch_id = log
+        .fork_branch(
+            &common,
+            vec![LogEntryKind::Message {
+                message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                    text: "thread B".into(),
+                    text_signature: None,
+                })]),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = log.bind_branch(branch_id).unwrap();
+    let a_b = branch.head().cloned().unwrap();
+    let _spawn_b = branch
         .append_subagent_spawn(
             2,
             a_b,
@@ -2729,17 +2811,30 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
         .expect("spawn 2")
         .id;
     {
-        let mut view = AgentLog::sub(&mut log, spawn_b, 2);
-        view.add_message(user_msg("sub B prompt")).expect("sub b u");
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "sub B report".into(),
-            text_signature: None,
-        })]))
-        .expect("sub b a");
+        let agent = AgentId::Sub(2);
+        branch
+            .append(
+                agent,
+                LogEntryKind::Message {
+                    message: user_msg("sub B prompt"),
+                },
+            )
+            .expect("sub b u");
+        branch
+            .append(
+                agent,
+                LogEntryKind::Message {
+                    message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                        text: "sub B report".into(),
+                        text_signature: None,
+                    })]),
+                },
+            )
+            .expect("sub b a");
     }
 
     // Active path is thread A: sub 1 replays, sub 2 does not.
-    log.set_head(a_a).expect("head to thread A");
+    assert_eq!(log.head(), Some(&a_a));
     let events = whole(&log.all());
 
     let started = |n: usize| events.boxes().iter().any(|sub| sub.child == n);
@@ -2807,17 +2902,21 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
 
     // Branch B off the common parent: another assistant message spawns a
     // sub-agent reusing the SAME id 1, the collision this test pins.
-    log.set_head(common).expect("rewind to common");
-    let a_b = {
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "thread B".into(),
-            text_signature: None,
-        })]))
-        .expect("b")
-        .id
-    };
-    let spawn_b = log
+    let branch_id = log
+        .fork_branch(
+            &common,
+            vec![LogEntryKind::Message {
+                message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                    text: "thread B".into(),
+                    text_signature: None,
+                })]),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = log.bind_branch(branch_id).unwrap();
+    let a_b = branch.head().cloned().unwrap();
+    let _spawn_b = branch
         .append_subagent_spawn(
             1,
             a_b,
@@ -2831,18 +2930,31 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
         .expect("spawn B")
         .id;
     {
-        let mut view = AgentLog::sub(&mut log, spawn_b, 1);
-        view.add_message(user_msg("sub B prompt")).expect("sub b u");
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "sub B report".into(),
-            text_signature: None,
-        })]))
-        .expect("sub b a");
+        let agent = AgentId::Sub(1);
+        branch
+            .append(
+                agent,
+                LogEntryKind::Message {
+                    message: user_msg("sub B prompt"),
+                },
+            )
+            .expect("sub b u");
+        branch
+            .append(
+                agent,
+                LogEntryKind::Message {
+                    message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                        text: "sub B report".into(),
+                        text_signature: None,
+                    })]),
+                },
+            )
+            .expect("sub b a");
     }
 
     // Head on thread A: only thread A's sub run replays, even though
     // the abandoned thread B run shares the id `Sub(1)`.
-    log.set_head(a_a).expect("head to thread A");
+    assert_eq!(log.head(), Some(&a_a));
     let events = whole(&log.all());
 
     // Exactly one box, with thread A's task.
@@ -3226,20 +3338,23 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
         .id
     };
 
-    log.set_head(common).expect("rewind to the thread point");
-    {
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(user_msg("abandoned"))
-            .expect("abandoned u");
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "abandoned reply".into(),
-            text_signature: None,
-        })]))
-        .expect("abandoned a");
-    }
-
-    log.set_head(active)
-        .expect("head back on the active thread");
+    log.fork_branch(
+        &common,
+        vec![
+            LogEntryKind::Message {
+                message: user_msg("abandoned"),
+            },
+            LogEntryKind::Message {
+                message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                    text: "abandoned reply".into(),
+                    text_signature: None,
+                })]),
+            },
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(log.head(), Some(&active));
     {
         let mut view = AgentLog::main(&mut log);
         view.add_message(user_msg("more")).expect("more");
@@ -3812,17 +3927,21 @@ fn a_view_reports_only_the_runs_on_its_branch() {
     }
 
     // An abandoned sibling delegates to sub 2.
-    log.set_head(common).expect("rewind to the thread point");
-    let abandoned = {
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(assistant_msg(vec![AssistantContent::Text(TextContent {
-            text: "abandoned".into(),
-            text_signature: None,
-        })]))
-        .expect("abandoned")
-        .id
-    };
-    let spawn_abandoned = log
+    let branch_id = log
+        .fork_branch(
+            &common,
+            vec![LogEntryKind::Message {
+                message: assistant_msg(vec![AssistantContent::Text(TextContent {
+                    text: "abandoned".into(),
+                    text_signature: None,
+                })]),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = log.bind_branch(branch_id).unwrap();
+    let abandoned = branch.head().cloned().unwrap();
+    let _spawn_abandoned = branch
         .append_subagent_spawn(
             2,
             abandoned,
@@ -3835,12 +3954,15 @@ fn a_view_reports_only_the_runs_on_its_branch() {
         )
         .expect("spawn 2")
         .id;
-    {
-        let mut view = AgentLog::sub(&mut log, spawn_abandoned, 2);
-        view.add_message(user_msg("abandoned prompt"))
-            .expect("sub u");
-    }
-    log.set_head(active).expect("head back on the active path");
+    branch
+        .append(
+            AgentId::Sub(2),
+            LogEntryKind::Message {
+                message: user_msg("abandoned prompt"),
+            },
+        )
+        .unwrap();
+    assert_eq!(log.head(), Some(&active));
 
     assert_eq!(
         log.sub_agent_ids(),

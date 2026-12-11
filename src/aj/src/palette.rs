@@ -267,7 +267,6 @@ mod tests {
             .collect();
         for caption in [
             "thread tag",
-            "session tag",
             "thread switch",
             "agent view",
             "session export",
@@ -277,11 +276,9 @@ mod tests {
                 "{caption}: {painted}"
             );
         }
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("session session name") || line.contains("agent switch"))
-        );
+        assert!(!lines.iter().any(|line| line.contains("session tag")
+            || line.contains("session session name")
+            || line.contains("agent switch")));
     }
 
     #[test]

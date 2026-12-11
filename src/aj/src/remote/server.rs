@@ -232,7 +232,8 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/models", get(models))
         .route("/v1/sessions/{id}/config", get(config).post(edit_config))
         .route("/v1/sessions/{id}/skills", get(skills).post(toggle_skill))
-        .route("/v1/sessions/{id}/tag", post(tag))
+        .route("/v1/sessions/{id}/draft/tag", post(tag))
+        .route("/v1/sessions/{id}/open", post(open_target))
         .route("/v1/sessions/{id}/archive", post(archive))
         .route(
             "/v1/sessions/{id}/threads/{thread}/goal",
@@ -313,6 +314,15 @@ async fn authorize(
 
 async fn hello(State(state): State<Arc<ServerState>>) -> Response {
     Json(state.host.hello()).into_response()
+}
+
+async fn open_target(
+    State(state): State<Arc<ServerState>>,
+    Path(session): Path<String>,
+    Body(request): Body<aj_wire::OpenTargetRequest>,
+) -> Result<Response, ApiError> {
+    let thread = state.host.open_target(&session, request.thread).await?;
+    Ok(Json(aj_wire::OpenTargetResponse { thread }).into_response())
 }
 
 async fn sessions(State(state): State<Arc<ServerState>>) -> Result<Response, ApiError> {
@@ -653,6 +663,15 @@ impl<S: Send + Sync> FromRequestParts<S> for CommandTarget {
 }
 
 impl CommandTarget {
+    fn address(&self) -> Result<aj_wire::ThreadAddress, ApiError> {
+        Ok(aj_wire::ThreadAddress {
+            session: self.id.clone(),
+            thread: self
+                .thread
+                .ok_or_else(|| ApiError::invalid("missing thread"))?,
+        })
+    }
+
     async fn command(
         &self,
         host: &SessionHost,
@@ -676,44 +695,29 @@ impl CommandTarget {
 
 async fn fork_thread(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread)): Path<(String, i64)>,
+    target: CommandTarget,
     Body(request): Body<aj_wire::ForkRequest>,
 ) -> Result<Response, ApiError> {
-    Ok(Json(
-        state
-            .host
-            .fork(&aj_wire::ThreadAddress { session, thread }, request)
-            .await?,
-    )
-    .into_response())
+    Ok(Json(state.host.fork(&target.address()?, request).await?).into_response())
 }
 
 async fn thread_environment(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread)): Path<(String, i64)>,
+    target: CommandTarget,
 ) -> Result<Response, ApiError> {
-    Ok(Json(
-        state
-            .host
-            .thread_environment(&aj_wire::ThreadAddress { session, thread })
-            .await?,
-    )
-    .into_response())
+    Ok(Json(state.host.thread_environment(&target.address()?).await?).into_response())
 }
 
 async fn thread_accounts(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread)): Path<(String, i64)>,
+    target: CommandTarget,
     query: Result<Query<AccountsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid("invalid accounts query"))?;
     Ok(Json(
         state
             .host
-            .thread_accounts(
-                &aj_wire::ThreadAddress { session, thread },
-                query.provider.as_deref(),
-            )
+            .thread_accounts(&target.address()?, query.provider.as_deref())
             .await?,
     )
     .into_response())
@@ -721,22 +725,19 @@ async fn thread_accounts(
 
 async fn thread_session_info(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread)): Path<(String, i64)>,
+    target: CommandTarget,
 ) -> Result<Response, ApiError> {
-    let stats = state
-        .host
-        .thread_session_info(&aj_wire::ThreadAddress { session, thread })
-        .await?;
+    let stats = state.host.thread_session_info(&target.address()?).await?;
     Ok(Json(aj_app::session_info::to_wire(&stats)).into_response())
 }
 
 async fn thread_history(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread)): Path<(String, i64)>,
+    target: CommandTarget,
     query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::invalid("invalid history query"))?;
-    let address = aj_wire::ThreadAddress { session, thread };
+    let address = target.address()?;
     Ok(Json(
         state
             .host
@@ -753,16 +754,21 @@ async fn thread_history(
 
 async fn thread_kill_task(
     State(state): State<Arc<ServerState>>,
-    Path((session, thread, task)): Path<(String, i64, String)>,
+    target: CommandTarget,
+    Path(params): Path<std::collections::HashMap<String, String>>,
     Body(_request): Body<EmptyRequest>,
 ) -> Result<Response, ApiError> {
     accepted(
         state
             .host
             .thread_command(
-                &aj_wire::ThreadAddress { session, thread },
+                &target.address()?,
                 Command::KillTask {
-                    task: task_id(&task)?,
+                    task: task_id(
+                        params
+                            .get("task_id")
+                            .ok_or_else(|| ApiError::invalid("missing task"))?,
+                    )?,
                 },
             )
             .await?,
@@ -918,7 +924,7 @@ async fn settings(
     )
 }
 
-/// Set or clear the session's tag.
+/// Name a stored thread or an unsaved draft.
 async fn tag(
     State(state): State<Arc<ServerState>>,
     session: CommandTarget,
@@ -1295,6 +1301,7 @@ impl From<HostError> for ApiError {
             HostError::Invalid(_) => StatusCode::BAD_REQUEST,
             HostError::UnknownSession(_)
             | HostError::UnknownTask(_)
+            | HostError::UnknownThread(_)
             | HostError::UnknownEntry(_) => StatusCode::NOT_FOUND,
             HostError::Conflict { .. } | HostError::Locked { .. } | HostError::Unsupported(_) => {
                 StatusCode::CONFLICT

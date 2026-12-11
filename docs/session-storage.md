@@ -18,8 +18,10 @@ archive marker beside it still hides it. Opening it imports it in one transactio
 with the label and archive marker of its sidecars. From then on the database
 is the session.
 
-Outside explicit exports, AJ never writes a session file or its sidecars. A session is labelled or
-archived in the database, so opening comes first. The one exception is
+Outside explicit exports, AJ never writes a session file or its sidecars.
+Thread labels and session/thread archive markers live in the database.
+Editing stored metadata requires no thread runtime. The session display label
+is original Main's label, not a separate stored name. The one exception is
 `aj compact-sessions --write`, which rewrites legacy entry-only files before
 they are imported. It does not rewrite versioned exports.
 Do not continue an imported session's file with an older AJ binary.
@@ -43,7 +45,7 @@ also refuses an interrupted final line and an ID the project already uses.
 Export writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
 with `format: "aj-session"`, `version: 1`, `entry_count`,
-`annotations: {tag, archived}` and `threads`. The entry count detects a file
+`annotations: {archived}` and `threads`. The entry count detects a file
 cut short between complete records. Threads are listed in creation order, each with a file-local `id`,
 `kind` (`main` or `sub`), optional `agent`, optional `parent` pair
 `[thread_id, entry_position]`, `tag` and `archived`. Entry positions are
@@ -55,7 +57,14 @@ Import preserves entry IDs, order, exact thread ownership, ancestry, empty
 threads, labels and archive flags. Numeric thread IDs may be remapped in the
 destination. Invalid or unsupported new-format files fail atomically, without
 falling back to legacy thread reconstruction. Plain entry JSONL files with
-optional `meta/ID.tag` and `meta/ID.archived` sidecars still import.
+optional `meta/ID.tag` and `meta/ID.archived` sidecars still import. The legacy
+and versioned formats both require a Main thread. Sub-agent-only histories
+are refused without storing the session. A genuinely empty legacy draft is
+still left unstored when opened. The legacy
+tag becomes original Main's tag. Older versioned files may contain
+`annotations.tag`: it becomes the original thread's tag, taking precedence
+over a conflicting hidden thread name. Without it, that thread keeps its
+own tag. The source file remains unchanged.
 
 This is history interchange, not a backup or queue transfer. Pending prompts,
 undelivered notifications, live execution state and task records are silently
@@ -88,6 +97,15 @@ JSONL session that is not imported yet is not in it.
 
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
+
+Schema 005 transfers the old session label to its original thread, then
+removes the session label column. The previously visible session name takes
+precedence over a conflicting hidden original-thread name. Without a session
+name, the original thread keeps its own. Other thread labels and all archive
+flags are retained. Imports of older exports use the same precedence rule.
+Legacy sub-agent
+roots keep their labels on the original root. A tagged session without any
+thread receives an empty Main to carry its name.
 
 These databases are refused:
 
@@ -127,7 +145,11 @@ has its end stored by its agent in a commit of its own.
 
 A thread found working while no host runs its turn was cut short by a host
 that ended. An open reads it as interrupted and leaves it stored as working,
-so every later open reads the same until a turn starts there.
+so every later open reads the same until a turn starts there. The branch
+directory derives `has_open_turn` from Main's stored working turn or a
+working child it owns. It reads all project branches in one query without
+opening runtimes or changing recovery state. A live host must distinguish
+its active turns from interruption. A stopped turn is not an open turn.
 
 A cancelled turn that waits for a sub-agent cancels it first, so the
 sub-agent's thread is closed by its own cancelled turn. A turn of a living

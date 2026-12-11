@@ -178,6 +178,10 @@ impl Driver {
                                 return;
                             }
                         }
+                        Some(Request::Wake { reply }) => {
+                            let outcome = self.spawn(AgentId::Main, TurnStart::Wake);
+                            let _ = reply.send(outcome);
+                        }
                         // Judged here, after the catch-up above, so a command
                         // or an event that arrived before this request has
                         // already moved the state this reads.
@@ -1236,18 +1240,6 @@ impl Driver {
         )
     }
 
-    /// Set the session's tag and put the new label on its row.
-    ///
-    /// The write happens here rather than at the host's surface because this
-    /// task holds the session's advisory lock: a tag materializes like any
-    /// other command so that two writers of one store cannot interleave on a
-    /// session's label. It goes through the log, which commits the label of a
-    /// stored session and keeps that of a session not stored yet in its
-    /// draft, which the session's first input stores.
-    ///
-    /// A tag is display metadata and nothing else, so it appends no log entry
-    /// and publishes no `state` frame. The session list is where it surfaces,
-    /// which is why it requests an immediate directory publish.
     fn kill_task(&self, task: TaskId) -> Result<CommandOutcome, HostError> {
         if !self.session.core.task_registry.kill(task) {
             return Err(HostError::UnknownTask(task));

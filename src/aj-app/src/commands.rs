@@ -182,14 +182,6 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::OpenThreadTag,
     },
     Command {
-        name: "session-tag",
-        title: "tag",
-        category: "session",
-        description: "Name the session containing this thread.",
-        action_id: None,
-        action: CommandAction::OpenSessionTag,
-    },
-    Command {
         name: "thread-environment",
         title: "environment",
         category: "thread",
@@ -388,8 +380,6 @@ pub enum CommandAction {
     /// (an empty submission clears it), `Esc` cancels. A label the
     /// store would refuse is reported and changes nothing.
     OpenThreadTag,
-    /// Name the session group without changing any thread name.
-    OpenSessionTag,
     /// Open the current thread's environment as editable settings rows.
     OpenThreadEnv,
     /// Archive the focused thread, or unarchive one that is archived.
@@ -534,7 +524,6 @@ mod tests {
             (CommandAction::Compact, "thread", "compact"),
             (CommandAction::OpenThreadSelector, "thread", "switch"),
             (CommandAction::OpenAgentView, "agent", "view"),
-            (CommandAction::OpenSessionTag, "session", "tag"),
             (CommandAction::ArchiveSession, "session", "archive"),
             (CommandAction::ExportHtml, "session", "export"),
             (CommandAction::NewSession, "session", "new"),

@@ -808,10 +808,16 @@ async fn terminal_status_does_not_announce_completion_during_attach() {
     observer.finish_idle_attach().await;
     fixture.prompt(&session, "run").await;
     bash.wait_until_blocked().await;
+    let thread = fixture
+        .host
+        .open_target(&session, None)
+        .await
+        .unwrap()
+        .unwrap();
     let mut stream = fixture
         .host
         .attach(&[AttachRequest {
-            thread: None,
+            thread: Some(thread),
             session: session.clone(),
             cursor: None,
         }])
@@ -830,7 +836,7 @@ async fn terminal_status_does_not_announce_completion_during_attach() {
     // Complete Main before draining the block, forcing its post-CaughtUp repair.
     bash.release().await;
     finish_status_turn(&mut observer).await;
-    let mut client = SessionClient::new(session);
+    let mut client = SessionClient::for_thread(aj_wire::ThreadAddress { session, thread });
     let mut chat = ChatState::new(settings());
     let _ = client.apply(&mut chat, opening);
     let mut caught_up = false;
@@ -1369,11 +1375,22 @@ impl Attached {
     }
 
     async fn attach_branch(transport: Transport, session: &str, thread: Option<i64>) -> Self {
+        let thread = match &transport {
+            Transport::Local(host) => host.open_target(session, thread).await.unwrap(),
+            Transport::Remote(client) => client.open_target(session, thread).await.unwrap(),
+        };
+        let client = match thread {
+            Some(thread) => SessionClient::for_thread(aj_wire::ThreadAddress {
+                session: session.to_owned(),
+                thread,
+            }),
+            None => SessionClient::new(session.to_owned()),
+        };
         let source = transport.attach(session, thread, None).await;
         let mut this = Self {
             transport,
             source,
-            client: SessionClient::new(session.to_string()),
+            client,
             chat: ChatState::new(aj_agent::events::AgentSettings {
                 context_window: 200_000,
                 ..settings()
@@ -2473,7 +2490,7 @@ async fn every_host_json_command_refuses_unknown_fields_before_dispatch() {
             serde_json::json!({"thinking": "off", "future": true}),
         ),
         (
-            format!("sessions/{missing}/tag"),
+            format!("sessions/{missing}/draft/tag"),
             serde_json::json!({"tag": "do-not-store", "future": true}),
         ),
         (
@@ -2699,7 +2716,7 @@ async fn defaultable_unknown_fields_leave_session_state_untouched() {
             "settings",
             serde_json::json!({"thinking": "high", "future": true}),
         ),
-        ("tag", serde_json::json!({"taq": "clear-by-default"})),
+        ("draft/tag", serde_json::json!({"taq": "clear-by-default"})),
         ("archive", serde_json::json!({"archive": false})),
     ] {
         let response = http
@@ -2818,7 +2835,7 @@ async fn post_tag(
     body: serde_json::Value,
 ) -> reqwest::Response {
     http.post(format!(
-        "{}/v1/sessions/{session}/tag",
+        "{}/v1/sessions/{session}/draft/tag",
         fixture.server.url()
     ))
     .json(&body)
@@ -2831,7 +2848,7 @@ async fn post_tag(
 /// client reads back. Clearing travels as the empty string,
 /// which is why there is no second route for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_tag_route_sets_and_clears_a_label() {
+async fn the_draft_tag_route_sets_and_clears_a_label() {
     let http = reqwest::Client::new();
     let fixture = Fixture::new(Vec::new()).await;
     let session = fixture.create().await;
@@ -4571,7 +4588,7 @@ const PROBED_ROUTES: [&str; 17] = [
     "POST /v1/sessions/{id}/queue",
     "POST /v1/sessions/{id}/settings",
     "POST /v1/sessions/{id}/env",
-    "POST /v1/sessions/{id}/tag",
+    "POST /v1/sessions/{id}/draft/tag",
     "POST /v1/sessions/{id}/archive",
     "POST /v1/sessions/{id}/tasks/1/kill",
     "POST /v1/sessions/{id}/compact",

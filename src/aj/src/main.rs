@@ -2,7 +2,7 @@
 //!
 //! Loads `~/.aj/.env`, parses the shared CLI surface
 //! ([`aj_app::cli::args::Args`]), and dispatches. The non-interactive
-//! subcommands reuse `aj-app` directly. The interactive thread
+//! subcommands reuse `aj-app` directly. The interactive path
 //! is the vaxis frontend (see `interactive`).
 
 use aj_app::cli::args::{Args, Command};

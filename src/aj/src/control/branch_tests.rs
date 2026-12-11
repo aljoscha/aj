@@ -92,6 +92,11 @@ async fn named_branch_operations_match_local_and_remote_without_switching_source
             session: session.clone(),
             thread: row.threads[0].id,
         };
+        assert_eq!(
+            control.open_target(&session, None).await.unwrap(),
+            Some(original.thread),
+            "create with a prompt already has a stored target"
+        );
         let epoch = settled(&control, &original).await;
         let anchor = host
             .thread_local_handles(&original)
@@ -233,7 +238,7 @@ async fn named_branch_operations_match_local_and_remote_without_switching_source
             .into_iter()
             .find(|row| row.id == session)
             .unwrap();
-        assert_eq!(row.tag.as_deref(), Some("group"));
+        assert_eq!(row.tag.as_deref(), Some("original"));
         assert!(row.threads.iter().any(|thread| thread.id == original.thread
             && thread.tag.as_deref() == Some("original")
             && !thread.archived));
@@ -243,4 +248,270 @@ async fn named_branch_operations_match_local_and_remote_without_switching_source
     }
     host.shutdown().await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_target_matches_local_direct_and_gateway_without_starting_cold_threads() {
+    use crate::gateway::{Gateway, GatewayServer, GatewaySetup, Tuning};
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, UserMessage};
+    use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+
+    let root = aj_agent::test_scratch::process_lifetime_root();
+    let dir = Box::leak(Box::new(tempfile::TempDir::new_in(&root).unwrap()));
+    let gateway_dir = tempfile::TempDir::new_in(&root).unwrap();
+    let store = ProjectSessions::new(dir.path().join("sessions"));
+    let entry = |text| LogEntryKind::Message {
+        message: AgentMessage::wire(Message::User(UserMessage::text(text))),
+    };
+    let mut log = SessionLog::create(&store).unwrap();
+    let session = log.session_id().to_owned();
+    let anchor = log.append(AgentId::Main, entry("original")).unwrap().id;
+    let main = log.branch_ids()[0];
+    let fork = log
+        .fork_branch(&anchor, vec![entry("latest branch")], None)
+        .unwrap();
+    assert_ne!(main, fork);
+    drop(log);
+    let (legacy, _) = aj_session::jsonl_session(&store, |log| {
+        log.append(AgentId::Main, entry("legacy")).unwrap();
+    });
+    let (empty, _) = aj_session::jsonl_session(&store, |_| {});
+    let host = SessionHost::new(host_setup(
+        dir,
+        snapshot(scripted(Vec::new(), 0, Duration::ZERO)),
+        HostHandles::new(dir),
+        None,
+    ))
+    .unwrap();
+    let draft = host.create().await.unwrap();
+    let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
+        .await
+        .unwrap();
+    let gateway = Gateway::new(GatewaySetup {
+        state_dir: gateway_dir.path().to_path_buf(),
+        static_hosts: vec![server.url().try_into().unwrap()],
+        tuning: Tuning::default(),
+    })
+    .unwrap();
+    let proxy = GatewayServer::bind(gateway.clone(), addr("127.0.0.1:0"), IdentityGate::local())
+        .await
+        .unwrap();
+    let proxied = RemoteClient::new(&proxy.url()).unwrap();
+    let routed = format!("{}:{session}", host.hello().host_id);
+    bounded("gateway discovers cold session", async {
+        loop {
+            if proxied
+                .sessions()
+                .await
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|row| row.id == routed)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    for (control, prefix) in [
+        (Control::local(host.clone()), String::new()),
+        (
+            Control::remote(RemoteClient::new(&server.url()).unwrap()),
+            String::new(),
+        ),
+        (
+            Control::remote(proxied),
+            format!("{}:", host.hello().host_id),
+        ),
+    ] {
+        let id = format!("{prefix}{session}");
+        assert_eq!(control.open_target(&id, None).await.unwrap(), Some(main));
+        assert_eq!(
+            control.open_target(&id, Some(fork)).await.unwrap(),
+            Some(fork)
+        );
+        assert_eq!(
+            control
+                .open_target(&format!("{prefix}{draft}"), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            control
+                .open_target(&format!("{prefix}{legacy}"), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            control
+                .open_target(&format!("{prefix}{empty}"), None)
+                .await
+                .unwrap(),
+            None
+        );
+        for selector in [0, -1] {
+            assert!(
+                control
+                    .open_target(&id, Some(selector))
+                    .await
+                    .unwrap_err()
+                    .invalid()
+            );
+        }
+        let unknown = control.open_target(&id, Some(i64::MAX)).await.unwrap_err();
+        match unknown {
+            ControlError::Host(HostError::UnknownThread(i64::MAX)) => {}
+            ControlError::Remote(error) => {
+                assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+                assert_eq!(error.code(), Some("unknown_thread"));
+            }
+            other => panic!("wrong refusal: {other}"),
+        }
+        let unknown = control
+            .open_target(&format!("{prefix}missing"), None)
+            .await
+            .unwrap_err();
+        match unknown {
+            ControlError::Host(HostError::UnknownSession(_)) => {}
+            ControlError::Remote(error) => {
+                assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+                assert_eq!(error.code(), Some("unknown_session"));
+            }
+            other => panic!("wrong refusal: {other}"),
+        }
+    }
+    for row in host.sessions().await.unwrap().sessions {
+        if row.id == session || row.id == legacy {
+            assert!(!row.live, "resolution must not start a runtime");
+        }
+    }
+    let http = reqwest::Client::new();
+    for (base, id) in [(server.url(), session.clone()), (proxy.url(), routed)] {
+        let answer: serde_json::Value = http
+            .post(format!("{base}/v1/sessions/{id}/open"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer, serde_json::json!({"thread": main}));
+        for thread in ["0", "-1", "not-an-id"] {
+            for route in ["history?before=999&limit=1", "accounts", "info", "env"] {
+                let response = http
+                    .get(format!("{base}/v1/sessions/{id}/threads/{thread}/{route}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    response.json::<serde_json::Value>().await.unwrap()["code"],
+                    "invalid_request"
+                );
+            }
+            for route in ["fork", "tasks/task-1/kill", "prompt"] {
+                let response = http
+                    .post(format!("{base}/v1/sessions/{id}/threads/{thread}/{route}"))
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    response.json::<serde_json::Value>().await.unwrap()["code"],
+                    "invalid_request"
+                );
+            }
+        }
+        for route in ["prompt", "cancel", "continue", "tag"] {
+            let response = http
+                .post(format!(
+                    "{base}/v1/sessions/{id}/threads/{}/{route}",
+                    i64::MAX
+                ))
+                .json(&match route {
+                    "prompt" => serde_json::json!({"text": "must not run"}),
+                    "tag" => serde_json::json!({"tag": "must not name"}),
+                    _ => serde_json::json!({}),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["code"],
+                "unknown_thread"
+            );
+        }
+        let stored_draft_name = http
+            .post(format!("{base}/v1/sessions/{id}/draft/tag"))
+            .json(&serde_json::json!({"tag": "must not name stored Main"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stored_draft_name.status(), StatusCode::CONFLICT);
+        let removed = http
+            .post(format!("{base}/v1/sessions/{id}/tag"))
+            .json(&serde_json::json!({"tag":"no session tag"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::NOT_FOUND);
+    }
+    let row = host
+        .sessions()
+        .await
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|row| row.id == session)
+        .unwrap();
+    assert!(!row.live, "invalid explicit commands started a runtime");
+    assert_eq!(row.tag, None, "draft endpoint renamed a stored thread");
+    proxy.shutdown().await;
+    gateway.shutdown().await;
+    host.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_target_rejects_missing_or_misdirected_response_identity() {
+    for (response, requested) in [
+        (serde_json::json!({}), None),
+        (serde_json::json!({"thread": 0}), None),
+        (serde_json::json!({"thread": -1}), None),
+        (serde_json::json!({"thread": 2}), Some(1)),
+        (serde_json::json!({"thread": null}), Some(1)),
+    ] {
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/open",
+            axum::routing::post(move || {
+                let response = response.clone();
+                async move { axum::Json(response) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(addr("127.0.0.1:0"))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = RemoteClient::new(&url)
+            .unwrap()
+            .open_target("session", requested)
+            .await;
+        serving.abort();
+        let _ = serving.await;
+        assert!(matches!(result, Err(RemoteError::Decode(_))), "{result:?}");
+    }
+    assert_eq!(
+        serde_json::from_value::<aj_wire::OpenTargetResponse>(serde_json::json!({"thread":null}))
+            .unwrap()
+            .thread,
+        None,
+    );
 }

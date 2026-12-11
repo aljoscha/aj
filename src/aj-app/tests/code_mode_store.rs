@@ -438,9 +438,9 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         .await
         .unwrap();
     let guard = log.lock().await;
-    // What a host reads from the store for the agents of a reopened
-    // session, and for a branch before it moves there.
-    let resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
+    // Reopen the explicit owner, independently of the session's default Main.
+    let resumed =
+        SessionLog::resume_branch(&persistence, guard.session_id(), branch.id().unwrap()).unwrap();
     let read = resumed.branch(AgentId::Main).unwrap();
     let current = read.agent_branch(AgentId::Main).expect("a branch");
     assert_eq!(

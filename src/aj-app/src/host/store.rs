@@ -125,22 +125,28 @@ impl ColdSessions {
     pub(crate) fn enumerate(&self) -> Result<(), SessionError> {
         let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
         self.listings.fetch_add(1, Ordering::Relaxed);
-        let rows = self.store.listing()?.into_iter().map(|session| {
-            let threads = self
-                .store
-                .branches(&session.metadata.session_id)?
-                .into_iter()
-                .map(|thread| aj_wire::ThreadSummary {
+        let mut directory: std::collections::HashMap<String, Vec<aj_wire::ThreadSummary>> =
+            std::collections::HashMap::new();
+        for (session, thread) in self.store.branch_directory()? {
+            directory
+                .entry(session)
+                .or_default()
+                .push(aj_wire::ThreadSummary {
                     id: thread.id,
                     parent: thread.parent,
                     tag: thread.tag,
                     archived: thread.archived,
                     live: false,
                     working: false,
+                    interrupted: thread.has_open_turn,
                     last_seq: None,
                     last_activity: thread.last_activity,
-                })
-                .collect();
+                });
+        }
+        let rows = self.store.listing()?.into_iter().map(|session| {
+            let threads = directory
+                .remove(&session.metadata.session_id)
+                .unwrap_or_default();
             let row = Row {
                 threads,
                 last_activity: session.metadata.modified_at,

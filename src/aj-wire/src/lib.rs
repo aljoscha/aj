@@ -47,7 +47,7 @@ pub use prompt_history::{HistoryPrompt, PROMPT_HISTORY_LIMIT, PromptHistory};
 pub use aj_session_format::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
 
 /// The current remote-control protocol version.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Host-rendered full-session HTML, saved by the requesting client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,8 +232,8 @@ pub struct CreateSessionRequest {
     pub settings: Option<SessionSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
-    /// The tag the session is created with, absent for an untagged one. Same
-    /// rules as [`TagRequest`], so a blank one leaves the session untagged.
+    /// The original Main thread's initial name. Same rules as [`TagRequest`],
+    /// so a blank one leaves the thread unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     /// The initial environment overlay for this session, independent of host
@@ -502,11 +502,33 @@ pub struct EnvRequest {
     pub value: Option<String>,
 }
 
-/// Sets or clears a session's tag.
+/// Resolve an explicit stored thread or the session's original Main.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTargetRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
+}
+
+/// A null thread confirms an unsaved original draft. The field is required.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenTargetResponse {
+    #[serde(deserialize_with = "required_nullable_thread")]
+    pub thread: Option<i64>,
+}
+
+fn required_nullable_thread<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer)
+}
+
+/// Sets or clears a thread's name, including an unsaved draft.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TagRequest {
-    /// The label to set. Empty or whitespace-only clears the session's tag,
+    /// The label to set. Empty or whitespace-only clears the thread's name,
     /// so setting and clearing are one route, and an absent field reads the
     /// same as an empty one.
     #[serde(default)]
@@ -593,7 +615,7 @@ pub struct Hello {
     /// Display metadata and never an id: sessions are namespaced by
     /// [`Self::host_id`] and a client that showed a name still addresses the
     /// host by the id. Names may collide, two clones of one repo being the
-    /// obvious case, and that is accepted the way a session tag's collisions
+    /// obvious case, and that is accepted the way a thread tag's collisions
     /// are.
     ///
     /// The host is the authority: it states the name at startup and there is
@@ -658,7 +680,7 @@ impl std::error::Error for HostNameError {}
 /// rather than a label. Refusing also keeps a rewritten name from claiming to
 /// be something the operator did not type.
 ///
-/// Deliberately the same rule as a session tag's (`aj_session::normalize_tag`)
+/// Deliberately the same rule as a thread tag's (`aj_session::normalize_tag`)
 /// over a field with a different owner. The two crates are siblings with no
 /// edge between them, so the rule is stated twice on purpose. They are free to
 /// diverge, and a change to what a label may contain is worth making in both.
@@ -707,12 +729,11 @@ pub struct SessionSummary {
     /// to derive the unseen-output glyph. Both sides of that
     /// comparison are host clock, so the client never consults its own.
     pub last_activity: DateTime<Utc>,
-    /// The label the user gave the session, when it has one.
+    /// The original Main thread's name, when it has one.
     ///
     /// Display metadata and never an id: a client shows it in a row
     /// instead of the id, and addresses the session by [`Self::id`] all the
-    /// same. Session-scoped rather than thread-scoped, so selecting another
-    /// thread does not move it.
+    /// same. Derived from original Main, not the selected or last-written thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     /// Which enrolled host the row belongs to.
@@ -1259,6 +1280,7 @@ mod request {
     request_body!(SkillToggle, SkillToggle, |request| request);
 
     request_body!(TagRequest, TagRequest, |request| request);
+    request_body!(OpenTargetRequest, OpenTargetRequest, |request| request);
 
     request_body!(ArchiveRequest, ArchiveRequest, |request| request);
 

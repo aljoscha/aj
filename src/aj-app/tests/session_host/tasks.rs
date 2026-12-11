@@ -196,9 +196,14 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
                 && handles.task_registry.status(task) != Some(TaskStatus::Running)
                 && !harness
                     .host
-                    .threads(&session)
+                    .sessions()
                     .await
                     .unwrap()
+                    .sessions
+                    .into_iter()
+                    .find(|row| row.id == session)
+                    .unwrap()
+                    .threads
                     .iter()
                     .any(|thread| thread.id == fork.thread && thread.working)
             {

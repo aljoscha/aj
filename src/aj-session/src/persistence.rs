@@ -331,7 +331,7 @@ impl ProjectSessions {
         &self.sessions_dir
     }
 
-    /// The tag of a stored session, `Ok(None)` when it has none or the
+    /// Original Main's tag, used as the session display tag, `Ok(None)` when it has none or the
     /// database does not hold the session.
     ///
     /// Callers listing a whole store use [`Self::listing`].
@@ -361,7 +361,7 @@ impl ProjectSessions {
         }
     }
 
-    /// Set or clear the tag of a stored session. Callers hold the session's
+    /// Set or clear original Main's tag (the session display tag). Callers hold the session's
     /// lock, which is what orders two writers.
     ///
     /// A session the database does not hold is refused with

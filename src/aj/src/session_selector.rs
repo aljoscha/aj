@@ -401,6 +401,9 @@ fn build_items(
                 "",
                 now,
             );
+            if thread.interrupted && !row.unreachable {
+                item.columns[1] = SelectColumn::new("interrupted");
+            }
             item.filter_key.push_str(&format!(" #{}", thread.id));
             if index != 0 {
                 if let Some(tag) = &thread.tag {
@@ -687,6 +690,7 @@ mod tests {
             archived,
             live: false,
             working: false,
+            interrupted: false,
             last_seq: None,
             last_activity: Utc::now() - Duration::minutes(3),
         }
@@ -1000,6 +1004,90 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn interrupted_threads_render_without_losing_filter_context_or_current_archived_row() {
+        use vaxis::key::Key;
+        use vaxis::vxfw::Phase;
+
+        let mut session = family("session");
+        for thread in &mut session.threads {
+            thread.interrupted = thread.id != 12;
+            thread.archived = thread.id == 9;
+            thread.live = thread.id == 9;
+        }
+        let handles = OverlayHandles::for_tests();
+        open_session_selector(&handles, "session".into(), Some(9), &[session.clone()], &[]);
+        let scan = handles.session_scan.borrow_mut().take().unwrap();
+        let lines = drawn_rows(&handles);
+        println!("{}", lines.join("\n"));
+        let main = lines
+            .iter()
+            .find(|line| line.contains("topic") && !line.contains('↳'))
+            .unwrap();
+        let current = lines.iter().find(|line| line.contains("↳ #9")).unwrap();
+        let working = lines.iter().find(|line| line.contains("↳ #12")).unwrap();
+        assert!(main.contains("interrupted"), "{main}");
+        assert!(
+            current.contains("interrupted") && current.contains(FOCUS_MARKER),
+            "{current}"
+        );
+        assert!(
+            working.contains("working") && !working.contains("interrupted"),
+            "{working}"
+        );
+        assert_eq!(selected_target(&scan).thread, Some(9));
+
+        let focus = Rc::clone(&handles.stack.borrow().top().unwrap().focus);
+        for c in "9".chars() {
+            let mut ctx = EventContext::new();
+            ctx.phase = Phase::AtTarget;
+            focus.borrow_mut().handle_event(
+                &mut ctx,
+                &Event::KeyPress(Key {
+                    codepoint: u32::from(c),
+                    text: Some(c.to_string().into()),
+                    ..Key::default()
+                }),
+            );
+        }
+        let filtered = drawn_rows(&handles).join("\n");
+        println!("{filtered}");
+        assert!(
+            filtered.contains("↳ #9")
+                && filtered.contains("interrupted")
+                && filtered.contains("in topic"),
+            "{filtered}"
+        );
+
+        let ids = Rc::new(RefCell::new(HashMap::new()));
+        let hidden = build_items(
+            &ids,
+            &[session.clone()],
+            &[],
+            &[],
+            ("session", Some(3)),
+            false,
+            Utc::now(),
+        );
+        assert_eq!(hidden.len(), 2, "interruption does not unarchive a thread");
+        session.unreachable = true;
+        let items = build_items(
+            &ids,
+            &[session],
+            &[],
+            &[],
+            ("session", Some(9)),
+            true,
+            Utc::now(),
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| metadata_text(item).contains("unreachable")
+                    && !metadata_text(item).contains("interrupted"))
+        );
     }
 
     #[test]

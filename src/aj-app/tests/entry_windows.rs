@@ -214,8 +214,23 @@ fn a_client_with_a_position_shows_what_one_given_everything_shows() {
 /// to another branch.
 #[test]
 fn a_partly_held_session_shows_like_the_whole_one() {
-    fn compare(seed: u64, log: &SessionLog) {
-        let (start, tail) = tail_block(log);
+    fn compare(seed: u64, log: &SessionLog, head: &String) {
+        let read = || log.branch_read_at(head).unwrap().unwrap().for_client();
+        let block = read().block(None).unwrap();
+        let (start, tail) = (block.start.unwrap(), block.entries);
+        let whole_view = |log: &SessionLog, shown_from| {
+            let block = read().block(Some(0)).unwrap();
+            client_view(
+                log,
+                &ViewStart {
+                    from: 1,
+                    shown_from,
+                    usage: Default::default(),
+                    sub_usage: Default::default(),
+                },
+                &block.entries,
+            )
+        };
         let subs = log.sub_agent_ids();
         for live in [BTreeSet::new(), subs.clone()] {
             // The tail a fresh view shows.
@@ -228,7 +243,7 @@ fn a_partly_held_session_shows_like_the_whole_one() {
             for agent in [AgentId::Main].into_iter().chain(paged) {
                 let mut before = start.shown_from;
                 while before > 1 {
-                    let page = log.client_read().page(agent, before, 150).unwrap();
+                    let page = read().page(agent, before, 150).unwrap();
                     let from = page.start;
                     assert_eq!((page.agent, page.end), (agent, before), "{seed}");
                     assert!(from < before, "{seed} {agent:?}: a page reaches back");
@@ -257,11 +272,10 @@ fn a_partly_held_session_shows_like_the_whole_one() {
         let id = log.session_id().to_owned();
         drop(log);
 
-        let mut held = SessionLog::resume(&store, &id).unwrap();
-        compare(seed, &held);
+        let held = SessionLog::resume(&store, &id).unwrap();
+        compare(seed, &held, held.head().unwrap());
         if let Some(head) = left.last() {
-            held.set_head(head.clone()).unwrap();
-            compare(seed, &held);
+            compare(seed, &held, head);
         }
     }
 }

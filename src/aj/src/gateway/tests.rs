@@ -5598,7 +5598,16 @@ async fn a_client_resumes_incrementally_after_its_host_was_unreachable() {
         .expect("the prompt is accepted");
     settled(&host, &session, before + 1).await;
 
-    let mut client = SessionClient::new(id.clone());
+    let thread = fixture
+        .client
+        .open_target(&id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut client = SessionClient::for_thread(aj_wire::ThreadAddress {
+        session: id.clone(),
+        thread,
+    });
     let mut chat = ChatState::new(fake_settings());
     let mut fold = |client: &mut SessionClient, frames: Vec<Frame>| {
         for frame in frames {
@@ -5608,7 +5617,7 @@ async fn a_client_resumes_incrementally_after_its_host_was_unreachable() {
     let attach_with = |client: &mut SessionClient| {
         client.attach_requested();
         AttachRequest {
-            thread: None,
+            thread: client.thread(),
             session: id.clone(),
             cursor: client.cursor(),
         }

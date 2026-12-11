@@ -42,7 +42,8 @@
 //!
 //! The entries of a draft are not stored, so nothing is published for them
 //! until the draft is created: by the first input
-//! ([`Journal::edit_input`]), a name, or the first write of work. That write
+//! ([`Journal::edit_input`]) or the first write of work. A name alone
+//! remains in the initial draft. The first durable write
 //! publishes them with its own.
 //!
 //! # A busy database
@@ -208,9 +209,10 @@ impl Journal {
         });
     }
 
-    /// Subscribe to the session's ordered commit/event stream. Every receiver
-    /// sees the same publication order. Opening another branch never steals
-    /// an existing runtime's receiver.
+    /// Subscribe to this branch's commits and announcements in publication
+    /// order. Commits contain only entries visible on this branch, retaining
+    /// their session-wide positions. Sibling announcements are not delivered.
+    /// Opening another branch never steals an existing receiver.
     pub fn subscribe(&self) -> UnboundedReceiver<Committed> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.inner
@@ -229,7 +231,9 @@ impl Journal {
     }
 
     /// Close the whole session for writing before releasing its host lock.
-    /// Ending or hiding one branch must not call this.
+    /// Ending or hiding one branch must not call this. This takes the writer
+    /// lock, not the log lock, and neither stores a turn end nor closes readers
+    /// or announcement streams. Later writes through any sibling are refused.
     pub fn close(&self) {
         self.writer().close();
     }
@@ -248,6 +252,8 @@ impl Journal {
         self.id()
             .is_some_and(|id| self.held().bound_owner(id, AgentId::Sub(n)).is_ok())
     }
+    /// This runtime's turn state for an owned agent. An initial draft or
+    /// an unowned child reports idle, even if its history is visible.
     pub fn turn(&self, agent: AgentId) -> TurnState {
         self.id()
             .map(|id| self.held().bound_turn(id, agent))
@@ -298,6 +304,8 @@ impl Journal {
         })?;
         Ok(self.held().bound_owner(id, agent)?)
     }
+    /// Store the owned agent's turn state without taking the log lock.
+    /// An unsaved draft or an unowned child is refused.
     pub fn set_turn(&self, agent: AgentId, turn: TurnState) -> Result<(), SessionError> {
         self.writer().set_turn_for(self.owner(agent)?.1, turn)
     }
@@ -307,6 +315,9 @@ impl Journal {
     pub fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
         self.writer().start_task_for(self.owner(task.owner)?, task)
     }
+    /// Replace the task record with its pending notification atomically.
+    /// A recorded task determines its own owner. Only an unrecorded completion
+    /// uses this binding's `owner`. This takes no log lock and publishes no entry.
     pub fn finish_task(
         &self,
         id: usize,
@@ -474,7 +485,7 @@ impl JournalGuard<'_> {
         self.log.find(id)
     }
     pub fn whole(&self) -> crate::BranchRead {
-        self.log.whole()
+        self.view().whole()
     }
     pub fn last_seq(&self) -> u64 {
         self.log.last_seq()
@@ -999,14 +1010,13 @@ mod tests {
         let (dir, log) = fresh_log();
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let journal = Journal::new(Arc::clone(&log));
-        assert!(
-            journal
-                .record(|branch| branch.set_tag(Some("not a branch yet")))
-                .await
-                .is_err()
-        );
         journal
-            .record(|branch| branch.set_session_tag(Some("group")))
+            .record(|branch| branch.set_tag(Some("draft Main")))
+            .await
+            .unwrap();
+        assert!(!log.lock().await.is_durable());
+        journal
+            .record(|branch| branch.set_tag(Some("group")))
             .await
             .unwrap();
         assert_eq!(journal.id(), None);
@@ -1023,8 +1033,9 @@ mod tests {
         assert_eq!(
             persistence
                 .read_branch_tag(&session, journal.id().unwrap())
-                .unwrap(),
-            None
+                .unwrap()
+                .as_deref(),
+            Some("group")
         );
     }
 
@@ -1043,7 +1054,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let journal = Journal::new(Arc::clone(&log));
         journal
-            .record(|log| log.set_session_tag(Some("group")))
+            .record(|log| log.set_tag(Some("group")))
             .await
             .unwrap();
         assert_eq!(journal.id(), None);
@@ -1057,7 +1068,13 @@ mod tests {
             persistence.read_tag(&session).unwrap().as_deref(),
             Some("group")
         );
-        assert_eq!(persistence.read_branch_tag(&session, root).unwrap(), None);
+        assert_eq!(
+            persistence
+                .read_branch_tag(&session, root)
+                .unwrap()
+                .as_deref(),
+            Some("group")
+        );
         journal
             .message(AgentId::Main, &user_msg("shared"))
             .await

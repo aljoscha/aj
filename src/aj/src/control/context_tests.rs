@@ -76,16 +76,6 @@ impl Fixture {
         setup.catalog = Arc::new(vec![changed_model.clone()]);
         let host = SessionHost::new(setup).unwrap();
         let session = host.create().await.unwrap();
-        // Observe an already-addressable thread. This test measures live
-        // context updates, not the initial draft's creation handoff.
-        host.command(
-            &session,
-            Command::Tag {
-                tag: Some("context fixture".into()),
-            },
-        )
-        .await
-        .unwrap();
         let server = RemoteServer::bind_with(
             host.clone(),
             addr("127.0.0.1:0"),
@@ -158,9 +148,17 @@ struct Client {
 
 impl Client {
     async fn attach(control: &Control, session: &str, seed_window: u64) -> Self {
+        let thread = control.open_target(session, None).await.unwrap();
+        let fold = match thread {
+            Some(thread) => SessionClient::for_thread(aj_wire::ThreadAddress {
+                session: session.into(),
+                thread,
+            }),
+            None => SessionClient::new(session.into()),
+        };
         let stream = control
             .attach_all(&[AttachRequest {
-                thread: None,
+                thread,
                 session: session.into(),
                 cursor: None,
             }])
@@ -168,7 +166,7 @@ impl Client {
             .unwrap();
         let mut client = Self {
             stream,
-            fold: SessionClient::new(session.into()),
+            fold,
             chat: ChatState::new(AgentSettings {
                 context_window: seed_window,
                 provider: "scripted".into(),
