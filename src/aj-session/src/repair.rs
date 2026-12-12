@@ -103,7 +103,8 @@ pub fn turn_unanswered(branch: &BranchView) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::{AgentLog, SessionLog};
+    use crate::log::SessionLog;
+    use crate::log::test_support::message_entry;
     use crate::persistence::ProjectSessions;
     use aj_agent::{events::AgentId, message::AgentMessage};
     use aj_models::types::{
@@ -156,8 +157,7 @@ mod tests {
     fn a_turn_is_unanswered_until_a_completed_assistant_message_ends_it() {
         let (_dir, mut log) = fresh_log();
         let mut ended = |message: AgentMessage| {
-            AgentLog::main(&mut log)
-                .add_message(message)
+            log.append(AgentId::Main, message_entry(message))
                 .expect("append");
             let head = log.latest_leaf(AgentId::Main).expect("head");
             let branch = log.all().linearize(&head, AgentId::Main);

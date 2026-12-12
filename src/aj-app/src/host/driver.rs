@@ -28,7 +28,7 @@ use aj_wire::Frame;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
-use crate::host::live::{self, LiveSession, ReleaseOutcome, Request, settings_of};
+use crate::host::live::{self, ReleaseOutcome, Request, ThreadRuntime, settings_of};
 use crate::host::{
     Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp, SettingsAxis,
     SettingsChange, persistence_failure_message,
@@ -42,7 +42,7 @@ pub(super) mod goal;
 mod compaction_tests;
 
 pub(crate) struct Driver {
-    session: Arc<LiveSession>,
+    session: Arc<ThreadRuntime>,
     shared: Arc<HostShared>,
     turns: Turns,
     events: UnboundedReceiver<Committed>,
@@ -84,7 +84,7 @@ pub(crate) struct Driver {
 
 impl Driver {
     pub(crate) fn new(
-        session: Arc<LiveSession>,
+        session: Arc<ThreadRuntime>,
         shared: Arc<HostShared>,
         events: UnboundedReceiver<Committed>,
         requests: UnboundedReceiver<Request>,
@@ -185,6 +185,15 @@ impl Driver {
                         // Judged here, after the catch-up above, so a command
                         // or an event that arrived before this request has
                         // already moved the state this reads.
+                        Some(Request::Drain { reply, closed }) => {
+                            let _ = reply.send(());
+                            // No further commands or wakes cross this fence.
+                            // The session owner seals the shared writer once
+                            // every sibling has finished its queued commands.
+                            closed.cancelled().await;
+                            self.wind_down().await;
+                            return;
+                        }
                         Some(Request::Release { reply }) => {
                             if !live::releasable(&self.session, &self.shared.fanout)
                                 || !self.is_stored()
@@ -192,7 +201,9 @@ impl Driver {
                                 let _ = reply.send(ReleaseOutcome::Declined);
                                 continue;
                             }
+                            self.wind_down().await;
                             let _ = reply.send(ReleaseOutcome::Released);
+                            return;
                         }
                         Some(Request::Shutdown) | None => unreachable!("handled above"),
                     }
@@ -244,7 +255,6 @@ impl Driver {
     /// Fold one item of the journal's stream. This is the only place the
     /// driver learns that the log grew.
     fn on_committed(&mut self, committed: Committed) {
-        self.session.publish_binding(&self.shared.fanout);
         match committed {
             Committed::Entries(entries, at) => self.on_entries(entries, at),
             Committed::Event { event } => self.on_event(event),
@@ -252,7 +262,7 @@ impl Driver {
                 branch: thread,
                 event,
             } => {
-                if self.session.status().thread == Some(thread) {
+                if self.session.thread() == Some(thread) {
                     self.on_event(event);
                 }
             }
@@ -653,7 +663,6 @@ impl Driver {
     /// Publish something in flight to the clients. Nothing is stored for
     /// it.
     fn publish_event(&self, event: AgentEvent) {
-        self.session.publish_binding(&self.shared.fanout);
         let epoch = self.session.status().epoch.clone();
         self.shared.fanout.publish(Frame::Event {
             thread: self.session.thread(),
@@ -696,7 +705,7 @@ impl Driver {
     /// Publish which agents have a turn in flight, separately from the
     /// directory's session-wide activity. A yielded Main can still own
     /// running background work. Which sub-agents run is read where the
-    /// frame is built (see [`LiveSession::publish_state`]).
+    /// frame is built (see [`ThreadRuntime::publish_state`]).
     fn refresh_state(&self) {
         let working = self.is_busy(AgentId::Main);
         // A compaction runs inside a turn this task drives.
@@ -1615,6 +1624,7 @@ impl Driver {
     /// disk because the host treats a draining entry as absent. Detaching
     /// after the frame lets the idle sweeper reap this entry.
     async fn stop_with(&mut self, message: String) {
+        self.session.core.journal.close();
         self.session.start_draining();
         self.shared.fanout.publish(Frame::Error {
             thread: None,
@@ -1627,39 +1637,19 @@ impl Driver {
         self.stopped = true;
     }
 
-    /// Stop the session as a host that died stops it. This is the one way
-    /// a host lets go: for a shutdown, a storage failure, a dropped
-    /// session, and an idle release, which finds nothing running.
-    ///
-    /// 1. The session is closed for writing. From here the store holds
-    ///    what the next open will find, and this returns no earlier than
-    ///    any write that was in progress.
-    /// 2. The turns are aborted where they stand. A turn that is cut
-    ///    short writes no aborted message and no cancelled tool result,
-    ///    which is what tells it from a turn the user cancelled. A
-    ///    foreground command is signalled as its tool call is dropped,
-    ///    and is not waited for. The turns' tokens
-    ///    are fired first, for what runs outside a turn's task and only
-    ///    watches the token, a provider request for example.
-    /// 3. The task tree is cancelled and its drivers are dropped, without
-    ///    waiting. A task record keeps running under its row. An agent run
-    ///    and a Code Mode cell end. The next open preserves unfinished
-    ///    agent runs for Continue.
-    ///
-    /// Nothing is recorded about any of it: not that a turn ended, not a
-    /// sub-agent's end, not a goal's pause. The next open settles what is
-    /// left ([`crate::recovery::recover`]).
+    /// Stop only this runtime, without recording turn ends or goal changes.
+    /// Idle retirement reaches here with no work to cancel. Session shutdown
+    /// first closes the shared writer through the session owner, then asks
+    /// every runtime to stop. A sibling's writer stays usable on retirement.
     async fn wind_down(&mut self) {
         self.session.start_draining();
-        self.session.core.journal.close();
         self.turns.cancel_all();
         self.turns.shutdown().await;
         crate::drop_background_tasks(&self.session.core.task_registry);
     }
 
-    /// Whether the store holds the session, which [`live::releasable`]
-    /// cannot see. Releasing a session that is not stored yet would not hand
-    /// it back to the store, which does not know its id. It would drop it.
+    /// Whether the draft has been stored. Retiring an unsaved runtime would
+    /// discard state that cannot be reconstructed on the next open.
     ///
     /// `try_lock`, because the host holds its session map while it waits for
     /// the answer to a release: the log can be held for the length of an

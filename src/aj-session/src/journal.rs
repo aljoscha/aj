@@ -726,6 +726,7 @@ impl SessionStore for Journal {
 
 #[cfg(test)]
 mod tests {
+    use crate::log::test_support::message_entry;
     use aj_agent::message::TaskNotification;
     use std::sync::Arc;
 
@@ -745,7 +746,7 @@ mod tests {
 
     use super::{Committed, Journal};
     use crate::log::{
-        AgentLog, LogEntry, LogEntryKind, SessionLog, SessionSettings,
+        LogEntry, LogEntryKind, SessionLog, SessionSettings,
         test_support::{fail_sqlite_commits, lock_database},
     };
     use crate::persistence::ProjectSessions;
@@ -1297,8 +1298,8 @@ mod tests {
         let (_dir, log) = fresh_log();
         {
             let mut guard = log.lock().await;
-            AgentLog::main(&mut guard)
-                .add_message(user_msg("materialize"))
+            guard
+                .append(AgentId::Main, message_entry(user_msg("materialize")))
                 .expect("initial punctuation");
         }
         fail_sqlite_commits(&mut *log.lock().await);
@@ -1347,8 +1348,8 @@ mod tests {
         let (_dir, log) = fresh_log();
         {
             let mut guard = log.lock().await;
-            AgentLog::main(&mut guard)
-                .add_message(user_msg("stored"))
+            guard
+                .append(AgentId::Main, message_entry(user_msg("stored")))
                 .expect("store the session");
         }
         let journal = Journal::new(Arc::clone(&log));
@@ -1386,8 +1387,8 @@ mod tests {
         let (failure_signal, mut failures) = tokio::sync::oneshot::channel();
         let other = {
             let mut guard = log.lock().await;
-            AgentLog::main(&mut guard)
-                .add_message(user_msg("stored"))
+            guard
+                .append(AgentId::Main, message_entry(user_msg("stored")))
                 .expect("store the session");
             guard.install_failure_signal(failure_signal);
             let short = std::time::Duration::from_millis(10);
@@ -1427,7 +1428,7 @@ mod tests {
         // A stored session: a refused creation only fails its action.
         let seeded = {
             let mut guard = log.lock().await;
-            let seeded = AgentLog::main(&mut guard).add_message(user_msg("hi"));
+            let seeded = guard.append(AgentId::Main, message_entry(user_msg("hi")));
             fail_sqlite_commits(&mut guard);
             seeded.expect("user msg").id
         };
@@ -1650,8 +1651,9 @@ mod tests {
         let (dir, log) = fresh_log();
         {
             let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("user msg");
+            log_guard
+                .append(AgentId::Main, message_entry(user_msg("hi")))
+                .expect("user msg");
         }
         let agent = TestAgent::new(&log);
         let mut assistant = AssistantMessage::empty();
@@ -1765,9 +1767,12 @@ mod tests {
         let (dir, log) = fresh_log();
         let parent_anchor = {
             let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("u");
-            view.add_message(assistant_text("ack")).expect("a");
+            log_guard
+                .append(AgentId::Main, message_entry(user_msg("hi")))
+                .expect("u");
+            log_guard
+                .append(AgentId::Main, message_entry(assistant_text("ack")))
+                .expect("a");
             log_guard
                 .latest_leaf(AgentId::Main)
                 .expect("parent anchor exists")
@@ -1909,9 +1914,12 @@ mod tests {
         let (_dir, log) = fresh_log();
         {
             let mut log_guard = log.lock().await;
-            let mut view = AgentLog::main(&mut log_guard);
-            view.add_message(user_msg("hi")).expect("u");
-            view.add_message(assistant_text("ack")).expect("a");
+            log_guard
+                .append(AgentId::Main, message_entry(user_msg("hi")))
+                .expect("u");
+            log_guard
+                .append(AgentId::Main, message_entry(assistant_text("ack")))
+                .expect("a");
         }
 
         let agent = TestAgent::new(&log);
@@ -2690,21 +2698,11 @@ mod tests {
             let result = journal
                 .record(|log| {
                     for text in ["first", "second"] {
-                        log.append(
-                            AgentId::Main,
-                            LogEntryKind::Message {
-                                message: user_msg(text),
-                            },
-                        )?;
+                        log.append(AgentId::Main, message_entry(user_msg(text)))?;
                     }
                     if fail {
                         crate::log::test_support::fail_sqlite_commits(&mut *log.log);
-                        log.append(
-                            AgentId::Main,
-                            LogEntryKind::Message {
-                                message: user_msg("refused"),
-                            },
-                        )?;
+                        log.append(AgentId::Main, message_entry(user_msg("refused")))?;
                     }
                     Ok(())
                 })

@@ -924,6 +924,7 @@ fn first_user_text(content: &[UserContent]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::log::test_support::message_entry;
     use std::fs::File;
 
     use crate::GoalRecord;
@@ -938,7 +939,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::log::{AgentLog, SessionLog};
+    use crate::log::SessionLog;
 
     /// Store a session under `id`: one message.
     fn stored_session(persistence: &ProjectSessions, id: &str) {
@@ -1387,11 +1388,11 @@ mod tests {
     }
 
     /// Append one user-text message and one assistant-text message
-    /// via the high-level [`AgentLog::add_message`] path.
+    /// through the production append path.
     fn append_user_then_assistant(log: &mut SessionLog, u: &str, a: &str) {
-        let mut view = AgentLog::main(log);
-        view.add_message(user_msg(u)).expect("append user");
-        view.add_message(assistant_text(a))
+        log.append(AgentId::Main, message_entry(user_msg(u)))
+            .expect("append user");
+        log.append(AgentId::Main, message_entry(assistant_text(a)))
             .expect("append assistant");
     }
 
@@ -1425,8 +1426,7 @@ mod tests {
         append_user_then_assistant(&mut log, "hello world", "hi there");
 
         // A second message on the main thread so the count crosses 2.
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(user_msg("follow-up"))
+        log.append(AgentId::Main, message_entry(user_msg("follow-up")))
             .expect("append second user");
 
         let p = preview_of(&persistence, log.session_id());
@@ -1472,13 +1472,18 @@ mod tests {
             assert_eq!(p.last_message_at, p.modified);
         }
 
-        AgentLog::main(&mut log)
-            .add_message(AgentMessage::internal_context("Pursue the goal".into()))
-            .expect("internal context");
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::internal_context("Pursue the goal".into())),
+        )
+        .expect("internal context");
         let head = log.head().unwrap().clone();
-        AgentLog::sub(&mut log, head, 1)
-            .add_message(user_msg("Inspect one file for the parent agent"))
-            .expect("delegated task prompt");
+        log.start_run(
+            1,
+            head,
+            message_entry(user_msg("Inspect one file for the parent agent")),
+        )
+        .expect("delegated task prompt");
         let before = persistence
             .session_preview(log.session_id(), &|| false)
             .expect("read")
@@ -1512,9 +1517,11 @@ mod tests {
         for goal_first in [true, false] {
             let (_dir, persistence) = fixture();
             let mut log = SessionLog::create(&persistence).expect("create");
-            AgentLog::main(&mut log)
-                .add_message(AgentMessage::internal_context("Pursue the goal".into()))
-                .expect("internal context");
+            log.append(
+                AgentId::Main,
+                message_entry(AgentMessage::internal_context("Pursue the goal".into())),
+            )
+            .expect("internal context");
             if goal_first {
                 log.append(
                     AgentId::Main,
@@ -1534,8 +1541,7 @@ mod tests {
                 )
                 .expect("goal");
             }
-            AgentLog::main(&mut log)
-                .add_message(user_msg("Second user prompt"))
+            log.append(AgentId::Main, message_entry(user_msg("Second user prompt")))
                 .expect("follow-up");
             {
                 let p = preview_of(&persistence, log.session_id());
@@ -1909,10 +1915,12 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create");
         // First message is a tool_result (not a user prompt). The
         // preview should leave `first_user_message` at `None`.
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(AgentMessage::wire(Message::ToolResult(
-            ToolResultMessage::text("x", "ping", "ok", false),
-        )))
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(Message::ToolResult(
+                ToolResultMessage::text("x", "ping", "ok", false),
+            ))),
+        )
         .expect("append");
 
         let p = preview_of(&persistence, log.session_id());
@@ -1966,21 +1974,27 @@ mod tests {
         let (_dir, persistence) = fixture();
         let mut log = SessionLog::create(&persistence).expect("create");
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_msg("hi")).expect("u");
-            view.add_message(AgentMessage::wire(Message::Assistant(AssistantMessage {
-                content: vec![AssistantContent::ToolCall(ToolCall {
-                    is_raw: false,
-                    id: "tu-1".into(),
-                    name: "ping".into(),
-                    arguments: serde_json::json!({}),
-                })],
-                ..AssistantMessage::empty()
-            })))
+            log.append(AgentId::Main, message_entry(user_msg("hi")))
+                .expect("u");
+            log.append(
+                AgentId::Main,
+                message_entry(AgentMessage::wire(Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContent::ToolCall(ToolCall {
+                        is_raw: false,
+                        id: "tu-1".into(),
+                        name: "ping".into(),
+                        arguments: serde_json::json!({}),
+                    })],
+                    ..AssistantMessage::empty()
+                }))),
+            )
             .expect("a");
-            view.add_message(AgentMessage::wire(Message::ToolResult(
-                ToolResultMessage::text("tu-1", "ping", "ok", false),
-            )))
+            log.append(
+                AgentId::Main,
+                message_entry(AgentMessage::wire(Message::ToolResult(
+                    ToolResultMessage::text("tu-1", "ping", "ok", false),
+                ))),
+            )
             .expect("tr");
         }
 
