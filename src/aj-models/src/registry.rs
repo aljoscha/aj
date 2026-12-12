@@ -39,11 +39,11 @@ const OVERRIDES_JSON: &str = include_str!("../data/overrides.json");
 /// (defensively filtering any upstream re-emission first), and load
 /// splices them in so users on a stale cache or an older bundled seed
 /// still see Codex models. Visible models and reasoning controls follow
-/// Codex CLI rust-v0.170.0's `codex-rs/models-manager/models.json`.
+/// Codex CLI rust-v0.177.3's `codex-rs/models-manager/models.json`.
 /// Reviewed additive overrides include documented, plan-restricted speed modes
 /// that the CLI's bundled catalog does not list.
-/// The CLI's `ultra` is a multi-agent mode that resolves to an ordinary
-/// effort before inference, not a wire effort. It and the unsupported
+/// The CLI's `ultra` and `persistent` are harness modes that resolve to an
+/// ordinary effort before inference, not wire efforts. They and the unsupported
 /// `none`/`minimal` efforts are intentionally absent. Capacity and pricing
 /// follow matching models.dev API entries, not the CLI's compaction caps.
 const CODEX_SEED_JSON: &str = include_str!("../data/codex.json");
@@ -1054,6 +1054,7 @@ mod tests {
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-5.6-sol",
         ] {
             for provider in ["openai", CODEX_PROVIDER_ID] {
@@ -1858,12 +1859,18 @@ mod tests {
             supports_adaptive_thinking(opus),
             "opus-4-5 advertises an effort control, so it derives adaptive"
         );
-        let sonnet = reg
-            .get("anthropic", "claude-sonnet-4-5")
-            .expect("sonnet-4-5 present in seed");
+        let haiku = reg
+            .get("anthropic", "claude-haiku-4-5")
+            .expect("haiku-4-5 present in seed");
         assert!(
-            !supports_adaptive_thinking(sonnet),
-            "sonnet-4-5 is budget-only, so it does not derive adaptive"
+            haiku
+                .reasoning_options
+                .iter()
+                .any(|option| matches!(option, ReasoningOption::BudgetTokens { .. }))
+        );
+        assert!(
+            !supports_adaptive_thinking(haiku),
+            "haiku-4-5 has no effort control, so it does not derive adaptive"
         );
         // Adaptive thinking is Anthropic-only; an OpenAI model never derives it.
         if let Some(m) = reg.get("openai", "gpt-5.2") {
@@ -1895,6 +1902,7 @@ mod tests {
         let expected: std::collections::HashSet<&str> = [
             "gpt-6.2-sol",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-6.1-terra",
             "gpt-6-astra",
             "gpt-6.1-sol",

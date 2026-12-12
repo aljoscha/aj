@@ -107,7 +107,7 @@ For known OpenAI model identities, AJ derives this property from
 `multi_agent_version` in the pinned `vendor/codex-code-mode/models.json`:
 `v2` and `v3` default to inherited context. Legacy, disabled and unspecified
 interfaces default fresh. This includes GPT-6 Sol/Astra, GPT-6.1 Sol and both
-GPT-6.2 models, and also older entries that advertise v2. Code Mode eligibility
+GPT-6.2 models, GPT-6.3 Astra, and older entries that advertise v2. Code Mode eligibility
 and the `gpt` family alone do not imply inheritance.
 
 The mapping applies to exact model IDs under `openai` and `openai-codex`, and

@@ -435,14 +435,14 @@ text(await tools[entry.name]({value: "native-js-result"}));
 }
 
 #[tokio::test]
-async fn gpt_6_2_seed_models_execute_code_mode() {
+async fn recent_seed_models_execute_code_mode() {
     let registry = aj_models::registry::ModelRegistry::from_catalog_with_overrides(
         serde_json::from_str(include_str!("../../aj-models/data/models.json")).unwrap(),
         aj_models::registry::bundled_overrides(),
         "test",
     );
     for provider in ["openai", "openai-codex"] {
-        for id in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+        for id in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"] {
             let model = registry.get(provider, id).unwrap().clone();
             let echo = Echo::default();
             let mut h = Harness::with_model(model, vec![echo.clone().into()]);

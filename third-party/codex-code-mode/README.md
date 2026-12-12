@@ -2,8 +2,8 @@
 
 Runtime source: <https://github.com/openai/codex>, commit
 `75fc67e8f4284a669eebd90ab6bc9ef7697e876e`.
-Model catalog: Codex CLI `rust-v0.170.0`, commit
-`29eb79e9866b3262a777fdf8195c1b9e63684c91`.
+Model catalog: Codex CLI `rust-v0.177.3`, commit
+`58a34cdec07973026e933ce8ee6d436df11d22b9`.
 
 `vendor/codex-code-mode` is an independent Cargo workspace containing:
 

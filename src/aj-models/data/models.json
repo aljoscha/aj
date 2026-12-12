@@ -1,6 +1,6 @@
 {
   "schema_version": 6,
-  "updated_at": 1794988030667,
+  "updated_at": 1797087437717,
   "source": "models.dev",
   "models": [
     {
@@ -145,6 +145,9 @@
       "reasoning": true,
       "reasoning_options": [
         {
+          "type": "toggle"
+        },
+        {
           "type": "budget_tokens",
           "min": 1024
         }
@@ -176,6 +179,9 @@
       "base_url": "https://api.anthropic.com",
       "reasoning": true,
       "reasoning_options": [
+        {
+          "type": "toggle"
+        },
         {
           "type": "budget_tokens",
           "min": 1024
@@ -259,6 +265,9 @@
       "reasoning": true,
       "reasoning_options": [
         {
+          "type": "toggle"
+        },
+        {
           "type": "effort",
           "values": [
             "low",
@@ -299,6 +308,9 @@
       "reasoning": true,
       "reasoning_options": [
         {
+          "type": "toggle"
+        },
+        {
           "type": "effort",
           "values": [
             "low",
@@ -338,6 +350,9 @@
       "base_url": "https://api.anthropic.com",
       "reasoning": true,
       "reasoning_options": [
+        {
+          "type": "toggle"
+        },
         {
           "type": "effort",
           "values": [
@@ -380,6 +395,9 @@
       "reasoning": true,
       "reasoning_options": [
         {
+          "type": "toggle"
+        },
+        {
           "type": "effort",
           "values": [
             "low",
@@ -418,6 +436,9 @@
       "reasoning": true,
       "reasoning_options": [
         {
+          "type": "toggle"
+        },
+        {
           "type": "effort",
           "values": [
             "low",
@@ -429,20 +450,6 @@
         }
       ],
       "supports_verbosity": false,
-      "speed_modes": [
-        {
-          "speed": "fast",
-          "name": "fast",
-          "description": "",
-          "wire_value": "fast",
-          "cost": {
-            "input": 10.0,
-            "output": 50.0,
-            "cache_read": 1.0,
-            "cache_write": 12.5
-          }
-        }
-      ],
       "input": [
         "text",
         "image"
@@ -469,6 +476,9 @@
       "base_url": "https://api.anthropic.com",
       "reasoning": true,
       "reasoning_options": [
+        {
+          "type": "toggle"
+        },
         {
           "type": "effort",
           "values": [
@@ -565,70 +575,6 @@
       "output": [
         "text"
       ],
-      "id": "claude-sonnet-4-5",
-      "name": "Claude Sonnet 4.5 (latest)",
-      "family": "claude-sonnet",
-      "api": "anthropic-messages",
-      "provider": "anthropic",
-      "base_url": "https://api.anthropic.com",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "budget_tokens",
-          "min": 1024
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 3.0,
-        "output": 15.0,
-        "cache_read": 0.3,
-        "cache_write": 3.75
-      },
-      "context_window": 200000,
-      "max_tokens": 64000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "claude-sonnet-4-5-20250929",
-      "name": "Claude Sonnet 4.5",
-      "family": "claude-sonnet",
-      "api": "anthropic-messages",
-      "provider": "anthropic",
-      "base_url": "https://api.anthropic.com",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "budget_tokens",
-          "min": 1024
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 3.0,
-        "output": 15.0,
-        "cache_read": 0.3,
-        "cache_write": 3.75
-      },
-      "context_window": 200000,
-      "max_tokens": 64000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
       "id": "claude-sonnet-4-6",
       "name": "Claude Sonnet 4.6",
       "family": "claude-sonnet",
@@ -637,6 +583,9 @@
       "base_url": "https://api.anthropic.com",
       "reasoning": true,
       "reasoning_options": [
+        {
+          "type": "toggle"
+        },
         {
           "type": "effort",
           "values": [
@@ -749,57 +698,6 @@
       "output": [
         "text"
       ],
-      "id": "gpt-4",
-      "name": "GPT-4",
-      "family": "gpt",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": false,
-      "supports_verbosity": false,
-      "input": [
-        "text"
-      ],
-      "cost": {
-        "input": 30.0,
-        "output": 60.0,
-        "cache_read": 0.0,
-        "cache_write": 0.0
-      },
-      "context_window": 8192,
-      "max_tokens": 8192
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "gpt-4-turbo",
-      "name": "GPT-4 Turbo",
-      "family": "gpt",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": false,
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 10.0,
-        "output": 30.0,
-        "cache_read": 0.0,
-        "cache_write": 0.0
-      },
-      "context_window": 128000,
-      "max_tokens": 4096
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
       "id": "gpt-4.1",
       "name": "GPT-4.1",
       "family": "gpt",
@@ -880,46 +778,6 @@
       "output": [
         "text"
       ],
-      "id": "gpt-4.1-nano",
-      "name": "GPT-4.1 nano",
-      "family": "gpt-nano",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": false,
-      "supports_verbosity": false,
-      "speed_modes": [
-        {
-          "speed": "fast",
-          "name": "fast",
-          "description": "",
-          "wire_value": "priority",
-          "cost": {
-            "input": 0.2,
-            "output": 0.8,
-            "cache_read": 0.05,
-            "cache_write": 0.0
-          }
-        }
-      ],
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 0.1,
-        "output": 0.4,
-        "cache_read": 0.025,
-        "cache_write": 0.0
-      },
-      "context_window": 1047576,
-      "max_tokens": 32768
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
       "id": "gpt-4o",
       "name": "GPT-4o",
       "family": "gpt",
@@ -954,46 +812,6 @@
       },
       "context_window": 128000,
       "max_tokens": 16384
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "gpt-4o-2024-05-13",
-      "name": "GPT-4o (2024-05-13)",
-      "family": "gpt",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": false,
-      "supports_verbosity": false,
-      "speed_modes": [
-        {
-          "speed": "fast",
-          "name": "fast",
-          "description": "",
-          "wire_value": "priority",
-          "cost": {
-            "input": 8.75,
-            "output": 26.25,
-            "cache_read": 0.0,
-            "cache_write": 0.0
-          }
-        }
-      ],
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 5.0,
-        "output": 15.0,
-        "cache_read": 0.0,
-        "cache_write": 0.0
-      },
-      "context_window": 128000,
-      "max_tokens": 4096
     },
     {
       "supports_tools": true,
@@ -1518,44 +1336,6 @@
       "output": [
         "text"
       ],
-      "id": "gpt-5.3-codex-spark",
-      "name": "GPT-5.3 Codex Spark",
-      "family": "gpt-codex-spark",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "off",
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-          ]
-        }
-      ],
-      "supports_verbosity": true,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 1.75,
-        "output": 14.0,
-        "cache_read": 0.175,
-        "cache_write": 0.0
-      },
-      "context_window": 128000,
-      "max_tokens": 32000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
       "id": "gpt-5.4",
       "name": "GPT-5.4",
       "family": "gpt",
@@ -1936,10 +1716,10 @@
           "description": "",
           "wire_value": "priority",
           "cost": {
-            "input": 8.0,
-            "output": 40.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 60.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         }
       ],
@@ -1948,17 +1728,17 @@
         "image"
       ],
       "cost": {
-        "input": 4.0,
-        "output": 20.0,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
         "tiers": [
           {
             "input_tokens_above": 272000,
-            "input": 8.0,
-            "output": 30.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 45.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         ]
       },
@@ -2064,6 +1844,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2072,10 +1853,10 @@
           "description": "",
           "wire_value": "priority",
           "cost": {
-            "input": 8.0,
-            "output": 40.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 60.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         },
         {
@@ -2084,10 +1865,10 @@
           "description": "",
           "wire_value": "flex",
           "cost": {
-            "input": 2.0,
-            "output": 10.0,
-            "cache_read": 0.2,
-            "cache_write": 2.5
+            "input": 2.5,
+            "output": 15.0,
+            "cache_read": 0.25,
+            "cache_write": 3.125
           }
         },
         {
@@ -2102,23 +1883,22 @@
         "image"
       ],
       "cost": {
-        "input": 4.0,
-        "output": 20.0,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
         "tiers": [
           {
             "input_tokens_above": 272000,
-            "input": 8.0,
-            "output": 30.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 45.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2145,6 +1925,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2192,8 +1973,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2219,6 +1999,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2305,8 +2086,68 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6-astra-healthcare",
+      "name": "GPT-6 Astra Healthcare",
+      "family": "gpt-astra",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 20.0,
+            "output": 100.0,
+            "cache_read": 2.0,
+            "cache_write": 0.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 10.0,
+        "output": 50.0,
+        "cache_read": 1.0,
+        "cache_write": 0.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 20.0,
+            "output": 75.0,
+            "cache_read": 2.0,
+            "cache_write": 0.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2333,6 +2174,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2398,8 +2240,69 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6-luna-healthcare",
+      "name": "GPT-6 Luna Healthcare",
+      "family": "gpt-luna",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "off",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 0.2,
+            "output": 1.0,
+            "cache_read": 0.02,
+            "cache_write": 0.25
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 0.2,
+            "output": 0.75,
+            "cache_read": 0.02,
+            "cache_write": 0.25
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2426,6 +2329,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2473,8 +2377,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2500,6 +2403,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "speed_modes": [
         {
@@ -2586,8 +2490,68 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.1-sol-healthcare",
+      "name": "GPT-6.1 Sol Healthcare",
+      "family": "gpt-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 0.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.1,
+        "cache_write": 0.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 4.0,
+            "output": 15.0,
+            "cache_read": 0.2,
+            "cache_write": 0.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2614,6 +2578,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": false,
       "speed_modes": [
         {
@@ -2661,8 +2626,69 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.1-terra-healthcare",
+      "name": "GPT-6.1 Terra Healthcare",
+      "family": "gpt-terra",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "off",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 2.0,
+            "output": 10.0,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 1.0,
+        "output": 5.0,
+        "cache_read": 0.05,
+        "cache_write": 1.25,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 2.0,
+            "output": 7.5,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2688,6 +2714,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": false,
       "speed_modes": [
         {
@@ -2729,8 +2756,68 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.2-astra-healthcare",
+      "name": "GPT-6.2 Astra Healthcare",
+      "family": "gpt-astra",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 16.0,
+            "output": 80.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 16.0,
+            "output": 60.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2756,6 +2843,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": false,
       "speed_modes": [
         {
@@ -2797,8 +2885,191 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.2-sol-healthcare",
+      "name": "GPT-6.2 Sol Healthcare",
+      "family": "gpt-sol",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 4.0,
+            "output": 20.0,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 4.0,
+            "output": 15.0,
+            "cache_read": 0.2,
+            "cache_write": 5.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.3-astra",
+      "name": "GPT-6.3 Astra",
+      "family": "gpt-astra",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "inherit_parent_context": true,
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 16.0,
+            "output": 80.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 16.0,
+            "output": 60.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
+      "id": "gpt-6.3-astra-healthcare",
+      "name": "GPT-6.3 Astra Healthcare",
+      "family": "gpt-astra",
+      "api": "openai-responses",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "supports_verbosity": false,
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "fast",
+          "description": "",
+          "wire_value": "priority",
+          "cost": {
+            "input": 16.0,
+            "output": 80.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 16.0,
+            "output": 60.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2825,29 +3096,29 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": false,
       "input": [
         "text",
         "image"
       ],
       "cost": {
-        "input": 4.0,
-        "output": 20.0,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
         "tiers": [
           {
             "input_tokens_above": 272000,
-            "input": 8.0,
-            "output": 30.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 45.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -2874,6 +3145,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": false,
       "input": [
         "text",
@@ -2886,118 +3158,7 @@
         "cache_write": 15.625
       },
       "context_window": 400000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "gpt-realtime-2.1",
-      "name": "GPT-Realtime-2.1",
-      "family": "gpt",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-          ]
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 4.0,
-        "output": 24.0,
-        "cache_read": 0.4,
-        "cache_write": 0.0
-      },
-      "context_window": 128000,
-      "max_tokens": 32000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "o1",
-      "name": "o1",
-      "family": "o",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "low",
-            "medium",
-            "high"
-          ]
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 15.0,
-        "output": 60.0,
-        "cache_read": 7.5,
-        "cache_write": 0.0
-      },
-      "context_window": 200000,
-      "max_tokens": 100000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "o1-pro",
-      "name": "o1-pro",
-      "family": "o-pro",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "low",
-            "medium",
-            "high"
-          ]
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 150.0,
-        "output": 600.0,
-        "cache_read": 0.0,
-        "cache_write": 0.0
-      },
-      "context_window": 200000,
-      "max_tokens": 100000
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -3066,41 +3227,6 @@
       "output": [
         "text"
       ],
-      "id": "o3-mini",
-      "name": "o3-mini",
-      "family": "o-mini",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "low",
-            "medium",
-            "high"
-          ]
-        }
-      ],
-      "supports_verbosity": false,
-      "input": [
-        "text"
-      ],
-      "cost": {
-        "input": 1.1,
-        "output": 4.4,
-        "cache_read": 0.55,
-        "cache_write": 0.0
-      },
-      "context_window": 200000,
-      "max_tokens": 100000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
       "id": "o3-pro",
       "name": "o3-pro",
       "family": "o-pro",
@@ -3127,68 +3253,6 @@
         "input": 20.0,
         "output": 80.0,
         "cache_read": 0.0,
-        "cache_write": 0.0
-      },
-      "context_window": 200000,
-      "max_tokens": 100000
-    },
-    {
-      "supports_tools": true,
-      "output": [
-        "text"
-      ],
-      "id": "o4-mini",
-      "name": "o4-mini",
-      "family": "o-mini",
-      "api": "openai-responses",
-      "provider": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "reasoning": true,
-      "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "low",
-            "medium",
-            "high"
-          ]
-        }
-      ],
-      "supports_verbosity": false,
-      "speed_modes": [
-        {
-          "speed": "fast",
-          "name": "fast",
-          "description": "",
-          "wire_value": "priority",
-          "cost": {
-            "input": 2.0,
-            "output": 8.0,
-            "cache_read": 0.5,
-            "cache_write": 0.0
-          }
-        },
-        {
-          "speed": "flex",
-          "name": "flex",
-          "description": "",
-          "wire_value": "flex",
-          "cost": {
-            "input": 0.55,
-            "output": 2.2,
-            "cache_read": 0.1375,
-            "cache_write": 0.0
-          }
-        }
-      ],
-      "input": [
-        "text",
-        "image"
-      ],
-      "cost": {
-        "input": 1.1,
-        "output": 4.4,
-        "cache_read": 0.275,
         "cache_write": 0.0
       },
       "context_window": 200000,

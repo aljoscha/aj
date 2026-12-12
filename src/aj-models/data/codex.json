@@ -5,6 +5,69 @@
       "output": [
         "text"
       ],
+      "id": "gpt-6.3-astra",
+      "name": "GPT-6.3 Astra",
+      "family": "gpt-astra",
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "base_url": "https://chatgpt.com/backend-api",
+      "reasoning": true,
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "inherit_parent_context": true,
+      "supports_verbosity": true,
+      "default_verbosity": "low",
+      "speed_modes": [
+        {
+          "speed": "fast",
+          "name": "Fast",
+          "description": "2x speed, increased usage",
+          "wire_value": "priority",
+          "cost": {
+            "input": 16.0,
+            "output": 80.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        }
+      ],
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.4,
+        "cache_write": 10.0,
+        "tiers": [
+          {
+            "input_tokens_above": 272000,
+            "input": 16.0,
+            "output": 60.0,
+            "cache_read": 0.8,
+            "cache_write": 20.0
+          }
+        ]
+      },
+      "context_window": 1050000,
+      "max_tokens": 128000
+    },
+    {
+      "supports_tools": true,
+      "output": [
+        "text"
+      ],
       "id": "gpt-6.2-sol",
       "name": "GPT-6.2 Sol",
       "family": "gpt-sol",
@@ -24,6 +87,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -66,8 +130,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -93,6 +156,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -129,8 +193,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -156,6 +219,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -192,8 +256,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -219,6 +282,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -285,8 +349,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -312,6 +375,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -378,8 +442,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -405,6 +468,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -442,8 +506,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -469,6 +532,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -515,8 +579,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -603,6 +666,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -612,10 +676,10 @@
           "description": "1.5x speed, increased usage",
           "wire_value": "priority",
           "cost": {
-            "input": 8.0,
-            "output": 40.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 60.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         }
       ],
@@ -624,23 +688,22 @@
         "image"
       ],
       "cost": {
-        "input": 4.0,
-        "output": 20.0,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
         "tiers": [
           {
             "input_tokens_above": 272000,
-            "input": 8.0,
-            "output": 30.0,
-            "cache_read": 0.8,
-            "cache_write": 10.0
+            "input": 10.0,
+            "output": 45.0,
+            "cache_read": 1.0,
+            "cache_write": 12.5
           }
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
@@ -666,6 +729,7 @@
           ]
         }
       ],
+      "inherit_parent_context": true,
       "supports_verbosity": true,
       "default_verbosity": "low",
       "speed_modes": [
@@ -702,8 +766,7 @@
         ]
       },
       "context_window": 1050000,
-      "max_tokens": 128000,
-      "inherit_parent_context": true
+      "max_tokens": 128000
     },
     {
       "supports_tools": true,
