@@ -70,7 +70,7 @@ async fn fence(host: &SessionHost, id: &str) {
         .unwrap();
 }
 
-async fn idle(host: &SessionHost, id: &str, session: &super::LiveSession) {
+async fn idle(host: &SessionHost, id: &str, session: &super::ThreadRuntime) {
     loop {
         fence(host, id).await;
         if !session.status().working {
@@ -129,17 +129,7 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             host.inner.shared.layers.lock().unwrap().project_path =
                 Some(dir.path().join("config.toml"));
             let id = host.create().await.unwrap();
-            let session = Arc::clone(
-                &host
-                    .inner
-                    .sessions
-                    .lock()
-                    .await
-                    .get(&id)
-                    .unwrap()
-                    .initial
-                    .session,
-            );
+            let session = host.live(&id).await.unwrap();
             prompt(&host, &id, "warm history").await;
             idle(&host, &id, &session).await;
             assert_eq!(requests.lock().unwrap().len(), 1);
@@ -272,17 +262,7 @@ async fn failed_compaction_shows_its_notice_to_a_late_client_and_holds_pending_w
         };
         let host = test_host(dir, config, run.lock().unwrap().clone());
         let id = host.create().await.unwrap();
-        let session = Arc::clone(
-            &host
-                .inner
-                .sessions
-                .lock()
-                .await
-                .get(&id)
-                .unwrap()
-                .initial
-                .session,
-        );
+        let session = host.live(&id).await.unwrap();
         prompt(&host, &id, "warm history").await;
         idle(&host, &id, &session).await;
         assert_eq!(requests.lock().unwrap().len(), 1);

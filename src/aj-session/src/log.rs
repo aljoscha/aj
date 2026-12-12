@@ -5381,91 +5381,15 @@ impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
     }
 }
 
-/// Fixture writer for an agent's messages. Production writers bind a branch.
-#[cfg(test)]
-pub(crate) struct AgentLog<'a> {
-    log: &'a mut SessionLog,
-    agent: AgentId,
-    /// The entry this handle's first append starts a sub-agent's run at.
-    start_at: Option<EntryId>,
-}
-
-#[cfg(test)]
-impl<'a> AgentLog<'a> {
-    /// The main agent's handle. On a fresh log its first append starts
-    /// the session's first thread.
-    pub(crate) fn main(log: &'a mut SessionLog) -> Self {
-        Self {
-            log,
-            agent: AgentId::Main,
-            start_at: None,
-        }
-    }
-
-    /// Sub-agent `agent_id`'s handle for a fixture that names the entry
-    /// its next entry follows. That continues the run on the selected
-    /// branch when `after` is its last entry, and starts a run at `after`
-    /// otherwise.
-    #[cfg(test)]
-    pub(crate) fn sub(log: &'a mut SessionLog, after: EntryId, agent_id: usize) -> Self {
-        let agent = AgentId::Sub(agent_id);
-        let continues = log.latest_leaf(agent).as_ref() == Some(&after);
-        Self {
-            log,
-            agent,
-            start_at: (!continues).then_some(after),
-        }
-    }
-
-    /// The handle that appends to `agent`'s thread at its end: for a
-    /// sub-agent, the end of its run on the selected branch.
-    ///
-    /// The main thread may be empty: a fresh log holds only the
-    /// system-prompt root. A sub-agent's thread never is once its
-    /// `SubAgentSpawn` entry started it, and one the branch shows no run
-    /// of is refused.
-    pub(crate) fn of(log: &'a mut SessionLog, agent: AgentId) -> Result<Self, SessionError> {
-        let AgentId::Sub(n) = agent else {
-            return Ok(Self::main(log));
-        };
-        if log.latest_leaf(agent).is_none() {
-            return Err(SessionError::InvalidAppend(format!(
-                "sub-agent {n} thread has no head entry; was SubAgentStart emitted?"
-            )));
-        }
-        Ok(Self {
-            log,
-            agent,
-            start_at: None,
-        })
-    }
-
-    /// Append a wire-level message to this thread. The log compacts duplicate
-    /// text details in the owned message, then commits it.
-    pub(crate) fn add_message(&mut self, message: AgentMessage) -> Result<EntryRef, SessionError> {
-        self.add(LogEntryKind::Message { message })
-    }
-
-    /// Commit one accepted execution's writes with the same per-entry durability
-    /// and thread ownership as a message, without adding model context.
-    #[cfg(test)]
-    pub(crate) fn add_code_mode_store(
-        &mut self,
-        writes: BTreeMap<String, serde_json::Value>,
-    ) -> Result<EntryRef, SessionError> {
-        self.add(LogEntryKind::CodeModeStore { writes })
-    }
-
-    fn add(&mut self, entry: LogEntryKind) -> Result<EntryRef, SessionError> {
-        self.log
-            .put(Some(self.agent), self.start_at.take(), entry, None)
-    }
-}
-
-/// Deterministic commit faults for composed persistence tests.
+/// Fixture construction and deterministic commit faults for persistence tests.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::*;
+
+    #[cfg(test)]
+    pub(crate) fn message_entry(message: AgentMessage) -> LogEntryKind {
+        LogEntryKind::Message { message }
+    }
 
     /// Make every later SQLite commit of this log fail inside its
     /// transaction, which then rolls back, as a full disk would.
@@ -5516,6 +5440,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use crate::log::test_support::message_entry;
     use aj_agent::message::TaskNotification;
     use tempfile::TempDir;
 
@@ -5541,7 +5466,7 @@ mod tests {
     }
 
     fn say(log: &mut SessionLog, text: &str) -> Result<EntryRef, SessionError> {
-        AgentLog::main(log).add_message(user_text(text))
+        log.append(AgentId::Main, message_entry(user_text(text)))
     }
 
     fn user_text(text: &str) -> AgentMessage {
@@ -5664,8 +5589,7 @@ mod tests {
         let (session_id, path) = test_support::jsonl_session(&persistence, |log| {
             log.set_system_prompt("fixture prompt".to_string())
                 .expect("set system prompt");
-            let mut view = AgentLog::main(log);
-            view.add_message(user_text("fixture message"))
+            log.append(AgentId::Main, message_entry(user_text("fixture message")))
                 .expect("add user message");
         });
         let records = std::fs::read_to_string(path)
@@ -5750,10 +5674,10 @@ mod tests {
         };
         let created = log.append_legacy_meta(env).expect("creation metadata").id;
         let u1 = say(log, "u1").expect("u1").id;
-        let a1 = {
-            let mut view = AgentLog::main(log);
-            view.add_message(assistant_text("a1")).expect("a1").id
-        };
+        let a1 = log
+            .append(AgentId::Main, message_entry(assistant_text("a1")))
+            .expect("a1")
+            .id;
         let spawn = log
             .append_subagent_spawn(
                 1,
@@ -5767,10 +5691,10 @@ mod tests {
             )
             .expect("spawn")
             .id;
-        let s1 = {
-            let mut view = AgentLog::sub(log, spawn.clone(), 1);
-            view.add_message(user_text("task")).expect("s1").id
-        };
+        let s1 = log
+            .append(AgentId::Sub(1), message_entry(user_text("task")))
+            .expect("s1")
+            .id;
         let u2 = say(log, "u2").expect("u2").id;
         let r = log
             .fork_branch(
@@ -5793,19 +5717,14 @@ mod tests {
             .unwrap();
         let b1 = log.bind_branch(b).unwrap().head().cloned().unwrap();
         // The run goes on while the session is on the branch that shows it.
-        let s2 = {
-            let mut view = AgentLog::sub(log, s1.clone(), 1);
-            view.add_message(assistant_text("report")).expect("s2").id
-        };
+        let s2 = log
+            .append(AgentId::Sub(1), message_entry(assistant_text("report")))
+            .expect("s2")
+            .id;
         let b2 = log
             .bind_branch(b)
             .unwrap()
-            .append(
-                AgentId::Main,
-                LogEntryKind::Message {
-                    message: user_text("b2"),
-                },
-            )
+            .append(AgentId::Main, message_entry(user_text("b2")))
             .unwrap()
             .id;
         vec![
@@ -5848,26 +5767,12 @@ mod tests {
         let main = crate::Journal::new(Arc::clone(&shared));
         let branch = main.branch(branch_id).await.unwrap();
         let b3 = branch
-            .record(|log| {
-                log.append(
-                    AgentId::Main,
-                    LogEntryKind::Message {
-                        message: user_text("b3"),
-                    },
-                )
-            })
+            .record(|log| log.append(AgentId::Main, message_entry(user_text("b3"))))
             .await
             .unwrap()
             .id;
         let s3 = main
-            .record(|log| {
-                log.append(
-                    AgentId::Sub(1),
-                    LogEntryKind::Message {
-                        message: user_text("more"),
-                    },
-                )
-            })
+            .record(|log| log.append(AgentId::Sub(1), message_entry(user_text("more"))))
             .await
             .unwrap()
             .id;
@@ -5926,8 +5831,8 @@ mod tests {
         assert!(!stored(&persistence, &log), "a prompt starts no session");
 
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("add user message");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("add user message");
         }
         let model_id = log
             .append(
@@ -6050,8 +5955,8 @@ mod tests {
         assert_eq!(repair, Some(TailRepair::CompletedFraming));
         assert_eq!(resumed.all().entries_in_order().len(), 2);
 
-        AgentLog::main(&mut resumed)
-            .add_message(user_text("after import"))
+        resumed
+            .append(AgentId::Main, message_entry(user_text("after import")))
             .expect("append after import");
         drop(resumed);
         assert_eq!(std::fs::read(&path).expect("source bytes"), bytes);
@@ -6458,8 +6363,7 @@ mod tests {
             assert!(!stored(&persistence, &log), "nothing stored before flush");
 
             {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("hi"))
+                log.append(AgentId::Main, message_entry(user_text("hi")))
                     .expect("first user message");
             }
 
@@ -6485,8 +6389,7 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
 
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi"))
+            log.append(AgentId::Main, message_entry(user_text("hi")))
                 .expect("first user message");
         }
 
@@ -6507,10 +6410,10 @@ mod tests {
             .expect("set system prompt")
             .id;
 
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("user msg")
+            .id;
 
         let all = log.all();
         let user_entry = all.get(&user_id).expect("user entry exists");
@@ -6527,10 +6430,10 @@ mod tests {
 
         assert!(log.latest_leaf(AgentId::Main).is_none());
 
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("user msg")
+            .id;
 
         assert_eq!(log.latest_leaf(AgentId::Main).as_ref(), Some(&user_id));
     }
@@ -6542,10 +6445,10 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("user msg")
+            .id;
 
         let convo = log.all().linearize(&user_id, AgentId::Main);
         // SystemPrompt must not appear in a Main-thread linearization;
@@ -6589,8 +6492,8 @@ mod tests {
             log.set_system_prompt("persisted prompt".to_string())
                 .expect("set sp");
             {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("hi")).expect("user msg");
+                log.append(AgentId::Main, message_entry(user_text("hi")))
+                    .expect("user msg");
             }
             log.session_id().to_string()
         };
@@ -6614,14 +6517,13 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("user msg")
+            .id;
 
         let sub_id = {
-            let mut view = AgentLog::sub(&mut log, user_id.clone(), 1);
-            view.add_message(user_text("subtask"))
+            log.start_run(1, user_id.clone(), message_entry(user_text("subtask")))
                 .expect("subagent prompt")
                 .id
         };
@@ -6642,11 +6544,14 @@ mod tests {
         let live_message =
             detailed_text_tool_result("tu-1", "read_file", &content, "read_file large.txt", &body);
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("read it")).expect("user msg");
-            view.add_message(assistant_tool_use("tu-1", "read_file"))
-                .expect("assistant msg");
-            view.add_message(live_message.clone())
+            log.append(AgentId::Main, message_entry(user_text("read it")))
+                .expect("user msg");
+            log.append(
+                AgentId::Main,
+                message_entry(assistant_tool_use("tu-1", "read_file")),
+            )
+            .expect("assistant msg");
+            log.append(AgentId::Main, message_entry(live_message.clone()))
                 .expect("tool result entry");
         }
 
@@ -6731,10 +6636,13 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("system prompt");
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user message");
-            view.add_message(task_notification_msg("exit code 0"))
-                .expect("task notification");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user message");
+            log.append(
+                AgentId::Main,
+                message_entry(task_notification_msg("exit code 0")),
+            )
+            .expect("task notification");
         }
         let session_id = log.session_id().to_string();
         drop(log);
@@ -6787,11 +6695,14 @@ mod tests {
         let tool_result_msg = AgentMessage::wire(Message::ToolResult(tr));
 
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg");
-            view.add_message(assistant_tool_use("tu-1", "ping"))
-                .expect("assistant msg");
-            view.add_message(tool_result_msg)
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user msg");
+            log.append(
+                AgentId::Main,
+                message_entry(assistant_tool_use("tu-1", "ping")),
+            )
+            .expect("assistant msg");
+            log.append(AgentId::Main, message_entry(tool_result_msg))
                 .expect("tool result entry");
         }
 
@@ -6831,10 +6742,10 @@ mod tests {
         let message_id = message.id().to_string();
         assert!(!message_id.is_empty(), "live messages mint an id");
 
-        let entry_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(message).expect("user msg").id
-        };
+        let entry_id = log
+            .append(AgentId::Main, message_entry(message))
+            .expect("user msg")
+            .id;
         assert_eq!(entry_id, message_id, "append adopts the message id");
 
         let session_id = log.session_id().to_string();
@@ -6930,9 +6841,11 @@ mod tests {
         let mut m2 = user_text("second");
         m2.set_id(m1.id().to_string());
 
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(m1).expect("append m1");
-        let err = view.add_message(m2).expect_err("duplicate id must error");
+        log.append(AgentId::Main, message_entry(m1))
+            .expect("append m1");
+        let err = log
+            .append(AgentId::Main, message_entry(m2))
+            .expect_err("duplicate id must error");
         assert!(
             matches!(err, SessionError::InvalidAppend(_)),
             "expected InvalidAppend on a duplicate adopted id, got {err}"
@@ -6989,8 +6902,8 @@ mod tests {
             )
             .expect("verbosity change");
             {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("hi")).expect("user msg");
+                log.append(AgentId::Main, message_entry(user_text("hi")))
+                    .expect("user msg");
             }
             log.session_id().to_string()
         };
@@ -7054,8 +6967,8 @@ mod tests {
         );
 
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user msg");
         }
         assert!(stored(&persistence, &log), "stored after first punctuation");
 
@@ -7104,8 +7017,8 @@ mod tests {
         );
 
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("punctuation");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("punctuation");
         }
         let session_id = log.session_id().to_string();
         let encoded = persistence
@@ -7145,8 +7058,9 @@ mod tests {
         let mut absent = SessionLog::create(&persistence).expect("create absent log");
         absent.set_system_prompt("p".into()).expect("set sp");
         {
-            let mut view = AgentLog::main(&mut absent);
-            view.add_message(user_text("no env")).expect("user");
+            absent
+                .append(AgentId::Main, message_entry(user_text("no env")))
+                .expect("user");
         }
         assert_eq!(
             absent.state().unwrap().session_env(),
@@ -7165,8 +7079,9 @@ mod tests {
             )
             .expect("append explicit empty env");
         {
-            let mut view = AgentLog::main(&mut empty);
-            view.add_message(user_text("empty env")).expect("user");
+            empty
+                .append(AgentId::Main, message_entry(user_text("empty env")))
+                .expect("user");
         }
         assert_eq!(
             empty.state().unwrap().session_env(),
@@ -7691,8 +7606,7 @@ mod tests {
             }))
         };
         let said = |log: &mut SessionLog, agent, spent| {
-            let mut view = AgentLog::of(log, agent).expect("the agent's thread");
-            view.add_message(response(spent, StopReason::Stop))
+            log.append(agent, message_entry(response(spent, StopReason::Stop)))
                 .expect("response")
                 .id
         };
@@ -7731,22 +7645,27 @@ mod tests {
         at(30);
         // The agents waited for this message. The context a host stores
         // ahead of it does not hide that.
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(AgentMessage::internal_context("goal state".into()))
-            .expect("context");
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::internal_context("goal state".into())),
+        )
+        .expect("context");
         at(1000);
         let kept = say(&mut log, "more").expect("prompt").id;
         at(1000);
         said(&mut log, AgentId::Main, 2);
         at(1010);
         // A script ran for a second, stored what it wrote and returned.
-        let mut view = AgentLog::main(&mut log);
         let writes = [("key".to_string(), serde_json::json!(1))].into();
-        view.add_code_mode_store(writes).expect("writes");
+        log.append(AgentId::Main, LogEntryKind::CodeModeStore { writes })
+            .expect("writes");
         at(1011);
         let result = aj_models::types::ToolResultMessage::text("c", "bash", "ok", false);
-        view.add_message(AgentMessage::wire(Message::ToolResult(result)))
-            .expect("tool result");
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(Message::ToolResult(result))),
+        )
+        .expect("tool result");
         at(1012);
         // A background task ran until its notification woke the agent.
         // The user changed the model meanwhile, which says nothing about
@@ -7758,9 +7677,11 @@ mod tests {
         };
         log.append(AgentId::Main, model).expect("model change");
         at(2000);
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(AgentMessage::internal_context("goal state".into()))
-            .expect("context");
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::internal_context("goal state".into())),
+        )
+        .expect("context");
         at(3000);
         let notice = aj_agent::tool::TaskNotice {
             owner: AgentId::Main,
@@ -7772,7 +7693,8 @@ mod tests {
             status: aj_agent::tool::TaskStatus::Exited(Some(0)),
             body: "done".into(),
         };
-        view.add_message(notice.to_message()).expect("notification");
+        log.append(AgentId::Main, message_entry(notice.to_message()))
+            .expect("notification");
         at(3000);
         said(&mut log, AgentId::Main, 3);
         at(3001);
@@ -7803,8 +7725,7 @@ mod tests {
         at(5010);
         record(&mut log, "g", GoalStatus::Active);
         at(6000);
-        let mut view = AgentLog::main(&mut log);
-        view.add_message(response(3, StopReason::Error))
+        log.append(AgentId::Main, message_entry(response(3, StopReason::Error)))
             .expect("failed response");
         at(6004);
         record(&mut log, "g", GoalStatus::Complete);
@@ -8026,12 +7947,7 @@ mod tests {
             Some(&BTreeMap::new())
         );
         let forked = branch
-            .append(
-                AgentId::Main,
-                LogEntryKind::Message {
-                    message: user_text("forked"),
-                },
-            )
+            .append(AgentId::Main, message_entry(user_text("forked")))
             .unwrap();
         let resumed =
             SessionLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
@@ -8165,12 +8081,17 @@ mod tests {
             )
             .expect("append env seed");
         let first_kept = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("summarized question"))
-                .expect("old user");
-            view.add_message(assistant_text("summarized answer"))
-                .expect("old assistant");
-            view.add_message(user_text("retained question"))
+            log.append(
+                AgentId::Main,
+                message_entry(user_text("summarized question")),
+            )
+            .expect("old user");
+            log.append(
+                AgentId::Main,
+                message_entry(assistant_text("summarized answer")),
+            )
+            .expect("old assistant");
+            log.append(AgentId::Main, message_entry(user_text("retained question")))
                 .expect("first retained entry")
         };
         assert!(
@@ -8223,20 +8144,20 @@ mod tests {
                 },
             )
             .expect("append env seed");
-        let common = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("common root")).expect("common")
-        };
+        let common = log
+            .append(AgentId::Main, message_entry(user_text("common root")))
+            .expect("common");
         assert!(
             seed.seq < common.seq,
             "the branch point does not follow the env seed"
         );
-        let original_tail = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(assistant_text("original tail"))
-                .expect("original")
-                .id
-        };
+        let original_tail = log
+            .append(
+                AgentId::Main,
+                message_entry(assistant_text("original tail")),
+            )
+            .expect("original")
+            .id;
 
         let branch = log
             .fork_branch(
@@ -8403,12 +8324,7 @@ mod tests {
         let unnamed = branch.head().cloned().unwrap();
         assert_eq!(branch.all().parent_of(&unnamed), Some(&fork.id));
         let unnamed_tip = branch
-            .append(
-                AgentId::Main,
-                LogEntryKind::Message {
-                    message: user_text("unnamed branch"),
-                },
-            )
+            .append(AgentId::Main, message_entry(user_text("unnamed branch")))
             .expect("unnamed branch");
         branch
             .append_compaction(
@@ -8468,8 +8384,8 @@ mod tests {
         )
         .expect("model change");
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user msg");
         }
 
         let head = log.latest_leaf(AgentId::Main).expect("head");
@@ -8610,13 +8526,15 @@ mod tests {
             for step in steps {
                 match step {
                     User => {
-                        let mut view = AgentLog::main(&mut log);
-                        view.add_message(user_text("hi")).expect("user");
+                        log.append(AgentId::Main, message_entry(user_text("hi")))
+                            .expect("user");
                     }
                     Assistant(provider, model_id) => {
-                        let mut view = AgentLog::main(&mut log);
-                        view.add_message(assistant_from(provider, model_id))
-                            .expect("assistant");
+                        log.append(
+                            AgentId::Main,
+                            message_entry(assistant_from(provider, model_id)),
+                        )
+                        .expect("assistant");
                     }
                     ModelChange(provider, model_id) => {
                         let change = LogEntryKind::ModelChange {
@@ -8648,13 +8566,12 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("u")
+            .id;
         let sub_id = {
-            let mut view = AgentLog::sub(&mut log, user_id, 1);
-            view.add_message(user_text("subtask"))
+            log.start_run(1, user_id, message_entry(user_text("subtask")))
                 .expect("sub prompt")
                 .id
         };
@@ -8720,8 +8637,9 @@ mod tests {
         let user_id = {
             let head = log.latest_leaf(AgentId::Main);
             assert_eq!(head.as_ref(), Some(&mc_id));
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user msg").id
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user msg")
+                .id
         };
         let all = log.all();
         let user_entry = all.get(&user_id).expect("entry exists");
@@ -8747,10 +8665,10 @@ mod tests {
         let session_id = {
             let mut log = SessionLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".into()).expect("set sp");
-            let user_id = {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("hi")).expect("u").id
-            };
+            let user_id = log
+                .append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("u")
+                .id;
             log.append_subagent_spawn(
                 1,
                 user_id,
@@ -8763,9 +8681,12 @@ mod tests {
             )
             .expect("spawn entry");
             {
-                let sub_head = log.latest_leaf(AgentId::Sub(1)).expect("sub leaf");
-                let mut view = AgentLog::sub(&mut log, sub_head, 1);
-                view.add_message(user_text("subtask")).expect("sub prompt");
+                assert!(
+                    log.latest_leaf(AgentId::Sub(1)).is_some(),
+                    "spawn has a thread"
+                );
+                log.append(AgentId::Sub(1), message_entry(user_text("subtask")))
+                    .expect("sub prompt");
             }
             log.session_id().to_string()
         };
@@ -8811,10 +8732,10 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("u")
+            .id;
         log.append_subagent_spawn(
             1,
             user_id,
@@ -8849,11 +8770,15 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u");
-            view.add_message(assistant_text("hello")).expect("a");
-            view.add_message(tool_result("tu-1", "ping", "ok"))
-                .expect("tr");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("u");
+            log.append(AgentId::Main, message_entry(assistant_text("hello")))
+                .expect("a");
+            log.append(
+                AgentId::Main,
+                message_entry(tool_result("tu-1", "ping", "ok")),
+            )
+            .expect("tr");
         }
         let head = log.latest_leaf(AgentId::Main).expect("head exists");
         let convo = log.all().linearize(&head, AgentId::Main);
@@ -8873,10 +8798,18 @@ mod tests {
             log.set_system_prompt("p".into()).expect("set sp");
 
             let (first_kept, retained_user) = {
-                let mut view = AgentLog::main(&mut log);
-                let retained = view.add_message(user_text("one")).expect("u1").id;
-                view.add_message(assistant_text("a1")).expect("a1");
-                (view.add_message(user_text("two")).expect("u2").id, retained)
+                let retained = log
+                    .append(AgentId::Main, message_entry(user_text("one")))
+                    .expect("u1")
+                    .id;
+                log.append(AgentId::Main, message_entry(assistant_text("a1")))
+                    .expect("a1");
+                (
+                    log.append(AgentId::Main, message_entry(user_text("two")))
+                        .expect("u2")
+                        .id,
+                    retained,
+                )
             };
 
             let details = crate::compaction::CompactionDetails {
@@ -8957,8 +8890,8 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u");
+            log.append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("u");
         }
         let err = log
             .append_compaction(
@@ -8980,8 +8913,8 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).unwrap();
-        let endpoint = AgentLog::main(&mut log)
-            .add_message(user_text("parent context"))
+        let endpoint = log
+            .append(AgentId::Main, message_entry(user_text("parent context")))
             .unwrap()
             .id;
         log.append_subagent_spawn(
@@ -8995,8 +8928,8 @@ mod tests {
             true,
         )
         .unwrap();
-        let later = AgentLog::main(&mut log)
-            .add_message(user_text("later parent work"))
+        let later = log
+            .append(AgentId::Main, message_entry(user_text("later parent work")))
             .unwrap()
             .id;
         let before = fingerprint(&log);
@@ -9027,10 +8960,18 @@ mod tests {
         let mut log = SessionLog::create(&persistence).unwrap();
         log.set_system_prompt("p".into()).unwrap();
         let (original, assistant, kept) = {
-            let mut view = AgentLog::main(&mut log);
-            let original = view.add_message(user_text("ORIGINAL")).unwrap().id;
-            let assistant = view.add_message(assistant_text("WORK")).unwrap().id;
-            let kept = view.add_message(user_text("TAIL")).unwrap().id;
+            let original = log
+                .append(AgentId::Main, message_entry(user_text("ORIGINAL")))
+                .unwrap()
+                .id;
+            let assistant = log
+                .append(AgentId::Main, message_entry(assistant_text("WORK")))
+                .unwrap()
+                .id;
+            let kept = log
+                .append(AgentId::Main, message_entry(user_text("TAIL")))
+                .unwrap()
+                .id;
             (original, assistant, kept)
         };
         let sibling = log
@@ -9111,11 +9052,15 @@ mod tests {
         log.set_system_prompt("p".into()).expect("set sp");
 
         let kept_user = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("old one")).expect("u1");
-            view.add_message(assistant_text("old reply")).expect("a1");
-            let kept = view.add_message(user_text("kept question")).expect("u2");
-            view.add_message(assistant_text("kept reply")).expect("a2");
+            log.append(AgentId::Main, message_entry(user_text("old one")))
+                .expect("u1");
+            log.append(AgentId::Main, message_entry(assistant_text("old reply")))
+                .expect("a1");
+            let kept = log
+                .append(AgentId::Main, message_entry(user_text("kept question")))
+                .expect("u2");
+            log.append(AgentId::Main, message_entry(assistant_text("kept reply")))
+                .expect("a2");
             kept.id
         };
 
@@ -9176,23 +9121,28 @@ mod tests {
         let content = "retained model-facing result\n".repeat(40);
         let body = format!("{content}\n");
         let first_kept = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("old request"))
+            log.append(AgentId::Main, message_entry(user_text("old request")))
                 .expect("old user");
-            view.add_message(assistant_text("old reply"))
+            log.append(AgentId::Main, message_entry(assistant_text("old reply")))
                 .expect("old assistant");
-            let first_kept = view
-                .add_message(user_text("retained request"))
+            let first_kept = log
+                .append(AgentId::Main, message_entry(user_text("retained request")))
                 .expect("retained user");
-            view.add_message(assistant_tool_use("tu-1", "read_file"))
-                .expect("retained assistant");
-            view.add_message(detailed_text_tool_result(
-                "tu-1",
-                "read_file",
-                &content,
-                "read_file retained.txt",
-                &body,
-            ))
+            log.append(
+                AgentId::Main,
+                message_entry(assistant_tool_use("tu-1", "read_file")),
+            )
+            .expect("retained assistant");
+            log.append(
+                AgentId::Main,
+                message_entry(detailed_text_tool_result(
+                    "tu-1",
+                    "read_file",
+                    &content,
+                    "read_file retained.txt",
+                    &body,
+                )),
+            )
             .expect("retained tool result");
             first_kept.id
         };
@@ -9296,17 +9246,17 @@ mod tests {
         assert_eq!((log.last_seq(), log.len()), (0, 5));
         let mut refs = Vec::new();
 
-        let user = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("user message")
-        };
+        let user = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("user message");
         assert_eq!(log.last_seq(), user.seq);
         refs.push(user.clone());
-        let assistant = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(assistant_tool_use("tu-1", "ping"))
-                .expect("assistant message")
-        };
+        let assistant = log
+            .append(
+                AgentId::Main,
+                message_entry(assistant_tool_use("tu-1", "ping")),
+            )
+            .expect("assistant message");
         refs.push(assistant.clone());
         let spawn = log
             .append_subagent_spawn(
@@ -9335,13 +9285,8 @@ mod tests {
             .expect("compaction"),
         );
         refs.push(
-            log.append(
-                AgentId::Sub(1),
-                LogEntryKind::Message {
-                    message: user_text("subtask"),
-                },
-            )
-            .expect("raw append"),
+            log.append(AgentId::Sub(1), message_entry(user_text("subtask")))
+                .expect("raw append"),
         );
 
         // The draft's entries were stored with the first message, in the
@@ -9376,15 +9321,12 @@ mod tests {
             let mut log = SessionLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string())
                 .expect("system prompt");
-            let user = {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("hi")).expect("user message")
-            };
-            let assistant = {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(assistant_text("ho"))
-                    .expect("assistant message")
-            };
+            let user = log
+                .append(AgentId::Main, message_entry(user_text("hi")))
+                .expect("user message");
+            let assistant = log
+                .append(AgentId::Main, message_entry(assistant_text("ho")))
+                .expect("assistant message");
             log.append_subagent_spawn(
                 1,
                 assistant.id.clone(),
@@ -9435,10 +9377,9 @@ mod tests {
             // The snapshot is a value: appends to the log after it was taken
             // are invisible to it, which is what lets a projection run
             // outside the log lock.
-            let later = {
-                let mut view = AgentLog::main(&mut log);
-                view.add_message(user_text("later")).expect("later message")
-            };
+            let later = log
+                .append(AgentId::Main, message_entry(user_text("later")))
+                .expect("later message");
             assert_eq!(snapshot.last_seq(), 4);
             assert_eq!(log.last_seq(), 5);
             assert!(snapshot.entries_in_order().get(4).is_none());
@@ -9492,10 +9433,9 @@ mod tests {
 
         let mut ids = std::collections::HashSet::new();
         {
-            let mut view = AgentLog::main(&mut log);
             for i in 0..200 {
-                let id = view
-                    .add_message(user_text(&format!("m{i}")))
+                let id = log
+                    .append(AgentId::Main, message_entry(user_text(&format!("m{i}"))))
                     .expect("append message")
                     .id;
                 assert!(ids.insert(id), "minted a duplicate id");
@@ -9513,18 +9453,19 @@ mod tests {
         // A fresh log has no main-thread head; the system prompt is meta.
         assert!(log.head().is_none());
 
-        let u1 = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u1").id
-        };
+        let u1 = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("u1")
+            .id;
         assert_eq!(log.head(), Some(&u1), "user append advances the head");
 
-        let a1 = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(assistant_tool_use("tu-1", "agent"))
-                .expect("a1")
-                .id
-        };
+        let a1 = log
+            .append(
+                AgentId::Main,
+                message_entry(assistant_tool_use("tu-1", "agent")),
+            )
+            .expect("a1")
+            .id;
         assert_eq!(log.head(), Some(&a1));
 
         // A sub-agent spawn and its messages must not touch the head.
@@ -9542,10 +9483,12 @@ mod tests {
             .expect("spawn")
             .id;
         assert_eq!(log.head(), Some(&a1), "sub-agent spawn leaves the head");
+        assert_eq!(log.latest_leaf(AgentId::Sub(1)), Some(spawn));
         {
-            let mut view = AgentLog::sub(&mut log, spawn, 1);
-            view.add_message(user_text("subtask")).expect("sub u");
-            view.add_message(assistant_text("sub done")).expect("sub a");
+            log.append(AgentId::Sub(1), message_entry(user_text("subtask")))
+                .expect("sub u");
+            log.append(AgentId::Sub(1), message_entry(assistant_text("sub done")))
+                .expect("sub a");
         }
         assert_eq!(
             log.head(),
@@ -9563,10 +9506,12 @@ mod tests {
             let mut log = SessionLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string()).expect("set sp");
             let (u1, tail) = {
-                let mut view = AgentLog::main(&mut log);
-                let u1 = view.add_message(user_text("first")).expect("u1").id;
-                let tail = view
-                    .add_message(assistant_text("first reply"))
+                let u1 = log
+                    .append(AgentId::Main, message_entry(user_text("first")))
+                    .expect("u1")
+                    .id;
+                let tail = log
+                    .append(AgentId::Main, message_entry(assistant_text("first reply")))
                     .expect("tail")
                     .id;
                 (u1, tail)
@@ -9606,10 +9551,10 @@ mod tests {
         let mut log = SessionLog::create(&persistence).expect("create log");
         let sp = log.set_system_prompt("p".to_string()).expect("set sp").id;
 
-        let user_id = {
-            let mut view = AgentLog::main(&mut log);
-            view.add_message(user_text("hi")).expect("u").id
-        };
+        let user_id = log
+            .append(AgentId::Main, message_entry(user_text("hi")))
+            .expect("u")
+            .id;
         let spawn = log
             .append_subagent_spawn(
                 1,
@@ -9623,10 +9568,10 @@ mod tests {
             )
             .expect("spawn")
             .id;
-        let sub_msg = {
-            let mut view = AgentLog::sub(&mut log, spawn.clone(), 1);
-            view.add_message(user_text("subtask")).expect("sub u").id
-        };
+        let sub_msg = log
+            .append(AgentId::Sub(1), message_entry(user_text("subtask")))
+            .expect("sub u")
+            .id;
 
         for at in [&user_id, &sp] {
             log.fork_branch(
@@ -9664,9 +9609,14 @@ mod tests {
             let mut log = SessionLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string()).expect("set sp");
             let (u1, u2) = {
-                let mut view = AgentLog::main(&mut log);
-                let u1 = view.add_message(user_text("one")).expect("u1").id;
-                let u2 = view.add_message(user_text("two")).expect("u2").id;
+                let u1 = log
+                    .append(AgentId::Main, message_entry(user_text("one")))
+                    .expect("u1")
+                    .id;
+                let u2 = log
+                    .append(AgentId::Main, message_entry(user_text("two")))
+                    .expect("u2")
+                    .id;
                 (u1, u2)
             };
             (log.session_id().to_string(), u1, u2)

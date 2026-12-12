@@ -262,6 +262,7 @@ impl SessionStats {
 
 #[cfg(test)]
 mod tests {
+    use crate::log::test_support::message_entry;
     use std::collections::BTreeMap;
 
     use aj_agent::events::{AgentId, AgentSettings};
@@ -272,7 +273,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::log::{AgentLog, LogEntryKind, SessionLog, SessionSettings};
+    use crate::log::{LogEntryKind, SessionLog, SessionSettings};
     use crate::persistence::ProjectSessions;
 
     fn text(body: &str) -> TextContent {
@@ -332,22 +333,37 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).unwrap();
 
-        let mut head = AgentLog::main(&mut log);
-        head.add_message(AgentMessage::wire(user("hi"))).unwrap();
-        head.add_message(AgentMessage::wire(assistant_with_calls(&[
-            "read_file",
-            "read_file",
-            "Bash",
-        ])))
+        log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
+            .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(assistant_with_calls(&[
+                "read_file",
+                "read_file",
+                "Bash",
+            ]))),
+        )
         .unwrap();
-        head.add_message(AgentMessage::wire(tool_result("call-0", "read_file")))
-            .unwrap();
-        head.add_message(AgentMessage::wire(tool_result("call-1", "read_file")))
-            .unwrap();
-        head.add_message(AgentMessage::wire(tool_result("call-2", "Bash")))
-            .unwrap();
-        head.add_message(AgentMessage::wire(assistant_with_calls(&["read_file"])))
-            .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(tool_result("call-0", "read_file"))),
+        )
+        .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(tool_result("call-1", "read_file"))),
+        )
+        .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(tool_result("call-2", "Bash"))),
+        )
+        .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(assistant_with_calls(&["read_file"]))),
+        )
+        .unwrap();
 
         let stats = log.stats().unwrap();
         assert_eq!(stats.user_messages, 1);
@@ -415,9 +431,11 @@ mod tests {
         assert_eq!(log.stats().unwrap().session_env, Some(expected.clone()));
         // The first message stores the session, so the head has stored
         // entries to move to.
-        AgentLog::main(&mut log)
-            .add_message(AgentMessage::wire(user("hello")))
-            .expect("message");
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(user("hello"))),
+        )
+        .expect("message");
         assert_eq!(log.stats().unwrap().session_env, Some(expected.clone()));
         let stats = log
             .branch_read_at(&root.id)
@@ -517,11 +535,14 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).unwrap();
         let first_kept = {
-            let mut head = AgentLog::main(&mut log);
-            head.add_message(AgentMessage::wire(user("hi"))).unwrap();
-            head.add_message(AgentMessage::wire(assistant_with_usage(100, 50, 0.10)))
-                .unwrap()
-                .id
+            log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
+                .unwrap();
+            log.append(
+                AgentId::Main,
+                message_entry(AgentMessage::wire(assistant_with_usage(100, 50, 0.10))),
+            )
+            .unwrap()
+            .id
         };
         log.append_compaction(
             AgentId::Main,
@@ -616,10 +637,13 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).unwrap();
 
-        let mut head = AgentLog::main(&mut log);
-        head.add_message(AgentMessage::wire(user("hi"))).unwrap();
-        head.add_message(AgentMessage::wire(assistant_with_usage(100, 50, 0.10)))
+        log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
             .unwrap();
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(assistant_with_usage(100, 50, 0.10))),
+        )
+        .unwrap();
         let mut second = Usage {
             input: 200,
             output: 80,
@@ -627,11 +651,14 @@ mod tests {
             ..Usage::default()
         };
         second.cost.total = 0.25;
-        head.add_message(AgentMessage::wire(assistant_for(
-            "anthropic",
-            "claude-test",
-            second,
-        )))
+        log.append(
+            AgentId::Main,
+            message_entry(AgentMessage::wire(assistant_for(
+                "anthropic",
+                "claude-test",
+                second,
+            ))),
+        )
         .unwrap();
 
         let stats = log.stats().unwrap();
@@ -653,9 +680,7 @@ mod tests {
         let root = log
             .append(
                 AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(user("root")),
-                },
+                message_entry(AgentMessage::wire(user("root"))),
             )
             .unwrap()
             .id;
@@ -664,24 +689,20 @@ mod tests {
         // the file-level buckets even though settings follows another head.
         log.append(
             AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for(
-                    "anthropic",
-                    "high",
-                    measured_usage([0, 20, 30, 50], [0.0, 1.0, 1.0, 3.0, 5.0]),
-                )),
-            },
+            message_entry(AgentMessage::wire(assistant_for(
+                "anthropic",
+                "high",
+                measured_usage([0, 20, 30, 50], [0.0, 1.0, 1.0, 3.0, 5.0]),
+            ))),
         )
         .unwrap();
         log.append(
             AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(assistant_for(
-                    "beta",
-                    "high",
-                    measured_usage([100, 100, 100, 100], [0.1, 0.2, 0.3, 1.4, 2.0]),
-                )),
-            },
+            message_entry(AgentMessage::wire(assistant_for(
+                "beta",
+                "high",
+                measured_usage([100, 100, 100, 100], [0.1, 0.2, 0.3, 1.4, 2.0]),
+            ))),
         )
         .unwrap();
 
@@ -702,51 +723,43 @@ mod tests {
         branch
             .append(
                 AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(assistant_for(
-                        "anthropic",
-                        "high",
-                        Usage::default(),
-                    )),
-                },
+                message_entry(AgentMessage::wire(assistant_for(
+                    "anthropic",
+                    "high",
+                    Usage::default(),
+                ))),
             )
             .unwrap();
         branch
             .append(
                 AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(assistant_for_account(
-                        "anthropic",
-                        "high",
-                        Some("personal"),
-                        measured_usage([10, 20, 30, 40], [0.4, 0.6, 1.0, 2.0, 4.0]),
-                    )),
-                },
+                message_entry(AgentMessage::wire(assistant_for_account(
+                    "anthropic",
+                    "high",
+                    Some("personal"),
+                    measured_usage([10, 20, 30, 40], [0.4, 0.6, 1.0, 2.0, 4.0]),
+                ))),
             )
             .unwrap();
         branch
             .append(
                 AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(assistant_for_account(
-                        "anthropic",
-                        "high",
-                        Some("work"),
-                        measured_usage([20, 20, 20, 20], [0.3, 0.5, 0.7, 1.5, 3.0]),
-                    )),
-                },
+                message_entry(AgentMessage::wire(assistant_for_account(
+                    "anthropic",
+                    "high",
+                    Some("work"),
+                    measured_usage([20, 20, 20, 20], [0.3, 0.5, 0.7, 1.5, 3.0]),
+                ))),
             )
             .unwrap();
         let active_head = branch
             .append(
                 AgentId::Main,
-                LogEntryKind::Message {
-                    message: AgentMessage::wire(assistant_for(
-                        "alpha",
-                        "tie-a",
-                        measured_usage([75, 75, 75, 75], [0.2, 0.4, 0.6, 0.8, 2.0]),
-                    )),
-                },
+                message_entry(AgentMessage::wire(assistant_for(
+                    "alpha",
+                    "tie-a",
+                    measured_usage([75, 75, 75, 75], [0.2, 0.4, 0.6, 0.8, 2.0]),
+                ))),
             )
             .unwrap()
             .id;
@@ -922,14 +935,16 @@ mod tests {
         ] {
             let mut usage = measured_usage(tokens, cost);
             usage.served_speed = speed.map(str::to_string);
-            AgentLog::main(&mut log)
-                .add_message(AgentMessage::wire(assistant_for_account(
+            log.append(
+                AgentId::Main,
+                message_entry(AgentMessage::wire(assistant_for_account(
                     "provider",
                     "model",
                     Some("work"),
                     usage,
-                )))
-                .unwrap();
+                ))),
+            )
+            .unwrap();
         }
         let id = log.session_id().to_string();
         let stored_speeds: Vec<_> = persistence

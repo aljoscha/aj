@@ -2,14 +2,14 @@
 //! publishes about it, and the channel its driver takes requests on.
 //!
 //! **Lock ordering.** The session log's async mutex is the outer
-//! lock, [`LiveSession::status`] the inner one. Anything that needs both
-//! takes the log first (an attach, a head switch), and nothing takes the
+//! lock, [`ThreadRuntime::status`] the inner one. Anything that needs both
+//! takes the log first (for example, an attach), and nothing takes the
 //! log lock while holding `status`. `status` is a std mutex precisely so
 //! it cannot be held across an await, which is what keeps that rule
 //! mechanical rather than a discipline.
 //!
 //! `status` is also what serializes the session's `state` publishers
-//! against each other, see [`LiveSession::publish_state`].
+//! against each other, see [`ThreadRuntime::publish_state`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
@@ -49,10 +49,15 @@ pub(crate) enum Request {
     Wake {
         reply: oneshot::Sender<Result<CommandOutcome, HostError>>,
     },
-    /// Stop the session as a host that died stops it: close it for
-    /// writing, abort its turns, let its task drivers go. The driver
-    /// returns afterwards, which is what releases the session lock.
+    /// Stop this runtime's turns and task drivers. The session owner alone
+    /// closes the shared writer and controls its advisory lock.
     Shutdown,
+    /// Fence commands already queued before session shutdown. The owner waits
+    /// for every runtime's fence before closing their shared writer.
+    Drain {
+        reply: oneshot::Sender<()>,
+        closed: tokio_util::sync::CancellationToken,
+    },
     /// Wind down and return, but only if the session is [`releasable`] and
     /// the store holds it, so there is something to open again.
     ///
@@ -67,25 +72,22 @@ pub(crate) enum Request {
 
 /// What a driver answers a [`Request::Release`] with.
 pub(crate) enum ReleaseOutcome {
-    /// The session was releasable. The driver has wound down and is returning,
-    /// which is what releases the session's advisory lock.
+    /// This runtime has wound down and is returning. Siblings stay live.
     Released,
-    /// The session was not releasable. It stays live and keeps its lock.
+    /// This runtime is still needed and stays live.
     Declined,
 }
 
-/// The per-session state the host publishes, readable without awaiting.
+/// The per-thread state the host publishes, readable without awaiting.
 ///
 /// This is exactly what a `state` frame carries plus what an attach and
 /// the session list need. The driver is its single writer, everyone else
 /// reads. Keeping it here rather than asking the driver is what lets an
 /// attach and a list build run without a round trip through a task that
 /// may be mid-turn.
-pub(crate) struct SessionStatus {
-    /// The Main thread this runtime owns. None only until its initial draft commits.
-    pub(crate) thread: Option<i64>,
-    /// Opaque token minted per materialization and replaced on a head
-    /// switch. Never persisted, so a host restart invalidates every cursor.
+pub(crate) struct ThreadStatus {
+    /// Opaque identity of this runtime incarnation. Unchanged when a draft
+    /// gains its durable thread ID. Reopening mints a fresh epoch.
     pub(crate) epoch: String,
     /// The highest durable position this host has **published** a frame for.
     ///
@@ -100,10 +102,10 @@ pub(crate) struct SessionStatus {
     pub(crate) working: bool,
     /// The sub-agents with a turn in flight and those with an unfinished
     /// foreground assignment, as last published (see
-    /// [`LiveSession::publish_state`]).
+    /// [`ThreadRuntime::publish_state`]).
     pub(crate) sub_agents: aj_wire::LiveSubAgents,
     /// The task notifications that wait for each agent, as last published
-    /// (see [`LiveSession::publish_state`]).
+    /// (see [`ThreadRuntime::publish_state`]).
     pub(crate) task_notifications: Vec<aj_wire::WaitingNotifications>,
     /// The notice a session that is not stored yet opens with, from the
     /// `Context` entry of its draft. `None` from the first commit on:
@@ -141,11 +143,11 @@ pub(crate) struct SessionStatus {
     pub(crate) last_work: Instant,
 }
 
-impl SessionStatus {
+impl ThreadStatus {
     /// The `state` frame this status describes.
-    fn frame(&self, session: &str) -> Frame {
+    fn frame(&self, session: &str, thread: Option<i64>) -> Frame {
         Frame::State {
-            thread: self.thread,
+            thread,
             session: session.to_string(),
             epoch: self.epoch.clone(),
             opens_block: false,
@@ -172,20 +174,20 @@ pub(crate) fn settings_of(
     (run.main.settings(), Some(run.oracle.settings()))
 }
 
-/// A session the host holds live.
-pub(crate) struct LiveSession {
+/// One thread runtime, including an original-session draft before its first commit.
+pub(crate) struct ThreadRuntime {
     pub(crate) core: SessionCore,
-    status: StdMutex<SessionStatus>,
+    status: StdMutex<ThreadStatus>,
     requests: UnboundedSender<Request>,
     /// Set before shutdown is queued, so work becoming ready behind an
     /// in-flight command cannot start another turn while the request waits.
     draining: AtomicBool,
 }
 
-impl LiveSession {
+impl ThreadRuntime {
     pub(crate) fn new(
         core: SessionCore,
-        status: SessionStatus,
+        status: ThreadStatus,
         requests: UnboundedSender<Request>,
     ) -> Self {
         Self {
@@ -247,7 +249,7 @@ impl LiveSession {
 
     /// The published status. Never hold this across an await, and never
     /// take the log lock while holding it (see the module docs).
-    pub(crate) fn status(&self) -> MutexGuard<'_, SessionStatus> {
+    pub(crate) fn status(&self) -> MutexGuard<'_, ThreadStatus> {
         self.status.lock().expect("session status mutex poisoned")
     }
 
@@ -288,9 +290,8 @@ impl LiveSession {
     pub(crate) fn publish_state(
         &self,
         fanout: &Fanout,
-        update: impl FnOnce(&mut SessionStatus) -> bool,
+        update: impl FnOnce(&mut ThreadStatus) -> bool,
     ) {
-        self.publish_binding(fanout);
         let mut status = self.status();
         let live = self.live_subs();
         let waiting = self.waiting_notifications();
@@ -298,24 +299,7 @@ impl LiveSession {
         status.sub_agents = live;
         status.task_notifications = waiting;
         if update(&mut status) || moved {
-            fanout.publish(status.frame(self.id()));
-        }
-    }
-
-    /// Promote the initial subscription before emitting any frame with its
-    /// permanent ID, including announcements that precede the first entry.
-    pub(crate) fn publish_binding(&self, fanout: &Fanout) {
-        let Some(thread) = self.core.journal.id() else {
-            return;
-        };
-        let promoted = {
-            let mut status = self.status();
-            let promoted = status.thread.is_none();
-            status.thread = Some(thread);
-            promoted
-        };
-        if promoted {
-            fanout.promote_draft(self.id(), thread);
+            fanout.publish(status.frame(self.id(), self.thread()));
         }
     }
 
@@ -354,20 +338,21 @@ impl LiveSession {
     }
 }
 
-/// Whether `session` is releasable: nothing running, no pending input, no
-/// undelivered task notification, nobody attached.
+/// Whether this runtime can retire: no work, goal, pending input or
+/// undelivered task notification, and no attachment to this incarnation.
 ///
 /// Pending inputs and task notifications hold a session live: they are
 /// stored, but only a host of the session delivers them, and the next one
 /// starts no turn for them by itself. Attachment is the retention signal, so a
-/// client that keeps a session attached keeps its lock, deliberately.
+/// client that keeps a thread attached retains that runtime and its session
+/// writer. Unresolved attachments conservatively retain the session's runtimes.
 ///
 /// Read off the published status, the session's store and its registries, so the
 /// host's sweeper and the session's driver can both ask it. The driver's
 /// answer is the one that decides, not because it knows more but because of
 /// when it asks (see [`Request::Release`]). The driver also adds the one
 /// condition this cannot see, that the store holds the session.
-pub(crate) fn releasable(session: &LiveSession, fanout: &Fanout) -> bool {
+pub(crate) fn releasable(session: &ThreadRuntime, fanout: &Fanout) -> bool {
     {
         let status = session.status();
         if status.working
@@ -393,5 +378,5 @@ pub(crate) fn releasable(session: &LiveSession, fanout: &Fanout) -> bool {
         .snapshot()
         .into_iter()
         .any(|task| task.status == aj_agent::tool::TaskStatus::Running);
-    !running && !fanout.attached(session.id())
+    !running && !fanout.attached_runtime(session.id(), &session.status().epoch)
 }

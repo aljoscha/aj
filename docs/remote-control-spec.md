@@ -71,15 +71,19 @@ and what an open settles.
 The host's own terminal and the network server use the same attachment
 interface and the same commands.
 
-- **Lifecycle.** A session is opened on demand, by an attach or a command
-  that names a session the store holds, and closed on shutdown. A live
-  session that is quiescent (no turn in flight, no running task, no input)
-  and has no attached client is released after an idle grace period: its
-  lock is released and its epoch ends. The next attach or command opens it
-  again with a fresh epoch and a block that starts afresh. Only stored
-  state survives a release, as on a restart. Attachment is the retention
-  signal (section 8.2). A created session that stores nothing yet is
-  exempt and stays live for the host's lifetime.
+- **Lifecycle.** Thread runtimes open on demand, by an attach or a command.
+  A stored thread with no turn, running task, active goal, pending input or
+  undelivered notification, and no attached client, is released after an idle
+  grace period. Main follows the same rule as every other thread. Release
+  ends only that runtime's epoch. Siblings keep their runtimes and epochs.
+  The next attach or command rebuilds the released thread from storage with
+  a fresh epoch and a block that starts afresh. Only stored state survives.
+  The session owns the shared writer and advisory lock until its last runtime
+  ends. An opening attachment counts as use while its target is resolved.
+  Attachment is the retention signal (section 8.2). An unsaved original-session
+  draft cannot be reconstructed from storage and stays live for the host's
+  lifetime. Shutdown drains commands already queued on every thread, then
+  closes the shared writer before stopping their running work.
 - **Single-writer safety.** Opening a session takes an advisory lock (a
   file in the `locks/` directory beside the host's `host-id` file) before
   anything reads or settles it, so a refused open has not touched the
@@ -586,9 +590,12 @@ client showed stays.
 The host serves a block from the store. A block holds nothing committed
 after the position its `caught_up` names, and a commit after that
 position is an `entries` frame that follows the block. So within a
-connection no entry is missed and none is given twice. Reliable-transient frames in flight at attach
-time arrive after `caught_up`. Lossy frames in flight at attach time are
-**dropped**.
+connection no entry is missed and none is given twice. Once the attachment binds to its runtime, reliable-transient frames arrive
+behind its block, after `caught_up`. Lossy frames during backfill are
+**dropped**. Before binding, the pending attachment retains the session and
+receives session-wide failures, but no runtime frames. Each subscription
+keeps its own backfill boundary and delivery phase across the draft's first
+commit. Learning a durable thread ID does not replace the subscription.
 
 A draft's entries (a new session, or a new branch, before its first
 durable action) are not committed and are not sent, and nothing else of

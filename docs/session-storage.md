@@ -268,6 +268,12 @@ A fork is a new Main thread, even at an existing thread's tip. Its first
 prompt or goal is committed with that thread. A fork starts unnamed and can
 be named after creation. Naming a session draft creates nothing in the store.
 
+The host owns the session's writer and advisory lock independently of its
+thread runtimes. Any idle, unattached stored runtime can retire, including
+original Main, without closing the writer or stopping siblings. Its next
+open reconstructs it from storage. An unsaved draft cannot retire this way.
+The last runtime's departure releases the session owner and its lock.
+
 ## What an open settles
 
 Every exit of a host looks the same to the store, so there is one way back
@@ -276,7 +282,7 @@ session's tasks and releases its lock, without waiting for what it stops.
 The closed session refuses whatever that work still tries to write, so
 nothing is written once another host can take the lock.
 
-An open writes what settles the session, in this order:
+Opening a thread settles its own state, in this order:
 
 1. A goal that was being pursued is paused. It is the first write, so
    nothing the open stores counts towards the goal's usage.

@@ -3942,6 +3942,363 @@ async fn an_idle_unattached_session_is_released() {
     harness.host.shutdown().await;
 }
 
+/// Observe the production sweeper through its directory publication, without
+/// opening either runtime as part of the measurement.
+async fn until_only_thread_released(
+    stream: &mut Attachment,
+    retired: &ThreadAddress,
+    retained: &ThreadAddress,
+) {
+    frames_until(stream, "one thread to retire while its sibling stays live", |frame| {
+        matches!(frame, Frame::List { sessions, .. } if sessions.iter().any(|session|
+            session.id == retired.session
+                && session.threads.iter().any(|thread| thread.id == retired.thread && !thread.live)
+                && session.threads.iter().any(|thread| thread.id == retained.thread && thread.live)))
+    }).await;
+}
+
+/// Neither original Main nor a fork owns the shared writer's lifetime. Each
+/// can retire and reopen without restarting or preventing writes by a sibling.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: independent thread idle-retention windows"
+)]
+async fn main_and_fork_runtimes_retire_and_reopen_independently() {
+    for retire_main in [true, false] {
+        let harness = Harness::with_idle_grace(
+            vec![
+                finalized_text_message("shared answer"),
+                finalized_text_message("fork answer"),
+                finalized_text_message("survivor can still write"),
+            ],
+            IDLE_GRACE,
+        );
+        let session = harness.create().await;
+        let mut main_client = Client::attach(&harness.host, &session).await;
+        harness.prompt(&session, "shared question").await;
+        main_client.pump_until_idle().await;
+        let main = branch_address(&harness.host, &session).await;
+        let fork = fork_with_prompt(
+            &harness.host,
+            &main,
+            ForkPoint::Entry(assistant_entry(&main_client.applied).unwrap().1),
+            Default::default(),
+            "fork question",
+        )
+        .await;
+        let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+        if fork_client.client.working() {
+            fork_client.pump_until_idle().await;
+        }
+        let live = summary(&harness.host, &session).await.unwrap();
+        assert_eq!(
+            live.threads.len(),
+            2,
+            "the fixture holds two distinct threads"
+        );
+        assert!(live.threads.iter().all(|thread| thread.live));
+        let (retired, retained, retiring, mut survivor) = if retire_main {
+            (&main, &fork, main_client, fork_client)
+        } else {
+            (&fork, &main, fork_client, main_client)
+        };
+        let before = retiring.canonical();
+        let retired_epoch = epoch_of(&retiring.applied);
+        let survivor_epoch = epoch_of(&survivor.applied);
+        let stored_before = harness.stored(&session);
+        drop(retiring);
+
+        until_only_thread_released(&mut survivor.stream, retired, retained).await;
+        assert_eq!(
+            summary(&harness.host, &session)
+                .await
+                .unwrap()
+                .last_activity,
+            live.last_activity,
+            "retirement must not move session activity backwards",
+        );
+        assert_eq!(
+            harness.stored(&session),
+            stored_before,
+            "retirement writes nothing"
+        );
+        assert!(
+            SessionLock::try_acquire(&harness.persistence, &session, "rival")
+                .unwrap()
+                .is_none(),
+            "a surviving runtime retains the session's writer lock"
+        );
+
+        branch_prompt(&harness.host, retained, "write after sibling retirement").await;
+        let response = survivor.pump_until_idle().await;
+        assert!(assistant_text(&response).contains("survivor can still write"));
+        assert_eq!(
+            epoch_of(&response),
+            survivor_epoch,
+            "the survivor did not restart"
+        );
+
+        let reopened = Client::attach_branch(&harness.host, retired).await;
+        assert_ne!(
+            epoch_of(&reopened.applied),
+            retired_epoch,
+            "the retired runtime was reconstructed"
+        );
+        assert_canonical_eq(
+            &reopened.canonical(),
+            &before,
+            "reopening preserves this thread's view",
+        );
+        assert!(
+            summary(&harness.host, &session)
+                .await
+                .unwrap()
+                .threads
+                .iter()
+                .all(|thread| thread.live)
+        );
+        drop((reopened, survivor));
+        until_released(&harness.host, &session).await;
+        let lock = SessionLock::try_acquire(&harness.persistence, &session, "rival")
+            .unwrap()
+            .expect("the final runtime releases the session writer");
+        drop(lock);
+        harness.host.shutdown().await;
+    }
+}
+
+/// The session owner waits for commands already queued on every sibling before
+/// sealing their one writer. A faster driver must not close it under another.
+#[tokio::test]
+async fn shutdown_drains_both_threads_commands_before_closing_the_shared_writer() {
+    let harness = Harness::new(vec![
+        finalized_text_message("shared answer"),
+        finalized_text_message("fork answer"),
+    ]);
+    let session = harness.create().await;
+    let mut main_client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "shared question").await;
+    main_client.pump_until_idle().await;
+    let main = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &main,
+        ForkPoint::Entry(assistant_entry(&main_client.applied).unwrap().1),
+        Default::default(),
+        "fork question",
+    )
+    .await;
+    let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+    if fork_client.client.working() {
+        fork_client.pump_until_idle().await;
+    }
+    let handles = harness.host.thread_local_handles(&main).await.unwrap();
+    let held = handles.log.lock().await;
+    let mut commands = Vec::new();
+    for address in [main, fork] {
+        let host = harness.host.clone();
+        let mut command = Box::pin(async move {
+            host.thread_command(
+                &address,
+                Command::Settings(SettingsChange {
+                    agent: AgentId::Main,
+                    persist: PersistAction::None,
+                    axis: SettingsAxis::Thinking(Some(aj_models::ThinkingConfig::High)),
+                }),
+            )
+            .await
+        });
+        // Both runtimes are open and the host map is free. Polling on this
+        // current-thread executor queues each command, which waits on our log.
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(command.as_mut(), cx))
+        })
+        .await;
+        assert!(polled.is_pending());
+        commands.push(command);
+    }
+    let host = harness.host.clone();
+    let shutdown = tokio::spawn(async move { host.shutdown().await });
+    bounded("shutdown to take ownership of both runtimes", async {
+        while harness
+            .host
+            .published_directory()
+            .await
+            .sessions
+            .iter()
+            .any(|row| row.live)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        !handles.journal.is_closed(),
+        "queued commands still own the right to commit"
+    );
+    drop(held);
+    for command in commands {
+        bounded("queued thread command", command).await.unwrap();
+    }
+    bounded("shared session shutdown", shutdown).await.unwrap();
+    assert!(handles.journal.is_closed());
+}
+
+/// A working, unwatched fork protects only itself. Main can retire without
+/// cancelling the fork, and host shutdown still stops every runtime's work.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: independent thread idle-retention windows"
+)]
+async fn an_unwatched_working_fork_survives_main_retirement_and_shutdown_stops_both() {
+    let (provider, mut requests) = HeldProvider::new();
+    let mut run = snapshot(scripted(Vec::new(), 0, Duration::ZERO));
+    run.main.provider = Arc::new(provider);
+    let harness = Harness::with_run_config(run, Vec::new(), Some(IDLE_GRACE), None);
+    let session = harness.create().await;
+    let mut main_client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "shared question").await;
+    interruptions::next(&mut requests)
+        .await
+        .answer(finalized_text_message("shared answer"));
+    main_client.pump_until_idle().await;
+    let main = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &main,
+        ForkPoint::Entry(assistant_entry(&main_client.applied).unwrap().1),
+        Default::default(),
+        "held fork question",
+    )
+    .await;
+    let fork_request = interruptions::next(&mut requests).await;
+    let mut observer = harness.host.attach(&[]).await.unwrap();
+    drop(main_client);
+    until_only_thread_released(&mut observer, &main, &fork).await;
+    assert!(
+        !fork_request.cancel.is_cancelled(),
+        "Main's retirement leaves fork inference alive"
+    );
+    assert!(
+        SessionLock::try_acquire(&harness.persistence, &session, "rival")
+            .unwrap()
+            .is_none()
+    );
+
+    let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+    fork_request.answer(finalized_text_message("fork completed after Main retired"));
+    let response = fork_client.pump_until_idle().await;
+    assert!(assistant_text(&response).contains("fork completed after Main retired"));
+
+    let _main_client = Client::attach_branch(&harness.host, &main).await;
+    branch_prompt(&harness.host, &main, "held Main work").await;
+    let main_request = interruptions::next(&mut requests).await;
+    branch_prompt(&harness.host, &fork, "held fork work").await;
+    let fork_request = interruptions::next(&mut requests).await;
+    assert!(!main_request.cancel.is_cancelled() && !fork_request.cancel.is_cancelled());
+    harness.host.shutdown().await;
+    assert!(
+        main_request.cancel.is_cancelled() && fork_request.cancel.is_cancelled(),
+        "session shutdown cancels both independent runtimes"
+    );
+    let lock = SessionLock::try_acquire(&harness.persistence, &session, "rival")
+        .unwrap()
+        .expect("shutdown releases the shared writer after all runtimes stop");
+    drop(lock);
+}
+
+/// Retention checks belong to the owning thread, not to whichever sibling
+/// happens to have an attached client.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: independent thread idle-retention windows"
+)]
+async fn an_unwatched_forks_task_and_pending_input_prevent_its_retirement() {
+    let harness = Harness::with_idle_grace(
+        vec![
+            finalized_text_message("shared answer"),
+            finalized_text_message("fork answer"),
+        ],
+        IDLE_GRACE,
+    );
+    let session = harness.create().await;
+    let mut main_client = Client::attach(&harness.host, &session).await;
+    harness.prompt(&session, "shared question").await;
+    main_client.pump_until_idle().await;
+    let main = branch_address(&harness.host, &session).await;
+    let fork = fork_with_prompt(
+        &harness.host,
+        &main,
+        ForkPoint::Entry(assistant_entry(&main_client.applied).unwrap().1),
+        Default::default(),
+        "fork question",
+    )
+    .await;
+    let mut fork_client = Client::attach_branch(&harness.host, &fork).await;
+    if fork_client.client.working() {
+        fork_client.pump_until_idle().await;
+    }
+    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let (task, _cancel) = handles.task_registry.register_unowned_for_test(
+        AgentId::Main,
+        "retention-task".into(),
+        TaskKind::Bash {
+            command: "test fixture".into(),
+        },
+        "retention fixture".into(),
+        Arc::new(FixedTaskOutput),
+    );
+    drop(fork_client);
+    tokio::time::sleep(IDLE_GRACE * 3).await;
+    assert!(
+        summary(&harness.host, &session)
+            .await
+            .unwrap()
+            .threads
+            .iter()
+            .find(|thread| thread.id == fork.thread)
+            .unwrap()
+            .live,
+        "a running task retains its owning fork"
+    );
+
+    queue_follow_up(
+        &handles.journal,
+        AgentId::Main,
+        "deliver after explicit continuation",
+    )
+    .await;
+    handles
+        .task_registry
+        .set_status(task, TaskStatus::Exited(Some(0)));
+    tokio::time::sleep(IDLE_GRACE * 3).await;
+    assert!(
+        summary(&harness.host, &session)
+            .await
+            .unwrap()
+            .threads
+            .iter()
+            .find(|thread| thread.id == fork.thread)
+            .unwrap()
+            .live,
+        "pending input retains its owning fork"
+    );
+    harness
+        .host
+        .thread_command(&fork, Command::Queue(QueueOp::Clear))
+        .await
+        .unwrap();
+    until_only_thread_released(&mut main_client.stream, &fork, &main).await;
+    assert!(
+        !handles.journal.is_closed(),
+        "fork retirement must not close the session writer"
+    );
+    harness.host.shutdown().await;
+}
+
 /// A live row's stamp moves on durable events and on nothing else.
 /// Streaming chunks are lossy and carry no log position, so a turn's stamp
 /// steps once per durable entry rather than once per frame, which is also
