@@ -223,6 +223,21 @@ impl Harness {
         (tasks[0].id, cell_id.clone())
     }
 
+    fn assert_no_task_notice(&self) {
+        assert!(
+            self.waiting
+                .notifications(aj_agent::events::AgentId::Main)
+                .is_empty()
+        );
+        assert!(
+            !self
+                .agent
+                .messages()
+                .iter()
+                .any(|message| matches!(&message.kind, AgentMessageKind::TaskNotification(_)))
+        );
+    }
+
     async fn collect(&mut self, cell_id: &str) {
         self.provider.enqueue("wait", json!({"cell_id": cell_id}));
         self.provider.done();
@@ -611,10 +626,19 @@ store("saved", {count: load("saved").count + 2}); text("collected-live-cell");"#
     assert_eq!(h.registry.status(task), Some(TaskStatus::Exited(Some(0))));
     h.exec(r#"text(load("saved").count);"#).await;
     assert_eq!(h.result("exec"), "Script completed\n42");
-    assert!(h.agent.messages().iter().any(|message| matches!(
-        &message.kind, AgentMessageKind::TaskNotification(notice)
-            if notice.body == format!("Code Mode cell {cell_id} completed.")
-    )));
+    h.assert_no_task_notice();
+}
+
+#[tokio::test]
+async fn collecting_a_failed_cell_reports_the_error_only_through_wait() {
+    let mut h = Harness::new(true, vec![]);
+    h.exec(r#"yield_control(); throw new Error("failed after yield");"#)
+        .await;
+    let (task, cell_id) = h.cell();
+    h.collect(&cell_id).await;
+    assert!(h.result("wait").contains("failed after yield"));
+    assert_eq!(h.registry.status(task), Some(TaskStatus::Exited(Some(1))));
+    h.assert_no_task_notice();
 }
 
 #[tokio::test]
@@ -1080,6 +1104,7 @@ async fn wait_and_terminate_apply_their_own_output_budgets() {
         h.provider.done();
         h.prompt().await;
         h.settled().await;
+        h.assert_no_task_notice();
         let output = h.result("wait");
         assert!(
             output.contains(if terminate {

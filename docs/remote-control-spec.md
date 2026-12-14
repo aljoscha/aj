@@ -442,6 +442,8 @@ Task notifications accept `kind: "code_mode"` alongside `"bash"` and
 until its final output is collected or it is stopped. `Running` means the
 cell is **open**, not necessarily computing: completed-but-uncollected cells
 remain open. Its label is `Code Mode cell ID (open until collected)`.
+Collecting or terminating a cell through `wait` emits `TaskEnd` without a
+task notification. Stopping it through task controls also notifies its owner.
 Clients include these cells in the task picker and footer without treating
 them as sub-agents. The existing task kill endpoint stops open cells, including
 ones awaiting collection. No separate cell endpoint is required.

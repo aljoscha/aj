@@ -685,30 +685,21 @@ async fn inherited_child_can_collect_its_own_code_mode_cell() {
     );
     child.answer(finalized_text_message("Collected."));
     let mut parent_answers = 0;
-    let mut child_notices = 0;
     bounded("cell completion and parent report", async {
         loop {
             tokio::select! {
                 _ = client.pump_until_idle() => break,
                 request = requests.recv() => {
                     let request = request.expect("provider request");
-                    if request.cache_key == Some(format!("{session}:sub:1")) {
-                        // Cell completion can arrive after the reporting turn,
-                        // causing a separate child turn to consume its notice.
-                        child_notices += 1;
-                        assert_eq!(child_notices, 1);
-                        let messages = serde_json::to_string(&request.context.messages).unwrap();
-                        assert!(messages.contains(&format!("Code Mode cell {cell} completed.")), "{messages}");
-                    } else {
-                        assert_eq!(request.cache_key.as_deref(), Some(session.as_str()));
-                        parent_answers += 1;
-                        assert_eq!(parent_answers, 1);
-                    }
+                    assert_eq!(request.cache_key.as_deref(), Some(session.as_str()));
+                    parent_answers += 1;
+                    assert_eq!(parent_answers, 1);
                     request.answer(finalized_text_message("Done."));
                 }
             }
         }
-    }).await;
+    })
+    .await;
     assert_eq!(parent_answers, 1);
     harness.host.shutdown().await;
 }

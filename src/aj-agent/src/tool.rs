@@ -1073,12 +1073,12 @@ impl TaskEventSink {
         saved.is_ok()
     }
 
-    /// Record the terminal `status` of a task whose end
-    /// [`Self::save_end`] saved, and emit [`AgentEvent::TaskEnd`].
+    /// Record terminal status and emit [`AgentEvent::TaskEnd`]. Save any
+    /// durable end first. A collected cell has only its tool result.
     pub async fn publish_end(&self, status: TaskStatus) {
         self.registry.set_status(self.task_id, status);
         // TaskEnd comes last: the binary's wake trigger fires off it,
-        // and the woken agent must find the notification waiting.
+        // and any notification must already be waiting.
         self.bus
             .emit(AgentEvent::TaskEnd {
                 agent_id: self.owner,

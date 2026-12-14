@@ -12,7 +12,7 @@ use codex_code_mode_protocol as protocol;
 use codex_code_mode_runtime::InProcessCodeModeSession;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::execution::ToolRunner;
@@ -270,7 +270,7 @@ struct Shared {
 struct Cell {
     call_id: String,
     closed: CancellationToken,
-    task: Option<(usize, watch::Sender<Option<TaskStatus>>)>,
+    task: Option<(usize, oneshot::Sender<TaskStatus>)>,
     output: Arc<CellOutput>,
 }
 
@@ -521,7 +521,7 @@ impl CodeMode {
             cell.call_id.clone(),
             label.clone(),
         );
-        let (done, mut completed) = watch::channel(None);
+        let (done, collected) = oneshot::channel();
         cell.task = Some((id, done));
         let runtime = Arc::clone(&self.runtime);
         let closed = cell.closed.clone();
@@ -530,33 +530,42 @@ impl CodeMode {
         let cell_id = cell_id.clone();
         registration.spawn(async move {
             events.started(kind.clone()).await;
-            let status = tokio::select! {
-                _ = cancel.cancelled() => TaskStatus::Killed,
-                _ = owner_cancel.cancelled() => TaskStatus::Killed,
-                result = completed.wait_for(|status| status.is_some()) => result.ok().and_then(|status| *status).unwrap_or(TaskStatus::Killed),
+            // A terminal wait (including explicit termination) is itself the
+            // owner's result. Cells have no durable task record to clear.
+            let collected = tokio::select! {
+                biased;
+                result = collected => result.ok(),
+                _ = cancel.cancelled() => None,
+                _ = owner_cancel.cancelled() => None,
             };
-            if status == TaskStatus::Killed {
-                match runtime.terminate(cell_id.clone().into()).await {
-                    Ok(response) => {
-                        let outcome = render(shared.public_response(response.into()));
-                        shared.finish(&cell_id, status, &outcome);
-                    }
-                    Err(error) => tracing::warn!(%cell_id, "code mode termination failed: {error}"),
-                }
+            if let Some(status) = collected {
+                closed.cancelled().await;
+                events.publish_end(status).await;
+                return;
             }
-            // The end is reported once the actor has drained its callbacks,
-            // including when another observer initiated termination.
+
+            match runtime.terminate(cell_id.clone().into()).await {
+                Ok(response) => {
+                    let outcome = render(shared.public_response(response.into()));
+                    shared.finish(&cell_id, TaskStatus::Killed, &outcome);
+                }
+                Err(error) => tracing::warn!(%cell_id, "code mode termination failed: {error}"),
+            }
+            // Drain callbacks even when another observer initiated termination.
             closed.cancelled().await;
-            let description = match status {
-                TaskStatus::Exited(Some(0)) => "completed",
-                TaskStatus::Killed => "cancelled",
-                TaskStatus::Exited(_) | TaskStatus::CaptureFailed(_) => "failed",
-                TaskStatus::Running => "is still running",
-            };
-            events.finished(status, TaskNotice {
-                owner: events.owner(), task_id: id, kind, label,
-                status, body: format!("Code Mode cell {public_id} {description}."),
-            }).await;
+            events
+                .finished(
+                    TaskStatus::Killed,
+                    TaskNotice {
+                        owner: events.owner(),
+                        task_id: id,
+                        kind,
+                        label,
+                        status: TaskStatus::Killed,
+                        body: format!("Code Mode cell {public_id} cancelled."),
+                    },
+                )
+                .await;
         });
         Ok(())
     }
@@ -636,7 +645,7 @@ impl Shared {
         {
             cell.output.append(&outcome.content);
             if let Some((_, done)) = cell.task {
-                done.send_replace(Some(status));
+                let _ = done.send(status);
             }
         }
     }

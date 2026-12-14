@@ -10,7 +10,8 @@ the agent waits for the user (section 4).
 A background `bash` command is a process of its own. It outlives the host and
 is found again by the next host that opens the session (section 7).
 
-Code Mode cells use the same task IDs. See [Code Mode](code-mode.md).
+Code Mode cells use the same task IDs, but a terminal `wait` result replaces
+the completion notification. See [Code Mode](code-mode.md).
 The runner of `bash` commands is described in the module docs of
 `src/aj-tools/src/tools/bash/detached.rs`.
 

@@ -99,8 +99,9 @@ A yielded cell appears in the existing task controls as **open until
 collected**. Evaluation may already be finished while the cell retains its
 final result. Use `wait` to collect it or terminate it, or stop its task.
 The task closes when the result is collected or the cell is terminated,
-not when unobserved evaluation finishes. It does not independently wake the
-agent at evaluation completion.
+not when unobserved evaluation finishes. A terminal `wait` result tells the
+agent what happened, including failure or explicit termination. Only an
+external stop sends a separate cancellation notice.
 
 Nested calls use AJ's hooks, cancellation and scheduling. Their activity is
 visible and stored without becoming separate model tool results. Sequential resource operations remain exclusive across cells.
