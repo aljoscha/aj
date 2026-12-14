@@ -66,6 +66,7 @@ pub(crate) enum Request {
     /// ahead of this has already taken effect, so the session it judges is the
     /// one the command left behind.
     Release {
+        worked: Instant,
         reply: oneshot::Sender<ReleaseOutcome>,
     },
 }

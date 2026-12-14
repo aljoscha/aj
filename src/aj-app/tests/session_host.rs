@@ -4179,7 +4179,6 @@ async fn shutdown_drains_both_threads_commands_before_closing_the_shared_writer(
         while harness
             .host
             .published_directory()
-            .await
             .sessions
             .iter()
             .any(|row| row.live)
@@ -10181,7 +10180,6 @@ async fn a_fresh_stream_enumerates_the_store() {
         harness
             .host
             .published_directory()
-            .await
             .sessions
             .iter()
             .all(|row| row.id != sibling),
@@ -10359,7 +10357,7 @@ async fn an_unchanged_directory_is_not_published_again() {
             .await
             .expect("reapply the same tag");
         assert_eq!(
-            &harness.host.published_directory().await.sessions,
+            &harness.host.published_directory().sessions,
             settled,
             "the refresh must have genuinely unchanged rows",
         );
@@ -12000,7 +11998,6 @@ async fn shutdown_suppresses_a_task_wake_queued_behind_an_in_flight_command() {
             if harness
                 .host
                 .published_directory()
-                .await
                 .sessions
                 .iter()
                 .all(|row| !row.live)
@@ -12555,7 +12552,7 @@ async fn cancelling_a_shutdown_caller_leaves_the_owned_reaper_and_waiters_intact
     let owner = tokio::spawn(async move { owner_host.shutdown().await });
     bounded("the owner to drain the session map", async {
         loop {
-            let directory = harness.host.published_directory().await;
+            let directory = harness.host.published_directory();
             if directory.sessions.iter().all(|row| !row.live) {
                 return;
             }
@@ -12655,7 +12652,6 @@ async fn shutdown_closes_an_attach_block_waiting_on_the_log() {
             if harness
                 .host
                 .published_directory()
-                .await
                 .sessions
                 .iter()
                 .all(|row| !row.live)
@@ -12836,11 +12832,11 @@ async fn shutdown_waits_for_every_driver_blocked_in_a_command() {
     }
 }
 
-/// An idle release holds the session map while Release waits behind a command
+/// An idle release reserves one session while Release waits behind a command
 /// blocked on the log. Shutdown must wait for that real owner to finish before
 /// draining the map, closing fanout, and reporting completion.
 #[tokio::test(start_paused = true)]
-async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
+async fn shutdown_waits_for_a_session_reserved_by_idle_release() {
     let harness = Harness::with_idle_grace(
         vec![finalized_text_message("on the record")],
         Duration::ZERO,
@@ -12887,8 +12883,8 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
 
     // A zero idle grace leaves only the sweeper's one-millisecond floor.
     // Sweeps that still remember the old attachment can decline, so advance
-    // one tick at a time until a map reader proves a due release has taken the
-    // map and queued Release behind the blocked command.
+    // one tick at a time until a target lookup proves a due release has reserved
+    // the session and queued Release behind the blocked command.
     let mut blocked_probe = None;
     for _ in 0..10 {
         tokio::time::advance(Duration::from_millis(1)).await;
@@ -12896,17 +12892,21 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
             tokio::task::yield_now().await;
         }
         let probe_host = harness.host.clone();
-        let probe = tokio::spawn(async move { probe_host.published_directory().await });
+        let id = stuck.clone();
+        let probe = tokio::spawn(async move { probe_host.open_target(&id, None).await });
         tokio::task::yield_now().await;
         if probe.is_finished() {
-            probe.await.expect("completed map probe");
+            probe
+                .await
+                .expect("completed lookup")
+                .expect("stored target");
             continue;
         }
         blocked_probe = Some(probe);
         break;
     }
-    let map_probe = blocked_probe
-        .expect("idle release never held the session map, so the race test measures nothing");
+    let lookup = blocked_probe
+        .expect("idle release never reserved the session, so the race test measures nothing");
     let shutdown_host = harness.host.clone();
     let shutdown = tokio::spawn(async move { shutdown_host.shutdown().await });
     for _ in 0..31 {
@@ -12916,14 +12916,14 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
         }
     }
     assert!(
-        !shutdown.is_finished() && !map_probe.is_finished() && !command.is_finished(),
-        "shutdown remains pending while idle release holds the map"
+        !shutdown.is_finished() && !lookup.is_finished() && !command.is_finished(),
+        "shutdown remains pending while idle release holds the reservation"
     );
     assert!(
         SessionLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
-        "the map-held session retains its advisory lock"
+        "the retiring session retains its advisory lock"
     );
 
     drop(held);
@@ -12931,7 +12931,7 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
         .await
         .expect("command task")
         .expect("in-flight command completes successfully");
-    bounded("shutdown to finish map-held ownership", shutdown)
+    bounded("shutdown to finish retirement", shutdown)
         .await
         .expect("shutdown task");
     while bounded(
@@ -12941,9 +12941,10 @@ async fn shutdown_waits_for_a_session_map_held_by_idle_release() {
     .await
     .is_some()
     {}
-    bounded("the idle release to relinquish the map", map_probe)
+    bounded("the idle release to relinquish the session", lookup)
         .await
-        .expect("map probe task");
+        .expect("lookup task")
+        .expect_err("shutdown refuses the waiting lookup");
     let lock = SessionLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
         .expect("try_acquire")
         .expect("shutdown joined the session owner and released its advisory lock");

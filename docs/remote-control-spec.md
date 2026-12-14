@@ -74,7 +74,9 @@ interface and the same commands.
 - **Lifecycle.** Thread runtimes open on demand, by an attach or a command.
   Once recovery starts, it belongs to the host. Cancelling an open drops
   that client's interest but does not interrupt construction. Another open
-  waits for the same runtime. Only a supervised runtime watches recovered tasks.
+  waits for the same runtime. Opening or retiring a thread reserves only
+  its own session. The live directory shows installed runtimes without
+  waiting for other opens. Only a supervised runtime watches recovered tasks.
   A stored thread with no turn, running task, active goal, pending input or
   undelivered notification, and no attached client, is released after an idle
   grace period. Main follows the same rule as every other thread. Release

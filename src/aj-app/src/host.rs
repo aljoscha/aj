@@ -19,9 +19,10 @@
 //! while independent threads may progress concurrently. One session lock
 //! covers every thread until all of its runtime owners have ended.
 //!
-//! **Locks.** The order is log, then session status, then the subscriber
-//! registry. The log's is an async mutex and is the only one a caller may
-//! hold across an await. The other two are std mutexes, so holding one
+//! **Locks.** A session reservation serializes its lifecycle, not its turns.
+//! The registry lock only protects slots and installed runtime handles.
+//! Drivers take the log, then session status, then the subscriber registry.
+//! Only the log lock may cross an await in a driver. The other two are std mutexes, so holding one
 //! across an await would make the driver's future non-`Send` and fail to
 //! compile inside its spawned task, which is what keeps that rule mechanical
 //! rather than a discipline. Both are only ever held to copy a few fields or
@@ -555,8 +556,87 @@ pub(crate) struct HostShared {
     pub(crate) fanout: Arc<Fanout>,
 }
 
-/// The session map, held.
-type SessionMap = tokio::sync::OwnedMutexGuard<HashMap<String, LiveEntry>>;
+/// One coordination point per session, including while its first runtime
+/// is opening. Observers see only installed runtimes, never wait on the gate.
+#[derive(Default)]
+struct Slot {
+    gate: Arc<TokioMutex<()>>,
+    live: Option<LiveEntry>,
+}
+
+#[derive(Default)]
+struct Registry(StdMutex<HashMap<String, Slot>>);
+
+impl Registry {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        self.0.lock().expect("session registry poisoned")
+    }
+
+    fn runtimes(&self, id: &str) -> Vec<Arc<ThreadRuntime>> {
+        self.slots()
+            .get(id)
+            .and_then(|slot| slot.live.as_ref())
+            .map(LiveEntry::snapshot)
+            .unwrap_or_default()
+    }
+}
+
+/// Held from target resolution through command enqueue, not through its
+/// reply. A cancelled wait owns nothing. Once work begins the host can move
+/// this reservation into the task responsible for completing it.
+struct Reservation {
+    registry: Arc<Registry>,
+    id: String,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Reservation {
+    fn update<T>(&self, action: impl FnOnce(&mut Option<LiveEntry>) -> T) -> T {
+        let mut slots = self.registry.slots();
+        action(&mut slots.get_mut(&self.id).expect("reserved slot").live)
+    }
+
+    fn resources(&self) -> Option<Arc<SessionResources>> {
+        self.update(|entry| entry.as_ref().map(|e| Arc::clone(&e.resources)))
+    }
+
+    fn runtime(&self, id: Option<i64>) -> Option<Arc<ThreadRuntime>> {
+        self.update(|entry| entry.as_ref()?.runtime(id))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut slots = self.registry.slots();
+        if slots.get(&self.id).is_some_and(|s| s.live.is_none()) {
+            slots.remove(&self.id);
+        }
+    }
+}
+
+impl SessionHost {
+    async fn reserve(&self, id: &str) -> Result<Reservation, HostError> {
+        loop {
+            let gate = {
+                let mut slots = self.inner.sessions.slots();
+                self.alive()?;
+                Arc::clone(&slots.entry(id.to_owned()).or_default().gate)
+            };
+            let guard = Arc::clone(&gate).lock_owned().await;
+            let slots = self.inner.sessions.slots();
+            self.alive()?;
+            // A failed open or final retirement may have removed the slot
+            // while we waited. Never admit a request through a stale gate.
+            if slots.get(id).is_some_and(|s| Arc::ptr_eq(&s.gate, &gate)) {
+                return Ok(Reservation {
+                    registry: Arc::clone(&self.inner.sessions),
+                    id: id.into(),
+                    _gate: guard,
+                });
+            }
+        }
+    }
+}
 
 /// One thread runtime and its supervised driver.
 struct BranchEntry {
@@ -611,6 +691,10 @@ struct LiveEntry {
 }
 
 impl LiveEntry {
+    fn snapshot(&self) -> Vec<Arc<ThreadRuntime>> {
+        self.runtimes().map(|r| Arc::clone(&r.session)).collect()
+    }
+
     fn runtimes(&self) -> impl Iterator<Item = &BranchEntry> {
         self.threads.iter()
     }
@@ -698,7 +782,9 @@ struct HostInner {
     /// What this host calls itself on the wire: `--name`, else the working
     /// directory's abbreviation, else nothing.
     name: Option<String>,
-    sessions: Arc<TokioMutex<HashMap<String, LiveEntry>>>,
+    sessions: Arc<Registry>,
+    // A create has no session ID to reserve until the store mints one.
+    minting: Arc<tokio::sync::RwLock<()>>,
     /// Wall clock and monotonic clock read at the same moment, for
     /// projecting a task's `Instant` onto wall time (see [`wall_clock`]).
     /// Read once per host rather than per call, so the same task's start
@@ -782,6 +868,7 @@ impl SessionHost {
             working_directory,
             name,
             sessions: Arc::default(),
+            minting: Arc::default(),
             clock_anchor: (Utc::now(), Instant::now()),
             idle_grace: idle_grace.unwrap_or(DEFAULT_IDLE_GRACE),
             list_coalesce: list_coalesce.unwrap_or(DEFAULT_LIST_COALESCE),
@@ -1054,12 +1141,14 @@ impl SessionHost {
         session_env: Option<BTreeMap<String, String>>,
         tag: Option<String>,
     ) -> Result<String, HostError> {
-        let sessions = Arc::clone(&self.inner.sessions).lock_owned().await;
+        let mint = Arc::clone(&self.inner.minting).read_owned().await;
+        self.alive()?;
         let create = (settings.cloned(), session_env, tag);
         let host = self.clone();
         let live = tokio::spawn(async move {
-            let mut sessions = sessions;
-            host.materialize(&mut sessions, None, None, create).await
+            let _mint = mint;
+            host.alive()?;
+            host.materialize(None, None, create).await
         })
         .await
         .map_err(internal)??;
@@ -1210,7 +1299,7 @@ impl SessionHost {
             if let Err(err) = self.enumerate().await {
                 tracing::warn!("could not re-read the session store for an attach: {err}");
             }
-            let sessions = self.directory().await.sessions;
+            let sessions = self.directory().sessions;
             // Teardown can drain the live map while the directory is being
             // composed. Its cold rows must not replace clients' live positions.
             self.alive()?;
@@ -1244,11 +1333,11 @@ impl SessionHost {
 
     /// Apply a command to `session`, materializing it if it is only on disk.
     ///
-    /// The session map is held from the materialization through the send, which
+    /// The session reservation is held from materialization through the send, which
     /// is what keeps a release from landing in between: a
     /// command either reaches the driver ahead of the release request, and the
     /// driver then declines to go, or it waits out the whole teardown and
-    /// re-materializes. The reply is awaited with the map released, since
+    /// re-materializes. The reply is awaited with the reservation released, since
     /// requests are answered in arrival order and this one is already queued.
     pub async fn command(
         &self,
@@ -1311,14 +1400,15 @@ impl SessionHost {
             },
             command => command,
         };
-        let sessions = self.inner.sessions.lock().await;
-        let target =
-            self.validate_target(session, thread, sessions.contains_key(session), false)?;
-        if let Some(group) = sessions.get(session) {
+        validate_session_id(session)?;
+        let permit = self.reserve(session).await?;
+        let resources = permit.resources();
+        let target = self.validate_target(session, thread, resources.is_some(), false)?;
+        if let Some(owner) = resources {
             // Metadata uses the shared writer, not a branch binding: binding
             // an unopened sibling can settle its interrupted turn. The same
             // log lock also makes the draft check atomic with its first commit.
-            let mut log = group.resources.log.lock().await;
+            let mut log = owner.log.lock().await;
             if thread.is_none() && matches!(command, Command::Tag { .. }) && log.is_durable() {
                 return Err(HostError::Conflict {
                     reason: "the draft is already stored; address its thread explicitly".into(),
@@ -1338,8 +1428,8 @@ impl SessionHost {
             .map_err(internal)?;
             drop(log);
             if thread.is_none() {
-                for runtime in group.runtimes() {
-                    let mut status = runtime.session.status();
+                for runtime in self.inner.sessions.runtimes(session) {
+                    let mut status = runtime.status();
                     match &command {
                         Command::Tag { tag } => status.tag = tag.clone(),
                         Command::Archive { archived } => status.archived = *archived,
@@ -1355,6 +1445,7 @@ impl SessionHost {
             let store = self.inner.persistence.clone();
             let session = session.to_owned();
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let _lock = lock;
                 let target = match target {
                     Some(target) => Some(target),
@@ -1399,7 +1490,7 @@ impl SessionHost {
     ) -> Result<aj_wire::ThreadCreated, HostError> {
         use aj_agent::queue::{PendingInput, PendingKind, Waiting};
         use aj_wire::ForkStart;
-        let (sessions, original) = self.live_branch_locked(source).await?;
+        let (permit, original) = self.live_branch_locked(source).await?;
         let journal = original.core.journal.clone();
         let (at, read) = {
             let log = original.core.log.lock().await;
@@ -1472,10 +1563,9 @@ impl SessionHost {
         let host = self.clone();
         let target = address.clone();
         let startup = tokio::spawn(async move {
-            let mut sessions = sessions;
             host.enumerate().await?;
             let live = host
-                .materialize_branch(&mut sessions, &target, Some(prepared))
+                .materialize_branch(&permit, &target, Some(prepared))
                 .await?;
             let (reply, outcome) = oneshot::channel();
             let request = match goal_to_resume {
@@ -1491,7 +1581,7 @@ impl SessionHost {
             if !live.send(request) {
                 return Err(HostError::Internal("thread driver is gone".into()));
             }
-            drop(sessions);
+            drop(permit);
             outcome.await.map_err(|_| {
                 HostError::Internal("thread driver dropped its first action".into())
             })??;
@@ -1537,10 +1627,9 @@ impl SessionHost {
         let live = self
             .inner
             .sessions
-            .lock()
-            .await
+            .slots()
             .get(&address.session)
-            .and_then(|group| group.thread(address.thread));
+            .and_then(|slot| slot.live.as_ref()?.thread(address.thread));
         let planned = match live {
             Some(live) => {
                 let log = live.core.journal.lock().await;
@@ -1593,10 +1682,9 @@ impl SessionHost {
         let live = self
             .inner
             .sessions
-            .lock()
-            .await
+            .slots()
             .get(&address.session)
-            .and_then(|group| group.thread(address.thread));
+            .and_then(|slot| slot.live.as_ref()?.thread(address.thread));
         let run = match live {
             Some(live) => Arc::clone(&live.core.run_config),
             None => {
@@ -1637,7 +1725,7 @@ impl SessionHost {
     pub async fn sessions(&self) -> Result<SessionList, HostError> {
         self.alive()?;
         self.enumerate().await?;
-        Ok(self.directory().await)
+        Ok(self.directory())
     }
 
     /// The directory as the host holds it, live sessions' own state merged with
@@ -1645,28 +1733,17 @@ impl SessionHost {
     ///
     /// Touches no filesystem: this is what a refresh serves, and it runs on
     /// every published frame.
-    async fn directory(&self) -> SessionList {
-        // Both halves are read under the session map, which is what makes them
-        // one observation. A release reads the store for the session's row and
-        // drops it from the map under that same lock, so a session read here is either
-        // live or has a row, never neither. Taking the rows outside the hold
-        // would let a release land in between and drop the session out of the
-        // directory for a frame, which is not something a release may do (a
-        // client sees the liveness flag flip and nothing else). The
-        // cold cache is a leaf, so nesting its lock under the map cannot invert
-        // an order.
-        let sessions = self.inner.sessions.lock().await;
-        let live: Vec<Vec<Arc<ThreadRuntime>>> = sessions
+    fn directory(&self) -> SessionList {
+        // Retirement refreshes cold rows before removing a runtime. Take
+        // live handles first so that a transition cannot hide the session.
+        let live: Vec<_> = self
+            .inner
+            .sessions
+            .slots()
             .values()
-            .map(|entry| {
-                entry
-                    .runtimes()
-                    .map(|runtime| Arc::clone(&runtime.session))
-                    .collect()
-            })
+            .filter_map(|s| s.live.as_ref().map(LiveEntry::snapshot))
             .collect();
         let cold = self.inner.cold.rows();
-        drop(sessions);
         let mut summaries: BTreeMap<String, SessionSummary> = cold
             .into_iter()
             .map(|session| {
@@ -1756,8 +1833,8 @@ impl SessionHost {
     /// would itself refresh what it is asking about. This is the same snapshot
     /// a `list` frame carries.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn published_directory(&self) -> SessionList {
-        self.directory().await
+    pub fn published_directory(&self) -> SessionList {
+        self.directory()
     }
 
     /// Offer one frame through the production live fan-out.
@@ -1813,15 +1890,10 @@ impl SessionHost {
         let registry = self
             .inner
             .sessions
-            .lock()
-            .await
-            .get(session)
-            .and_then(|group| {
-                group
-                    .runtimes()
-                    .find(|runtime| runtime.session.core.task_registry.summary(task).is_some())
-                    .map(|runtime| runtime.session.core.task_registry.clone())
-            })
+            .runtimes(session)
+            .into_iter()
+            .find(|runtime| runtime.core.task_registry.summary(task).is_some())
+            .map(|runtime| runtime.core.task_registry.clone())
             .ok_or(HostError::UnknownTask(task))?;
         if registry.summary(task).is_some_and(|summary| {
             matches!(summary.kind, aj_agent::tool::TaskKind::CodeMode { .. })
@@ -1943,7 +2015,12 @@ impl SessionHost {
         // A newly created live session can have no log file yet. It still
         // identifies this workspace and may recall prompts from older logs.
         let live = match session {
-            Some(session) => self.inner.sessions.lock().await.contains_key(session),
+            Some(session) => self
+                .inner
+                .sessions
+                .slots()
+                .get(session)
+                .is_some_and(|s| s.live.is_some()),
             None => false,
         };
         let persistence = self.inner.persistence.clone();
@@ -2266,14 +2343,37 @@ impl SessionHost {
         // Stop producers before any advisory lock can be released. Completed
         // blocks still deliver their queued terminal frames before fanout EOF.
         self.inner.shared.fanout.stop_blocks();
-        let entries = std::mem::take(&mut *self.inner.sessions.lock().await);
+        // Stop new work immediately, even when a sibling session is
+        // still opening. No new reservation can pass the admission check.
+        let gates: Vec<_> = self
+            .inner
+            .sessions
+            .slots()
+            .iter()
+            .map(|(id, slot)| {
+                if let Some(entry) = &slot.live {
+                    for thread in entry.runtimes() {
+                        thread.session.start_draining();
+                    }
+                }
+                (id.clone(), Arc::clone(&slot.gate))
+            })
+            .collect();
         let mut joins = tokio::task::JoinSet::new();
-        for entry in entries.into_values() {
-            for thread in entry.runtimes() {
-                thread.session.start_draining();
-            }
-            joins.spawn(entry.join());
+        for (id, gate) in gates {
+            let registry = Arc::clone(&self.inner.sessions);
+            joins.spawn(async move {
+                // Installation or retirement finishes before we take the
+                // owner. join also drains any runtimes installed meanwhile.
+                let _guard = gate.lock().await;
+                let entry = registry.slots().remove(&id).and_then(|slot| slot.live);
+                if let Some(entry) = entry {
+                    entry.join().await;
+                }
+            });
         }
+        // A create not yet assigned an ID cannot install after shutdown.
+        drop(self.inner.minting.write().await);
         while let Some(joined) = joins.join_next().await {
             if let Err(error) = joined {
                 tracing::warn!("session shutdown failed: {error}");
@@ -2281,53 +2381,83 @@ impl SessionHost {
         }
     }
 
-    /// Retire exactly the runtime observed by the sweeper. Holding the map
-    /// through the driver's decision and join serializes retirement with new
-    /// commands and opens. An attach registered meanwhile resolves after this
-    /// operation, to the retained runtime or a fresh incarnation.
-    async fn release_if_idle(&self, session: &str, epoch: &str) -> bool {
-        let mut sessions = self.inner.sessions.lock().await;
-        let Some(entry) = sessions.get(session) else {
-            return false;
-        };
-        if entry.resources.stopped.is_cancelled() || entry.resources.journal.is_closed() {
-            let entry = sessions.remove(session).expect("session map held");
-            entry.join().await;
-            if let Err(err) = self.enumerate().await {
-                tracing::warn!(session, "could not refresh a failed session: {err}");
+    /// Do not queue the sweeper behind a busy session. A later tick can
+    /// retry, and runtime identity prevents retiring a replacement runtime.
+    fn release_if_idle(&self, runtime: &Arc<ThreadRuntime>, worked: Instant) {
+        let session = runtime.id();
+        let permit = {
+            let slots = self.inner.sessions.slots();
+            let Some(slot) = slots.get(session) else {
+                return;
+            };
+            if self.alive().is_err()
+                || !slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|entry| entry.runtimes().any(|t| Arc::ptr_eq(&t.session, runtime)))
+            {
+                return;
             }
-            return true;
-        }
-        let Some(index) = entry
-            .threads
-            .iter()
-            .position(|runtime| runtime.session.status().epoch == epoch)
-        else {
-            return false;
+            let Ok(guard) = Arc::clone(&slot.gate).try_lock_owned() else {
+                return;
+            };
+            Reservation {
+                registry: Arc::clone(&self.inner.sessions),
+                id: session.into(),
+                _gate: guard,
+            }
         };
-        let runtime = &entry.threads[index];
-        let (reply, outcome) = oneshot::channel();
-        if runtime.session.send(Request::Release { reply })
-            && matches!(outcome.await, Ok(ReleaseOutcome::Declined))
-        {
-            return false;
+        let host = self.clone();
+        let runtime = Arc::clone(runtime);
+        tokio::spawn(async move {
+            host.retire(permit, runtime, worked).await;
+        });
+    }
+
+    async fn retire(&self, permit: Reservation, runtime: Arc<ThreadRuntime>, worked: Instant) {
+        let session = &permit.id;
+        let Some(resources) = permit.resources() else {
+            return;
+        };
+        let failed = resources.stopped.is_cancelled() || resources.journal.is_closed();
+        drop(resources);
+        if !failed {
+            let (reply, outcome) = oneshot::channel();
+            if runtime.send(Request::Release { reply, worked })
+                && matches!(outcome.await, Ok(ReleaseOutcome::Declined))
+            {
+                return;
+            }
         }
-        let entry = sessions.get_mut(session).expect("session map held");
-        let runtime = entry.threads.remove(index);
-        let _ = runtime.driver.await;
-        // Refresh before exposing the now-cold thread, including when siblings
-        // still run. Directory snapshots cannot observe a missing row.
+        // Keep the installed view until its durable replacement is visible.
         if let Err(err) = self.enumerate().await {
             tracing::warn!(session, "could not re-read the store for a release: {err}");
         }
-        if entry.threads.is_empty() {
-            // No runtime remains. Pending opens hold the map next and rebuild
-            // from the store after this owner has released its writer lock.
-            let entry = sessions.remove(session).expect("session map held");
+        let (retired, last) = permit.update(|live| {
+            if failed {
+                return (None, live.take());
+            }
+            let entry = live.as_mut().expect("reserved live session");
+            let index = entry
+                .threads
+                .iter()
+                .position(|t| Arc::ptr_eq(&t.session, &runtime))
+                .expect("reserved runtime");
+            let retired = entry.threads.remove(index);
+            let last = if entry.threads.is_empty() {
+                live.take()
+            } else {
+                None
+            };
+            (Some(retired), last)
+        });
+        if let Some(runtime) = retired {
+            let _ = runtime.driver.await;
+        }
+        if let Some(entry) = last {
             entry.join().await;
         }
         self.inner.shared.fanout.request_list_publish();
-        true
     }
 
     /// Refuse a request that arrived after [`Self::shutdown`].
@@ -2354,18 +2484,17 @@ impl SessionHost {
         thread: Option<i64>,
     ) -> Result<Option<i64>, HostError> {
         validate_session_id(session)?;
-        let sessions = Arc::clone(&self.inner.sessions).lock_owned().await;
-        self.alive()?;
-        let target =
-            self.validate_target(session, thread, sessions.contains_key(session), false)?;
-        if target.is_some() || sessions.contains_key(session) {
+        let permit = self.reserve(session).await?;
+        let live = permit.update(|entry| entry.is_some());
+        let target = self.validate_target(session, thread, live, false)?;
+        if target.is_some() || live {
             return Ok(target);
         }
         let lock = self.acquire(session)?;
         let store = self.inner.persistence.clone();
         let session = session.to_owned();
         let target = tokio::task::spawn_blocking(move || {
-            let _reservation = sessions;
+            let _reservation = permit;
             let _lock = lock;
             store.resolve_open(&session)
         })
@@ -2423,15 +2552,15 @@ impl SessionHost {
         Ok(live)
     }
 
-    /// The live session for `session`, with the session map still held.
+    /// The live session for `session`, with its reservation still held.
     ///
     /// A caller that has to queue something on the session's driver keeps the
-    /// map until it has (see [`Self::command`]): letting go first would let a
+    /// reservation until it has (see [`Self::command`]): letting go first would let a
     /// release land in between and take the driver with it.
     async fn live_branch_locked(
         &self,
         address: &aj_wire::ThreadAddress,
-    ) -> Result<(SessionMap, Arc<ThreadRuntime>), HostError> {
+    ) -> Result<(Reservation, Arc<ThreadRuntime>), HostError> {
         self.open_locked(&address.session, Some(address.thread), false)
             .await
     }
@@ -2441,39 +2570,30 @@ impl SessionHost {
         session: &str,
         thread: Option<i64>,
         require_single: bool,
-    ) -> Result<(SessionMap, Arc<ThreadRuntime>), HostError> {
+    ) -> Result<(Reservation, Arc<ThreadRuntime>), HostError> {
         validate_session_id(session)?;
-        let sessions = Arc::clone(&self.inner.sessions).lock_owned().await;
-        self.alive()?;
-        let entry = sessions.get(session);
-        if let Some(group) = entry
-            && !group.resources.stopped.is_cancelled()
-            && !group.resources.journal.is_closed()
-            && let Some(runtime) = group.runtime(thread)
-        {
-            // A live draft is the only runtime. Keep its identity even if
-            // the first commit binds it immediately after this observation.
-            return Ok((sessions, runtime));
+        let permit = self.reserve(session).await?;
+        let resources = permit.resources();
+        let healthy = resources
+            .as_ref()
+            .is_some_and(|owner| !owner.stopped.is_cancelled() && !owner.journal.is_closed());
+        if healthy && let Some(runtime) = permit.runtime(thread) {
+            return Ok((permit, runtime));
         }
-        let target = self.validate_target(session, thread, entry.is_some(), require_single)?;
-        if let Some(group) = entry
-            && !group.resources.stopped.is_cancelled()
-            && !group.resources.journal.is_closed()
-            && let Some(runtime) = group.runtime(target)
-        {
-            return Ok((sessions, runtime));
+        let target = self.validate_target(session, thread, resources.is_some(), require_single)?;
+        drop(resources);
+        if healthy && let Some(runtime) = permit.runtime(target) {
+            return Ok((permit, runtime));
         }
         // Transfer the reservation to the host before recovery. Dropping
         // the request detaches the waiter, not the build. A second opener
         // and shutdown both wait for installation or cleanup.
         let host = self.clone();
-        let session = session.to_owned();
         tokio::spawn(async move {
-            let mut sessions = sessions;
             let live = host
-                .materialize(&mut sessions, Some(&session), target, (None, None, None))
+                .materialize(Some(&permit), target, (None, None, None))
                 .await?;
-            Ok((sessions, live))
+            Ok((permit, live))
         })
         .await
         .map_err(internal)?
@@ -2481,17 +2601,13 @@ impl SessionHost {
 
     async fn materialize_branch(
         &self,
-        sessions: &mut HashMap<String, LiveEntry>,
+        permit: &Reservation,
         address: &aj_wire::ThreadAddress,
         prepared: Option<RunConfigSnapshot>,
     ) -> Result<Arc<ThreadRuntime>, HostError> {
-        let group = sessions
-            .get(&address.session)
+        let resources = permit
+            .resources()
             .ok_or_else(|| HostError::UnknownSession(address.session.clone()))?;
-        if let Some(thread) = group.thread(address.thread) {
-            return Ok(thread);
-        }
-        let resources = Arc::clone(&group.resources);
         let journal = resources.journal.clone();
         let thread = address.thread;
         let guard = Arc::clone(&resources);
@@ -2506,7 +2622,7 @@ impl SessionHost {
         // A first commit can install the draft's durable binding while this
         // open waits for the writer. It is still the original runtime, not a
         // second owner to construct for the newly visible database address.
-        if let Some(runtime) = group.thread(thread) {
+        if let Some(runtime) = permit.runtime(Some(thread)) {
             return Ok(runtime);
         }
         let config = self
@@ -2587,11 +2703,13 @@ impl SessionHost {
             )
             .await;
         let live = Arc::clone(&runtime.session);
-        sessions
-            .get_mut(&address.session)
-            .expect("session map remains held")
-            .threads
-            .push(runtime);
+        permit.update(|entry| {
+            entry
+                .as_mut()
+                .expect("reserved session")
+                .threads
+                .push(runtime)
+        });
         self.inner.shared.fanout.request_list_publish();
         Ok(live)
     }
@@ -2607,12 +2725,18 @@ impl SessionHost {
     async fn live_or_cold(&self, session: &str) -> Result<Option<Arc<ThreadRuntime>>, HostError> {
         self.alive()?;
         validate_session_id(session)?;
-        if let Some(entry) = self.inner.sessions.lock().await.get(session) {
-            let target = self.validate_target(session, None, true, false)?;
-            return Ok(match target {
-                Some(thread) => entry.thread(thread),
-                None => entry.runtime(None),
-            });
+        let runtimes = self.inner.sessions.runtimes(session);
+        if !runtimes.is_empty() {
+            if let Some(draft) = runtimes.iter().find(|r| r.thread().is_none()) {
+                return Ok(Some(Arc::clone(draft)));
+            }
+            let host = self.clone();
+            let id = session.to_owned();
+            let target =
+                tokio::task::spawn_blocking(move || host.validate_target(&id, None, true, false))
+                    .await
+                    .map_err(internal)??;
+            return Ok(runtimes.into_iter().find(|r| r.thread() == target));
         }
         if !self.on_disk(session)? {
             return Err(HostError::UnknownSession(session.to_string()));
@@ -2743,13 +2867,11 @@ impl SessionHost {
     /// `id` must already have passed [`validate_session_id`]: this is where a
     /// session id becomes a store path and an advisory lock.
     ///
-    /// Runs under the session-map lock, which serializes materialization
-    /// against every other one: two attaches of the same on-disk session
-    /// must not both build a core and fight over its lock.
+    /// Existing sessions are reserved through installation. A new draft
+    /// acquires its reservation as soon as the store gives it a name.
     async fn materialize(
         &self,
-        sessions: &mut HashMap<String, LiveEntry>,
-        id: Option<&str>,
+        permit: Option<&Reservation>,
         requested_branch: Option<i64>,
         (create_settings, create_session_env, create_tag): (
             Option<SessionSettings>,
@@ -2757,30 +2879,26 @@ impl SessionHost {
             Option<String>,
         ),
     ) -> Result<Arc<ThreadRuntime>, HostError> {
-        if let Some(id) = id {
-            if let Some(entry) = sessions.get(id) {
-                if !entry.resources.stopped.is_cancelled() && !entry.resources.journal.is_closed() {
+        let id = permit.map(|p| p.id.as_str());
+        if let Some(permit) = permit {
+            let id = &permit.id;
+            if let Some(resources) = permit.resources() {
+                if !resources.stopped.is_cancelled() && !resources.journal.is_closed() {
                     let thread = requested_branch
                         .ok_or_else(|| HostError::Internal("missing stored thread".into()))?;
                     return self
                         .materialize_branch(
-                            sessions,
+                            permit,
                             &aj_wire::ThreadAddress {
-                                session: id.to_owned(),
+                                session: id.clone(),
                                 thread,
                             },
                             None,
                         )
                         .await;
                 }
-                // A draining entry under the map is a materialization ending
-                // over a fused log (a release or shutdown holds the map for
-                // its whole teardown, so neither is observable here). It is
-                // as good as absent: join its owner, which is what releases
-                // the session lock, and rebuild from disk below.
-                let entry = sessions
-                    .remove(id)
-                    .expect("the entry is ours: the map has been held throughout");
+                drop(resources);
+                let entry = permit.update(Option::take).expect("reserved session");
                 entry.join().await;
             }
             if !self.on_disk(id)? {
@@ -2834,13 +2952,7 @@ impl SessionHost {
         // it first when it is still a JSONL file, and the agent environment
         // reads the context files and skills. It runs on the blocking pool
         // so the drivers of the sessions already live keep running
-        // meanwhile. This task holds the session map throughout, so
-        // whatever takes the map waits behind it: another open, a
-        // `command` or `attach` for a session that is already live, and a
-        // read, which takes the map only to look its session up (see
-        // `Self::read`). Only an attach, a command and the few requests
-        // that need the running session get here, so no read causes that
-        // wait.
+        // meanwhile. Only this session waits for the build.
         let (persistence, restore) = (
             self.inner.persistence.clone(),
             self.inner.shared.restore.clone(),
@@ -2976,8 +3088,14 @@ impl SessionHost {
                 (0, now, now)
             }
         };
-        // The map remains locked through insertion. If shutdown starts after
-        // this check, its drain still includes this owner.
+        let minted;
+        let permit = match permit {
+            Some(p) => p,
+            None => {
+                minted = self.reserve(&session_id).await?;
+                &minted
+            }
+        };
         self.alive()?;
         let resources = Arc::new(SessionResources {
             journal: core.journal.clone(),
@@ -2991,13 +3109,13 @@ impl SessionHost {
             .drive_branch(core, tag, archived, activity, Arc::clone(&resources))
             .await;
         let session = Arc::clone(&runtime.session);
-        sessions.insert(
-            session_id,
-            LiveEntry {
+        permit.update(|entry| {
+            assert!(entry.is_none());
+            *entry = Some(LiveEntry {
                 resources,
                 threads: vec![runtime],
-            },
-        );
+            });
+        });
         // Here rather than at the callers: a session goes live through
         // create, attach and command alike, and until a `list` frame says
         // so every other client's directory reports it as on-disk only. An
@@ -3882,23 +4000,25 @@ fn spawn_idle_sweeper(inner: &Arc<HostInner>) {
             if host.alive().is_err() {
                 return;
             }
-            let held: Vec<Arc<ThreadRuntime>> = host
+            let held: Vec<_> = host
                 .inner
                 .sessions
-                .lock()
-                .await
+                .slots()
                 .values()
-                .flat_map(|entry| entry.runtimes().map(|runtime| Arc::clone(&runtime.session)))
+                .filter_map(|s| s.live.as_ref())
+                .flat_map(LiveEntry::snapshot)
                 .collect();
             let fanout = &host.inner.shared.fanout;
             let now = Instant::now();
-            let mut due = Vec::new();
+
             for session in &held {
                 let key = (session.id().to_owned(), session.status().epoch.clone());
                 // A session whose driver ended on its own (a fused log) has
                 // nothing to wait a grace for: `release_if_idle` reaps it.
                 if session.driver_gone() {
-                    due.push(key.clone());
+                    idle_since.remove(&key);
+                    let worked = session.status().last_work;
+                    host.release_if_idle(session, worked);
                     continue;
                 }
                 if !live::releasable(session, fanout) {
@@ -3908,7 +4028,8 @@ fn spawn_idle_sweeper(inner: &Arc<HostInner>) {
                 let observed = *idle_since.entry(key.clone()).or_insert(now);
                 let worked = session.status().last_work;
                 if now.duration_since(observed) >= grace && now.duration_since(worked) >= grace {
-                    due.push(key.clone());
+                    idle_since.remove(&key);
+                    host.release_if_idle(session, worked);
                 }
             }
             // Drop what we remember about sessions this host no longer holds,
@@ -3917,13 +4038,6 @@ fn spawn_idle_sweeper(inner: &Arc<HostInner>) {
                 held.iter()
                     .any(|session| session.id() == id && session.status().epoch == *epoch)
             });
-            for (session, epoch) in due {
-                // A decline means the driver saw work this task did not, so the
-                // observation starts over rather than retrying every tick.
-                if !host.release_if_idle(&session, &epoch).await {
-                    idle_since.remove(&(session, epoch));
-                }
-            }
         }
     });
 }
@@ -3963,7 +4077,7 @@ fn spawn_list_publisher(inner: &Arc<HostInner>) {
                 return;
             }
             host.inner.list_builds.fetch_add(1, Ordering::Relaxed);
-            fanout.publish_list(host.directory().await.sessions);
+            fanout.publish_list(host.directory().sessions);
         }
     });
 }
@@ -4010,14 +4124,14 @@ mod tests {
         let id = host.create().await.unwrap();
         let original = host.live(&id).await.unwrap();
         let mut log = original.core.journal.lock().await;
-        let mut sessions = host.inner.sessions.lock().await;
+        let permit = host.reserve(&id).await.unwrap();
         // The isolated empty store's first thread is 1. Hold the writer so
         // materialization observes the draft before its binding is installed.
         let address = aj_wire::ThreadAddress {
             session: id.clone(),
             thread: 1,
         };
-        let mut opening = Box::pin(host.materialize_branch(&mut sessions, &address, None));
+        let mut opening = Box::pin(host.materialize_branch(&permit, &address, None));
         let polled = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(std::future::Future::poll(opening.as_mut(), cx))
         })
@@ -4044,8 +4158,8 @@ mod tests {
             Arc::ptr_eq(&original, &opened),
             "a draft gaining its address is still the same runtime"
         );
-        assert_eq!(sessions.get(&id).unwrap().threads.len(), 1);
-        drop(sessions);
+        assert_eq!(host.inner.sessions.runtimes(&id).len(), 1);
+        drop(permit);
         host.shutdown().await;
     }
 
@@ -4077,6 +4191,18 @@ mod tests {
             session,
             thread: fork.id().unwrap(),
         };
+        let other_id = host.create().await.unwrap();
+        let other = host.live(&other_id).await.unwrap();
+        other
+            .core
+            .journal
+            .record(|log| log.append(AgentId::Main, message("other")))
+            .await
+            .unwrap();
+        let other_address = aj_wire::ThreadAddress {
+            session: other_id,
+            thread: other.thread().unwrap(),
+        };
         // Hold the log across cancellation so construction cannot yet finish.
         let log = journal.lock().await;
         let mut open = Box::pin(host.thread_local_handles(&address));
@@ -4085,11 +4211,36 @@ mod tests {
         })
         .await;
         assert!(polled.is_pending());
-        assert!(host.inner.sessions.try_lock().is_err());
+
         drop(open);
+        // No scheduling assumption: the first open already transferred the
+        // reservation. A second opener has to wait but B remains responsive.
+        let mut second = Box::pin(host.thread_local_handles(&address));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("second open passed blocked recovery"),
+            _ = tokio::task::yield_now()=>{}
+        }
+        let unrelated = async {
+            host.thread_command(
+                &other_address,
+                Command::Cancel {
+                    agent: AgentId::Main,
+                },
+            )
+            .await
+            .unwrap();
+            host.thread_local_handles(&other_address).await.unwrap();
+            assert_eq!(host.directory().sessions.len(), 2);
+        };
+        tokio::time::timeout(Duration::from_secs(5), unrelated)
+            .await
+            .expect("unrelated session blocked behind recovery");
+        drop(second);
         drop(log);
-        // A directory read waits for installation but never opens anything.
-        let list = host.directory().await;
+        // Wait for installation without opening a runtime ourselves.
+        drop(host.reserve(&address.session).await.unwrap());
+        let list = host.directory();
         assert!(
             list.sessions
                 .iter()
@@ -4100,11 +4251,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_opens_share_one_owner_after_the_previous_slot_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = test_host(dir.path());
+        let id = host.create().await.unwrap();
+        host.command(
+            &id,
+            Command::Prompt {
+                agent: AgentId::Main,
+                content: vec![UserContent::text("seed")],
+            },
+        )
+        .await
+        .unwrap();
+        host.shutdown().await;
+
+        let host = test_host(dir.path());
+        // Both cold opens queue before an unsuccessful opener gives up
+        // its empty reservation. Neither can install through that old slot.
+        let previous = host.reserve(&id).await.unwrap();
+        let mut opens =
+            Box::pin(async { tokio::join!(host.local_handles(&id), host.local_handles(&id)) });
+        tokio::select! {
+            biased;
+            _ = &mut opens => panic!("opens passed the existing reservation"),
+            _ = tokio::task::yield_now()=>{}
+        }
+        drop(previous);
+        let (first, second) = opens.await;
+        assert!(Arc::ptr_eq(&first.unwrap().agent, &second.unwrap().agent));
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_cancelled_open_releases_its_pending_subscription() {
         let dir = tempfile::tempdir().unwrap();
         let host = test_host(dir.path());
         let id = host.create().await.unwrap();
-        let sessions = host.inner.sessions.lock().await;
+        let sessions = host.reserve(&id).await.unwrap();
         let requests = [AttachRequest {
             session: id.clone(),
             thread: None,

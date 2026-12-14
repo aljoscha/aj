@@ -197,10 +197,11 @@ impl Driver {
                             self.wind_down().await;
                             return;
                         }
-                        Some(Request::Release { reply }) => {
+                        Some(Request::Release { reply, worked }) => {
                             // Continue can admit a child before its turn is
                             // visible in the store and while Main is idle.
-                            if !self.turns.is_empty()
+                            if self.session.status().last_work != worked
+                                || !self.turns.is_empty()
                                 || !live::releasable(&self.session, &self.shared.fanout)
                                 || !self.is_stored()
                             {
