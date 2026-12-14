@@ -1801,6 +1801,46 @@ async fn an_undelivered_task_notice_survives_a_restart_and_continue_delivers_it(
     assert_eq!(waiting_notices(&handles.journal, AgentId::Main), 0);
 }
 
+#[tokio::test]
+async fn a_legacy_session_without_a_recorded_prompt_gets_one_on_every_open() {
+    use aj_models::types::{Message, UserMessage};
+
+    let mut harness = Harness::new(Vec::new());
+    let mut log = SessionLog::create(&harness.persistence).unwrap();
+    let session = log.session_id().to_owned();
+    log.append(
+        AgentId::Main,
+        aj_session::LogEntryKind::Message {
+            message: aj_agent::message::AgentMessage::wire(Message::User(UserMessage::text(
+                "hello",
+            ))),
+        },
+    )
+    .unwrap();
+    assert!(log.system_prompt().unwrap().is_none());
+    drop(log);
+    harness.host.shutdown().await;
+    harness.demote_to_jsonl(&session);
+
+    // First open imports the file. The next opens the stored thread directly.
+    for _ in 0..2 {
+        let reopened = harness.revive(Vec::new());
+        let handles = reopened.host.local_handles(&session).await.unwrap();
+        let base = &handles.env.system_prompt.content;
+        assert!(!base.is_empty());
+        assert!(
+            handles
+                .agent
+                .lock()
+                .await
+                .assembled_system_prompt()
+                .starts_with(base)
+        );
+        assert!(handles.log.lock().await.system_prompt().unwrap().is_none());
+        reopened.host.shutdown().await;
+    }
+}
+
 /// A session that a host from before the database left as a JSONL file. The
 /// first resume imports it. The file and its sidecars stay byte-identical,
 /// later work lands in the database, and the session lists once with its

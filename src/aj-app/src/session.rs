@@ -530,7 +530,7 @@ impl SessionCore {
             .record_with(|log| crate::recovery::recover(log))
             .await?;
         let session_id = log.lock().await.session_id().to_owned();
-        let system_prompt = journal.lock().await.system_prompt()?.unwrap_or_default();
+        let recorded_prompt = journal.lock().await.system_prompt()?;
         let run_config = Arc::new(StdMutex::new(run_config));
         run_config
             .lock()
@@ -547,10 +547,18 @@ impl SessionCore {
                 &run_config.lock().expect("run config mutex poisoned"),
             ),
         };
-        let AgentParts { tools, env, .. } = agent_parts(
+        let AgentParts {
+            tools,
+            env,
+            include_skills,
+        } = agent_parts(
             config,
             &run_config.lock().expect("run config mutex poisoned"),
         );
+        // A legacy history can lack a frozen prompt. Assemble one for
+        // this runtime without appending to the imported history.
+        let system_prompt = recorded_prompt
+            .unwrap_or_else(|| crate::system_prompt::assemble_system_prompt(&env, include_skills));
         let task_registry = TaskRegistry::new(Arc::new(SessionTaskStore(journal.clone())));
         let mut agent = build_agent(
             config,
