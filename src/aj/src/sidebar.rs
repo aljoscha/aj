@@ -632,7 +632,7 @@ pub(crate) fn rows_for_threads(
                 } else if thread.interrupted {
                     // Main's interruption needs attention even while a sibling works.
                     RowStatus::Interrupted
-                } else if thread.working || (index == 0 && session.working) {
+                } else if thread.working {
                     RowStatus::Working
                 } else if directory.is_thread_unseen(&session.id, thread) {
                     RowStatus::Unseen
@@ -3976,7 +3976,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_threads_keep_attention_and_main_group_work() {
+    fn thread_rows_show_only_their_own_interruption_and_work() {
         use aj_agent::events::AgentSettings;
         use aj_app::{chat::ChatState, directory::SessionDirectory};
         use aj_wire::{Frame, ThreadSummary};
@@ -4052,10 +4052,14 @@ mod tests {
             sessions: vec![session.clone()],
             hosts: vec![],
         });
-        assert_eq!(
-            rows_for_threads(&directory, false)[0].status,
-            RowStatus::Working,
-            "Main retains the session's group work signal"
+        let lines = painted(rows_for_threads(&directory, false), vec![], 5);
+        assert!(
+            lines[0].starts_with("   ") && lines[0].contains("topic"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].starts_with(" *") && lines[2].contains("↳ #12"),
+            "{lines:?}"
         );
 
         session.unreachable = true;
