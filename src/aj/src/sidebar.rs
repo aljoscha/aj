@@ -590,7 +590,7 @@ pub(crate) fn rows_for_display(
         .collect()
 }
 
-/// The session row opens its original Main thread. Other threads follow in
+/// The session row opens its first thread. Other threads follow in
 /// creation order, indented and identified without synthesizing names.
 pub(crate) fn rows_for_threads(
     directory: &aj_app::directory::SessionDirectory,
@@ -611,10 +611,8 @@ pub(crate) fn rows_for_threads(
             ));
             continue;
         }
-        let mut threads: Vec<_> = session.threads.iter().collect();
-        threads.sort_by_key(|thread| thread.id);
-        let mut family = Vec::with_capacity(threads.len());
-        for (index, thread) in threads.into_iter().enumerate() {
+        let mut family = Vec::with_capacity(session.threads.len());
+        for (index, thread) in session.threads.iter().enumerate() {
             let address = ThreadAddress {
                 session: session.id.clone(),
                 thread: thread.id,
@@ -4011,7 +4009,7 @@ mod tests {
         let mut session = summary(true, false);
         session.tag = Some("topic".into());
         session.threads = vec![
-            thread(3, true, false, false),
+            thread(30, true, false, false),
             thread(9, true, false, true),
             thread(12, false, true, false),
             thread(15, true, false, true),
@@ -4023,7 +4021,7 @@ mod tests {
         let rows = rows_for_threads(&directory, false);
         assert_eq!(
             rows.iter().map(|row| row.thread).collect::<Vec<_>>(),
-            [Some(3), Some(9), Some(12)]
+            [Some(30), Some(9), Some(12)]
         );
         assert_eq!(rows[0].status, RowStatus::Interrupted);
         assert_eq!(rows[1].status, RowStatus::Interrupted);

@@ -1,5 +1,5 @@
 //! Thread switching over a session directory snapshot, enriched with session previews.
-//! Original Main rows retain session context. Additional threads use their stored
+//! The first thread retains session context. Additional threads use their stored
 //! IDs and tags, and every stored row routes to its exact thread address.
 //! Archive reveal is local to this overlay and never starts another preview read.
 
@@ -364,7 +364,7 @@ fn build_items(
     let mut items = Vec::new();
     for row in rows {
         let preview = previews.get(row.id.as_str()).copied();
-        if row.threads.is_empty() {
+        let Some((first, rest)) = row.threads.split_first() else {
             if shown(row, current.0, reveal) {
                 let item = build_item(row, hosts, preview, current.0, now);
                 ids.insert(
@@ -377,16 +377,14 @@ fn build_items(
                 items.push(item);
             }
             continue;
-        }
-        let mut threads: Vec<_> = row.threads.iter().collect();
-        threads.sort_by_key(|thread| thread.id);
-        let is_current = |id| row.id == current.0 && current.1.unwrap_or(threads[0].id) == id;
-        let visible = |thread: &&aj_wire::ThreadSummary| {
+        };
+        let is_current = |id| row.id == current.0 && current.1.unwrap_or(first.id) == id;
+        let visible = |thread: &aj_wire::ThreadSummary| {
             reveal || !(row.archived || thread.archived) || is_current(thread.id)
         };
-        let visible_child = threads.iter().skip(1).any(visible);
+        let visible_child = rest.iter().any(visible);
         let mut own = row.clone();
-        for (index, thread) in threads.iter().enumerate() {
+        for (index, thread) in row.threads.iter().enumerate() {
             if !visible(thread) && !(index == 0 && visible_child) {
                 continue;
             }
@@ -442,7 +440,7 @@ fn build_items(
                     item.filter_key.push_str(&format!(" {prompt}"));
                 }
             } else if let Some(preview) = preview
-                && threads.len() > 1
+                && !rest.is_empty()
             {
                 // These counts cover the session, not only its original thread.
                 item.columns[3] = SelectColumn::new(if preview.message_count == 1 {
@@ -698,14 +696,13 @@ mod tests {
 
     fn family(id: &str) -> SessionSummary {
         SessionSummary {
-            // Deliberately unordered, with the working sibling first.
             threads: vec![
+                thread(3, Some("topic"), false),
+                thread(9, None, false),
                 aj_wire::ThreadSummary {
                     working: true,
                     ..thread(12, Some("retry"), false)
                 },
-                thread(3, None, false),
-                thread(9, None, false),
             ],
             working: true,
             ..directory_row(id, Some("topic"), Some("lab"), Duration::minutes(1))
@@ -765,6 +762,8 @@ mod tests {
     fn a_session_without_bound_identity_preselects_its_original_thread() {
         let handles = OverlayHandles::for_tests();
         let mut current = family("current");
+        // Directory order, not the smallest id, determines the default.
+        current.threads[0].id = 30;
         current.archived = true;
         open_session_selector(
             &handles,
@@ -778,7 +777,7 @@ mod tests {
             selected_target(&scan),
             SelectorTarget {
                 session: "current".into(),
-                thread: Some(3)
+                thread: Some(30)
             }
         );
     }

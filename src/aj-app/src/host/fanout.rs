@@ -379,24 +379,24 @@ impl Fanout {
         });
     }
 
-    /// Take `session` off every subscriber's attach set, keeping what is
-    /// already queued for it.
-    ///
-    /// For a session whose materialization is ending under its clients: the
-    /// frame that tells them so is already queued and must still reach them,
-    /// while nothing published after this call may. Clearing the attach set is
-    /// also what lets the release path see the session as unused.
-    pub(crate) fn detach_all(&self, session: &str) {
-        for subscriber in self.lock().subscribers.values_mut() {
-            for target in &mut subscriber.attached {
-                if target
+    /// A concurrent registration must either get the terminal frame and
+    /// lose its slots, or keep its slots for a fresh open. Hold the registry
+    /// through both operations, retaining already queued frames in order.
+    pub(super) fn end_session(&self, terminal: Frame) {
+        let session = terminal.session().expect("a session-wide failure");
+        debug_assert!(terminal.thread().is_none());
+        self.lock().subscribers.retain(|_, subscriber| {
+            let keep = subscriber.offer(&terminal);
+            for slot in &mut subscriber.attached {
+                if slot
                     .as_ref()
                     .is_some_and(|target| target.session == session)
                 {
-                    *target = None;
+                    *slot = None;
                 }
             }
-        }
+            keep
+        });
     }
 
     /// Fan `frame` out to every subscriber.
@@ -789,6 +789,15 @@ mod tests {
         }
     }
 
+    fn failure() -> Frame {
+        Frame::Error {
+            session: SESSION.into(),
+            thread: None,
+            code: "persistence_failed".into(),
+            message: "writer failed".into(),
+        }
+    }
+
     /// A branch-scoped refusal, reliable-transient like every `error` frame.
     fn refusal(code: &str) -> Frame {
         Frame::Error {
@@ -856,6 +865,69 @@ mod tests {
     }
 
     #[test]
+    fn late_failure_reports_cannot_detach_a_reopen() {
+        use crate::host::SessionResources;
+        use aj_session::{Journal, ProjectSessions, SessionLock, SessionLog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let log = SessionLog::create(&store).unwrap();
+        let id = log.session_id().to_owned();
+        let lock = SessionLock::try_acquire(&store, &id, "host")
+            .unwrap()
+            .unwrap();
+        let log = Arc::new(tokio::sync::Mutex::new(log));
+        let owner = SessionResources {
+            journal: Journal::new(Arc::clone(&log)),
+            log,
+            sub_agent_ids: aj_agent::SubAgentIds::new(0),
+            _lock: Arc::new(lock),
+            stopped: CancellationToken::new(),
+            failure: std::sync::Once::new(),
+        };
+        let fanout = Fanout::default();
+        let targets = [(id.clone(), Some(1)), (id.clone(), Some(2))];
+        let (_, slots, mut rx, _) = fanout.register_targets(&targets, ListFrames::Omitted);
+        assert_eq!(
+            fanout.bind_runtime(slots[0], EPOCH, Some(1)),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            fanout.bind_runtime(slots[1], "sibling", Some(2)),
+            BindOutcome::Bound
+        );
+
+        owner.fail(
+            &fanout,
+            Frame::Reset {
+                session: id.clone(),
+                thread: None,
+            },
+        );
+        assert!(owner.journal.is_closed() && owner.stopped.is_cancelled());
+        assert_eq!(drained(&mut rx), ["reset"]);
+        assert!(!fanout.attached(&id));
+
+        // A subscriber has asked to reopen. The old owner's second driver
+        // notices the writer failure before the replacement can start.
+        let (_, pending, mut reopened, _) = fanout.register_targets(&targets, ListFrames::Omitted);
+        owner.fail(
+            &fanout,
+            Frame::Error {
+                session: id,
+                thread: None,
+                code: "persistence_failed".into(),
+                message: "writer failed".into(),
+            },
+        );
+        assert!(drained(&mut reopened).is_empty());
+        assert_eq!(
+            fanout.bind_runtime(pending[0], "fresh", Some(1)),
+            BindOutcome::Bound
+        );
+    }
+
+    #[test]
     fn pending_slots_retain_sessions_and_failures_but_not_runtime_frames() {
         let fanout = Fanout::default();
         let (_id, slots, mut rx, _) =
@@ -868,13 +940,7 @@ mod tests {
         fanout.publish(refusal("thread-scoped"));
         assert!(drained(&mut rx).is_empty());
 
-        fanout.publish(Frame::Error {
-            session: SESSION.into(),
-            thread: None,
-            code: "persistence_failed".into(),
-            message: "writer failed".into(),
-        });
-        fanout.detach_all(SESSION);
+        fanout.end_session(failure());
         assert_eq!(
             fanout.bind_runtime(slots[0], EPOCH, Some(1)),
             BindOutcome::Detached
@@ -999,7 +1065,10 @@ mod tests {
             fanout.bind_runtime(old[0], "old-epoch", Some(1)),
             BindOutcome::Bound
         );
-        fanout.detach_all(SESSION);
+        fanout.end_session(Frame::Reset {
+            session: SESSION.into(),
+            thread: None,
+        });
         let (_new, new, mut rx, _) =
             fanout.register_targets(&[(SESSION.to_owned(), Some(1))], ListFrames::Omitted);
         assert_eq!(
@@ -1456,9 +1525,7 @@ mod tests {
             BindOutcome::Bound
         );
         fanout.finish_block(attaching_slots[1], 0);
-        fanout.publish(refusal("persistence_failed"));
-
-        fanout.detach_all(SESSION);
+        fanout.end_session(failure());
 
         fanout.publish(reliable("after"));
         fanout.publish(other(reliable("someone else's session")));

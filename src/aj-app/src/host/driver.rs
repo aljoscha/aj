@@ -30,8 +30,8 @@ use tokio::sync::oneshot;
 
 use crate::host::live::{self, ReleaseOutcome, Request, ThreadRuntime, settings_of};
 use crate::host::{
-    Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp, SettingsAxis,
-    SettingsChange, persistence_failure_message,
+    Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp,
+    SessionResources, SettingsAxis, SettingsChange, persistence_failure_message,
 };
 use crate::settings::{ConfirmOutcome, PersistAction};
 use crate::turn::{Joined, TurnStart, Turns, running_work_counts};
@@ -43,6 +43,7 @@ mod compaction_tests;
 
 pub(crate) struct Driver {
     session: Arc<ThreadRuntime>,
+    resources: Arc<SessionResources>,
     shared: Arc<HostShared>,
     turns: Turns,
     events: UnboundedReceiver<Committed>,
@@ -83,8 +84,9 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(
+    pub(super) fn new(
         session: Arc<ThreadRuntime>,
+        resources: Arc<SessionResources>,
         shared: Arc<HostShared>,
         events: UnboundedReceiver<Committed>,
         requests: UnboundedReceiver<Request>,
@@ -95,6 +97,7 @@ impl Driver {
         let goal = goal::GoalRun::new(session.status().goal.clone());
         Self {
             session,
+            resources,
             shared,
             turns,
             events,
@@ -195,7 +198,10 @@ impl Driver {
                             return;
                         }
                         Some(Request::Release { reply }) => {
-                            if !live::releasable(&self.session, &self.shared.fanout)
+                            // Continue can admit a child before its turn is
+                            // visible in the store and while Main is idle.
+                            if !self.turns.is_empty()
+                                || !live::releasable(&self.session, &self.shared.fanout)
                                 || !self.is_stored()
                             {
                                 let _ = reply.send(ReleaseOutcome::Declined);
@@ -1614,25 +1620,17 @@ impl Driver {
         self.stop_with(persistence_failure_message(&failure)).await;
     }
 
-    /// End this materialization because its memory can no longer be
-    /// trusted to match the store: tell every attached client once with
-    /// `message`, detach them, and stop as a shutdown does. The driver loop
-    /// returns once the request in hand is answered.
-    ///
-    /// The error frame is what makes a client let go of this materialization
-    /// and ask for the session again, and the ask rebuilds it from
-    /// disk because the host treats a draining entry as absent. Detaching
-    /// after the frame lets the idle sweeper reap this entry.
+    /// Report a fatal error to the session owner, then stop this driver.
     async fn stop_with(&mut self, message: String) {
-        self.session.core.journal.close();
-        self.session.start_draining();
-        self.shared.fanout.publish(Frame::Error {
-            thread: None,
-            session: self.session.id().to_string(),
-            code: PERSISTENCE_FAILED_CODE.to_string(),
-            message,
-        });
-        self.shared.fanout.detach_all(self.session.id());
+        self.resources.fail(
+            &self.shared.fanout,
+            Frame::Error {
+                thread: None,
+                session: self.session.id().to_owned(),
+                code: PERSISTENCE_FAILED_CODE.to_owned(),
+                message,
+            },
+        );
         self.wind_down().await;
         self.stopped = true;
     }

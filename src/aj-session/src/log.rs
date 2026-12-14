@@ -45,7 +45,7 @@
 //! # Which thread a reopen is on
 //!
 //! Nothing stores which main thread is selected. A reopen lands on the
-//! original Main thread, the one with the lowest stored ID, including
+//! first user thread in creation order, including
 //! when it has no messages yet. Fork activity and pending inputs do not
 //! change that default. Other branches are opened explicitly.
 //!
@@ -1840,6 +1840,13 @@ impl StoreHandle {
         }
     }
 
+    pub(crate) fn write_failure(&self) -> Option<PersistenceFailure> {
+        match &self.write_state {
+            WriteState::WriteFailed(failure) => Some(failure.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn close(&mut self) {
         if matches!(self.write_state, WriteState::Writable) {
             self.write_state = WriteState::Closed;
@@ -2561,13 +2568,15 @@ impl LogSnapshot {
     }
 }
 
-/// The original stored Main thread and its head. Activity on a fork,
+/// The first stored user thread and its head. Activity on a fork,
 /// including its first pending input, never changes the default.
 fn landing(
     threads: &crate::threads::Threads,
     first: Option<&First>,
 ) -> (Option<usize>, Option<EntryId>) {
-    let selected = threads.original_main();
+    let selected = threads
+        .iter()
+        .position(|thread| thread.owner == AgentId::Main && thread.id.is_some());
     (selected, main_head(threads, first, selected))
 }
 
@@ -4170,10 +4179,7 @@ impl SessionLog {
 
     /// The first persistence error that stopped this writer, if any.
     pub fn write_failure(&self) -> Option<PersistenceFailure> {
-        match &self.writer().write_state {
-            WriteState::WriteFailed(failure) => Some(failure.clone()),
-            _ => None,
-        }
+        self.writer().write_failure()
     }
 
     /// Subscribe a branch driver's one-shot failure sender before its first

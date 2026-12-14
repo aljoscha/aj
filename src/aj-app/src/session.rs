@@ -37,7 +37,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
     AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts,
-    build_agent, freeze_system_prompt, prepare_log, restore_model_settings, sweep_task_files,
+    build_agent, freeze_system_prompt, prepare_log, restore_model_settings,
 };
 
 /// Terminal window title: `"<app title> - <session id> - <cwd basename>"`,
@@ -380,9 +380,6 @@ impl SessionCore {
         // driver reads it at every turn start.
         let run_config = Arc::new(StdMutex::new(run_config));
 
-        // The one point every open and create passes.
-        sweep_task_files(config, persistence);
-
         // Resolve and settle the log and, on a resume with restoration
         // enabled, write its recorded settings back into the shared run
         // config before the agent is built off it.
@@ -665,11 +662,8 @@ impl SessionCore {
     /// driver ends the materialization on.
     ///
     /// Call this once, before the first turn: a write committed earlier is
-    /// not in the stream. It also starts watching the task records
-    /// the open found running, so the stream carries their `TaskStart`.
-    /// Their drivers are spawned on the current Tokio runtime and hold the
-    /// session's store, so a caller that then gives the session up closes
-    /// the journal before it releases the session's lock.
+    /// not in the stream. The supervised driver starts task watchers
+    /// after subscription so this stream carries their TaskStart events.
     pub async fn event_stream(
         &mut self,
     ) -> (
@@ -679,7 +673,6 @@ impl SessionCore {
         let (failure_signal, failures) = tokio::sync::oneshot::channel();
         self.log.lock().await.install_failure_signal(failure_signal);
         let stream = self.journal.stream();
-        self.start_watching_tasks().await;
         (stream, failures)
     }
 

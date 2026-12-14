@@ -703,6 +703,8 @@ pub fn normalize_host_name(name: &str) -> Result<Option<String>, HostNameError> 
 /// One session in the host or gateway directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    /// Stored user threads in creation order. The first is the session's
+    /// default. A draft has no stored thread yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadSummary>,
     pub id: String,
@@ -729,11 +731,11 @@ pub struct SessionSummary {
     /// to derive the unseen-output glyph. Both sides of that
     /// comparison are host clock, so the client never consults its own.
     pub last_activity: DateTime<Utc>,
-    /// The original Main thread's name, when it has one.
+    /// The first thread's name, or the draft's name before its first commit.
     ///
     /// Display metadata and never an id: a client shows it in a row
     /// instead of the id, and addresses the session by [`Self::id`] all the
-    /// same. Derived from original Main, not the selected or last-written thread.
+    /// same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     /// Which enrolled host the row belongs to.

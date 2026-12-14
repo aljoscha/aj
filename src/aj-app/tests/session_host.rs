@@ -1486,7 +1486,22 @@ async fn a_creation_label_stays_in_the_draft_and_survives_first_prompt_publicati
         "the label remains draft metadata before the first prompt",
     );
 
+    let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
+    // Inspect the live directory before an explicit listing rereads storage.
+    let mut frames = client.pump_until_idle().await;
+    frames.extend(list_publisher_windows(&mut client.stream).await);
+    let row = frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            Frame::List { sessions, .. } => sessions.iter().find(|row| row.id == session),
+            _ => None,
+        })
+        .expect("the published directory");
+    assert_eq!(row.tag.as_deref(), Some("fix-auth"));
+    assert_eq!(row.threads[0].tag, row.tag);
+    drop(client);
     harness.host.shutdown().await;
     let revived = harness.revive(Vec::new());
     let row = summary(&revived.host, &session)
@@ -4982,6 +4997,49 @@ async fn a_turn_nobody_is_attached_to_is_not_released_out_from_under() {
     harness.host.shutdown().await;
 }
 
+/// Continue admits a child before it can store its first turn entry.
+/// An idle sweep in that gap must not retire the driver.
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: idle-retention windows")]
+async fn an_admitted_child_continuation_prevents_retirement_before_its_first_write() {
+    let (h, mut requests) = interruptions::held();
+    let session = h.create().await;
+    let mut client = Client::attach(&h.host, &session).await;
+    h.prompt(&session, "delegate it").await;
+    for answer in sub_agent_turn() {
+        interruptions::next(&mut requests).await.answer(answer);
+    }
+    client.pump_until_idle().await;
+    drop(client);
+    interruptions::resume(&h, &session, 1, "keep going").await;
+    let _held = interruptions::next(&mut requests).await;
+    h.host.shutdown().await;
+
+    let revived =
+        h.revive_with_idle_grace(vec![finalized_text_message("continued")], Some(IDLE_GRACE));
+    let handles = revived.host.local_handles(&session).await.unwrap();
+    assert_eq!(handles.journal.interrupted(), vec![AgentId::Sub(1)]);
+    let child = handles.registry.get(1).unwrap();
+    let guard = child.lock().await;
+    revived
+        .host
+        .command(&session, Command::Continue)
+        .await
+        .unwrap();
+    assert!(handles.journal.working_subs().is_empty());
+    assert!(summary(&revived.host, &session).await.unwrap().working);
+    stays_live(&revived.host, &session, 3).await;
+    drop(guard);
+    until_released(&revived.host, &session).await;
+    let rejoined = Client::attach(&revived.host, &session).await;
+    assert!(
+        assistant_rows(&rejoined.chat, AgentId::Sub(1))
+            .iter()
+            .any(|text| text == "continued")
+    );
+    revived.host.shutdown().await;
+}
+
 /// A sub-agent's continuation holds the session live too. Only its turn
 /// state entries it: main is idle throughout, and a continuation is a turn
 /// the host drives rather than a background task, so nothing else names it.
@@ -7477,6 +7535,57 @@ async fn compaction_usage_converges_live_shutdown_durable_and_replay() {
     assert_eq!(compaction_rows(&client.chat), 1);
     assert_eq!(latest_row_total(&client.chat), final_total);
     revived.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_goal_changed_during_backfill_reaches_the_attaching_client() {
+    let (h, mut requests) = interruptions::held();
+    let session = h.create().await;
+    h.prompt(&session, "ordinary work").await;
+    let _held = interruptions::next(&mut requests).await;
+    let mut stream = h.host.attach(&[attach_request(&session)]).await.unwrap();
+    // Read only the opening snapshot. The capacity-one block must still
+    // send entries and caught_up, so the goal changes while attaching.
+    let opening = bounded("opening state", stream.recv()).await.unwrap();
+    assert!(matches!(
+        opening,
+        Frame::State {
+            goal: None,
+            working: true,
+            ..
+        }
+    ));
+    let create = aj_agent::goal::GoalAction::Create {
+        objective: "Verify work".into(),
+        token_budget: None,
+    };
+    let outcome = h
+        .host
+        .command(&session, Command::Goal(create.into()))
+        .await
+        .unwrap();
+    let CommandOutcome::Goal(Some(goal)) = outcome else {
+        panic!("goal creation failed")
+    };
+    let mut frames = frames_until(
+        &mut stream,
+        "the live goal entry after the block",
+        |frame| {
+            placed(std::slice::from_ref(frame))
+                .iter()
+                .any(|e| matches!(e.entry.entry, aj_session::LogEntryKind::GoalChange { .. }))
+        },
+    )
+    .await;
+    // The first live frame fences the post-block refresh.
+    frames.extend(drained(&mut stream));
+    let mut client = SessionClient::new(session);
+    let mut chat = ChatState::new(settings());
+    for frame in std::iter::once(opening).chain(frames) {
+        let _ = client.apply(&mut chat, frame);
+    }
+    assert_eq!(chat.goal, Some(goal));
+    h.host.shutdown().await;
 }
 
 /// A complete checkpoint in attach backfill is applied once. Fan-out filters

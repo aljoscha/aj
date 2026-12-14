@@ -998,7 +998,7 @@ fn directory_tag(world: &World, session: &str) -> Option<String> {
 }
 
 fn selection_tag(world: &World, session: &str, thread: Option<i64>) -> Option<String> {
-    let Some(id) = thread.filter(|id| main_thread_id(world, session) != Some(*id)) else {
+    let Some(id) = thread.filter(|id| first_thread_id(world, session) != Some(*id)) else {
         return directory_tag(world, session).map(|tag| crate::text::one_line(&tag));
     };
     let tag = world
@@ -1184,9 +1184,7 @@ async fn apply_focus_request(
         }
         FocusRequest::Resume(session)
             if session == world.session()
-                && (world.client().thread().is_none()
-                    || main_thread_id(world, &session)
-                        .is_some_and(|main| world.client().thread() == Some(main)))
+                && focused_is_first(world)
                 && world.client().withheld().is_none() =>
         {
             // Nothing to do, and doing it anyway would announce a switch that
@@ -3783,22 +3781,21 @@ enum ActionEffect {
     OpenedOverlay,
 }
 
-/// The original Main thread precedes its forks in stored thread-ID order.
-fn main_thread_id(world: &World, session: &str) -> Option<i64> {
+fn first_thread_id(world: &World, session: &str) -> Option<i64> {
     world
         .directory
         .rows()
         .iter()
         .find(|row| row.id == session)
-        .and_then(|row| row.threads.iter().min_by_key(|thread| thread.id))
-        .map(|main| main.id)
+        .and_then(|row| row.threads.first())
+        .map(|first| first.id)
 }
 
-fn focused_is_main(world: &World) -> bool {
+fn focused_is_first(world: &World) -> bool {
     world
         .client()
         .thread()
-        .is_none_or(|thread| main_thread_id(world, world.session()) == Some(thread))
+        .is_none_or(|thread| first_thread_id(world, world.session()) == Some(thread))
 }
 
 /// The tag the peer reports for the selected thread or draft, `None` when it has none
@@ -4153,7 +4150,8 @@ async fn apply_command_action(
                 );
                 return ActionEffect::Redraw;
             }
-            if world.client().thread().is_some() && main_thread_id(world, world.session()).is_none()
+            if world.client().thread().is_some()
+                && first_thread_id(world, world.session()).is_none()
             {
                 shell
                     .borrow()
@@ -5257,7 +5255,7 @@ fn spawn_overlay_fetch(
             let control = world.control.clone();
             let session = world.session().to_string();
             let thread = world.client().thread();
-            let thread_tag = if focused_is_main(world) {
+            let thread_tag = if focused_is_first(world) {
                 None
             } else {
                 focused_tag(world)
@@ -9084,7 +9082,7 @@ async fn shut_down_host(world: &World) {
 /// their ID, even while their directory row (and optional tag) is arriving.
 fn thread_suffix(world: &World) -> String {
     match world.client().thread() {
-        Some(id) if !focused_is_main(world) => {
+        Some(id) if !focused_is_first(world) => {
             let tag = focused_tag(world)
                 .map(|tag| format!(" ({})", crate::text::one_line(&tag)))
                 .unwrap_or_default();
@@ -21940,7 +21938,7 @@ mod tests {
             sessions: Vec::new(),
             hosts: Vec::new(),
         });
-        assert!(main_thread_id(&world, &main.session).is_none());
+        assert!(first_thread_id(&world, &main.session).is_none());
         apply_focus_request(
             &mut app,
             &shell,
@@ -22512,7 +22510,7 @@ mod tests {
             matches!(
                 shell.borrow().take_session_request(),
                 Some(SessionRequest::ResumeThread(address)) if address.session == alpha
-                    && Some(address.thread) == main_thread_id(&world, &alpha)
+                    && Some(address.thread) == first_thread_id(&world, &alpha)
             ),
             "confirming a session row selects its original main thread"
         );
@@ -26426,7 +26424,7 @@ mod tests {
             hosts: Vec::new(),
         });
         assert!(world.client().thread().is_some());
-        assert!(main_thread_id(&world, &session).is_none());
+        assert!(first_thread_id(&world, &session).is_none());
         let before = main_notices(&world).len();
 
         let moved = apply_focus_request(
@@ -35709,7 +35707,7 @@ mod tests {
             requested.session, target,
             "confirm preserves the qualified id"
         );
-        assert_eq!(Some(requested.thread), main_thread_id(&world, &target));
+        assert_eq!(Some(requested.thread), first_thread_id(&world, &target));
         let (mut app, _writer, _root) = app_over(&shell).await;
         let moved = apply_focus_request(
             &mut app,

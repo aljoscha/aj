@@ -72,6 +72,9 @@ The host's own terminal and the network server use the same attachment
 interface and the same commands.
 
 - **Lifecycle.** Thread runtimes open on demand, by an attach or a command.
+  Once recovery starts, it belongs to the host. Cancelling an open drops
+  that client's interest but does not interrupt construction. Another open
+  waits for the same runtime. Only a supervised runtime watches recovered tasks.
   A stored thread with no turn, running task, active goal, pending input or
   undelivered notification, and no attached client, is released after an idle
   grace period. Main follows the same rule as every other thread. Release
@@ -235,7 +238,7 @@ accepts it only for its existing session and epoch, then never changes it.
 No reset or backfill is needed, so the live turn keeps its completion signal. A draft address must not be
 interpreted as a mutable selection among stored threads.
 
-Directory session rows carry a `threads` list, with each thread's ID, parent
+Directory session rows list user threads in creation order, with each thread's ID, parent
 fork point, tag, archive marker, live/working state, interrupted state, last
 position and activity time. Sibling activity does not mark a quiet thread as unseen. The gateway
 namespaces the session component and preserves thread IDs and metadata.
@@ -1303,6 +1306,9 @@ None of this changes whether a host accepted a prompt.
 Per-session row fields in `list` frames and `GET /v1/sessions`:
 
 - `id`: the session id (section 5.2).
+- `threads`: user threads in creation order, including archived ones. The
+  first is the default for navigation and supplies the session display name.
+  An unsaved draft has no stored threads.
 - `live`: open in the host, as opposed to stored only.
 - `working`: any agent turn, compaction, or background task is running in
   the session. A main agent yielding while its background work continues

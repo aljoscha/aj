@@ -832,7 +832,7 @@ impl SqliteStore {
             )?;
         }
         tx.execute(
-            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 ORDER BY (kind = 'main') DESC, id LIMIT 1)",
+            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 AND kind = 'main' ORDER BY id LIMIT 1)",
             params![session, annotations.tag],
         )?;
         tx.commit()?;
@@ -930,7 +930,7 @@ impl SqliteStore {
     pub fn list_sessions(&self) -> Result<Vec<(SessionMetadata, SessionAnnotations)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
             "SELECT id, name, last_seq, updated_at,
-                    (SELECT label FROM threads WHERE session = sessions.id ORDER BY (kind = 'main') DESC, id LIMIT 1),
+                    (SELECT label FROM threads WHERE session = sessions.id AND kind = 'main' ORDER BY id LIMIT 1),
                     archived FROM sessions WHERE project = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([&self.project_id], |row| {
@@ -966,7 +966,7 @@ impl SqliteStore {
         let annotations = self
             .connection
             .query_row(
-                "SELECT (SELECT label FROM threads WHERE session = sessions.id ORDER BY (kind = 'main') DESC, id LIMIT 1),
+                "SELECT (SELECT label FROM threads WHERE session = sessions.id AND kind = 'main' ORDER BY id LIMIT 1),
                         archived FROM sessions WHERE project = ?1 AND name = ?2",
                 params![self.project_id, session_id],
                 |row| {
@@ -989,7 +989,7 @@ impl SqliteStore {
         validate_tag(tag)?;
         let (tx, session) = self.write(session_id)?;
         let changed = tx.execute(
-            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 ORDER BY (kind = 'main') DESC, id LIMIT 1)",
+            "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 AND kind = 'main' ORDER BY id LIMIT 1)",
             params![session, tag],
         )?;
         if changed == 0 {
@@ -1021,6 +1021,26 @@ impl SqliteStore {
             return Err(SqliteError::SessionNotFound(session_id.to_owned()));
         }
         Ok(())
+    }
+
+    pub(crate) fn user_threads(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Vec<ThreadId>>, SqliteError> {
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT th.id FROM sessions s
+             LEFT JOIN threads th ON th.session = s.id AND th.kind = 'main'
+             WHERE s.project = ?1 AND s.name = ?2 ORDER BY th.id",
+        )?;
+        let mut rows = stmt.query(params![self.project_id, session_id])?;
+        let mut threads: Option<Vec<ThreadId>> = None;
+        while let Some(row) = rows.next()? {
+            let ids = threads.get_or_insert_default();
+            if let Some(id) = row.get::<_, Option<ThreadId>>(0)? {
+                ids.push(id);
+            }
+        }
+        Ok(threads)
     }
 
     /// Main threads only, including named branches without messages. This
@@ -3415,6 +3435,41 @@ mod tests {
         assert_eq!(std::fs::read(persistence.sqlite_path()).unwrap(), before);
         assert!(!persistence.sessions_dir().exists());
         assert!(persistence.branches("../bad").is_err());
+    }
+
+    #[test]
+    fn user_threads_distinguishes_absence_from_a_missing_user_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::ProjectSessions::for_project(
+            dir.path().join("sessions.sqlite3"),
+            dir.path().join("legacy"),
+            "p".into(),
+        );
+        assert_eq!(project.user_threads("s").unwrap(), None);
+        assert!(project.user_threads("../bad").is_err());
+        assert!(!project.sqlite_path().exists());
+
+        create(&mut open(dir.path(), "other"), &plain("root", None));
+        let mut store = open(dir.path(), "p");
+        assert_eq!(project.user_threads("s").unwrap(), None);
+        store
+            .import_session("broken", &[], time(), &SessionAnnotations::default())
+            .unwrap();
+        assert_eq!(project.user_threads("broken").unwrap(), Some(vec![]));
+        assert!(matches!(
+            project.resolve_open("broken"),
+            Err(crate::SessionError::Corrupt(_))
+        ));
+
+        let first = create(&mut store, &plain("root", None));
+        let write = store.begin("s", time()).unwrap();
+        write.start_run(1, first, 1).unwrap();
+        let fork = write.fork(first, 1).unwrap();
+        write.set_branch_archived(first, true).unwrap();
+        assert_eq!(project.user_threads("s").unwrap(), Some(vec![first]));
+        write.commit().unwrap();
+        assert_eq!(project.user_threads("s").unwrap(), Some(vec![first, fork]));
+        assert_eq!(project.resolve_open("s").unwrap(), Some(first));
     }
 
     #[test]

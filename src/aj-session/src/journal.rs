@@ -237,6 +237,10 @@ impl Journal {
     pub fn close(&self) {
         self.writer().close();
     }
+    /// The first failed write, retained even after shutdown seals the writer.
+    pub fn write_failure(&self) -> Option<crate::PersistenceFailure> {
+        self.writer().write_failure()
+    }
     pub fn is_closed(&self) -> bool {
         self.writer().is_closed()
     }

@@ -257,17 +257,6 @@ impl Threads {
         Some(last)
     }
 
-    /// The original stored Main thread, even if its first input has not
-    /// become a message. Legacy sessions can start with a sub-agent.
-    pub(crate) fn original_main(&self) -> Option<usize> {
-        self.threads
-            .iter()
-            .enumerate()
-            .filter(|(_, thread)| thread.owner == AgentId::Main && thread.id.is_some())
-            .min_by_key(|(_, thread)| thread.id)
-            .map(|(index, _)| index)
-    }
-
     /// The thread of every sub-agent's run on `path`, by sub-agent
     /// number: the run the branch shows. Another branch may hold a run of
     /// the same number, which is not it.

@@ -29,7 +29,24 @@ pub struct BranchSummary {
 }
 
 impl crate::ProjectSessions {
-    /// All durable Main threads in this project, paired with session identity.
+    /// Stored user thread IDs in creation order, including archived and empty
+    /// threads. One snapshot distinguishes an absent session (`None`, including
+    /// drafts and legacy files) from a stored session missing its user thread
+    /// (`Some` with an empty list). Does not read activity or import history.
+    pub fn user_threads(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<BranchId>>, crate::SessionError> {
+        if !crate::is_valid_session_id(session) {
+            return Err(crate::sqlite::SqliteError::InvalidSessionId(session.into()).into());
+        }
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.user_threads(session)?),
+            None => Ok(None),
+        }
+    }
+
+    /// All durable user threads in this project, in creation order per session.
     /// One store query, with no runtime opens or legacy imports.
     pub fn branch_directory(&self) -> Result<Vec<(String, BranchSummary)>, crate::SessionError> {
         match self.sqlite_reader()? {
@@ -38,7 +55,7 @@ impl crate::ProjectSessions {
         }
     }
 
-    /// List stored branches without importing a legacy session or opening an
+    /// List stored branches in creation order without importing a legacy file or opening an
     /// agent. An absent session has no branches. Existing database migrations
     /// follow the same upgrade policy as other store reads.
     pub fn branches(&self, session: &str) -> Result<Vec<BranchSummary>, crate::SessionError> {

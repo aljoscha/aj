@@ -327,6 +327,15 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
         ),
     ] {
         let id = format!("{prefix}{session}");
+        let directory = control.sessions().await.unwrap();
+        let row = directory.sessions.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(
+            row.threads
+                .iter()
+                .map(|thread| thread.id)
+                .collect::<Vec<_>>(),
+            [main, fork]
+        );
         assert_eq!(control.open_target(&id, None).await.unwrap(), Some(main));
         assert_eq!(
             control.open_target(&id, Some(fork)).await.unwrap(),
