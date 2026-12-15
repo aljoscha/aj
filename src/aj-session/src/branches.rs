@@ -9,7 +9,8 @@ pub type BranchId = i64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchSummary {
     pub id: BranchId,
-    /// The thread and position this branch continues from.
+    /// The thread and position this branch continues from. The parent
+    /// may survive only as shared history, absent from the directory.
     pub parent: Option<(BranchId, u64)>,
     /// The tip entry, or the fork point before this branch has an entry.
     /// A root without an entry has no head.
@@ -100,7 +101,7 @@ impl crate::ProjectSessions {
 
     /// Set a normalized branch tag. The caller holds the session's writer
     /// lock. A missing session or a thread that is not its Main thread is
-    /// refused. Original Main's tag is also the session display tag.
+    /// refused. The first surviving Main thread's tag is also the session display tag.
     /// This does not change activity time.
     pub fn write_branch_tag(
         &self,

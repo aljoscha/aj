@@ -634,6 +634,30 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:6161";
 pub enum Command {
     /// List existing sessions for this project.
     ListSessions,
+    /// Preview permanent deletion of one thread and its unshared history.
+    ///
+    /// Other threads keep their history. Deleting the last thread deletes
+    /// the session. Legacy JSONL files are left untouched.
+    DeleteThread {
+        /// Session ID from `aj list-sessions`.
+        session_id: String,
+        /// Numeric thread ID shown on exit.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        thread: i64,
+        /// Delete permanently using the revision printed by the preview.
+        #[arg(long, value_name = "REVISION")]
+        confirm: Option<String>,
+    },
+    /// Preview permanent deletion of a session and all its threads.
+    ///
+    /// Removes database content only. Legacy JSONL files are left untouched.
+    DeleteSession {
+        /// Session ID from `aj list-sessions`.
+        session_id: String,
+        /// Delete permanently using the revision printed by the preview.
+        #[arg(long, value_name = "REVISION")]
+        confirm: Option<String>,
+    },
     /// Shrink stored JSONL sessions (dry run unless `--write`).
     ///
     /// Rewrites JSONL session files in the smaller form current versions

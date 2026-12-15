@@ -1386,6 +1386,111 @@ impl SessionHost {
             .map_err(|_| HostError::Internal("thread driver dropped the request".into()))?
     }
 
+    /// Preview permanent deletion, or commit exactly the supplied preview.
+    /// A session has one writer and one ancestry cache. All of its runtimes
+    /// must be idle and reopen from the store after a successful deletion.
+    pub async fn delete(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        confirm: Option<&aj_wire::Deletion>,
+    ) -> Result<aj_wire::Deletion, HostError> {
+        validate_session_id(session)?;
+        let permit = self.reserve(session).await?;
+        let resources = permit.resources();
+        if self
+            .validate_target(session, thread, resources.is_some(), false)?
+            .is_none()
+        {
+            return Err(HostError::Conflict {
+                reason: "Only stored sessions can be deleted.".into(),
+            });
+        }
+        let lock = match &resources {
+            Some(owner) => Arc::clone(&owner._lock),
+            None => Arc::new(self.acquire(session)?),
+        };
+        // Reservation excludes new commands, not ones already queued.
+        // Fence the drivers after those commands. Dropping the decisions
+        // (preview, failure, cancellation) lets each driver continue.
+        let mut decisions = Vec::new();
+        for runtime in self.inner.sessions.runtimes(session) {
+            let (reply, ready) = oneshot::channel();
+            runtime.send(Request::FenceDeletion { reply });
+            decisions.push(ready.await.map_err(internal)??);
+        }
+        let confirm = confirm.map(|plan| aj_session::Deletion {
+            session_deleted: plan.session_deleted,
+            threads: plan.threads,
+            entries: plan.entries,
+            agents: plan.agents,
+            revision: plan.revision.clone(),
+        });
+        let host = self.clone();
+        // A disconnected client must not abandon the reservation or wake
+        // stale runtimes while SQLite is committing in a blocking task.
+        tokio::spawn(async move {
+            let _lock = lock;
+            let session = permit.id.clone();
+            let store = host.inner.persistence.clone();
+            let commit = confirm.is_some();
+            let plan = tokio::task::spawn_blocking(move || {
+                let _log = resources.as_ref().map(|owner| owner.log.blocking_lock());
+                let plan = store.delete(&session, thread, confirm.as_ref())?;
+                if commit && let Some(owner) = &resources {
+                    owner.journal.close();
+                }
+                Ok::<_, aj_session::SessionError>(plan)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|error| match error {
+                aj_session::SessionError::DeletionConflict(reason) => {
+                    HostError::Conflict { reason }
+                }
+                other => internal(other),
+            })?;
+            if commit {
+                for decision in decisions {
+                    let _ = decision.send(());
+                }
+                if let Some(entry) = permit.update(Option::take) {
+                    entry.join().await;
+                }
+                let session = permit.id.clone();
+                host.inner
+                    .shared
+                    .fanout
+                    .end_session(if plan.session_deleted {
+                        Frame::Error {
+                            session,
+                            thread: None,
+                            code: "unknown_session".into(),
+                            message: "This session was deleted.".into(),
+                        }
+                    } else {
+                        Frame::Reset {
+                            session,
+                            thread: None,
+                        }
+                    });
+                if let Err(error) = host.enumerate().await {
+                    tracing::warn!("could not refresh the directory after deletion: {error}");
+                }
+                host.inner.shared.fanout.request_list_publish();
+            }
+            Ok(aj_wire::Deletion {
+                session_deleted: plan.session_deleted,
+                threads: plan.threads,
+                entries: plan.entries,
+                agents: plan.agents,
+                revision: plan.revision,
+            })
+        })
+        .await
+        .map_err(internal)?
+    }
+
     async fn metadata(
         &self,
         session: &str,
@@ -4165,6 +4270,120 @@ mod tests {
         host.shutdown().await;
     }
 
+    fn message(text: &str) -> aj_session::LogEntryKind {
+        aj_session::LogEntryKind::Message {
+            message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+                aj_models::types::UserMessage {
+                    content: vec![UserContent::text(text)],
+                    timestamp: 0,
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_fences_the_writer_and_invalidates_attached_views_only_on_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = test_host(dir.path());
+        let session = host.create().await.unwrap();
+        let runtime = host.live(&session).await.unwrap();
+        let journal = &runtime.core.journal;
+        journal
+            .record(|log| log.append(AgentId::Main, message("source")))
+            .await
+            .unwrap();
+        let original = journal.id().unwrap();
+        let stale = host.delete(&session, Some(original), None).await.unwrap();
+        assert!(stale.session_deleted);
+        let point = journal.lock().await.head().cloned().unwrap();
+        let fork = journal
+            .fork_branch(&point, vec![message("fork")], None)
+            .await
+            .unwrap();
+        let mut attached = host
+            .attach_with(
+                &[AttachRequest {
+                    session: session.clone(),
+                    thread: Some(original),
+                    cursor: None,
+                }],
+                ListFrames::Omitted,
+            )
+            .await
+            .unwrap();
+        while !matches!(attached.recv().await.unwrap(), Frame::CaughtUp { .. }) {}
+        assert!(matches!(
+            host.delete(&session, Some(original), Some(&stale)).await,
+            Err(HostError::Conflict { .. })
+        ));
+        assert!(!journal.is_closed());
+        assert!(host.inner.shared.fanout.attached(&session));
+        let plan = host.delete(&session, Some(original), None).await.unwrap();
+        assert!(!plan.session_deleted);
+        host.delete(&session, Some(original), Some(&plan))
+            .await
+            .unwrap();
+        assert!(journal.is_closed());
+        assert!(fork.is_closed());
+        while !matches!(attached.recv().await.unwrap(), Frame::Reset { .. }) {}
+        assert!(!host.inner.shared.fanout.attached(&session));
+        assert!(matches!(
+            host.open_target(&session, Some(original)).await,
+            Err(HostError::UnknownThread(_))
+        ));
+        assert_eq!(host.open_target(&session, None).await.unwrap(), fork.id());
+
+        // Deleting a cold session must respect the same advisory lock as opening it.
+        let rival = host.acquire(&session).unwrap();
+        assert!(matches!(
+            host.delete(&session, None, None).await,
+            Err(HostError::Locked { .. })
+        ));
+        drop(rival);
+        let plan = host.delete(&session, None, None).await.unwrap();
+        host.delete(&session, None, Some(&plan)).await.unwrap();
+        assert!(host.sessions().await.unwrap().sessions.is_empty());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deletion_refuses_live_background_work_without_cancelling_it() {
+        use aj_agent::tool::{TaskKind, TaskOutputSource, TaskRead};
+        struct Output;
+        impl TaskOutputSource for Output {
+            fn snapshot(&self) -> TaskRead {
+                TaskRead::default()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = test_host(dir.path());
+        let session = host.create().await.unwrap();
+        let runtime = host.live(&session).await.unwrap();
+        runtime
+            .core
+            .journal
+            .record(|log| log.append(AgentId::Main, message("source")))
+            .await
+            .unwrap();
+        let plan = host.delete(&session, None, None).await.unwrap();
+        let (_, cancel) = runtime.core.task_registry.register_unowned_for_test(
+            AgentId::Main,
+            "test".into(),
+            TaskKind::Bash {
+                command: "true".into(),
+            },
+            "task".into(),
+            Arc::new(Output),
+        );
+        assert!(
+            matches!(host.delete(&session, None, Some(&plan)).await, Err(HostError::Conflict { reason }) if reason.contains("background tasks"))
+        );
+        assert!(!cancel.is_cancelled());
+        assert!(!runtime.core.journal.is_closed());
+        host.shutdown().await;
+    }
+
     #[tokio::test]
     async fn abandoning_an_open_does_not_abandon_thread_construction() {
         let dir = tempfile::tempdir().unwrap();
@@ -4172,14 +4391,6 @@ mod tests {
         let session = host.create().await.unwrap();
         let original = host.live(&session).await.unwrap();
         let journal = &original.core.journal;
-        let message = |text| aj_session::LogEntryKind::Message {
-            message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
-                aj_models::types::UserMessage {
-                    content: vec![UserContent::text(text)],
-                    timestamp: 0,
-                },
-            )),
-        };
         journal
             .record(|log| log.append(AgentId::Main, message("source")))
             .await

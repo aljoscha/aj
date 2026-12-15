@@ -37,7 +37,8 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
 
 1. **The store is the truth.** Memory is a cache of it. Any of it can be
    dropped and read again. The store assigns order and identity. Entries are
-   never changed or removed. Reading changes nothing.
+   immutable. Only explicit user deletion removes entries, and only those
+   no surviving branch needs. Reading changes nothing.
 
 2. **Commit, then act.** Accepting something means committing it. Nothing is
    held, announced or started before the commit. A commit that fails fails

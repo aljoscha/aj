@@ -52,6 +52,11 @@ pub(crate) enum Request {
     /// Stop this runtime's turns and task drivers. The session owner alone
     /// closes the shared writer and controls its advisory lock.
     Shutdown,
+    /// An idle driver waits behind this fence until the owner commits
+    /// deletion (send) or abandons the request (drop).
+    FenceDeletion {
+        reply: oneshot::Sender<Result<oneshot::Sender<()>, HostError>>,
+    },
     /// Fence commands already queued before session shutdown. The owner waits
     /// for every runtime's fence before closing their shared writer.
     Drain {

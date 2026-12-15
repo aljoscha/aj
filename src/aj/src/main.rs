@@ -175,6 +175,15 @@ async fn async_main() -> Result<()> {
     match args.command {
         Some(Command::UpdateModels) => aj_app::handle_update_models_command().await,
         Some(Command::ListSessions) => aj_app::handle_list_sessions(),
+        Some(Command::DeleteThread {
+            ref session_id,
+            thread,
+            ref confirm,
+        }) => delete(&args, session_id, Some(thread), confirm.as_deref()).await,
+        Some(Command::DeleteSession {
+            ref session_id,
+            ref confirm,
+        }) => delete(&args, session_id, None, confirm.as_deref()).await,
         Some(Command::CompactSessions { write, directory }) => {
             aj_app::compact_sessions::handle_compact_sessions(directory, write)
         }
@@ -202,6 +211,45 @@ async fn async_main() -> Result<()> {
         }) => interactive::run(args).await,
         Some(Command::Connect { .. }) | None => interactive::run(args).await,
     }
+}
+
+async fn delete(
+    args: &Args,
+    session: &str,
+    thread: Option<i64>,
+    confirm: Option<&str>,
+) -> Result<()> {
+    let host = serve::local_host(args)?;
+    let control = control::Control::local(host.clone());
+    let result = async {
+        let plan = control.delete(session, thread, None).await?;
+        let target = match thread {
+            None => format!("session {session}"),
+            Some(id) if plan.session_deleted => format!("last thread {id} and session {session}"),
+            Some(id) => format!("thread {id} of session {session}"),
+        };
+        if let Some(revision) = confirm {
+            anyhow::ensure!(
+                revision == plan.revision,
+                "Deletion confirmation does not match. Preview again without --confirm."
+            );
+            control.delete(session, thread, Some(&plan)).await?;
+            println!("Deleted {target}.");
+        } else {
+            println!(
+                "Would permanently delete {target}. Threads: {}. Entries: {}. Sub-agents: {}.",
+                plan.threads, plan.entries, plan.agents,
+            );
+            println!(
+                "To delete, repeat the command with --confirm {}",
+                plan.revision
+            );
+        }
+        Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    result
 }
 
 #[cfg(test)]

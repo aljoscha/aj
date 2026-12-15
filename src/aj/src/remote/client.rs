@@ -642,6 +642,32 @@ impl RemoteClient {
         Self::command_response(command, response).await
     }
 
+    pub(crate) async fn delete(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        confirm: Option<&aj_wire::Deletion>,
+    ) -> Result<aj_wire::Deletion, RemoteError> {
+        // A session supplied on the command line must not change the route.
+        if matches!(session, "" | "." | "..")
+            || session.contains(['/', '\\', '%', '?', '#'])
+            || session.contains(char::is_control)
+        {
+            return Err(RemoteError::InvalidUrl {
+                url: session.to_owned(),
+                reason: "expected a session ID".into(),
+            });
+        }
+        let path = match thread {
+            Some(id) => format!("/v1/sessions/{session}/threads/{id}/delete"),
+            None => format!("/v1/sessions/{session}/delete"),
+        };
+        let request = aj_wire::DeleteRequest {
+            confirm: confirm.cloned(),
+        };
+        decode(self.post(&path, encode(&request)?).await?).await
+    }
+
     pub(crate) async fn fork(
         &self,
         address: &aj_wire::ThreadAddress,

@@ -102,6 +102,8 @@ pub enum SessionError {
     MigrationBusy(String),
     #[error("session migration conflict: {0}")]
     MigrationConflict(String),
+    #[error("{0}")]
+    DeletionConflict(String),
     #[error("session log is corrupt: {0}")]
     Corrupt(String),
     #[error("invalid append to session log: {0}")]
@@ -2015,7 +2017,7 @@ pub struct SessionLog {
     threads: crate::threads::Threads,
     /// Position of the last entry the store holds.
     count: u64,
-    /// Original Main's last main entry, including initial draft settings.
+    /// The selected thread's last main entry, including initial draft settings.
     /// A resume derives it from stored state. Other branches carry their
     /// identity in [`BranchAccess`], never by changing this head.
     head: Option<EntryId>,
@@ -2087,7 +2089,7 @@ impl LogSnapshot {
         let (threads, entries) = store.whole(session_id)?;
         let mut core = Self::new(session_id.to_owned());
         core.threads = crate::threads::Threads::stored(threads)?;
-        for (seq, (thread_id, entry)) in (1..).zip(entries) {
+        for (seq, thread_id, entry) in entries {
             let thread = core.thread_of(thread_id)?;
             core.hold(seq, thread, entry);
             core.count = seq;
@@ -2568,7 +2570,7 @@ impl LogSnapshot {
     }
 }
 
-/// The first stored user thread and its head. Activity on a fork,
+/// The first surviving user thread and its head. Activity on a fork,
 /// including its first pending input, never changes the default.
 fn landing(
     threads: &crate::threads::Threads,
@@ -2576,7 +2578,7 @@ fn landing(
 ) -> (Option<usize>, Option<EntryId>) {
     let selected = threads
         .iter()
-        .position(|thread| thread.owner == AgentId::Main && thread.id.is_some());
+        .position(|thread| thread.is_branch() && thread.id.is_some());
     (selected, main_head(threads, first, selected))
 }
 
@@ -2639,16 +2641,9 @@ impl BranchRead {
         let first = first.as_ref().map(First::of);
         let (selected, head) = match branch {
             Some(id) => {
-                let index = threads
-                    .thread_of(id)
-                    .filter(|&index| {
-                        threads
-                            .get(index)
-                            .is_some_and(|thread| thread.owner == AgentId::Main)
-                    })
-                    .ok_or_else(|| {
-                        SessionError::InvalidHead(format!("unknown main branch {id}"))
-                    })?;
+                let index = threads.branch(id).ok_or_else(|| {
+                    SessionError::InvalidHead(format!("unknown main branch {id}"))
+                })?;
                 let thread = threads.get(index).expect("validated branch");
                 (
                     Some(index),
@@ -2814,7 +2809,7 @@ impl SessionLog {
     }
 
     /// Open an existing session for append. The caller holds the session's
-    /// writer lock. Selects the original Main thread, not the most active fork.
+    /// writer lock. Selects the first surviving Main thread in creation order.
     ///
     /// A session the database does not hold yet is imported from its JSONL
     /// file first, with its label and archive sidecars, in one transaction
@@ -2873,16 +2868,9 @@ impl SessionLog {
         let (selected, head) = match requested {
             None => landing(&threads, first.as_ref()),
             Some(id) => {
-                let selected = threads
-                    .thread_of(id)
-                    .filter(|index| {
-                        threads
-                            .get(*index)
-                            .is_some_and(|thread| thread.owner == AgentId::Main)
-                    })
-                    .ok_or_else(|| {
-                        SessionError::InvalidHead(format!("unknown Main thread {id}"))
-                    })?;
+                let selected = threads.branch(id).ok_or_else(|| {
+                    SessionError::InvalidHead(format!("unknown Main thread {id}"))
+                })?;
                 (
                     Some(selected),
                     main_head(&threads, first.as_ref(), Some(selected)),
@@ -3257,7 +3245,7 @@ impl SessionLog {
         Ok(self.find(id)?.and_then(|found| found.at))
     }
 
-    /// Original Main's stored tip, by thread and position. `None` before
+    /// The selected Main thread's stored tip, by thread and position. `None` before
     /// its first committed entry.
     fn head_at(&self) -> Option<(usize, u64)> {
         self.head.as_ref()?;
@@ -4668,7 +4656,7 @@ impl SessionLog {
     pub(crate) fn bound_head(&self, id: Option<i64>) -> Option<&EntryId> {
         match id {
             Some(id) => {
-                let thread = self.threads.get(self.threads.thread_of(id)?)?;
+                let thread = self.threads.get(self.threads.branch(id)?)?;
                 (!thread.tip_id.is_empty()).then_some(&thread.tip_id)
             }
             None => self.head(),
@@ -4680,24 +4668,19 @@ impl SessionLog {
     pub fn branch_ids(&self) -> Vec<i64> {
         self.threads
             .iter()
-            .filter(|thread| thread.owner == AgentId::Main)
+            .filter(|thread| thread.is_branch())
             .filter_map(|thread| thread.id)
             .collect()
     }
 
     fn branch_index(&self, id: i64) -> Result<usize, SessionError> {
         self.threads
-            .thread_of(id)
-            .filter(|&index| {
-                self.threads
-                    .get(index)
-                    .is_some_and(|thread| thread.owner == AgentId::Main)
-            })
+            .branch(id)
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown main branch {id}")))
     }
 
     fn branch_tip(&self, id: i64) -> Option<EntryId> {
-        let thread = self.threads.get(self.threads.thread_of(id)?)?;
+        let thread = self.threads.get(self.threads.branch(id)?)?;
         (!thread.tip_id.is_empty())
             .then(|| thread.tip_id.clone())
             .or_else(|| self.system_prompt_id().cloned())
@@ -4706,7 +4689,7 @@ impl SessionLog {
     fn note_bound_runs(&self, writer: &StoreHandle, branch: i64) -> Result<(), SqliteError> {
         let index = self
             .threads
-            .thread_of(branch)
+            .branch(branch)
             .ok_or_else(|| SqliteError::NoThread(format!("branch {branch}")))?;
         let runs = self
             .threads
@@ -5623,7 +5606,7 @@ mod tests {
         };
         let mut messages = vec![Vec::new(); rows.len()];
         let (_, records) = store.whole(id).expect("read the records");
-        for (thread_id, record) in records {
+        for (_, thread_id, record) in records {
             messages[place(thread_id)].push(record.id);
         }
         let runs = rows.iter().zip(messages).map(|(row, messages)| {
@@ -7771,6 +7754,55 @@ mod tests {
         assert_eq!(used.tokens, 5 + 8 + 2 + 3 + 4 + 3);
         let worked = 10 + (2 + 8) + 10 + (1 + 1) + (3000 - 1012) + 1 + (3004 - 3002) + 4;
         assert_eq!(used.time, std::time::Duration::from_secs(worked));
+    }
+
+    #[test]
+    fn deleted_original_is_only_ancestry_for_an_empty_surviving_fork() {
+        use aj_agent::queue::{PendingInput, PendingKind, Waiting};
+
+        let dir = fresh_sessions_dir();
+        let store = ProjectSessions::new(dir.path().join("live"));
+        let mut log = SessionLog::create(&store).unwrap();
+        let id = log.session_id().to_owned();
+        let _lock = crate::SessionLock::try_acquire(&store, &id, "test")
+            .unwrap()
+            .unwrap();
+        let shared = say(&mut log, "shared").unwrap();
+        let original = log.current_branch_id().unwrap();
+        let removed = say(&mut log, "remove").unwrap();
+        log.set_turn(AgentId::Main, crate::TurnState::Idle).unwrap();
+        let waiting = Waiting::Input(
+            PendingKind::FollowUp,
+            PendingInput::new(vec![UserContent::text("later")]),
+        );
+        let fork = log.fork_branch(&shared.id, vec![], Some(waiting)).unwrap();
+        drop(log);
+
+        let plan = store.delete(&id, Some(original), None).unwrap();
+        store.delete(&id, Some(original), Some(&plan)).unwrap();
+        assert_eq!(store.user_threads(&id).unwrap(), Some(vec![fork]));
+        assert!(BranchRead::of_stored_branch(&store, &id, original).is_err());
+        assert!(SessionLog::resume_branch(&store, &id, original).is_err());
+        let cold = BranchRead::of_stored(&store, &id).unwrap().read().unwrap();
+        assert_eq!(cold.head(), Some(&shared.id));
+        assert!(cold.contains(&shared.id));
+        assert!(!cold.contains(&removed.id));
+
+        let mut log = SessionLog::resume(&store, &id).unwrap();
+        assert_eq!(log.current_branch_id(), Some(fork));
+        assert_eq!(log.branch_ids(), vec![fork]);
+        assert!(log.bind_branch(original).is_err());
+        assert!(!log.waiting(AgentId::Main).is_empty());
+        let next = say(&mut log, "retained").unwrap();
+        assert!(next.seq > removed.seq);
+        let all = log.all();
+        assert_eq!(all.parent_of(&next.id), Some(&shared.id));
+        assert_eq!(
+            all.shown(1, u64::MAX)
+                .map(|(seq, _)| seq)
+                .collect::<Vec<_>>(),
+            [shared.seq, next.seq]
+        );
     }
 
     #[test]

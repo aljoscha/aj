@@ -89,6 +89,12 @@ pub enum SessionExit {
     Switch(String),
     /// Focus a stored thread without changing its runtime or siblings.
     SwitchThread(aj_wire::ThreadAddress),
+    /// Confirmed removal may require replacing the current view.
+    Delete {
+        session: String,
+        thread: Option<i64>,
+        confirm: aj_wire::Deletion,
+    },
     /// New session: rebuild onto a freshly minted session, on `host` when the
     /// peer serves more than one and the user named one (see
     /// [`SessionRequest::New`]).

@@ -21,7 +21,7 @@ is the session.
 Outside explicit exports, AJ never writes a session file or its sidecars.
 Thread labels and session/thread archive markers live in the database.
 Editing stored metadata requires no thread runtime. The session display label
-is original Main's label, not a separate stored name. The one exception is
+is the first surviving Main thread's label, not a separate stored name. The one exception is
 `aj compact-sessions --write`, which rewrites legacy entry-only files before
 they are imported. It does not rewrite versioned exports.
 Do not continue an imported session's file with an older AJ binary.
@@ -44,14 +44,21 @@ also refuses an interrupted final line and an ID the project already uses.
 
 Export writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
-with `format: "aj-session"`, `version: 1`, `entry_count`,
+with `format: "aj-session"`, `version`, `entry_count`,
 `annotations: {archived}` and `threads`. The entry count detects a file
 cut short between complete records. Threads are listed in creation order, each with a file-local `id`,
 `kind` (`main` or `sub`), optional `agent`, optional `parent` pair
 `[thread_id, entry_position]`, `tag` and `archived`. Entry positions are
-one-based positions in the file's entry records. Each following line is
+one-based positions in the file's entry records, even if deletion left gaps
+in the database sequence numbers. Each following line is
 `{"thread": thread_id, "entry": LogEntry}` in append order. Every record ends
 with a newline. No sidecars are needed.
+
+An export uses version 2 if it contains deleted Main threads whose history
+surviving branches still need. Those threads carry `history_only: true`.
+Import keeps them as ancestors, not selectable branches. Older readers
+refuse the file rather than restore deleted branches. All other exports
+use version 1.
 
 Import preserves entry IDs, order, exact thread ownership, ancestry, empty
 threads, labels and archive flags. Numeric thread IDs may be remapped in the
@@ -169,6 +176,29 @@ a cancelled main-agent turn. A prompt can start a stopped child.
 The turn that starts then takes everything that waited. The wait is stored
 with the thread, so it holds across hosts and belongs to the branch.
 
+## Permanent deletion
+
+Archive hides a thread. Delete removes its continuation. Deleting a session
+or its last thread removes the whole session from SQLite. Neither operation
+touches JSONL files or their sidecars. An old file can therefore show up
+again and be imported on open. Move or remove it separately if necessary.
+
+Deletion previews count threads, entries and child transcripts that will
+disappear. Confirmation names the same target and revision. The host holds
+the writer lock, checks that all runtimes sharing the writer are idle and
+refuses sessions with recorded background commands. It checks the preview
+again inside the write transaction. Confirmed deletion includes pending
+inputs and the search index. It does not erase backups, editor recall or
+free pages in SQLite.
+
+Every surviving Main thread, archived or not, keeps its ancestors up to its
+fork points. A deleted ancestor supplies only history. It cannot be selected,
+run or named. A surviving spawn anchor keeps the child's whole transcript,
+not its pending work if its owner was deleted. Deleting the last dependent
+reclaims that history too. Reopen defaults to the first surviving Main in
+creation order. Stored sequence numbers may have gaps. New entries advance
+the high-water mark, and new threads never reuse deleted addresses.
+
 ## Branch ownership
 
 History ancestry and execution ownership are separate. A sub-agent's stored
@@ -229,7 +259,7 @@ whatever their age. Only files named `aj-bash-XXXXXX.log`, `.exit` and
 sweep runs beside the open, which does not wait for it. A failed sweep is
 logged and changes nothing else.
 
-AJ has no command that deletes a session, so no output is deleted with one.
+Deleting a session leaves its output files to the same sweep.
 The directory has no size cap, and what a running task writes is not limited.
 
 ## What a host holds and reads

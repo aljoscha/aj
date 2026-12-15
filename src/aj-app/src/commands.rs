@@ -206,6 +206,22 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::ArchiveSession,
     },
     Command {
+        name: "thread-delete",
+        title: "delete",
+        category: "thread",
+        description: "Permanently delete this thread. Keep history other threads need.",
+        action_id: None,
+        action: CommandAction::DeleteThread,
+    },
+    Command {
+        name: "session-delete",
+        title: "delete",
+        category: "session",
+        description: "Permanently delete this session and all its threads.",
+        action_id: None,
+        action: CommandAction::DeleteSession,
+    },
+    Command {
         name: "session-export",
         title: "export",
         category: "session",
@@ -390,6 +406,9 @@ pub enum CommandAction {
     ArchiveThread,
     /// Archive or unarchive the session group, preserving thread markers.
     ArchiveSession,
+    /// Preview permanent deletion and ask for confirmation.
+    DeleteThread,
+    DeleteSession,
     /// Open the prompt-history search overlay. `Enter` recalls the
     /// chosen prompt into the editor; `Esc` cancels.
     OpenPromptHistory,
@@ -519,6 +538,8 @@ mod tests {
             (CommandAction::Goal, "thread", "goal"),
             (CommandAction::OpenThreadTag, "thread", "tag"),
             (CommandAction::OpenThreadEnv, "thread", "environment"),
+            (CommandAction::DeleteThread, "thread", "delete"),
+            (CommandAction::DeleteSession, "session", "delete"),
             (CommandAction::ArchiveThread, "thread", "archive"),
             (CommandAction::Continue, "thread", "continue"),
             (CommandAction::Compact, "thread", "compact"),

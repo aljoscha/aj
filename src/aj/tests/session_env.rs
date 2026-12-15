@@ -18,6 +18,9 @@ fn run_aj(home: &TempDir, cwd: &TempDir, args: &[&str]) -> Output {
         .env_remove("AJ_SPEED")
         .env_remove("AJ_LISTEN")
         .env_remove("AJ_NAME")
+        .env_remove("MODEL_API")
+        .env_remove("MODEL_URL")
+        .env_remove("MODEL_NAME")
         .env("AJ_LOG_FILE", log_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -146,6 +149,79 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
     for args in [&["migrate-session"][..], &["migrate-session", &id, "--all"]] {
         assert_eq!(run_aj(&home, &cwd, args).status.code(), Some(2));
     }
+}
+
+#[test]
+fn cli_deletion_requires_the_previewed_revision() {
+    use aj_agent::events::AgentId;
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, UserMessage};
+    use aj_session::SessionLog;
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new_in(home.path()).unwrap();
+    std::fs::create_dir(cwd.path().join(".git")).unwrap();
+    let project = cwd.path().file_name().unwrap().to_str().unwrap();
+    let store = ProjectSessions::for_project(
+        home.path().join(".aj/sessions.sqlite3"),
+        home.path().join(".aj/sessions").join(project),
+        project.to_owned(),
+    );
+    let mut log = SessionLog::create(&store).unwrap();
+    let message = |text: &str| LogEntryKind::Message {
+        message: AgentMessage::wire(Message::User(UserMessage::text(text))),
+    };
+    let root = log.append(AgentId::Main, message("shared")).unwrap();
+    let main = log.current_branch_id().unwrap();
+    let fork = log
+        .fork_branch(&root.id, vec![message("private")], None)
+        .unwrap();
+    let id = log.session_id().to_owned();
+    drop(log);
+
+    let run = |args: &[&str]| {
+        let output = run_aj(&home, &cwd, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let preview = |args: &[&str]| {
+        let text = run(args);
+        text.split_once("--confirm ")
+            .expect("preview")
+            .1
+            .trim()
+            .to_owned()
+    };
+    let session_revision = preview(&["delete-session", &id]);
+    let fork = fork.to_string();
+    let thread_revision = preview(&["delete-thread", &id, "--thread", &fork]);
+    assert_eq!(
+        SessionLog::resume(&store, &id).unwrap().branch_ids().len(),
+        2
+    );
+
+    run(&[
+        "delete-thread",
+        &id,
+        "--thread",
+        &fork,
+        "--confirm",
+        &thread_revision,
+    ]);
+    let stale = run_aj(
+        &home,
+        &cwd,
+        &["delete-session", &id, "--confirm", &session_revision],
+    );
+    assert!(!stale.status.success());
+    assert_eq!(
+        SessionLog::resume(&store, &id).unwrap().branch_ids(),
+        [main]
+    );
+
+    let revision = preview(&["delete-session", &id]);
+    run(&["delete-session", &id, "--confirm", &revision]);
+    assert!(!store.in_database(&id).unwrap());
 }
 
 #[test]

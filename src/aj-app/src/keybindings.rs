@@ -174,6 +174,10 @@ pub const ACTION_SIDEBAR_ARCHIVED: &str = "aj.sidebar.archived";
 /// what it lists, so the toggle is part of it and its chord is on its footer.
 pub const ACTION_THREAD_TOGGLE_ARCHIVED: &str = "aj.thread.toggle_archived";
 
+/// Request a deletion preview from the thread selector.
+pub const ACTION_THREAD_DELETE: &str = "aj.thread.delete";
+pub const ACTION_SESSION_DELETE: &str = "aj.session.delete";
+
 /// Toggles the agent picker between showing only running sub-agents
 /// and all sub-agents in the session. Default binding: `ctrl+t`.
 /// Handled inside the agent-picker overlay (contextual; only the
@@ -361,6 +365,16 @@ pub const AJ_KEYBINDINGS: &[(&str, &str, &str)] = &[
         ACTION_SIDEBAR_ARCHIVED,
         "alt+u",
         "Show or hide archived sessions and threads in the sidebar",
+    ),
+    (
+        ACTION_THREAD_DELETE,
+        "ctrl+d",
+        "Preview deleting the selected thread in the thread list",
+    ),
+    (
+        ACTION_SESSION_DELETE,
+        "ctrl+x",
+        "Preview deleting the selected session in the thread list",
     ),
     (
         ACTION_THREAD_TOGGLE_ARCHIVED,

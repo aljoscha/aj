@@ -188,6 +188,15 @@ impl Driver {
                         // Judged here, after the catch-up above, so a command
                         // or an event that arrived before this request has
                         // already moved the state this reads.
+                        Some(Request::FenceDeletion { reply }) => {
+                            let (commit, decision) = oneshot::channel();
+                            if reply.send(self.require_idle().map(|()| commit)).is_ok()
+                                && decision.await.is_ok()
+                            {
+                                self.wind_down().await;
+                                return;
+                            }
+                        }
                         Some(Request::Drain { reply, closed }) => {
                             let _ = reply.send(());
                             // No further commands or wakes cross this fence.

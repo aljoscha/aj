@@ -638,6 +638,26 @@ impl SessionDirectory {
         retiring
     }
 
+    /// Drop cached attachments and attention for a confirmed deletion. Move
+    /// focus off the target first. The next stream must omit its addresses.
+    pub fn forget_deleted(&mut self, session: &str, thread: Option<i64>) {
+        let deleted =
+            |key: &ViewKey| key.session == session && (thread.is_none() || key.thread == thread);
+        assert!(!deleted(&self.focused_entry().key()));
+        self.attached.retain(|entry| !deleted(&entry.key()));
+        self.viewed.retain(|key, _| !deleted(key));
+        self.unseen.retain(|key| !deleted(key));
+        if let Some(thread) = thread {
+            if let Some(row) = self.rows.iter_mut().find(|row| row.id == session) {
+                row.threads.retain(|t| t.id != thread);
+                row.tag = row.threads.first().and_then(|t| t.tag.clone());
+            }
+        } else {
+            self.rows.retain(|row| row.id != session);
+        }
+        self.client_mut().owe_reattach();
+    }
+
     /// Record the archive bit the peer accepted for `session`.
     ///
     /// The rows are the peer's answer and the next `list` frame overwrites

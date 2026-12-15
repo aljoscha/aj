@@ -226,6 +226,16 @@ fn every_public_command_serializer_is_accepted_by_the_closed_codec() {
         tag: "reviewed".into(),
     });
     assert_public_request_round_trip(ArchiveRequest { archived: true });
+    assert_public_request_round_trip(aj_wire::DeleteRequest { confirm: None });
+    assert_public_request_round_trip(aj_wire::DeleteRequest {
+        confirm: Some(aj_wire::Deletion {
+            session_deleted: false,
+            threads: 1,
+            entries: 3,
+            agents: 0,
+            revision: "opaque".into(),
+        }),
+    });
     assert_public_request_round_trip(EmptyRequest {});
     assert_public_request_round_trip(EnrollHostRequest {
         address: "https://host.example:6161".into(),
@@ -306,6 +316,9 @@ fn request_context_rejects_unknown_fields_recursively() {
     assert!(decode_request::<TagRequest>(br#"{"tag":"keep","future":true}"#).is_err());
     assert!(decode_request::<ArchiveRequest>(br#"{"archived":true,"future":true}"#).is_err());
     assert!(decode_request::<ForkRequest>(br#"{"at":{"entry":"e"},"start":{"kind":"prompt","input":{"text":"first"}},"future":true}"#).is_err());
+    assert!(decode_request::<aj_wire::DeleteRequest>(br#"{"thread":7}"#).is_err());
+    let future = br#"{"confirm":{"session_deleted":true,"threads":1,"entries":3,"agents":0,"revision":"opaque","future":true}}"#;
+    assert!(decode_request::<aj_wire::DeleteRequest>(future).is_err());
     assert!(decode_request::<EmptyRequest>(br#"{"future":true}"#).is_err());
     assert!(
         decode_request::<EnrollHostRequest>(br#"{"address":"host:6161","future":true}"#).is_err()

@@ -47,6 +47,7 @@ pub mod persistence;
 pub mod prompt_history;
 pub mod repair;
 mod sqlite;
+pub use sqlite::Deletion;
 pub mod stats;
 pub mod tag;
 mod tasks;

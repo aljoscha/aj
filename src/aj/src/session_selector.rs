@@ -7,7 +7,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use aj_app::keybindings::{ACTION_THREAD_TOGGLE_ARCHIVED, action_shortcut};
+use aj_app::keybindings::{
+    ACTION_SESSION_DELETE, ACTION_THREAD_DELETE, ACTION_THREAD_TOGGLE_ARCHIVED, action_shortcut,
+};
 use aj_app::session::SessionRequest;
 use aj_wire::{DirectoryHost, SessionSummary};
 use aj_wire::{SessionPreview, ThreadAddress};
@@ -199,6 +201,7 @@ pub(crate) fn open_session_selector(
         }));
     }
     let selector = Rc::new(RefCell::new(SessionSelector {
+        deletion: Rc::clone(&handles.deletion),
         select: Rc::clone(&select),
         ids: Rc::clone(&ids),
         rows: rows.clone(),
@@ -231,10 +234,11 @@ pub(crate) fn open_session_selector(
 /// The selector widget: the list, and what the archived toggle needs to
 /// rebuild it in place.
 ///
-/// It wraps the [`FilterableSelect`] rather than replacing it, for one chord
-/// the select has no hook for. Everything else (typing, navigation, Enter,
+/// It wraps the [`FilterableSelect`] rather than replacing it, for the chords
+/// the select has no hooks for. Everything else (typing, navigation, Enter,
 /// Esc) falls through to the select underneath, which still owns them.
 pub(crate) struct SessionSelector {
+    deletion: Rc<RefCell<Option<crate::interactive::DeletionRequest>>>,
     select: Rc<RefCell<FilterableSelect>>,
     ids: Rc<RefCell<HashMap<String, SelectorTarget>>>,
     rows: SelectorRows,
@@ -304,6 +308,23 @@ impl Widget for SessionSelector {
         if action_matches(key, ACTION_THREAD_TOGGLE_ARCHIVED) {
             self.reveal.set(!self.reveal.get());
             self.rebuild(Utc::now());
+            ctx.consume_and_redraw();
+        } else if action_matches(key, ACTION_THREAD_DELETE)
+            || action_matches(key, ACTION_SESSION_DELETE)
+        {
+            if let Some(target) = self
+                .select
+                .borrow()
+                .selected()
+                .and_then(|item| self.ids.borrow().get(&item.filter_key).cloned())
+                && let Some(id) = target.thread
+            {
+                *self.deletion.borrow_mut() = Some(crate::interactive::DeletionRequest {
+                    session: target.session,
+                    thread: action_matches(key, ACTION_THREAD_DELETE).then_some(id),
+                    confirm: None,
+                });
+            }
             ctx.consume_and_redraw();
         }
     }
@@ -587,7 +608,11 @@ fn subtitle(reveal: bool) -> String {
     let toggle = action_shortcut(ACTION_THREAD_TOGGLE_ARCHIVED)
         .expect("aj.thread.toggle_archived has a default chord");
     let offer = if reveal { "hide" } else { "show" };
-    format!("{confirm} to switch  \u{2022}  {toggle} {offer} archived  \u{2022}  {close} to close")
+    let thread = action_shortcut(ACTION_THREAD_DELETE).expect("thread delete shortcut");
+    let session = action_shortcut(ACTION_SESSION_DELETE).expect("session delete shortcut");
+    format!(
+        "{confirm} switch · {toggle} {offer} archived · {thread} delete thread · {session} delete session · {close} close"
+    )
 }
 
 /// The trailing preview shows the first prompt line. The row widget clips it
@@ -712,6 +737,42 @@ mod tests {
 
     fn selected_target(scan: &SessionScan) -> SelectorTarget {
         scan.ids.borrow()[&scan.select.borrow().selected().unwrap().filter_key].clone()
+    }
+
+    #[test]
+    fn deletion_chords_only_preview_the_highlighted_target() {
+        use vaxis::key::{Key, Modifiers};
+
+        let handles = OverlayHandles::for_tests();
+        open_session_selector(
+            &handles,
+            "first".into(),
+            Some(9),
+            &[family("first"), family("second")],
+            &[],
+        );
+        let scan = handles.session_scan.borrow_mut().take().unwrap();
+        scan.select.borrow().select_matching(|item| {
+            let ids = scan.ids.borrow();
+            let target = &ids[&item.filter_key];
+            target.session == "second" && target.thread == Some(12)
+        });
+        let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
+        for (code, thread) in [('d', Some(12)), ('x', None)] {
+            let key = Key {
+                codepoint: u32::from(code),
+                mods: Modifiers::CTRL,
+                ..Key::default()
+            };
+            widget
+                .borrow_mut()
+                .capture_event(&mut EventContext::new(), &Event::KeyPress(key));
+            let request = handles.deletion.borrow_mut().take().unwrap();
+            assert_eq!(request.session, "second");
+            assert_eq!(request.thread, thread);
+            assert!(request.confirm.is_none());
+            assert!(handles.session_request.borrow().is_none());
+        }
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub(crate) const STATE_TYPES: &[&str] = &[
 #[derive(Clone, Debug)]
 pub(crate) struct Thread {
     pub owner: AgentId,
+    /// A deleted continuation retained only as ancestry.
+    history_only: bool,
     /// The entry this thread continues from: its thread and position.
     pub parent: Option<(usize, u64)>,
     /// Position and id of the thread's last entry, not counting
@@ -126,6 +128,10 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn is_branch(&self) -> bool {
+        self.owner == AgentId::Main && !self.history_only
+    }
+
     /// Whether the thread holds no entry of its own: it was created and
     /// no entry has landed in it.
     pub(crate) fn is_empty(&self) -> bool {
@@ -171,6 +177,7 @@ impl Threads {
             threads.stored.insert(row.id, index);
             threads.threads.push(Thread {
                 owner: row.owner,
+                history_only: row.history_only,
                 parent,
                 tip: row.last_seq,
                 tip_id: row.last_entry_id,
@@ -197,6 +204,7 @@ impl Threads {
         }
         self.threads.push(Thread {
             owner,
+            history_only: false,
             parent,
             tip: parent.map_or(0, |(_, at)| at),
             tip_id: parent_id,
@@ -227,6 +235,12 @@ impl Threads {
         self.stored.get(&thread_id).copied()
     }
 
+    /// Only surviving Main threads can be selected. Ancestry lookups
+    /// use `thread_of` instead so they still find shared prefixes.
+    pub(crate) fn branch(&self, id: ThreadId) -> Option<usize> {
+        self.thread_of(id).filter(|&i| self.threads[i].is_branch())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Thread> {
         self.threads.iter()
     }
@@ -250,9 +264,11 @@ impl Threads {
     /// entry until one follows it, and counts then only when that entry
     /// is the main agent's (`first_is_main`), not the system prompt.
     pub(crate) fn last_main(&self, first_is_main: bool) -> Option<usize> {
-        let tips = self.threads.iter().enumerate().filter(|(_, thread)| {
-            thread.owner == AgentId::Main && thread.holds_main_entry(first_is_main)
-        });
+        let tips = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.is_branch() && thread.holds_main_entry(first_is_main));
         let (last, _) = tips.max_by_key(|(_, thread)| thread.tip)?;
         Some(last)
     }

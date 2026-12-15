@@ -98,21 +98,8 @@ pub(crate) async fn start_server(args: &Args, host: &SessionHost) -> Result<Opti
     Ok(Some(server))
 }
 
-/// `aj serve`: hold this working directory's sessions and serve them until
-/// the process is asked to stop.
-///
-/// Teardown stops accepting first, then the host stops its sessions as a
-/// host that died would and closes attachments, then the server joins those
-/// streams.
-pub(crate) async fn run(mut args: Args) -> Result<()> {
-    // A bare `aj serve` is expected to be reachable by `aj connect` on the
-    // same machine, so the control port is the point of the mode rather than
-    // an addition to it: it defaults on, at the same loopback address a bare
-    // `--listen` binds.
-    if args.listen.is_none() {
-        args.listen = Some(aj_app::cli::args::DEFAULT_LISTEN_ADDRESS.to_string());
-    }
-
+/// Compose the local host for a command without a terminal UI.
+pub(crate) fn local_host(args: &Args) -> Result<SessionHost> {
     let (user_config, user_diagnostics) = Config::load();
     let (project_layer, project_diagnostics) = Config::load_project();
     for diagnostic in user_diagnostics.iter().chain(project_diagnostics.iter()) {
@@ -129,7 +116,26 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
     let auth = AuthStorage::new(aj_conf::Config::auth_file_path()?);
     let persistence = aj_app::current_project_persistence()?;
 
-    let ComposedHost { host, .. } = compose_host(&args, layers, &auth, &persistence, None)?;
+    let ComposedHost { host, .. } = compose_host(args, layers, &auth, &persistence, None)?;
+    Ok(host)
+}
+
+/// `aj serve`: hold this working directory's sessions and serve them until
+/// the process is asked to stop.
+///
+/// Teardown stops accepting first, then the host stops its sessions as a
+/// host that died would and closes attachments, then the server joins those
+/// streams.
+pub(crate) async fn run(mut args: Args) -> Result<()> {
+    // A bare `aj serve` is expected to be reachable by `aj connect` on the
+    // same machine, so the control port is the point of the mode rather than
+    // an addition to it: it defaults on, at the same loopback address a bare
+    // `--listen` binds.
+    if args.listen.is_none() {
+        args.listen = Some(aj_app::cli::args::DEFAULT_LISTEN_ADDRESS.to_string());
+    }
+
+    let host = local_host(&args)?;
     let server = match start_server(&args, &host).await {
         Ok(server) => server.expect("serve defaults its listen address above"),
         Err(err) => {

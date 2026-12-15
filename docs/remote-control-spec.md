@@ -482,7 +482,7 @@ Every frame is in exactly one class:
   the store's order, and a client can be given any of it again: in an
   attach block, or in a page of history. Positions are strictly
   increasing per session but **not contiguous** in what one client is
-  given, because a client is given one branch. So clients must not do
+  given. One client sees one branch, and deletion leaves gaps. Do not do
   gap detection: continuity comes from the stream being FIFO plus
   explicit `reset`.
 - **Lossy** frames are the two cumulative-snapshot events,
@@ -532,7 +532,7 @@ selectors, and invalid numeric selectors are rejected. Each thread has its own
 backfill boundary, even when several share a session and connection.
 
 The `session=<id>[@<epoch>:<seq>]` parameter attaches a confirmed original
-draft. Session-only callers resolve the original Main, never a selected branch.
+draft. Session-only callers resolve the first surviving Main, never a selected branch.
 Its opening state supplies the stored branch
 ID when available. It never follows whichever sibling was most recently used.
 A draft binds its ID on its first committed action without changing epoch.
@@ -906,7 +906,7 @@ explaining what did not start. The client opens the saved thread and does not
 repeat its accepted first action.
 To navigate, attach the existing thread. There is no head-switch operation.
 Session-only execution commands must not guess among multiple stored threads.
-Session-only navigation and default reads resolve the original Main, never
+Session-only navigation and default reads resolve the first surviving Main, never
 the last-written thread or the first runtime opened.
 Malformed explicit thread paths are rejected rather than executed against a
 session default. The former `/branches/` routes return 404, with no redirects.
@@ -953,7 +953,24 @@ agent" locally take an optional `agent` field (default: the main agent).
 | `.../{id}/threads/{thread}/tag` | `{tag}`, empty or absent clears | Name that stored thread with one trimmed, length-capped line. |
 | `.../{id}/draft/tag` | `{tag}`, empty or absent clears | Name only the unsaved original draft. Refused once stored. Does not create a durable thread. |
 | `.../{id}/archive` | `{archived: bool}`, absent reads false | Set or clear the archived bit (section 5.8). Opens the session like any command, so a rival's lock refuses it. Nothing else refuses it: a session working through a turn takes it and goes on working. |
+| `.../{id}/delete` | `{confirm?}` | Preview or permanently delete a stored session, including all its threads. |
+| `.../{id}/threads/{thread}/delete` | `{confirm?}` | Preview or permanently delete this stored thread. Deleting the last thread deletes the session. |
 | `.../{id}/tasks/{task_id}/kill` | `{}` (absent or blank is equivalent) | Kill a background task. Any field or non-object value is refused before the task is touched. |
+
+Both delete routes return 200
+`{session_deleted, threads, entries, agents, revision}`. With no confirmation,
+this is a preview only. The counts cover user threads, entries and sub-agent
+transcripts that would be removed. Shared ancestry and child transcripts
+needed by surviving branches stay. An ancestor retained only as history is
+not a directory row or an addressable thread.
+
+To commit, post `{confirm: <preview>}` to the same route, including the
+opaque revision. A stale or mismatched preview is 409 `conflict`. Running
+work or recorded commands block deletion. A rival writer is 409 `locked`.
+A successful commit returns the confirmed preview. The host refreshes the
+directory and ends existing attachments with a session-wide `reset` for
+surviving sessions or an `unknown_session` error for a deleted session.
+Legacy JSONL files are untouched and may appear in the directory again.
 
 A branch owns the child runs spawned by its Main thread, not runs merely
 visible through history ancestry. Forks inherit no executable child work or
@@ -1073,7 +1090,7 @@ for a host setting.
 `POST /v1/sessions/{id}/open` accepts `{thread?: integer}` and returns
 `{thread: integer|null}`. The response field is required. A missing field is
 a protocol error, not confirmation of a draft. With no selector, the host
-resolves the original Main. With a selector, it validates that exact stored
+resolves the first surviving Main. With a selector, it validates that exact stored
 thread. A positive unknown thread is 404 `unknown_thread`, a nonpositive
 selector is 400 `invalid_request`, and an unknown session is 404
 `unknown_session`. Explicit invalid targets never fall back and are refused
@@ -1123,7 +1140,7 @@ thread ID, so the client retains its requested namespaced session ID.
   kept across a release or restart.
 - Reads of a session. `tree`, `info`, `history`, `export`, `env` and
   `accounts` below only read, and none of them opens the session. A session the host runs
-  answers for its original Main, and `tree`, `info`, `export`
+  answers for its first surviving Main, and `tree`, `info`, `export`
   and `env` include what a draft there holds. Any other session is
   answered from the store alone, on the branch an open would land on,
   whoever holds its lock. Such a read settles nothing: an interrupted turn
@@ -1332,7 +1349,7 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   uses its file's modification time.
 - `last_seq`: only on live rows. A cold row never carries one. A
   list-observed position is never a cursor (section 5.5).
-- `tag`: the original Main thread's optional user-set name, display metadata,
+- `tag`: the first surviving Main thread's optional user-set name, display metadata,
   never an id or an independent session label. A draft holds its name in memory
   until its first durable action. Stored names belong to threads.
 - `archived`: user-set bit, display metadata with no lifecycle meaning:
@@ -1360,7 +1377,7 @@ as having nothing unseen.
 
 `list` frames are lossy (section 5.4). A host queues an initial directory
 for a new subscriber on attach, without waiting for the refresh tick.
-Session creation and materialization, and successful tag or archive changes
+Session creation, materialization, deletion and successful tag or archive changes
 (including clearing a tag and unarchiving), request immediate publication,
 even when a background refresh timer is already running. Background commit
 and status updates are coalesced over a one-second window, so `last_seq`

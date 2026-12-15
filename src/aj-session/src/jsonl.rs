@@ -8,7 +8,7 @@
 //! Session files that were never imported and still sit in a project's
 //! sessions directory are [`crate::legacy`]'s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,8 @@ pub(crate) struct ExportThread {
     pub parent: Option<(i64, u64)>,
     pub tag: Option<String>,
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_only: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -54,6 +56,16 @@ pub(crate) struct Interchange {
 }
 
 impl Interchange {
+    /// Keep ordinary exports readable by version 1 readers. They must refuse
+    /// an export with retained ancestry rather than restore deleted branches.
+    pub(crate) fn version(threads: &[ExportThread]) -> u32 {
+        if threads.iter().any(|thread| thread.history_only) {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Older exports carried a separate session tag. Its visible name takes
     /// precedence over a hidden original-thread tag, as in the database upgrade.
     fn normalize_tags(&mut self) {
@@ -62,7 +74,7 @@ impl Interchange {
                 .header
                 .threads
                 .iter()
-                .position(|thread| thread.kind == "main")
+                .position(|thread| thread.kind == "main" && !thread.history_only)
                 .expect("validated Main thread");
             self.header.threads[original].tag = Some(session_tag);
         }
@@ -70,7 +82,9 @@ impl Interchange {
 
     pub(crate) fn validate(&self) -> Result<(), SessionError> {
         let bad = |message: &str| SessionError::Corrupt(message.into());
-        if self.header.format != "aj-session" || self.header.version != 1 {
+        if self.header.format != "aj-session"
+            || self.header.version != Self::version(&self.header.threads)
+        {
             return Err(bad("unsupported session interchange format/version"));
         }
         if self.entries.len() != self.header.entry_count {
@@ -82,6 +96,7 @@ impl Interchange {
             crate::sqlite::validate_tag(thread.tag.as_deref())?;
             if thread.id <= 0
                 || threads.contains_key(&thread.id)
+                || (thread.history_only && thread.kind != "main")
                 || !matches!(
                     (thread.kind.as_str(), thread.agent),
                     ("main", None) | ("sub", Some(_))
@@ -114,9 +129,23 @@ impl Interchange {
             .header
             .threads
             .iter()
-            .any(|thread| thread.kind == "main")
+            .any(|thread| thread.kind == "main" && !thread.history_only)
         {
             return Err(bad("session history has no Main thread"));
+        }
+        // Parents always precede children. Every retained Main must still be
+        // needed by a selectable branch, possibly through another ancestor.
+        let mut ancestors = HashSet::new();
+        for thread in self.header.threads.iter().rev() {
+            let inherited = ancestors.contains(&thread.id);
+            if thread.history_only && !inherited {
+                return Err(bad("history-only thread has no surviving branch"));
+            }
+            if (thread.kind == "main" || inherited)
+                && let Some((parent, _)) = thread.parent
+            {
+                ancestors.insert(parent);
+            }
         }
         let mut order = Vec::new();
         let mut entries = HashMap::new();
@@ -699,4 +728,63 @@ pub(crate) fn read(
         })
         .collect();
     Ok((entries, repair))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SessionLock, SessionLog};
+    use aj_agent::events::AgentId;
+
+    #[test]
+    fn interchange_remaps_sparse_forks_without_restoring_deleted_threads() {
+        let root = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            ProjectSessions::for_project(
+                root.path().join("sessions.sqlite3"),
+                root.path().join(name),
+                name.to_owned(),
+            )
+        };
+        let source = project("source");
+        let target = project("target");
+        let mut log = SessionLog::create(&source).unwrap();
+        let id = log.session_id().to_owned();
+        let change = || LogEntryKind::CodeModeStore {
+            writes: Default::default(),
+        };
+        let shared = log.append(AgentId::Main, change()).unwrap().id;
+        let deleted = log.append(AgentId::Main, change()).unwrap().id;
+        log.fork_branch(&shared, vec![change()], None).unwrap();
+        let branches = source.branches(&id).unwrap();
+        let at = branches[1].head.as_ref().unwrap();
+        log.fork_branch(at, vec![change()], None).unwrap();
+        drop(log);
+        let _lock = SessionLock::try_acquire(&source, &id, "test")
+            .unwrap()
+            .unwrap();
+        let main = Some(branches[0].id);
+        let plan = source.delete(&id, main, None).unwrap();
+        source.delete(&id, main, Some(&plan)).unwrap();
+
+        let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+        let mut data = read_interchange(&file).unwrap().unwrap();
+        assert_eq!(data.header.version, 2);
+        assert!(data.header.threads[0].history_only);
+        assert_eq!(data.header.threads[2].parent, Some((2, 2)));
+        assert_eq!(&data.entries[1].entry.id, at);
+        assert!(!data.entries.iter().any(|e| e.entry.id == deleted));
+        target.import_jsonl(&file).unwrap();
+        assert_eq!(target.branches(&id).unwrap().len(), 2);
+        let again = target
+            .export_jsonl(&id, &root.path().join("again"))
+            .unwrap();
+        assert_eq!(fs::read(again).unwrap(), fs::read(file).unwrap());
+
+        data.header.version = 1;
+        assert!(data.validate().is_err());
+        data.header.version = 2;
+        data.header.threads[2].history_only = true;
+        assert!(data.validate().is_err(), "orphaned retained thread");
+    }
 }

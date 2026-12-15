@@ -381,6 +381,20 @@ impl Control {
         }
     }
 
+    /// Preview or confirm deletion. No thread means the entire session,
+    /// never the default thread.
+    pub(crate) async fn delete(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+        confirm: Option<&aj_wire::Deletion>,
+    ) -> Result<aj_wire::Deletion, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local.host.delete(session, thread, confirm).await?),
+            Self::Remote(remote) => Ok(remote.client.delete(session, thread, confirm).await?),
+        }
+    }
+
     pub(crate) async fn fork(
         &self,
         address: &aj_wire::ThreadAddress,

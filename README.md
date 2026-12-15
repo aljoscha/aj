@@ -83,6 +83,18 @@ aj connect http://host:6161 SESSION_ID --thread 19
 Thread IDs belong to a host's store, not a global namespace. Importing a
 session can assign new numeric IDs. Exit hints include the selected thread.
 
+Preview a permanent deletion in the current project:
+
+```bash
+aj delete-thread SESSION_ID --thread 19
+aj delete-session SESSION_ID
+```
+
+Check the counts, then repeat the command with the printed `--confirm REVISION`.
+Deleting a thread keeps history used by other threads. Deleting the last
+thread deletes the session. A session deletion includes archived threads.
+These commands affect the database only. Old JSONL files can still be imported.
+
 A session groups related threads, which can work concurrently. Its sidebar
 row opens the original main thread. Additional threads appear indented below
 it, with identifiers and optional tags.

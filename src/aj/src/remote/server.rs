@@ -235,6 +235,7 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/draft/tag", post(tag))
         .route("/v1/sessions/{id}/open", post(open_target))
         .route("/v1/sessions/{id}/archive", post(archive))
+        .route("/v1/sessions/{id}/delete", post(delete))
         .route(
             "/v1/sessions/{id}/threads/{thread}/goal",
             post(goal_command),
@@ -266,6 +267,7 @@ fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/v1/sessions/{id}/threads/{thread}/tag", post(tag))
         .route("/v1/sessions/{id}/threads/{thread}/archive", post(archive))
+        .route("/v1/sessions/{id}/threads/{thread}/delete", post(delete))
         .route("/v1/sessions/{id}/threads/{thread}/fork", post(fork_thread))
         .route(
             "/v1/sessions/{id}/threads/{thread}/tasks/{task_id}/kill",
@@ -691,6 +693,19 @@ impl CommandTarget {
             None => host.command(&self.id, command).await,
         }
     }
+}
+
+async fn delete(
+    State(state): State<Arc<ServerState>>,
+    target: CommandTarget,
+    Body(request): Body<aj_wire::DeleteRequest>,
+) -> Result<Json<aj_wire::Deletion>, ApiError> {
+    Ok(Json(
+        state
+            .host
+            .delete(&target.id, target.thread, request.confirm.as_ref())
+            .await?,
+    ))
 }
 
 async fn fork_thread(

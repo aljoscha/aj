@@ -738,7 +738,7 @@ pub struct SessionMetadata {
     /// When a stored session last changed. For a session file that was
     /// never imported, the file's modification time.
     pub modified_at: DateTime<Utc>,
-    /// The append position of a stored session's last entry. Paired with
+    /// The highest append position ever assigned, including deleted entries. Paired with
     /// `modified_at` this fingerprints the session for callers caching
     /// values derived from it.
     ///

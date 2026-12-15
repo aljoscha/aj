@@ -73,6 +73,9 @@ use vaxis::vxfw::{
     UserEvent, Widget, WidgetRef, draw_widget, to_widget_ref,
 };
 
+mod deletion;
+pub(crate) use deletion::DeletionRequest;
+
 use crate::agent_picker::{AgentPickerOutcome, PickerSnapshot, open_agent_picker};
 use crate::connect::Connected;
 use crate::content_overlay::{ContentStyles, Row, auth_rows, session_info_rows, set_rows};
@@ -3957,6 +3960,7 @@ async fn apply_command_action(
 ) -> ActionEffect {
     let gated = match action {
         CommandAction::Goal => Some("manage a goal"),
+        CommandAction::DeleteThread | CommandAction::DeleteSession => Some("delete history"),
         CommandAction::ArchiveThread => Some("archive the thread"),
         CommandAction::ArchiveSession => Some("archive the session group"),
         CommandAction::Compact => Some("compact"),
@@ -3997,6 +4001,28 @@ async fn apply_command_action(
             );
             shell.borrow_mut().fills.push(fill);
             ActionEffect::OpenedOverlay
+        }
+        CommandAction::DeleteThread | CommandAction::DeleteSession => {
+            let Some(thread) = world
+                .client()
+                .thread()
+                .filter(|_| shell.borrow().view().branch_anchor.borrow().is_none())
+            else {
+                shell
+                    .borrow()
+                    .show_toast("A draft has no saved history to delete.");
+                return ActionEffect::Redraw;
+            };
+            deletion::preview(
+                world,
+                shell,
+                DeletionRequest {
+                    session: world.session().to_owned(),
+                    thread: (action == CommandAction::DeleteThread).then_some(thread),
+                    confirm: None,
+                },
+            )
+            .await
         }
         CommandAction::ArchiveThread => {
             apply_archive(world, !focused_archived(world)).await;
@@ -5945,6 +5971,8 @@ pub(crate) struct OverlayHandles {
     pub(crate) session_request: Rc<RefCell<Option<SessionRequest>>>,
     /// Where an authentication picker parks its exact confirmed request.
     pub(crate) auth_request: Rc<RefCell<Option<AuthPickerRequest>>>,
+    /// Where the selector and confirmation dialog park a deletion.
+    pub(crate) deletion: Rc<RefCell<Option<DeletionRequest>>>,
     /// Where the thread-tag editor parks a confirmed label.
     pub(crate) tag_edit: Rc<RefCell<Option<TagEdit>>>,
     /// The shared toast stack those refusals raise into.
@@ -5971,6 +5999,7 @@ impl OverlayHandles {
             session_scan: Rc::new(RefCell::new(None)),
             session_request: Rc::new(RefCell::new(None)),
             auth_request: Rc::new(RefCell::new(None)),
+            deletion: Rc::new(RefCell::new(None)),
             tag_edit: Rc::new(RefCell::new(None)),
             toasts: Rc::new(RefCell::new(Vec::new())),
         }
@@ -6332,6 +6361,7 @@ struct Shell {
     /// Where the thread-tag editor parks a confirmed label, read by the drive
     /// loop, which owns the control surface the tag command travels over.
     tag_edit: Rc<RefCell<Option<TagEdit>>>,
+    deletion: Rc<RefCell<Option<DeletionRequest>>>,
     /// The probed terminal capabilities, unknown at construction (the probe
     /// runs after `app.init`). Set once by [`Shell::set_terminal_caps`] and
     /// read via [`Shell::terminal_caps`] and [`Shell::restyle`] so a rebuild
@@ -6725,6 +6755,7 @@ impl Shell {
             goal_entry_pending: true,
             presentation_save_tail: None,
             credential_change: None,
+            deletion: Rc::new(RefCell::new(None)),
             tag_edit,
             terminal_caps: Cell::new(TerminalCaps::default()),
             width_method: Cell::new(vaxis::gwidth::Method::Unicode),
@@ -6850,6 +6881,7 @@ impl Shell {
             session_scan: Rc::clone(&self.session_scan),
             session_request: Rc::clone(&self.session_request),
             auth_request: Rc::clone(&self.auth_request),
+            deletion: Rc::clone(&self.deletion),
             tag_edit: Rc::clone(&self.tag_edit),
             toasts: Rc::clone(&self.toasts),
         }
@@ -7670,6 +7702,15 @@ pub async fn run(args: Args) -> Result<()> {
         let request = match exit {
             Ok(SessionExit::Quit) => break Ok(()),
             Err(fatal) => break Err(fatal),
+            Ok(SessionExit::Delete {
+                session,
+                thread,
+                confirm,
+            }) => {
+                deletion::commit(&mut app, &shell, &mut world, session, thread, &confirm).await;
+                app.request_redraw();
+                continue;
+            }
             Ok(SessionExit::New { host }) => FocusRequest::Create { host },
             Ok(SessionExit::Switch(session_id)) => FocusRequest::Resume(session_id),
             Ok(SessionExit::SwitchThread(address)) => FocusRequest::ResumeThread(address),
@@ -8657,6 +8698,20 @@ async fn drive(
                         if let Some(edit) = tag_edit {
                             if !refuse_while_attaching(world, shell, "change the thread tag") {
                                 apply_tag_edit(world, edit).await;
+                            }
+                            app.request_redraw();
+                        }
+                        let deletion = shell.borrow().deletion.borrow_mut().take();
+                        if let Some(request) = deletion {
+                            if let Some(confirm) = request.confirm {
+                                break Ok(SessionExit::Delete {
+                                    session: request.session, thread: request.thread, confirm,
+                                });
+                            }
+                            if matches!(deletion::preview(world, shell, request).await, ActionEffect::OpenedOverlay) {
+                                app.post_app_event(UserEvent {
+                                    name: REFOCUS_OVERLAY_EVENT.to_string(), data: None,
+                                });
                             }
                             app.request_redraw();
                         }
@@ -21965,6 +22020,85 @@ mod tests {
     async fn run_prompt(world: &mut World, prompt: &str) {
         handle_submit(world, prompt.to_string()).await;
         settle(world).await;
+    }
+
+    #[tokio::test]
+    async fn deletion_confirms_exact_scope_and_moves_to_survivor_then_draft() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell, mut app, mut writer, root) =
+            world_shell_app(&dir, "streaming-text", default_layers()).await;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "original work").await;
+        refresh_browser_directory(&mut world).await;
+        let main = world.directory.focused_address().unwrap();
+        let head = world.handles().journal.lock().await.head().unwrap().clone();
+        install_unpaced_demo(&world, "streaming-text");
+        branch_focused_session(
+            &mut app,
+            &shell,
+            &mut world,
+            ForkPoint::Entry(head),
+            "fork work".to_owned().into(),
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        settle(&mut world).await;
+        refresh_browser_directory(&mut world).await;
+        let fork = world.directory.focused_address().unwrap();
+        assert_ne!(main, fork);
+
+        for (action, keys) in [
+            (CommandAction::DeleteSession, "\r"),
+            (CommandAction::DeleteThread, "delete\r"),
+            (CommandAction::DeleteSession, "delete\r"),
+        ] {
+            let prior = world.view_key();
+            let effect = apply_command(&mut world, &shell, action).await;
+            assert!(matches!(effect, ActionEffect::OpenedOverlay));
+            focus_overlay(&mut app, &root);
+            let text = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
+            assert!(
+                text.contains("Entries:") && text.contains("Sub-agents:"),
+                "{text}"
+            );
+            writer.write_all(keys.as_bytes()).unwrap();
+            for _ in keys.bytes() {
+                let event = app.next_input().await.unwrap();
+                app.handle_input(event);
+            }
+            let request = shell.borrow().deletion.borrow_mut().take();
+            if keys == "\r" {
+                assert!(request.is_none(), "Enter alone cancels");
+                continue;
+            }
+            let request = request.unwrap();
+            let plan = request.confirm.unwrap();
+            assert_eq!(request.session, main.session);
+            assert_eq!(plan.session_deleted, action == CommandAction::DeleteSession);
+            deletion::commit(
+                &mut app,
+                &shell,
+                &mut world,
+                request.session,
+                request.thread,
+                &plan,
+            )
+            .await;
+            assert_eq!(
+                settle_pending_transition(&mut app, &shell, &mut world).await,
+                CatchUp::Caught
+            );
+            assert!(!world.directory.is_thread_attached(&fork));
+            assert!(!shell.borrow().views.borrow().parked.contains_key(&prior));
+            if plan.session_deleted {
+                assert_ne!(world.session(), main.session);
+                assert!(world.client().thread().is_none());
+                assert!(!world.directory.is_thread_attached(&main));
+            } else {
+                assert_eq!(world.directory.focused_address().as_ref(), Some(&main));
+            }
+        }
+        shut_down(&world).await;
     }
 
     #[tokio::test]

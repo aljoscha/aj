@@ -548,6 +548,24 @@ pub struct ArchiveRequest {
     pub archived: bool,
 }
 
+/// The effect of deleting the addressed thread or session. A confirmation
+/// echoes the preview, including its opaque revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deletion {
+    pub session_deleted: bool,
+    pub threads: u64,
+    pub entries: u64,
+    pub agents: u64,
+    pub revision: String,
+}
+
+/// Without a confirmation, only preview the deletion.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeleteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<Deletion>,
+}
+
 /// The body of a JSON command with no fields.
 ///
 /// This is distinct from a bodyless HTTP method. A route that uses this type is
@@ -1287,6 +1305,36 @@ mod request {
     request_body!(OpenTargetRequest, OpenTargetRequest, |request| request);
 
     request_body!(ArchiveRequest, ArchiveRequest, |request| request);
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictDeleteRequest {
+        confirm: Option<StrictDeletion>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictDeletion {
+        session_deleted: bool,
+        threads: u64,
+        entries: u64,
+        agents: u64,
+        revision: String,
+    }
+
+    request_body!(
+        DeleteRequest,
+        StrictDeleteRequest,
+        |request: StrictDeleteRequest| DeleteRequest {
+            confirm: request.confirm.map(|plan| Deletion {
+                session_deleted: plan.session_deleted,
+                threads: plan.threads,
+                entries: plan.entries,
+                agents: plan.agents,
+                revision: plan.revision,
+            }),
+        }
+    );
 
     impl<'de> Deserialize<'de> for EmptyRequest {
         fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

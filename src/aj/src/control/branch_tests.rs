@@ -423,7 +423,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
                     "invalid_request"
                 );
             }
-            for route in ["fork", "tasks/task-1/kill", "prompt"] {
+            for route in ["fork", "tasks/task-1/kill", "prompt", "delete"] {
                 let response = http
                     .post(format!("{base}/v1/sessions/{id}/threads/{thread}/{route}"))
                     .json(&serde_json::json!({}))
@@ -523,4 +523,97 @@ async fn open_target_rejects_missing_or_misdirected_response_identity() {
             .thread,
         None,
     );
+}
+
+#[tokio::test]
+async fn deletion_confirms_only_the_previewed_target_locally_and_remotely() {
+    use aj_agent::message::AgentMessage;
+    use aj_models::types::{Message, UserMessage};
+    use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+
+    let root = aj_agent::test_scratch::process_lifetime_root();
+    let dir = Box::leak(Box::new(tempfile::TempDir::new_in(root).unwrap()));
+    let store = ProjectSessions::new(dir.path().join("sessions"));
+    let host = SessionHost::new(host_setup(
+        dir,
+        snapshot(scripted(Vec::new(), 0, Duration::ZERO)),
+        HostHandles::new(dir),
+        None,
+    ))
+    .unwrap();
+    let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
+        .await
+        .unwrap();
+    let entry = |text| LogEntryKind::Message {
+        message: AgentMessage::wire(Message::User(UserMessage::text(text))),
+    };
+    for control in [
+        Control::local(host.clone()),
+        Control::remote(RemoteClient::new(&server.url()).unwrap()),
+    ] {
+        let mut log = SessionLog::create(&store).unwrap();
+        let session = log.session_id().to_owned();
+        let shared = log.append(AgentId::Main, entry("shared")).unwrap().id;
+        log.append(AgentId::Main, entry("original only")).unwrap();
+        let main = log.branch_ids()[0];
+        let fork = log
+            .fork_branch(&shared, vec![entry("fork only")], None)
+            .unwrap();
+        drop(log);
+
+        let plan = control.delete(&session, Some(main), None).await.unwrap();
+        assert!(!plan.session_deleted);
+        assert_eq!((plan.threads, plan.entries, plan.agents), (1, 1, 0));
+        for other in [Some(fork), None] {
+            assert!(
+                control
+                    .delete(&session, other, Some(&plan))
+                    .await
+                    .unwrap_err()
+                    .conflict()
+            );
+        }
+        let whole = control.delete(&session, None, None).await.unwrap();
+        assert_eq!((whole.threads, whole.entries), (2, 3));
+        assert_eq!(
+            control
+                .delete(&session, Some(main), Some(&plan))
+                .await
+                .unwrap(),
+            plan
+        );
+        assert_eq!(
+            control.open_target(&session, None).await.unwrap(),
+            Some(fork)
+        );
+        assert!(control.open_target(&session, Some(main)).await.is_err());
+        assert!(
+            control
+                .delete(&session, None, Some(&whole))
+                .await
+                .unwrap_err()
+                .conflict()
+        );
+        let remaining = control.delete(&session, None, None).await.unwrap();
+        assert!(remaining.session_deleted);
+        assert_eq!((remaining.threads, remaining.entries), (1, 2));
+        assert_eq!(
+            control
+                .delete(&session, None, Some(&remaining))
+                .await
+                .unwrap(),
+            remaining
+        );
+        assert!(
+            !control
+                .sessions()
+                .await
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|row| row.id == session)
+        );
+    }
+    host.shutdown().await;
+    server.shutdown().await;
 }
