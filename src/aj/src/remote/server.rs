@@ -513,11 +513,18 @@ async fn history(
     Ok(Json(page).into_response())
 }
 
+#[derive(serde::Deserialize)]
+struct ExportQuery {
+    thread: Option<i64>,
+}
+
 async fn export_html(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
+    query: Result<Query<ExportQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
-    Ok(Json(state.host.export_html(&session).await?).into_response())
+    let Query(query) = query.map_err(|_| ApiError::invalid("invalid export query"))?;
+    Ok(Json(state.host.export_html_at(&session, query.thread).await?).into_response())
 }
 
 async fn provider_usage(

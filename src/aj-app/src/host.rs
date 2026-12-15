@@ -2250,8 +2250,17 @@ impl SessionHost {
     /// opening it (see [`Self::read`]). This returns content only and never
     /// writes an export on the host.
     pub async fn export_html(&self, session: &str) -> Result<aj_wire::SessionExport, HostError> {
-        let render = |read: BranchRead| {
-            let html = crate::export::render_session_html(&read.whole().read()?);
+        self.export_html_at(session, None).await
+    }
+
+    /// The same whole-session export, initially showing a client's thread.
+    pub async fn export_html_at(
+        &self,
+        session: &str,
+        thread: Option<i64>,
+    ) -> Result<aj_wire::SessionExport, HostError> {
+        let render = move |read: BranchRead| {
+            let html = crate::export::render_session_html_at(&read.whole().read()?, thread);
             Ok(aj_wire::SessionExport { html })
         };
         self.read_group(session, render).await

@@ -114,7 +114,10 @@ point, preserving the original. Its first prompt or goal creates the thread.
 
 **Thread tag** names the selected thread, including original Main. The
 session row displays Main's tag. Sessions have no separate name.
-**Session export** exports the whole session as shareable HTML.
+**Session export** saves one offline HTML file. It opens on the selected
+thread. Choose another thread in the sidebar, follow a fork back to its
+parent, or search across the session. The file includes archived threads
+and tool output, so check the whole session before sharing it.
 
 ## Features
 

@@ -708,6 +708,19 @@ fn retained_user_messages<'a>(entries: &'a [LogEntry], ids: &[EntryId]) -> Vec<&
         .collect()
 }
 
+/// One surviving Main thread in a whole-session snapshot. The parent
+/// may survive only as shared history, absent from the directory.
+#[derive(Debug, Clone)]
+pub struct SnapshotBranch {
+    pub id: i64,
+    pub tag: Option<String>,
+    pub archived: bool,
+    pub parent_id: Option<i64>,
+    pub fork_entry_id: Option<EntryId>,
+    /// An empty fork ends at the entry it continues from.
+    pub head_id: Option<EntryId>,
+}
+
 /// Entries of one session by position, with the threads they are filed
 /// in: the value a read of the store returns, and a client's cache of
 /// what it was given.
@@ -722,6 +735,7 @@ fn retained_user_messages<'a>(entries: &'a [LogEntry], ids: &[EntryId]) -> Vec<&
 #[derive(Debug, Clone)]
 pub struct LogSnapshot {
     session_id: String,
+    branches: Vec<SnapshotBranch>,
     /// The entries held, by position ([`EntryRef::seq`]), each with the
     /// thread it is filed under.
     held: BTreeMap<u64, (usize, Arc<LogEntry>)>,
@@ -906,11 +920,8 @@ impl BranchRead {
             // Without a branch to select there is no long thread either,
             // so that session is read whole too.
             (Some(store), _) => {
-                let mut whole = LogSnapshot::whole(store, &self.session_id)?;
-                // What was committed after the plan is not part of it: a
-                // draft the plan holds may have been created meanwhile.
-                whole.truncate(self.count);
-                whole
+                // Exclude later commits: the draft in this plan may now be stored.
+                LogSnapshot::whole(store, &self.session_id, self.count)?
             }
             (None, _) => LogSnapshot::new(self.session_id),
         };
@@ -1320,7 +1331,7 @@ impl BranchRead {
             // Nothing to select a window by, so there is no long thread
             // either. The session is read whole, up to where the plan saw
             // it.
-            let log = LogSnapshot::whole(&store, &self.session_id)?;
+            let log = LogSnapshot::whole(&store, &self.session_id, self.count)?;
             let entries = log.range(1, self.count.saturating_add(1));
             let entries =
                 entries.map(|(seq, thread, entry)| (seq, thread, Arc::new(entry.clone())));
@@ -2073,6 +2084,7 @@ impl LogSnapshot {
     fn new(session_id: String) -> Self {
         Self {
             session_id,
+            branches: Vec::new(),
             held: BTreeMap::new(),
             positions: HashMap::new(),
             count: 0,
@@ -2085,16 +2097,63 @@ impl LogSnapshot {
 
     /// The whole stored session, read at one snapshot of the store. No head
     /// is selected.
-    fn whole(store: &crate::sqlite::SqliteStore, session_id: &str) -> Result<Self, SqliteError> {
-        let (threads, entries) = store.whole(session_id)?;
+    fn whole(
+        store: &crate::sqlite::SqliteStore,
+        session_id: &str,
+        count: u64,
+    ) -> Result<Self, SqliteError> {
+        let (mut threads, entries) = store.whole(session_id)?;
         let mut core = Self::new(session_id.to_owned());
+        let mut annotations = threads
+            .iter_mut()
+            .map(|row| (row.tag.take(), row.archived))
+            .collect::<Vec<_>>();
         core.threads = crate::threads::Threads::stored(threads)?;
+        // A writer may have advanced the tips since the read was planned.
+        // Derive the ends from the entries this snapshot actually holds.
+        let mut tips = vec![None; annotations.len()];
         for (seq, thread_id, entry) in entries {
+            if seq > count {
+                break;
+            }
             let thread = core.thread_of(thread_id)?;
+            if crate::threads::ends_thread(entry.thread, seq) {
+                tips[thread] = Some(seq);
+            }
             core.hold(seq, thread, entry);
             core.count = seq;
         }
+        let entry_id = |seq| core.held.get(&seq).map(|(_, entry)| entry.id.clone());
+        for (index, thread) in core.threads.iter().enumerate() {
+            if !thread.is_branch() {
+                continue;
+            }
+            let (parent_id, fork_entry_id) = match thread.parent {
+                Some((parent, at)) => {
+                    let Some(fork) = entry_id(at) else { continue };
+                    (core.threads.get(parent).and_then(|row| row.id), Some(fork))
+                }
+                None => (None, None),
+            };
+            let (tag, archived) = &mut annotations[index];
+            core.branches.push(SnapshotBranch {
+                id: thread.id.expect("stored thread"),
+                tag: tag.take(),
+                archived: *archived,
+                parent_id,
+                head_id: tips[index]
+                    .and_then(entry_id)
+                    .or_else(|| fork_entry_id.clone()),
+                fork_entry_id,
+            });
+        }
         Ok(core)
+    }
+
+    /// The stored Main threads in creation order, including archived
+    /// and empty threads. Only populated by whole-session reads.
+    pub fn branches(&self) -> &[SnapshotBranch] {
+        &self.branches
     }
 
     /// What a read of a branch returned, as a snapshot whose head is the
@@ -2110,17 +2169,6 @@ impl LogSnapshot {
         snapshot.head = Some(branch.plan.head.0.clone());
         snapshot.anchor = Some(branch.plan.head);
         snapshot
-    }
-
-    /// Let go of every entry after position `count`.
-    fn truncate(&mut self, count: u64) {
-        if self.count <= count {
-            return;
-        }
-        for (_, (_, entry)) in self.held.split_off(&count.saturating_add(1)) {
-            self.positions.remove(&entry.id);
-        }
-        self.count = count;
     }
 
     /// The place of a stored thread of this session.

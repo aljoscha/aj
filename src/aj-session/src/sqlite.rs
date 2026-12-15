@@ -338,6 +338,8 @@ pub(crate) type ThreadId = i64;
 
 /// One stored thread, as [`SqliteStore::threads`] reads it.
 pub(crate) struct ThreadRow {
+    pub tag: Option<String>,
+    pub archived: bool,
     pub history_only: bool,
     pub id: ThreadId,
     pub owner: AgentId,
@@ -677,18 +679,13 @@ impl SqliteStore {
             .collect();
         for row in rows {
             let (kind, agent) = thread_kind(row.owner);
-            let (tag, archived) = self.connection.query_row(
-                "SELECT label, archived FROM threads WHERE id = ?1",
-                [row.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
             threads.push(ExportThread {
                 id: local[&row.id],
                 kind: kind.into(),
                 agent,
                 parent: row.parent.map(|(parent, at)| (local[&parent], at)),
-                tag,
-                archived,
+                tag: row.tag,
+                archived: row.archived,
                 history_only: row.history_only,
             });
         }
@@ -1214,7 +1211,12 @@ impl SqliteStore {
         };
         // Dropping the read transaction releases its snapshot without writes.
         let _snapshot = self.connection.unchecked_transaction()?;
-        let threads = self.threads(session_id)?;
+        let mut threads = self.threads(session_id)?;
+        if self.annotations(session_id)?.archived {
+            for thread in &mut threads {
+                thread.archived = true;
+            }
+        }
         let mut stmt = self.connection.prepare_cached(
             "SELECT thread, entry, seq FROM entries WHERE session = ?1 ORDER BY seq",
         )?;
@@ -1248,7 +1250,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         let mut stmt = self.connection.prepare_cached(
-            "SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.last_seq, e.entry_id, th.history_only
+            "SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.last_seq, e.entry_id, th.history_only, th.label, th.archived
              FROM threads th INDEXED BY threads_session
              LEFT JOIN entries e ON e.session = th.session AND e.seq = th.last_seq
              WHERE th.session = ?1 ORDER BY th.id",
@@ -1274,6 +1276,8 @@ impl SqliteStore {
             };
             threads.push(ThreadRow {
                 history_only: row.get(7)?,
+                tag: row.get(8)?,
+                archived: row.get(9)?,
                 id: row.get(0)?,
                 owner,
                 parent,

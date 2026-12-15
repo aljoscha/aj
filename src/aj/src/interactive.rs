@@ -4069,7 +4069,11 @@ async fn apply_command_action(
             ActionEffect::Redraw
         }
         CommandAction::ExportHtml => {
-            spawn_session_export(&world.control, world.session(), export_tx);
+            let thread = world
+                .directory
+                .focused_address()
+                .map(|address| address.thread);
+            spawn_session_export(&world.control, world.session(), thread, export_tx);
             ActionEffect::None
         }
         // The host-backed editors open on a placeholder at once and park
@@ -5820,12 +5824,17 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
 
 /// Fetch host-rendered HTML and save it on this client off the drive loop.
 /// The result notice names the local destination, including over a connection.
-fn spawn_session_export(control: &Control, session: &str, tx: &UnboundedSender<String>) {
+fn spawn_session_export(
+    control: &Control,
+    session: &str,
+    thread: Option<i64>,
+    tx: &UnboundedSender<String>,
+) {
     let tx = tx.clone();
     let control = control.clone();
     let session = session.to_string();
     tokio::spawn(async move {
-        let notice = match control.export_html(&session).await {
+        let notice = match control.export_html(&session, thread).await {
             Ok(export) => match tokio::task::spawn_blocking(move || {
                 write_session_export(&session, &export.html)
             })
@@ -18086,7 +18095,10 @@ mod tests {
                     .contains(sentinel)
             );
             let stored = aj_session::SessionLog::resume(&store_in(&dir), &session).unwrap();
-            aj_app::export::render_session_html(&stored.all())
+            let all = stored.all();
+            let focused = aj_app::export::render_session_html_at(&all, Some(fork.thread));
+            assert_ne!(focused, aj_app::export::render_session_html(&all));
+            focused
         };
         let host = local_world.control.host().unwrap().clone();
         let server = crate::remote::RemoteServer::bind(
@@ -18125,7 +18137,11 @@ mod tests {
                 user_rows(&world),
                 vec!["visible thread", "create alternative"]
             );
-            let actual = world.control.export_html(world.session()).await.unwrap();
+            let actual = world
+                .control
+                .export_html(world.session(), Some(fork.thread))
+                .await
+                .unwrap();
             assert_eq!(actual.html, expected, "real adapter parity at {url}");
             assert!(!exports.exists(), "host rendering must not write an export");
             let (tx, mut rx) = unbounded_channel();
@@ -18188,7 +18204,7 @@ mod tests {
             notice.contains("This host is too old for HTML export") && notice.contains("Update it"),
             "{notice}"
         );
-        spawn_session_export(&supported, "missing", &tx);
+        spawn_session_export(&supported, "missing", None, &tx);
         let notice = rx.recv().await.unwrap();
         assert!(
             notice.starts_with("Export failed:") && notice.contains("missing"),

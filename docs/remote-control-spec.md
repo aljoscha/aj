@@ -1192,9 +1192,11 @@ thread ID, so the client retains its requested namespaced session ID.
   start, so a late or repeated answer is harmless. A page changes no
   cursor, usage total, task table or lifecycle state. A session the host
   does not run has no epoch, and its page carries an empty one.
-- `GET /v1/sessions/{id}/export`: `SessionExport` in `aj-wire`, `{html}`.
-  The host reads the whole session and renders it with the ordinary HTML exporter, including
-  all threads and branches, with environment values redacted. The endpoint
+- `GET /v1/sessions/{id}/export[?thread=N]`: `SessionExport` in `aj-wire`, `{html}`.
+  The host renders the whole session, including archived threads and
+  shared history, with environment values redacted. The optional Main
+  thread id selects the initial view only. An absent or unknown id opens
+  the first surviving Main. The choice is not stored. The endpoint
   writes no file on the host. Clients save the returned document to
   `~/.aj/exports/aj-session-<id>.html` on the client, using the requested session
   id (including a gateway prefix), and report that local path in the notice.

@@ -7,7 +7,7 @@
   //
   // The session is embedded in a <script> island as gzip-compressed,
   // base64-encoded JSON:
-  //   { session_id, leaf_id, entries: [LogEntry, ...] }
+  //   { session_id, selected_thread, threads, entries: [LogEntry, ...] }
   // Entries keep their on-disk shape except that session environment values
   // are redacted and valid diff details are canonicalized by the Rust exporter
   // before embedding.
@@ -44,34 +44,6 @@
   }
 
   const byId = new Map(entries.map((e) => [e.id, e]));
-  // Position, used as a stable tiebreaker when sibling branches
-  // share (or lack) a timestamp.
-  const orderIndex = new Map(entries.map((e, i) => [e.id, i]));
-
-  // The active main-thread tip, computed by the exporter. Fall back to
-  // the last main-thread entry in append order if it is missing.
-  const defaultLeaf = data.leaf_id || deriveLeaf();
-  function deriveLeaf() {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i].thread === 'user') return entries[i].id;
-    }
-    return entries.length ? entries[entries.length - 1].id : null;
-  }
-
-  // Deep-link parameters: open on a specific branch/message when the URL
-  // carries them (set by a copy-link button on a prior visit).
-  function urlParam(name) {
-    try {
-      const q = (window.location && window.location.search) || '';
-      const m = q.match(new RegExp('[?&]' + name + '=([^&]*)'));
-      return m ? decodeURIComponent(m[1]) : null;
-    } catch (e) {
-      return null;
-    }
-  }
-  const urlLeafId = urlParam('leafId');
-  const urlTargetId = urlParam('targetId');
-
   // Sub-agent runs live on their own `subagent` thread, keyed by
   // `agent_id`. A `sub_agent_spawn` entry roots each run. Its persisted
   // parent is the main-thread head when the spawn event is handled, which
@@ -111,13 +83,12 @@
   }
 
   // Tool-result lookup so an assistant's tool call can render its result
-  // inline; tool-call lookup so a tree node can name a tool result.
+  // inline; tool-call lookup so a outline node can name a tool result.
   const resultByCallId = new Map();
   const toolCallById = new Map();
   for (const e of entries) {
     const m = e.type === 'message' ? e.message : null;
     if (!m) continue;
-    if (m.role === 'tool_result' && m.tool_call_id) resultByCallId.set(m.tool_call_id, m);
     if (m.role === 'assistant') {
       for (const b of m.content || []) {
         if (b.type === 'tool_call') toolCallById.set(b.id, { name: b.name, arguments: b.arguments, entry_id: e.id });
@@ -139,8 +110,19 @@
       for (const call of m.content || []) {
         if (call.type === 'tool_call') activityCalls.set(activityKey(entry, call.id), { call, entry });
       }
-    } else if (m.role === 'tool_result') {
-      activityResults.set(activityKey(entry, m.tool_call_id), m);
+    }
+  }
+
+  // A continuation can supply a different result for a shared call.
+  function indexResults() {
+    resultByCallId.clear();
+    activityResults.clear();
+    for (const entry of conversation) {
+      const m = entry.type === 'message' && entry.message;
+      if (m?.role === 'tool_result') resultByCallId.set(m.tool_call_id, m);
+      if (m?.role === 'tool_activity' && m.message?.role === 'tool_result') {
+        activityResults.set(activityKey(entry, m.message.tool_call_id), m.message);
+      }
     }
   }
 
@@ -687,13 +669,13 @@
     if (usage.cost) s.cost += usage.cost.total || 0;
   }
 
-  function computeStats() {
+  function computeStats(rows) {
     const s = {
       user: 0, assistant: 0, toolCalls: 0, compactions: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0,
       models: new Set(),
     };
-    for (const e of entries) {
+    for (const e of rows) {
       if (e.type === 'compaction') {
         s.compactions++;
         if (e.usage) foldUsage(s, e.usage);
@@ -716,8 +698,8 @@
     return s;
   }
 
-  function renderHeader() {
-    const s = computeStats();
+  const totals = computeStats(entries);
+  function stats(s) {
     const flow = [];
     if (s.tokens.input) flow.push('\u2191' + formatTokens(s.tokens.input));
     if (s.tokens.output) flow.push('\u2193' + formatTokens(s.tokens.output));
@@ -730,10 +712,19 @@
     if (s.assistant) msgParts.push(s.assistant + ' assistant');
     if (s.compactions) msgParts.push(s.compactions + ' compactions');
 
-    const firstTs = entries.length ? entries[0].timestamp : null;
-    // The exporter derives the page title from the first prompt, so the
-    // heading names the session the way the reader knows it.
-    let html = '<div class="header"><h1>' + escapeHtml(document.title || 'aj session') + '</h1>' +
+    return '<div class="header-info">' +
+      infoItem('Models', Array.from(s.models).join(', ') || 'unknown') +
+      infoItem('Messages', msgParts.join(', ') || '0') +
+      infoItem('Tool calls', String(s.toolCalls)) +
+      infoItem('Tokens', tokenParts.join(', ') || '0') +
+      infoItem('Cost', formatCost(s.cost)) +
+      '</div>';
+  }
+
+  function renderHeader() {
+    const firstTs = entries[0]?.timestamp;
+    let html = '<div class="header"><h1>' + escapeHtml(label(currentThread)) + '</h1>' +
+      '<div class="session-title">' + escapeHtml(document.title || 'aj session') + '</div>' +
       '<div class="help-actions">' +
       '<button type="button" class="header-toggle-btn" data-action="toggle-focus" aria-pressed="' + focused +
       '" title="Fold tool activity between messages">Focus</button>' +
@@ -743,15 +734,12 @@
       '" title="Expand tool activity and output">Tools (Alt+O)</button>' +
       '<button type="button" class="download-json-btn" data-action="download-json" title="Download session as JSONL">\u2193 JSONL</button>' +
       '</div>' +
-      '<div class="header-info">' +
+      '<details class="stats"><summary>Usage &amp; session details</summary><div class="header-info">' +
       infoItem('Session', data.session_id || 'unknown') +
       infoItem('Date', formatDate(firstTs)) +
-      infoItem('Models', Array.from(s.models).join(', ') || 'unknown') +
-      infoItem('Messages', msgParts.join(', ') || '0') +
-      infoItem('Tool calls', String(s.toolCalls)) +
-      infoItem('Tokens', tokenParts.join(', ') || '0') +
-      infoItem('Cost', formatCost(s.cost)) +
-      '</div></div>';
+      '</div><h3>This conversation</h3>' + stats(computeStats(conversation)) +
+      '<h3>Whole session</h3>' + stats(totals) + '</details>' +
+      '</div>';
 
     const sysEntry = entries.find((e) => e.type === 'system_prompt');
     if (sysEntry) {
@@ -797,12 +785,16 @@
       try {
         const m = entry.type === 'message' && entry.message;
         if (m && m.role === 'assistant') {
+          // A leading thinking block can be folded away. Anchor links
+          // and outline tracking on the visible reply when there is one.
+          const hasProse = textOf(m.content).trim().length > 0;
           let anchor = true;
           for (const block of m.content || []) {
             if (block.type !== 'thinking' && block.type !== 'text') continue;
-            if (block.type === 'text' && !block.text) continue;
-            const body = renderAssistant({ ...entry, message: { ...m, content: [block], error: null } }, true, anchor);
-            anchor = false;
+            if (block.type === 'text' && !block.text?.trim()) continue;
+            const attach = anchor && (block.type === 'text' || !hasProse);
+            const body = renderAssistant({ ...entry, message: { ...m, content: [block], error: null } }, true, attach);
+            if (attach) anchor = false;
             if (block.type === 'thinking') activity(body, ['thinking']);
             else if (block.text) { finish(); html += body; }
           }
@@ -843,72 +835,7 @@
   }
 
   // ============================================================
-  // TREE DATA (pure: flat entries -> nodes and layout)
-  // ============================================================
-  //
-  // The tree shows the main thread, its branches, and (toggleable)
-  // sub-agent runs. A sub-agent run hangs off the assistant that spawned
-  // it, using the same resolved host as the inline transcript box.
-  // Session-state and system entries are kept but hidden by the default
-  // filter. The layout (indent, ASCII
-  // connectors, gutters) draws each branch point one level deeper, so the
-  // main thread's branch structure reads at a glance.
-
-  const treeEntries = entries;
-
-  function treeParentId(entry) {
-    return entry.type === 'sub_agent_spawn' ? spawnHostId(entry) : entry.parent_id;
-  }
-
-  function buildTree() {
-    const nodeMap = new Map();
-    const roots = [];
-    for (const entry of treeEntries) nodeMap.set(entry.id, { entry, children: [] });
-    for (const entry of treeEntries) {
-      const node = nodeMap.get(entry.id);
-      const parentId = treeParentId(entry);
-      const parent = parentId != null && parentId !== entry.id ? nodeMap.get(parentId) : null;
-      if (parent) parent.children.push(node);
-      else roots.push(node);
-    }
-    const ts = (e) => { const t = Date.parse(e.timestamp); return isNaN(t) ? 0 : t; };
-    const cmp = (a, b) => ts(a.entry) - ts(b.entry) || orderIndex.get(a.entry.id) - orderIndex.get(b.entry.id);
-    // Sort siblings iteratively (an explicit stack) rather than
-    // recursing on tree depth, so a long linear session cannot overflow
-    // the call stack.
-    const stack = [...roots];
-    while (stack.length) {
-      const node = stack.pop();
-      node.children.sort(cmp);
-      for (const c of node.children) stack.push(c);
-    }
-    return roots;
-  }
-
-  let treeNodeMap = null;
-  function findNewestLeaf(nodeId) {
-    if (!treeNodeMap) {
-      treeNodeMap = new Map();
-      const stack = buildTree();
-      while (stack.length) {
-        const n = stack.pop();
-        treeNodeMap.set(n.entry.id, n);
-        for (const c of n.children) stack.push(c);
-      }
-    }
-    let cur = treeNodeMap.get(nodeId);
-    if (!cur) return nodeId;
-    // Follow the newest child to a leaf, but stay on the main thread:
-    // never descend into a sub-agent run. Those are reached by clicking
-    // the sub-agent node itself, not by walking a main-thread branch.
-    while (cur.children.length > 0) {
-      const onThread = cur.children.filter((c) => c.entry.thread !== 'subagent');
-      if (onThread.length === 0) break;
-      cur = onThread[onThread.length - 1];
-    }
-    return cur.entry.id;
-  }
-
+  // THREAD NAVIGATION
   function pathTo(targetId) {
     const path = [];
     const seen = new Set();
@@ -917,15 +844,11 @@
     // cycle, which would otherwise hang the viewer.
     while (cur && !seen.has(cur.id)) {
       seen.add(cur.id);
-      path.unshift(cur);
+      path.push(cur);
       if (!cur.parent_id || cur.parent_id === cur.id) break;
       cur = byId.get(cur.parent_id);
     }
-    return path;
-  }
-
-  function activePathIds(targetId) {
-    return new Set(pathTo(targetId).map((e) => e.id));
+    return path.reverse();
   }
 
   // The main thread entry a sub-agent run belongs to: walk up out of the
@@ -941,216 +864,9 @@
     return cur ? cur.id : entryId;
   }
 
-  // The main thread leaf to open when navigating to `targetId`. A
-  // sub-agent target resolves to its host's branch leaf, so the full
-  // main thread stays visible and the run shows in its inline box. A
-  // main-thread target resolves to its own branch leaf.
-  function leafForTarget(targetId) {
-    const e = byId.get(targetId);
-    if (e && e.thread === 'subagent') return findNewestLeaf(mainThreadHost(targetId));
-    return findNewestLeaf(targetId);
-  }
-
-  // Collect every node into a flat list (no layout). Order here is
-  // irrelevant: the filter runs over this list, and the visible layout
-  // (order, indent, connectors) is computed afterwards in `layoutVisible`.
-  // Iterative so a deep linear session can't overflow the call stack.
-  function collectNodes(roots) {
-    const out = [];
-    const stack = [...roots];
-    while (stack.length) {
-      const node = stack.pop();
-      out.push({ node });
-      for (const c of node.children) stack.push(c);
-    }
-    return out;
-  }
-
-  function buildTreePrefix(flatNode) {
-    const { indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots } = flatNode;
-    // With multiple roots we add one synthetic indent level for the
-    // virtual root, so subtract it back out for display. The connector
-    // (the corner glyph) sits one level shallower than the node itself.
-    const displayIndent = multipleRoots ? Math.max(0, indent - 1) : indent;
-    const connector = showConnector && !isVirtualRootChild ? (isLast ? '\u2514\u2500 ' : '\u251c\u2500 ') : '';
-    const connectorPosition = connector ? displayIndent - 1 : -1;
-    const totalChars = displayIndent * 3;
-    const chars = [];
-    for (let i = 0; i < totalChars; i++) {
-      const level = Math.floor(i / 3);
-      const posInLevel = i % 3;
-      const gutter = gutters.find((g) => g.position === level);
-      if (gutter) {
-        chars.push(posInLevel === 0 ? (gutter.show ? '\u2502' : ' ') : ' ');
-      } else if (connector && level === connectorPosition) {
-        if (posInLevel === 0) chars.push(isLast ? '\u2514' : '\u251c');
-        else if (posInLevel === 1) chars.push('\u2500');
-        else chars.push(' ');
-      } else {
-        chars.push(' ');
-      }
-    }
-    return chars.join('');
-  }
-
-  // Lay out the visible nodes as a branch tree and return them in display
-  // order with indent / connector / gutter fields set.
-  //
-  // The main thread runs down a spine at the base indent. Two things
-  // hang one level in off a spine node and draw a connector: a sub-agent
-  // run (its `sub_agent_spawn`, rendered before the main thread
-  // continues) and a genuine fork point (an edited/retried prompt,
-  // i.e. more than one main-thread child). A lone continuation stays on
-  // the spine, so spawning a sub-agent does not indent the rest of the
-  // main thread. Each node reattaches to its nearest visible ancestor, so
-  // a filter that hides intermediate entries doesn't break the structure.
-  //
-  // `justBranched` marks a node its parent hung in with a connector, so
-  // the node's own subtree indents one further to stay grouped under it.
-  // `gutters` are the vertical bars to continue for unfinished ancestor
-  // branches, and `isVirtualRootChild` suppresses a connector for the
-  // synthetic level added when there is more than one visible root.
-  function layoutVisible(visible, allFlat, activeIds) {
-    if (visible.length === 0) return [];
-    const flatById = new Map(allFlat.map((f) => [f.node.entry.id, f]));
-    const visById = new Map(visible.map((f) => [f.node.entry.id, f]));
-    const visibleIds = new Set(visById.keys());
-
-    // Nearest ancestor that survived the filter (null if none). `seen`
-    // guards a malformed parent_id cycle (pathTo guards the same).
-    function visibleAncestor(id) {
-      const seen = new Set();
-      let item = flatById.get(id);
-      let pid = item && treeParentId(item.node.entry);
-      while (pid != null && !seen.has(pid)) {
-        seen.add(pid);
-        if (visibleIds.has(pid)) return pid;
-        item = flatById.get(pid);
-        pid = item && treeParentId(item.node.entry);
-      }
-      return null;
-    }
-
-    const childrenOf = new Map([[null, []]]);
-    for (const f of visible) {
-      const id = f.node.entry.id;
-      const anc = visibleAncestor(id);
-      if (!childrenOf.has(anc)) childrenOf.set(anc, []);
-      childrenOf.get(anc).push(id);
-    }
-    const isSpawn = (id) => visById.get(id).node.entry.type === 'sub_agent_spawn';
-
-    // Which subtrees contain the active leaf (post-order, iterative), so a
-    // forked main thread shows its active branch first.
-    const containsActive = new Map();
-    const order = [];
-    const markStack = [...childrenOf.get(null)];
-    while (markStack.length) {
-      const id = markStack.pop();
-      order.push(id);
-      for (const c of childrenOf.get(id) || []) markStack.push(c);
-    }
-    for (let i = order.length - 1; i >= 0; i--) {
-      const id = order[i];
-      let has = activeIds.has(id);
-      for (const c of childrenOf.get(id) || []) if (containsActive.get(c)) has = true;
-      containsActive.set(id, has);
-    }
-
-    // A node's children in display order: sub-agent runs first (in spawn
-    // order), then the main thread (active branch first). `orderIndex`
-    // breaks ties by position so the order is stable.
-    function split(ids) {
-      const oi = (id) => orderIndex.get(id) || 0;
-      const spawns = ids.filter(isSpawn).sort((a, b) => oi(a) - oi(b));
-      const lines = ids
-        .filter((id) => !isSpawn(id))
-        .sort((a, b) => Number(containsActive.get(b)) - Number(containsActive.get(a)) || oi(a) - oi(b));
-      return { spawns, lines };
-    }
-
-    const rootIds = childrenOf.get(null);
-    const multipleRoots = rootIds.length > 1;
-    const result = [];
-
-    // Stack frame: [id, indent, justBranched, showConnector, isLast,
-    // gutters, isVirtualRootChild].
-    const stack = [];
-    {
-      const { spawns, lines } = split(rootIds);
-      const ordered = [...spawns, ...lines];
-      for (let i = ordered.length - 1; i >= 0; i--) {
-        const isLast = i === ordered.length - 1;
-        stack.push([ordered[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, isLast, [], multipleRoots]);
-      }
-    }
-    while (stack.length > 0) {
-      const [id, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop();
-      const f = visById.get(id);
-      f.indent = indent;
-      f.showConnector = showConnector;
-      f.isLast = isLast;
-      f.gutters = gutters;
-      f.isVirtualRootChild = isVirtualRootChild;
-      f.multipleRoots = multipleRoots;
-      result.push(f);
-
-      const { spawns, lines } = split(childrenOf.get(id) || []);
-      const branched = lines.length > 1;
-      // Children that hang one level in and draw a connector: every
-      // sub-agent run, plus the main thread children when the thread
-      // forks. A lone continuation stays on the spine.
-      const connectorKids = branched ? [...spawns, ...lines] : spawns;
-      const connectorSet = new Set(connectorKids);
-      const lastConnectorId = connectorKids.length ? connectorKids[connectorKids.length - 1] : null;
-      const ordered = [...spawns, ...lines];
-
-      // A lone main-thread continuation that stays on this node's spine
-      // (not bumped one level in by `justBranched`) and follows one or
-      // more sub-agent runs. When present, the runs' connector column
-      // threads down to it: the last run draws `├─` (not `└─`) and its
-      // body keeps the `│`, so the spine reads as one line from the
-      // spawning message, past the runs, to the continuation, whose
-      // marker sits on the same column. When the continuation is bumped
-      // (inside a branch) the columns no longer line up, so we don't extend.
-      const continuation = !branched && lines.length === 1 ? lines[0] : null;
-      const continuationOnSpine = continuation != null && !(justBranched && indent > 0);
-
-      const connectorDisplayed = showConnector && !isVirtualRootChild;
-      const currentDisplayIndent = multipleRoots ? Math.max(0, indent - 1) : indent;
-      const connectorPosition = Math.max(0, currentDisplayIndent - 1);
-      const childGutters = connectorDisplayed ? [...gutters, { position: connectorPosition, show: !isLast }] : gutters;
-
-      for (let i = ordered.length - 1; i >= 0; i--) {
-        const childId = ordered[i];
-        let childIndent, childShowConnector, childJustBranched, childIsLast;
-        if (connectorSet.has(childId)) {
-          childIndent = indent + 1;
-          childShowConnector = true;
-          childJustBranched = true;
-          childIsLast = childId === lastConnectorId && !continuationOnSpine;
-        } else {
-          // Spine continuation: no connector. It still indents one more
-          // when it directly follows a hang-in (so a branch or run body
-          // stays grouped), otherwise it stays on the spine.
-          childIndent = justBranched && indent > 0 ? indent + 1 : indent;
-          childShowConnector = false;
-          childJustBranched = false;
-          childIsLast = true;
-        }
-        stack.push([childId, childIndent, childJustBranched, childShowConnector, childIsLast, childGutters, false]);
-      }
-    }
-    return result;
-  }
-
-  // ============================================================
-  // TREE DISPLAY TEXT
-  // ============================================================
-
-  // Build a short tree label for a tool call. The result is plain text
+  // Build a short outline label for a tool call. The result is plain text
   // and MUST be escaped before it reaches innerHTML (the sole caller in
-  // `treeNodeHtml` does this).
+  // `outlineNodeHtml` does this).
   function formatToolCall(name, args) {
     args = args || {};
     const path = (p) => shortenPath(String(p || ''));
@@ -1165,52 +881,52 @@
   }
 
   function role(cls, label) { return '<span class="' + cls + '">' + label + '</span>'; }
-  function treeMuted(s) { return '<span class="tree-muted">' + s + '</span>'; }
+  function outlineMuted(s) { return '<span class="outline-muted">' + s + '</span>'; }
 
-  function treeNodeHtml(entry) {
+  function outlineNodeHtml(entry) {
     switch (entry.type) {
       case 'message': {
         const m = entry.message;
-        if (!m) return treeMuted('[message]');
+        if (!m) return outlineMuted('[message]');
         if (m.role === 'tool_activity') {
           const inner = m.message || {};
           const found = inner.role === 'tool_result' ? activityCalls.get(activityKey(entry, inner.tool_call_id)) : null;
           const call = found ? found.call : (inner.content || []).find((b) => b.type === 'tool_call');
           const label = call ? formatToolCall(call.name, call.arguments) : '[' + (inner.tool_name || 'tool') + ']';
-          return '<span class="tree-role-tool">' + escapeHtml('activity: ' + label) + '</span>';
+          return '<span class="outline-role-tool">' + escapeHtml('activity: ' + label) + '</span>';
         }
         if (m.role === 'user') {
-          return role('tree-role-user', 'user:') + ' ' + escapeHtml(truncate(normalize(textOf(m.content))));
+          return role('outline-role-user', 'user:') + ' ' + escapeHtml(truncate(normalize(textOf(m.content))));
         }
         if (m.role === 'assistant') {
           const t = normalize(textOf(m.content));
-          if (t) return role('tree-role-assistant', 'assistant:') + ' ' + escapeHtml(truncate(t));
-          if (m.stop_reason === 'Aborted') return role('tree-role-assistant', 'assistant:') + ' ' + treeMuted('(aborted)');
-          if (m.error) return role('tree-role-assistant', 'assistant:') + ' <span class="tree-error">' + escapeHtml(truncate(m.error.message || '')) + '</span>';
-          return role('tree-role-assistant', 'assistant:') + ' ' + treeMuted('(tool calls)');
+          if (t) return role('outline-role-assistant', 'assistant:') + ' ' + escapeHtml(truncate(t));
+          if (m.stop_reason === 'Aborted') return role('outline-role-assistant', 'assistant:') + ' ' + outlineMuted('(aborted)');
+          if (m.error) return role('outline-role-assistant', 'assistant:') + ' <span class="outline-error">' + escapeHtml(truncate(m.error.message || '')) + '</span>';
+          return role('outline-role-assistant', 'assistant:') + ' ' + outlineMuted('(tool calls)');
         }
         if (m.role === 'tool_result') {
           const call = m.tool_call_id ? toolCallById.get(m.tool_call_id) : null;
           const label = call ? formatToolCall(call.name, call.arguments) : '[' + (m.tool_name || 'tool') + ']';
-          return '<span class="tree-role-tool">' + escapeHtml(label) + '</span>';
+          return '<span class="outline-role-tool">' + escapeHtml(label) + '</span>';
         }
         if (m.role === 'task_notification') {
-          return '<span class="tree-role-tool">' + escapeHtml(truncate(taskNotificationLine(m))) + '</span>';
+          return '<span class="outline-role-tool">' + escapeHtml(truncate(taskNotificationLine(m))) + '</span>';
         }
-        return treeMuted('[' + escapeHtml(m.role) + ']');
+        return outlineMuted('[' + escapeHtml(m.role) + ']');
       }
       case 'sub_agent_spawn':
-        return '<span class="tree-sub-label">\u21b3 sub-agent #' + escapeHtml(String(entry.agent_id)) + '</span> ' +
+        return '<span class="outline-sub-label">\u21b3 sub-agent #' + escapeHtml(String(entry.agent_id)) + '</span> ' +
           escapeHtml(truncate(normalize(entry.task || '')));
-      case 'compaction': return '<span class="tree-compaction">[compaction]</span>';
-      case 'system_prompt': return treeMuted('[system prompt]');
-      case 'model_change': return treeMuted('[model: ' + escapeHtml(entry.model_id) + ']');
-      case 'thinking_change': return treeMuted('[thinking: ' + escapeHtml(entry.level) + ']');
-      case 'speed_change': return treeMuted('[speed: ' + escapeHtml(entry.speed) + ']');
-      case 'verbosity_change': return treeMuted('[verbosity: ' + escapeHtml(entry.verbosity) + ']');
-      case 'account_change': return treeMuted('[' + escapeHtml(formatAccountChange(entry)) + ']');
-      case 'env_change': return treeMuted('[environment: ' + escapeHtml(formatEnvKeys(entry)) + ']');
-      default: return treeMuted('[' + escapeHtml(entry.type) + ']');
+      case 'compaction': return '<span class="outline-compaction">[compaction]</span>';
+      case 'system_prompt': return outlineMuted('[system prompt]');
+      case 'model_change': return outlineMuted('[model: ' + escapeHtml(entry.model_id) + ']');
+      case 'thinking_change': return outlineMuted('[thinking: ' + escapeHtml(entry.level) + ']');
+      case 'speed_change': return outlineMuted('[speed: ' + escapeHtml(entry.speed) + ']');
+      case 'verbosity_change': return outlineMuted('[verbosity: ' + escapeHtml(entry.verbosity) + ']');
+      case 'account_change': return outlineMuted('[' + escapeHtml(formatAccountChange(entry)) + ']');
+      case 'env_change': return outlineMuted('[environment: ' + escapeHtml(formatEnvKeys(entry)) + ']');
+      default: return outlineMuted('[' + escapeHtml(entry.type) + ']');
     }
   }
 
@@ -1281,83 +997,145 @@
     return true;
   }
 
-  // Returns the laid-out visible nodes plus the stable number of categorized
-  // entries. Toggles and search narrow only the numerator.
-  function filterNodes(flatNodes, activeIds) {
-    const tokens = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
-    const structural = flatNodes.filter((flat) => structurallyVisible(flat.node.entry));
-    const visible = structural.filter((flat) => {
-      const entry = flat.node.entry;
-      const category = entryCategory(entry);
-      if (!entryFilters[category]) return false;
-      if (tokens.length > 0) {
-        const text = searchableText(entry);
-        if (!tokens.every((t) => text.includes(t))) return false;
-      }
-      return true;
-    });
-    return { visible: layoutVisible(visible, flatNodes, activeIds), total: structural.length };
+  // A fork can have the same head as its parent. Index only the entries
+  // written after its fork point, never the inherited prefix.
+  const threads = data.threads;
+  const byThread = new Map(threads.map((t) => [t.id, t]));
+  const owner = new Map();
+  for (const t of threads) {
+    let entry = byId.get(t.head_id);
+    while (entry && entry.id !== t.fork_entry_id && !owner.has(entry.id)) {
+      owner.set(entry.id, t);
+      entry = byId.get(entry.parent_id);
+    }
+  }
+  // A deleted parent can leave a retained prefix shared by survivors.
+  // Route its search results to the first thread still showing it.
+  for (const t of threads) {
+    let entry = byId.get(t.fork_entry_id);
+    while (entry && !owner.has(entry.id)) {
+      owner.set(entry.id, t);
+      entry = byId.get(entry.parent_id);
+    }
+  }
+  for (const e of entries) {
+    if (e.thread === 'subagent') owner.set(e.id, owner.get(mainThreadHost(e.id)) || threads[0]);
   }
 
-  // ============================================================
-  // TREE RENDER
-  // ============================================================
+  const sessionLabel = (data.session_id || 'Session').replace(/^\d{4}-\d\d-\d\d-(\d\d-\d\d-\d\d)-\d{3}$/, '$1');
+  function label(t) {
+    return (t === threads[0] ? sessionLabel : '#' + t.id) + (t.tag ? ' ' + t.tag : '');
+  }
 
-  let currentLeafId = defaultLeaf;
-  let currentTargetId = defaultLeaf;
-
-  // Rebuild the whole node list every time. The visible set, sibling
-  // order, and connector glyphs all depend on the active leaf, so an
-  // in-place marker update would leave the tree out of sync after a
-  // navigation. The trees are small enough that a full rebuild is cheap.
-  function renderTree() {
-    const roots = buildTree();
-    const activeIds = activePathIds(currentLeafId);
-    const flatNodes = collectNodes(roots);
-    const { visible: filtered, total } = filterNodes(flatNodes, activeIds);
-    const container = document.getElementById('tree-container');
-
-    container.innerHTML = '';
-    for (const flat of filtered) {
-      const entry = flat.node.entry;
-      const div = document.createElement('div');
-      div.className = 'tree-node';
-      if (activeIds.has(entry.id)) div.classList.add('in-path');
-      if (entry.id === currentTargetId) div.classList.add('active');
-      if (entry.thread === 'subagent') div.classList.add('tree-subagent');
-      div.dataset.id = entry.id;
-
-      const prefix = document.createElement('span');
-      prefix.className = 'tree-prefix';
-      prefix.textContent = buildTreePrefix(flat);
-      const marker = document.createElement('span');
-      marker.className = 'tree-marker';
-      marker.textContent = activeIds.has(entry.id) ? '\u2022 ' : '  ';
-      const content = document.createElement('span');
-      content.className = 'tree-content';
-      content.innerHTML = treeNodeHtml(entry);
-
-      div.append(prefix, marker, content);
-      div.addEventListener('click', () => {
-        if (window.getSelection().toString()) return;
-        // Open the entry's main-thread branch and scroll to it. A
-        // sub-agent row routes to its host branch (its run shows inline
-        // there), so the full main thread stays visible.
-        navigateTo(leafForTarget(entry.id), 'target', entry.id);
+  const threadButtons = new Map();
+  const archive = document.getElementById('archive');
+  function setupThreads() {
+    let archived = 0;
+    for (const t of threads) {
+      const row = document.createElement('button');
+      row.dataset.thread = t.id;
+      row.className = 'thread-row';
+      row.title = label(t);
+      row.textContent = (t === threads[0] ? '' : '  ↳ ') + label(t);
+      row.addEventListener('click', () => {
+        searchInput.value = searchQuery = '';
+        navigateTo(t);
       });
-      container.appendChild(div);
+      threadButtons.set(t, row);
+      const hidden = t.archived && t !== threads[0];
+      if (hidden) archived++;
+      if (t.archived) row.classList.add('archived');
+      document.getElementById(hidden ? 'archived-list' : 'thread-list').appendChild(row);
+    }
+    archive.hidden = !archived;
+    if (archived) archive.querySelector('summary').textContent = 'Archived (' + archived + ')';
+  }
+
+  let currentThread;
+  let conversation;
+  let activeRow;
+  const outline = document.getElementById('outline-container');
+  function renderOutline() {
+    const tokens = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
+    const searching = tokens.length > 0;
+    document.getElementById('outline-heading').textContent = searching ? 'Session results' : 'In this thread';
+    const groups = new Map();
+    let total = 0;
+    let shown = 0;
+    for (const entry of searching ? entries : conversation) {
+      if (!structurallyVisible(entry)) continue;
+      total++;
+      if (!entryFilters[entryCategory(entry)]) continue;
+      if (searching) {
+        const text = searchableText(entry);
+        if (!tokens.every((token) => text.includes(token))) continue;
+      }
+      const t = searching ? owner.get(entry.id) || threads[0] : currentThread;
+      if (!groups.has(t)) groups.set(t, []);
+      groups.get(t).push(entry);
+      shown++;
     }
 
-    document.getElementById('tree-status').textContent = filtered.length + ' / ' + total + ' entries';
-    setTimeout(() => {
-      const active = container.querySelector('.tree-node.active');
-      if (active) active.scrollIntoView({ block: 'nearest' });
-    }, 0);
+    outline.innerHTML = '';
+    activeRow = null;
+    for (const t of threads) {
+      const matches = groups.get(t);
+      if (!matches) continue;
+      if (searching) {
+        const heading = document.createElement('div');
+        heading.className = 'result-heading';
+        heading.textContent = label(t) + ' (' + matches.length + ')';
+        outline.appendChild(heading);
+      }
+      for (const entry of matches) {
+        const row = document.createElement('button');
+        row.className = 'outline-node';
+        row.dataset.id = entry.id;
+        row.innerHTML = outlineNodeHtml(entry);
+        row.addEventListener('click', () => navigateTo(t, entry.id));
+        outline.appendChild(row);
+      }
+    }
+    document.getElementById('outline-status').textContent = shown + ' / ' + total + ' entries';
+    measureOutline();
   }
 
-  // ============================================================
-  // NAVIGATION
-  // ============================================================
+  // The outline is in log order, but inline tools and sub-agents need
+  // not be. Measure visible anchors when layout changes, not per scroll.
+  let anchors = [];
+  function measureOutline() {
+    anchors = [];
+    if (searchQuery.trim()) return;
+    for (const row of outline.children) {
+      const el = document.getElementById(scrollTargetId(row.dataset.id));
+      if (el?.getClientRects().length) {
+        anchors.push({ row, y: el.getBoundingClientRect().top + window.scrollY });
+      }
+    }
+    anchors.sort((a, b) => a.y - b.y);
+    trackPosition();
+  }
+
+  function trackPosition() {
+    const y = window.scrollY + window.innerHeight * 0.3;
+    let lo = 0, hi = anchors.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (anchors[mid].y <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    const next = anchors[Math.max(0, lo - 1)]?.row;
+    if (next === activeRow) return;
+    if (activeRow) activeRow.classList.remove('active');
+    activeRow = next;
+    if (next) {
+      next.classList.add('active');
+      const y = next.offsetTop - outline.scrollTop;
+      if (y < 0 || y + next.offsetHeight > outline.clientHeight) {
+        outline.scrollTop = next.offsetTop - outline.clientHeight / 2;
+      }
+    }
+  }
 
   // Tool results render inside their assistant tool-call block, so route
   // a scroll there. A successful `agent` result has no tool block (the
@@ -1384,58 +1162,76 @@
     return 'entry-' + entryId;
   }
 
-  function navigateTo(leafId, scrollMode, scrollToEntryId) {
-    currentLeafId = leafId;
-    currentTargetId = scrollToEntryId || leafId;
-
-    try {
-      document.getElementById('header-container').innerHTML = renderHeader();
-    } catch (e) {
-      document.getElementById('header-container').innerHTML = '<div class="error-text">[failed to render header]</div>';
-    }
+  function renderConversation(thread) {
+    const path = pathTo(thread.head_id);
+    const ids = new Set(path.map((entry) => entry.id));
+    conversation = entries.filter((e) => ids.has(e.id) ||
+      (e.thread === 'subagent' && ids.has(mainThreadHost(e.id))));
+    indexResults();
+    document.getElementById('header-container').innerHTML = renderHeader();
     attachHeaderHandlers();
 
     const messages = document.getElementById('messages');
-    // Sub-agent entries render inside their owning call, not the main flow.
-    messages.innerHTML = renderTranscript(pathTo(leafId).filter((e) => e.thread !== 'subagent'));
-    applyDisplayState();
-
-    // Render the tree last and in isolation: it already rendered the
-    // transcript, so a tree failure leaves the content intact.
-    try {
-      renderTree();
-    } catch (e) {
-      document.getElementById('tree-status').textContent = 'tree failed to render';
+    const parent = byThread.get(thread.parent_id);
+    const boundary = path.findIndex((e) => e.id === thread.fork_entry_id) + 1;
+    if (parent) {
+      messages.innerHTML = renderTranscript(path.slice(0, boundary)) +
+        '<button class="fork-point">Forked here from ' + escapeHtml(label(parent)) + '</button>' +
+        renderTranscript(path.slice(boundary));
+      messages.querySelector('.fork-point').addEventListener('click', () => navigateTo(parent, thread.fork_entry_id));
+    } else {
+      messages.innerHTML = renderTranscript(path);
     }
+    applyDisplayState();
+  }
 
-    // Close the mobile sidebar after picking a node.
+  const positions = new Map();
+  function navigateTo(thread, target, push = true) {
+    const changed = thread !== currentThread;
+    if (currentThread) positions.set(currentThread, window.scrollY);
+    currentThread = thread;
+    if (push) {
+      // A file: document can change its fragment without reloading.
+      window.history.pushState(null, '', linkFragment(target));
+    }
+    for (const [t, row] of threadButtons) row.setAttribute('aria-current', String(t === thread));
+    if (thread.archived) archive.open = true;
+    threadButtons.get(thread).scrollIntoView({ block: 'nearest' });
+
+    if (changed) renderConversation(thread);
     closeSidebar();
-
-    setTimeout(() => {
-      if (scrollMode === 'target' && scrollToEntryId) {
-        // A sub-agent target lives inside a collapsed box (possibly
-        // nested), so open it and any ancestor sub-agent boxes first.
-        let cur = byId.get(scrollToEntryId);
-        const opened = new Set();
-        while (cur && cur.thread === 'subagent' && !opened.has(cur.id)) {
-          opened.add(cur.id);
-          if (cur.agent_id != null) {
-            const box = document.getElementById('subagent-' + cur.agent_id);
-            if (box) box.open = true;
-          }
-          cur = cur.parent_id != null ? byId.get(cur.parent_id) : null;
+    if (target) {
+      const el = document.getElementById(scrollTargetId(target)) || document.getElementById('entry-' + target);
+      if (el) {
+        for (let parent = el; parent; parent = parent.parentElement) {
+          if (parent.tagName === 'DETAILS') parent.open = true;
         }
-        const el = document.getElementById(scrollTargetId(scrollToEntryId)) || document.getElementById('entry-' + scrollToEntryId);
-        if (el) {
-          for (let parent = el.parentElement; parent; parent = parent.parentElement) {
-            if (parent.tagName === 'DETAILS') parent.open = true;
-          }
-          el.scrollIntoView({ block: 'start' });
-          el.classList.add('highlight');
-          setTimeout(() => el.classList.remove('highlight'), 2000);
-        }
+        el.scrollIntoView({ block: 'start' });
+        el.classList.add('highlight');
+        setTimeout(() => el.classList.remove('highlight'), 2000);
       }
-    }, 0);
+    } else {
+      window.scrollTo(0, positions.get(thread) || 0);
+    }
+    renderOutline();
+  }
+
+  function linkFragment(target) {
+    return '#thread=' + encodeURIComponent(currentThread.id) +
+      (target ? '&targetId=' + encodeURIComponent(target) : '');
+  }
+
+  function openLocation() {
+    const params = new URLSearchParams(window.location.hash.slice(1) || window.location.search);
+    const target = params.get('targetId');
+    const leaf = params.get('leafId');
+    let t = byThread.get(params.get('thread')) || owner.get(leaf) ||
+      byThread.get(data.selected_thread) || threads[0];
+    const host = mainThreadHost(target);
+    if (target && owner.has(target) && !pathTo(t.head_id).some((e) => e.id === host)) {
+      t = owner.get(target);
+    }
+    navigateTo(t, byId.has(target) ? target : null, false);
   }
 
   // ============================================================
@@ -1478,7 +1274,8 @@
     const f = document.querySelector('[data-action="toggle-focus"]');
     if (f) f.addEventListener('click', () => {
       focused = !focused;
-      navigateTo(currentLeafId, 'none', currentTargetId);
+      renderConversation(currentThread);
+      measureOutline();
     });
     thinkingButton = document.querySelector('[data-action="toggle-thinking"]');
     toolsButton = document.querySelector('[data-action="toggle-tools"]');
@@ -1490,16 +1287,16 @@
 
   // ----- share / download -----
 
-  // A deep link to one message: the current branch leaf plus the target
-  // entry, as query params this page reads on load.
+  // A deep link to one message: the current thread plus the target
+  // entry, as fragment params this page reads on load.
   //
   // NOTE: for a `file://` export the base is the absolute local path, so
   // the link only resolves on the same machine. It comes into its own
   // for a hosted copy, where the same params address the same message.
   function buildShareUrl(entryId) {
     try {
-      const base = ((window.location && window.location.href) || '').split('?')[0];
-      return base + '?leafId=' + encodeURIComponent(currentLeafId) + '&targetId=' + encodeURIComponent(entryId);
+      const base = ((window.location && window.location.href) || '').split(/[?#]/)[0];
+      return base + linkFragment(entryId);
     } catch (e) {
       return '';
     }
@@ -1533,8 +1330,7 @@
     }
   }
 
-  // Reconstruct the session as JSONL (one entry per line). There is no
-  // header line in the aj format, so the entries alone round-trip.
+  // Download the redacted entries, not the thread directory.
   function downloadSessionJson() {
     const jsonl = entries.map((e) => JSON.stringify(e)).join('\n');
     const blob = new Blob([jsonl], { type: 'application/x-ndjson' });
@@ -1557,8 +1353,8 @@
   overlay.addEventListener('click', closeSidebar);
   document.getElementById('sidebar-close').addEventListener('click', closeSidebar);
 
-  const searchInput = document.getElementById('tree-search');
-  searchInput.addEventListener('input', (e) => { searchQuery = e.target.value; renderTree(); });
+  const searchInput = document.getElementById('outline-search');
+  searchInput.addEventListener('input', (e) => { searchQuery = e.target.value; renderOutline(); });
 
   // Copy-link buttons are delegated from #messages, which survives the
   // innerHTML rewrites that each navigation does.
@@ -1639,14 +1435,7 @@
 
   function applyFilterChange() {
     updateFilterButtons();
-    // A hand-crafted deep link can use a sub-agent entry as its leaf. Re-home
-    // it when that category is hidden so the active branch remains coherent.
-    const leaf = byId.get(currentLeafId);
-    if (!entryFilters.subagents && leaf && leaf.thread === 'subagent') {
-      navigateTo(leafForTarget(currentLeafId), 'none');
-      return;
-    }
-    renderTree();
+    renderOutline();
   }
 
   defaultFilterButton.addEventListener('click', () => {
@@ -1665,13 +1454,13 @@
   function isEditable(el) {
     if (!el) return false;
     const tag = el.tagName;
-    return el.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON';
+    return el.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { searchInput.value = ''; searchQuery = ''; renderTree(); }
+    if (e.key === 'Escape') { closeSidebar(); searchInput.value = ''; searchQuery = ''; renderOutline(); }
     if (e.ctrlKey || e.metaKey || e.repeat) return;
-    if (isEditable(document.activeElement) && !(e.altKey && document.activeElement.tagName === 'BUTTON')) return;
+    if (isEditable(document.activeElement)) return;
     const key = e.altKey && e.code === 'KeyO' ? 'o' : e.key.toLowerCase();
     if (key === 't' && !e.altKey) { e.preventDefault(); toggleThinking(); }
     else if (key === 'o') { e.preventDefault(); toggleTools(); }
@@ -1680,13 +1469,10 @@
   setupSidebarResize();
   setupImageModal();
 
-  // Open on the deep-linked message when present. If the URL's leaf and
-  // target disagree (a hand-edited or cross-branch link), fall back to
-  // the target's own branch so the scroll target always exists.
-  if (urlTargetId && byId.has(urlTargetId)) {
-    const onLeaf = urlLeafId && byId.has(urlLeafId) && activePathIds(urlLeafId).has(urlTargetId);
-    navigateTo(onLeaf ? urlLeafId : leafForTarget(urlTargetId), 'target', urlTargetId);
-  } else if (defaultLeaf) {
-    navigateTo(urlLeafId && byId.has(urlLeafId) ? urlLeafId : defaultLeaf, 'none');
-  }
+  setupThreads();
+  window.history.scrollRestoration = 'manual';
+  window.addEventListener('popstate', openLocation);
+  window.addEventListener('scroll', trackPosition, { passive: true });
+  new ResizeObserver(measureOutline).observe(document.getElementById('content'));
+  if (threads.length) openLocation();
 })().catch((e) => console.error('aj export: renderer error', e));

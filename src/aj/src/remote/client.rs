@@ -457,8 +457,11 @@ impl RemoteClient {
     pub(crate) async fn export_html(
         &self,
         session: &str,
+        thread: Option<i64>,
     ) -> Result<aj_wire::SessionExport, RemoteError> {
-        self.get(&format!("/v1/sessions/{session}/export")).await
+        let query = thread.map(|id| format!("?thread={id}")).unwrap_or_default();
+        self.get(&format!("/v1/sessions/{session}/export{query}"))
+            .await
     }
 
     /// Publish replacement snapshots until the host explicitly completes the

@@ -9,6 +9,8 @@
 //! transcript and the source data used by the page.
 //!
 //! What gets embedded:
+//! - the directory of stored Main threads, with their tags, archive state,
+//!   fork points and heads, and a client-selected initial thread,
 //! - the on-disk entries (`LogEntry`), with session environment
 //!   values redacted, valid diff details normalized, and valid text body
 //!   references expanded one entry at a time,
@@ -56,11 +58,21 @@ const MARKED_LICENSE: &str = include_str!("../assets/export/vendor/marked.LICENS
 #[derive(Serialize)]
 struct ExportData<'a> {
     session_id: &'a str,
-    /// The active main-thread tip, so the page opens on the same branch
-    /// a resumed session would. `None` for a session with no user
-    /// messages yet.
-    leaf_id: Option<EntryId>,
+    threads: Vec<ExportThread<'a>>,
+    selected_thread: String,
+    leaf_id: Option<&'a EntryId>,
     entries: Vec<ExportEntry<'a>>,
+}
+
+/// SQLite IDs travel as strings: not every i64 is an exact JS number.
+#[derive(Serialize)]
+struct ExportThread<'a> {
+    id: String,
+    tag: Option<&'a str>,
+    archived: bool,
+    parent_id: Option<String>,
+    fork_entry_id: Option<&'a EntryId>,
+    head_id: Option<&'a EntryId>,
 }
 
 struct ExportEntry<'a>(&'a LogEntry);
@@ -187,10 +199,44 @@ where
     map.end()
 }
 
-fn export_data(log: &LogSnapshot) -> ExportData<'_> {
+fn export_data(log: &LogSnapshot, focus: Option<i64>) -> ExportData<'_> {
+    let branches = log.branches();
+    let selected = focus
+        .and_then(|id| branches.iter().find(|branch| branch.id == id))
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|branch| branch.head_id.as_ref() == log.head())
+        })
+        .or_else(|| branches.first());
+    let mut threads: Vec<_> = branches
+        .iter()
+        .map(|branch| ExportThread {
+            id: branch.id.to_string(),
+            tag: branch.tag.as_deref(),
+            archived: branch.archived,
+            parent_id: branch.parent_id.map(|id| id.to_string()),
+            fork_entry_id: branch.fork_entry_id.as_ref(),
+            head_id: branch.head_id.as_ref(),
+        })
+        .collect();
+    // A session draft has no stored ID. Keep its transcript navigable
+    // without minting a durable address.
+    if threads.is_empty() {
+        threads.push(ExportThread {
+            id: "draft".into(),
+            tag: None,
+            archived: false,
+            parent_id: None,
+            fork_entry_id: None,
+            head_id: log.head(),
+        });
+    }
     ExportData {
         session_id: log.session_id(),
-        leaf_id: log.head().cloned(),
+        selected_thread: selected.map_or_else(|| "draft".into(), |branch| branch.id.to_string()),
+        leaf_id: selected.map_or_else(|| log.head(), |branch| branch.head_id.as_ref()),
+        threads,
         entries: log
             .entries_in_order()
             .into_iter()
@@ -205,11 +251,17 @@ fn export_data(log: &LogSnapshot) -> ExportData<'_> {
 /// [`aj_session::SessionLog::whole`]), so rendering holds no lock and is
 /// safe while a turn is in flight.
 pub fn render_session_html(log: &LogSnapshot) -> String {
+    render_session_html_at(log, None)
+}
+
+/// As [`render_session_html`], initially showing the requested Main thread
+/// if it still exists. Focus affects presentation, not what is exported.
+pub fn render_session_html_at(log: &LogSnapshot, focus: Option<i64>) -> String {
     let title = derive_title(log)
         .map(|t| truncate_title(&t))
         .unwrap_or_else(|| "aj session".to_string());
 
-    let data = export_data(log);
+    let data = export_data(log, focus);
     let session_data = embed_session(&data);
     let licenses = format!("marked (MIT) https://github.com/markedjs/marked\n\n{MARKED_LICENSE}");
 
@@ -496,6 +548,40 @@ mod tests {
         assert!(
             data.contains("read_file /tmp/x"),
             "entry content not embedded"
+        );
+    }
+
+    #[test]
+    fn named_empty_forks_keep_their_own_identity_at_a_shared_tip() {
+        let (_dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
+        let main = log.current_branch_id().unwrap();
+        let fork = log.head().cloned().unwrap();
+        let pending = aj_agent::queue::Waiting::Input(
+            aj_agent::queue::PendingKind::FollowUp,
+            aj_agent::queue::PendingInput::new(vec![UserContent::text("unsubmitted")]),
+        );
+        let other = log.fork_branch(&fork, vec![], Some(pending)).unwrap();
+        log.set_tag(Some("Storage")).unwrap();
+        log.set_branch_tag(other, Some("SQLite")).unwrap();
+        log.set_branch_archived(other, true).unwrap();
+        let snapshot = log.all();
+        let html = render_session_html_at(&snapshot, Some(other));
+        let data: serde_json::Value = serde_json::from_str(&decoded_island(&html)).unwrap();
+        assert_eq!(data["selected_thread"], other.to_string());
+        assert_eq!(data["leaf_id"], fork);
+        assert_eq!(
+            data["threads"],
+            serde_json::json!([
+                {"id": main.to_string(), "tag": "Storage", "archived": false,
+                 "parent_id": null, "fork_entry_id": null, "head_id": fork},
+                {"id": other.to_string(), "tag": "SQLite", "archived": true,
+                 "parent_id": main.to_string(), "fork_entry_id": fork, "head_id": fork}
+            ])
+        );
+        assert_eq!(data["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            export_data(&snapshot, Some(-1)).selected_thread,
+            main.to_string()
         );
     }
 
@@ -838,7 +924,7 @@ mod tests {
         // Decoding the island yields exactly the canonical export data before
         // the gzip and base64 transport steps.
         let all = log.all();
-        let data = export_data(&all);
+        let data = export_data(&all, None);
         let expected = serde_json::to_string(&data).expect("serialize envelope");
         assert_eq!(decoded_island(html.as_str()), expected);
     }

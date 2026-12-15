@@ -446,10 +446,11 @@ impl Control {
     pub(crate) async fn export_html(
         &self,
         session: &str,
+        thread: Option<i64>,
     ) -> Result<aj_wire::SessionExport, ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.export_html(session).await?),
-            Self::Remote(remote) => Ok(remote.client.export_html(session).await?),
+            Self::Local(local) => Ok(local.host.export_html_at(session, thread).await?),
+            Self::Remote(remote) => Ok(remote.client.export_html(session, thread).await?),
         }
     }
 

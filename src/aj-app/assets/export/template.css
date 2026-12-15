@@ -1,55 +1,33 @@
-/* Styling for the self-contained HTML session export.
- *
- * Theming is scriptless. The base :root is light, which also covers the
- * "no OS preference" case (browsers report light then). A
- * prefers-color-scheme:dark media query switches the default to dark,
- * and a #theme-toggle checkbox inverts whichever default is active via
- * :root:has(#theme-toggle:checked). The two palettes are duplicated
- * across the cascade because plain CSS cannot alias a whole variable
- * set. */
-
+/* Match AJ's dark and light palettes (aj-app/src/theme). The terminal
+ * supplies the neutral background and foreground in the live client. */
 :root {
-  --bg: #fbfbfd; --panel: #ffffff; --panel2: #f0f1f4; --fg: #1f2328;
-  --muted: #656d76; --border: #d6d9df; --user: #0969da; --assistant: #1a7f37;
-  --tool: #8a5d00; --add: #1a7f37; --del: #cf222e; --err: #cf222e;
-  --link: #0969da; --sub-bg: #f3f6fd;
+  color-scheme: dark;
+  --bg: #1c1c22; --panel: #202027; --panel2: #282832; --fg: #e6e6e6;
+  --muted: #a4a4b0; --border: #41414a; --user: #c9bcff; --assistant: #b5bd68;
+  --tool: #9cdcfe; --add: #b5bd68; --del: #f06565; --err: #f06565;
+  --link: #b39dff; --sub-bg: #2d2838; --prompt: #343541; --selected: #3d3556;
+  --selection: #305480;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1e1e24; --panel: #26262e; --panel2: #2b2b34; --fg: #e6e6e6;
-    --muted: #9aa0aa; --border: #3a3a44; --user: #7aa2f7; --assistant: #9ece6a;
-    --tool: #e0af68; --add: #9ece6a; --del: #f7768e; --err: #f7768e;
-    --link: #7dcfff; --sub-bg: rgba(122, 162, 247, .06);
-  }
-  :root:has(#theme-toggle:checked) {
-    --bg: #fbfbfd; --panel: #ffffff; --panel2: #f0f1f4; --fg: #1f2328;
-    --muted: #656d76; --border: #d6d9df; --user: #0969da; --assistant: #1a7f37;
-    --tool: #8a5d00; --add: #1a7f37; --del: #cf222e; --err: #cf222e;
-    --link: #0969da; --sub-bg: #f3f6fd;
-  }
+:root:has(#theme-toggle:checked) {
+  color-scheme: light;
+  --bg: #fff; --panel: #f8f8fa; --panel2: #e8e8f0; --fg: #24242a;
+  --muted: #63636c; --border: #d6d6de; --user: #6740bc; --assistant: #467246;
+  --tool: #5277a3; --add: #397639; --del: #c31633; --err: #c73434;
+  --link: #7b4fd8; --sub-bg: #ede7f6; --prompt: #e8e8e8; --selected: #d8cfec;
+  --selection: #b7d3f8;
 }
-@media (prefers-color-scheme: light) {
-  :root:has(#theme-toggle:checked) {
-    --bg: #1e1e24; --panel: #26262e; --panel2: #2b2b34; --fg: #e6e6e6;
-    --muted: #9aa0aa; --border: #3a3a44; --user: #7aa2f7; --assistant: #9ece6a;
-    --tool: #e0af68; --add: #9ece6a; --del: #f7768e; --err: #f7768e;
-    --link: #7dcfff; --sub-bg: rgba(122, 162, 247, .06);
-  }
-}
-
+::selection { background: var(--selection); }
+button { font-family: inherit; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 :root { --sidebar-width: 340px; }
 * { box-sizing: border-box; }
 body {
-  margin: 0; background: var(--bg); color: var(--fg); font-size: 15px;
+  margin: 0; background: var(--bg); color: var(--fg); font-size: 14px;
   line-height: 1.55;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 a { color: var(--link); }
 
-/* Layout: a fixed-width navigation sidebar beside a scrolling content
- * pane. The sidebar lists the filterable session tree, including
- * sub-agent runs hanging off the message that spawned them when enabled.
- * A sub-agent run also renders inline as a collapsible box in the content. */
 #app { display: flex; min-height: 100vh; }
 #sidebar {
   width: var(--sidebar-width); flex-shrink: 0; display: flex; flex-direction: column;
@@ -69,7 +47,7 @@ a { color: var(--link); }
 .sidebar-search:focus { outline: none; border-color: var(--link); }
 .sidebar-filters { display: flex; padding: 6px 0 8px; gap: 4px; align-items: center; flex-wrap: wrap; }
 .filter-btn {
-  padding: 3px 8px; font-size: 10px; font-family: inherit; background: transparent;
+  padding: 3px 8px; font-size: 11px; font-family: inherit; background: transparent;
   color: var(--muted); border: 1px solid var(--border); border-radius: 4px; cursor: pointer;
 }
 .filter-btn:hover { color: var(--fg); border-color: var(--fg); }
@@ -77,7 +55,7 @@ a { color: var(--link); }
 /* Reset is an action, not a state: it never reads as pressed, and it is
  * unavailable while the filters already match the default. */
 .filter-reset {
-  padding: 3px 4px; font-size: 10px; font-family: inherit; background: none; border: none;
+  padding: 3px 4px; font-size: 11px; font-family: inherit; background: none; border: none;
   color: var(--link); cursor: pointer; text-decoration: underline;
 }
 .filter-reset:disabled { color: var(--muted); cursor: default; text-decoration: none; opacity: .6; }
@@ -85,30 +63,44 @@ a { color: var(--link); }
   display: none; padding: 3px 8px; font-size: 12px; font-family: inherit; background: transparent;
   color: var(--muted); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; margin-left: auto;
 }
-.tree-container { flex: 1; overflow: auto; padding: 4px 0; }
-.tree-node {
-  padding: 0 8px; cursor: pointer; display: flex; align-items: baseline;
-  font-size: 11px; line-height: 15px; white-space: nowrap;
+.strip-heading {
+  display: flex; align-items: center; padding: 8px 4px; color: var(--muted);
+  font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: .1em;
 }
-.tree-node:hover, .tree-node.active { background: var(--panel2); }
-.tree-node.active .tree-content { font-weight: 700; }
-.tree-node:not(.in-path) { opacity: .5; }
-.tree-node:not(.in-path):hover { opacity: 1; }
-/* The selected node stays legible even on an off-path (dimmed) branch,
- * such as a sub-agent run viewed from the main thread. */
-.tree-node.active { opacity: 1; }
-.tree-prefix { color: var(--muted); flex-shrink: 0; font-family: ui-monospace, monospace; white-space: pre; }
-.tree-marker { color: var(--link); flex-shrink: 0; white-space: pre; }
-.tree-content { color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
-.tree-role-user { color: var(--user); }
-.tree-role-assistant { color: var(--assistant); }
-.tree-role-tool { color: var(--muted); }
-.tree-muted { color: var(--muted); }
-.tree-error { color: var(--err); }
-.tree-compaction { color: var(--tool); }
-.tree-sub-label { color: var(--tool); }
-.tree-node.tree-subagent .tree-marker { color: var(--tool); }
-.tree-status { padding: 4px 12px; font-size: 10px; color: var(--muted); flex-shrink: 0; }
+#threads { max-height: 36vh; overflow-y: auto; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+#archive summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 5px 12px; }
+.thread-row, .outline-node {
+  display: block; width: 100%; padding: 5px 10px; text-align: left; white-space: pre;
+  overflow: hidden; text-overflow: ellipsis; cursor: pointer; background: none;
+  border: none; border-left: 3px solid transparent; font-size: 13px; color: var(--fg);
+}
+.archived { text-decoration: line-through; }
+.thread-row:hover, .outline-node:hover { background: var(--panel2); }
+.thread-row[aria-current="true"], .outline-node.active {
+  background: var(--selected); color: var(--link); border-color: var(--link);
+}
+.outline-container { position: relative; flex: 1; overflow: auto; padding: 4px 0; }
+.outline-node { font-size: 12px; white-space: nowrap; }
+.result-heading { color: var(--link); font-size: 12px; padding: 8px 12px; overflow-wrap: anywhere; }
+.fork-point {
+  cursor: pointer; display: flex; gap: 12px; align-items: center; color: var(--link);
+  border: none; background: none; width: 100%; font-size: 12px; overflow-wrap: anywhere;
+}
+.fork-point::before, .fork-point::after { content: ''; flex: 1 0 10%; border-top: 1px solid var(--border); }
+.fork-point:hover { text-decoration: underline; }
+.session-title { color: var(--muted); overflow-wrap: anywhere; margin-bottom: 12px; }
+.stats { font-size: 13px; }
+.stats summary { color: var(--muted); cursor: pointer; margin-bottom: 10px; }
+.stats h3 { font-size: 13px; margin-bottom: 4px; }
+.outline-role-user { color: var(--user); }
+.outline-role-assistant { color: var(--assistant); }
+.outline-role-tool { color: var(--muted); }
+.outline-muted { color: var(--muted); }
+.outline-error { color: var(--err); }
+.outline-compaction { color: var(--tool); }
+.outline-sub-label { color: var(--tool); }
+
+.outline-status { padding: 4px 12px; font-size: 11px; color: var(--muted); flex-shrink: 0; }
 
 #content { flex: 1; min-width: 0; padding: 24px 20px 80px; }
 #content > div { max-width: 860px; margin: 0 auto; }
@@ -134,6 +126,12 @@ a { color: var(--link); }
   #content { padding-top: 52px; }
   .header h1 { padding-right: 0; }
   .sidebar-close { display: block; }
+  .thread-row, .outline-node { min-height: 40px; }
+  .sidebar-search { font-size: 16px; }
+  #sidebar { height: 100dvh; visibility: hidden; }
+  #sidebar.open { visibility: visible; }
+  .filter-btn, .filter-reset { padding: 7px; }
+  #content { padding-inline: 12px; }
 }
 @media print {
   #sidebar, #sidebar-resizer, #hamburger, .theme-toggle { display: none !important; }
@@ -143,7 +141,7 @@ a { color: var(--link); }
 .theme-toggle {
   position: fixed; top: 14px; right: 14px; z-index: 10; cursor: pointer;
   user-select: none; border: 1px solid var(--border); background: var(--panel);
-  color: var(--fg); border-radius: 6px; padding: 3px 9px; font-size: 15px;
+  color: var(--fg); border-radius: 6px; padding: 3px 9px; font-size: 14px;
   line-height: 1.4; box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
 }
 #theme-toggle { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; margin: 0; }
@@ -188,7 +186,7 @@ pre code { background: none; padding: 0; }
  * separate it from the previous one. */
 .msg { margin: 24px 0; position: relative; }
 /* A prompt opens a new exchange, so it gets more room above it. */
-.msg.user { margin-top: 40px; }
+.msg.user { margin-top: 36px; background: var(--prompt); padding: 12px 16px; }
 #messages > .msg.user:first-child { margin-top: 24px; }
 .role { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .msg.user .role { color: var(--user); }

@@ -10,8 +10,9 @@
 // Add --browser to exercise native details, shortcuts, and navigation with Playwright.
 // Exits non-zero if any assertion fails.
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
@@ -32,7 +33,7 @@ const entries = [
   { id: 'env1', parent_id: 'u1', thread: 'user', type: 'env_change', timestamp: '2024-01-01T00:00:01Z',
     env: { BEADS_ACTOR: '[redacted]', SECRET_TOKEN: '[redacted]', ['line\nbidi\u202e']: '[redacted]',
       ['quote"slash\\']: '[redacted]', ['unicode界']: '[redacted]' } },
-  { id: 'a1', parent_id: 'u1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:02Z',
+  { id: 'a1', parent_id: 'env1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:02Z',
     message: { role: 'assistant', model: 'claude-test', provider: 'anthropic',
       content: [
         { type: 'thinking', thinking: 'Let me look around.', redacted: false },
@@ -111,9 +112,6 @@ const entries = [
     message: { role: 'assistant', model: 'claude-test', content: [{ type: 'text', text: 'Done. <script>alert(1)</script>' },
       { type: 'tool_call', id: 'c5', name: 'agent', arguments: { task: 'double-check' } }],
       usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, total_tokens: 2, cost: { total: 0 } }, stop_reason: 'ToolUse', timestamp: 0 } },
-  // A second sub-agent, spawned by a2 (a spine continuation, not a fork
-  // child). It must hang one level in off a2 while a2's own continuation
-  // (a3) stays on the spine at a2's indent. Exercises the spine layout.
   { id: 'sp2', parent_id: 'a2', thread: 'subagent', agent_id: 2, type: 'sub_agent_spawn', task: 'double-check the work',
     settings: { provider: 'anthropic', model_id: 'claude-test', thinking: 'off', speed: 'standard', verbosity: '' }, timestamp: '2024-01-01T00:00:09Z' },
   { id: 'sm2', parent_id: 'sp2', thread: 'subagent', agent_id: 2, type: 'message', timestamp: '2024-01-01T00:00:09Z',
@@ -131,7 +129,7 @@ const entries = [
   // compacted session as cheaper than it was. Off the active path (the
   // leaf stays a3), because `computeStats` walks every entry rather than
   // the active branch, which is what makes it the right fixture for the
-  // fold and not for the tree. Numbers chosen to stay under
+  // fold and not for the outline. Numbers chosen to stay under
   // `formatTokens`' 1000-token rounding so the assertion is exact.
   { id: 'k1', parent_id: 'a3', thread: 'user', type: 'compaction', timestamp: '2024-01-01T00:00:11Z',
     summary: 'earlier turns summarized', first_kept_entry_id: 'a2', tokens_before: 4321,
@@ -140,8 +138,7 @@ const entries = [
   // summarizer run has no recorded subtotal.
   { id: 'k2', parent_id: 'k1', thread: 'user', type: 'compaction', timestamp: '2024-01-01T00:00:12Z',
     summary: 'legacy unaccounted compaction', first_kept_entry_id: 'a2', tokens_before: 2000 },
-  // A sibling branch off u1 (an edited/retried prompt) to exercise the
-  // tree's branch connectors. It is off the active path to a3.
+  // A sibling thread sharing only the first prompt.
   { id: 'u1b', parent_id: 'u1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:02Z',
     message: { role: 'user', content: [{ type: 'text', text: 'alternative branch' }], timestamp: 0 } },
   { id: 'atool', parent_id: 'u1b', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:03Z',
@@ -150,9 +147,13 @@ const entries = [
       usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, total_tokens: 0, cost: { total: 0 } },
       stop_reason: 'ToolUse', timestamp: 0 } },
 ];
-const sessionData = { session_id: 'smoke-session', leaf_id: 'a3', entries };
+const sessionData = { session_id: 'smoke-session', leaf_id: 'a3', entries, selected_thread: '1', threads: [
+  { id: '1', tag: 'Fix <bug>', head_id: 'a3' },
+  { id: '4', tag: 'Alternative', parent_id: '1', fork_entry_id: 'u1', head_id: 'atool' },
+  { id: '7', archived: true, parent_id: '1', fork_entry_id: 'a3', head_id: 'k2' },
+] };
 
-// ---- Minimal DOM shim (enough for the renderer's init + tree build). ----
+// ---- Minimal DOM shim (enough for the renderer's init + outline build). ----
 function makeEl(tag) {
   const el = {
     tagName: (tag || 'div').toUpperCase(),
@@ -170,7 +171,7 @@ function makeEl(tag) {
     setAttribute(name, value) { (this.attributes || (this.attributes = {}))[name] = String(value); },
     getAttribute(name) { return this.attributes && this.attributes[name]; },
     scrollIntoView() {},
-    querySelector() { return null; },
+    querySelector() { return makeEl('button'); }, getClientRects() { return []; },
     querySelectorAll() { return []; },
   };
   Object.defineProperty(el, 'textContent', { get() { return this._text; }, set(v) { this._text = String(v); } });
@@ -181,13 +182,13 @@ function makeEl(tag) {
 
 async function renderData(data) {
   const elements = {};
-  for (const id of ['session-data', 'header-container', 'messages', 'tree-container', 'tree-status',
-    'sidebar', 'sidebar-overlay', 'hamburger', 'sidebar-close', 'tree-search', 'filter-default']) {
+  for (const id of ['thread-list', 'archived-list', 'archive', 'outline-heading', 'session-data', 'header-container', 'messages', 'outline-container', 'outline-status',
+    'sidebar', 'sidebar-overlay', 'hamburger', 'sidebar-close', 'outline-search', 'filter-default']) {
     elements[id] = makeEl('div');
   }
   // Feed the island exactly as the exporter does: gzip-compressed,
   // base64-encoded. This exercises the renderer's real inflate path.
-  elements['session-data'].textContent = zlib.gzipSync(JSON.stringify(data)).toString('base64');
+  elements['session-data'].textContent = zlib.gzipSync(JSON.stringify({ threads: [{ id: '1', head_id: data.leaf_id }], ...data })).toString('base64');
 
   // Category toggles are queried by data attribute exactly as the page wires
   // them. User and Assistant start active and Reset starts disabled, matching
@@ -230,7 +231,8 @@ async function renderData(data) {
     addEventListener: () => {},
   };
 
-  const sandbox = { console, document: documentShim };
+  const sandbox = { console, document: documentShim, URLSearchParams, location: {hash: '', search: ''},
+    ResizeObserver: class { observe() {} }, history: {pushState() {}}, addEventListener() {}, scrollTo() {} };
   sandbox.window = sandbox;
   sandbox.self = sandbox;
   sandbox.globalThis = sandbox;
@@ -261,26 +263,14 @@ const { elements, entryFilterButtons, scrollCalls } = await renderData(sessionDa
 
 const rendered = elements['header-container'].innerHTML + '\n' + elements['messages'].innerHTML;
 
-// The tree builds DOM nodes (not innerHTML), so flatten their text.
+// The outline builds DOM nodes (not innerHTML), so flatten their text.
 function nodeText(el) {
   let s = (el._text || '') + (el._html || '');
   for (const c of el.children || []) s += nodeText(c);
   return s;
 }
-const treeText = elements['tree-container'].children.map(nodeText).join('\n');
-const treeStatus = elements['tree-status'].textContent;
-
-// Per-tree-node depth, read from the prefix span (3 glyph columns per
-// indent level), plus its content and entry id. Lets the layout
-// assertions check indentation relationships directly.
-function treeRows() {
-  return elements['tree-container'].children.map((n) => ({
-    prefix: (n.children[0] && n.children[0]._text) || '',
-    indent: Math.floor(((n.children[0] && n.children[0]._text) || '').length / 3),
-    content: nodeText(n.children[2] || makeEl('div')),
-    id: n.dataset.id,
-  }));
-}
+const outlineText = elements['outline-container'].children.map(nodeText).join('\n');
+const outlineStatus = elements['outline-status'].textContent;
 
 // Fire a stored listener with a minimal event (for the navigation test).
 function fire(el, type) {
@@ -322,7 +312,7 @@ function divRegion(html, marker) {
 }
 
 console.log('header / stats');
-has('heading is the escaped session title', '<h1>Fix the &lt;bug&gt;</h1>');
+has('heading is the escaped session title', 'class="session-title">Fix the &lt;bug&gt;</div>');
 has('session id in the info grid', 'Session:</span><span class="info-value">smoke-session</span>');
 // 101 from the assistant messages plus the compaction's 400: an export
 // that folds message usage alone stops at 101 here and at $0.01 below.
@@ -357,7 +347,7 @@ has('code fence rendered as block', '<pre><code>');
 has('code fence content escaped', 'fn main(){}');
 has('assistant model label', 'claude-test');
 has('thinking block', 'thinking-block');
-hasnt('off-path environment target is absent before navigation', 'id="entry-env1"');
+has('on-path environment target is visible before navigation', 'id="entry-env1"');
 hasnt('environment entry never renders redacted values', '[redacted]');
 hasnt('environment entry never renders a raw bidi override', '\u202e');
 hasnt('environment entry never renders raw non-ASCII key text', '界');
@@ -404,8 +394,8 @@ legacySubData.entries = legacySubData.entries.filter((entry) => entry.id !== 'sp
 const legacySubView = await renderData(legacySubData);
 check('legacy agent report remains visible without a spawn root', legacySubView.elements['messages'].innerHTML.includes('sub-agent finding'));
 fire(legacySubView.entryFilterButtons.find((button) => button.dataset.entryFilter === 'tools'), 'click');
-const legacyAgentRow = legacySubView.elements['tree-container'].children.find((n) => nodeText(n).includes('[agent:'));
-check('legacy agent report remains in the tree', !!legacyAgentRow);
+const legacyAgentRow = legacySubView.elements['outline-container'].children.find((n) => nodeText(n).includes('[agent:'));
+check('legacy agent report remains in the outline', !!legacyAgentRow);
 if (legacyAgentRow) fire(legacyAgentRow, 'click');
 check('legacy agent result navigates to its tool block', legacySubView.scrolledTargets.includes('tool-call-c4'));
 const incompleteSubData = JSON.parse(JSON.stringify(sessionData));
@@ -413,41 +403,45 @@ incompleteSubData.entries = incompleteSubData.entries.filter((entry) => entry.id
 const incompleteSubView = await renderData(incompleteSubData);
 check('agent report remains visible when its child transcript is missing', incompleteSubView.elements['messages'].innerHTML.includes('sub-agent finding'));
 fire(incompleteSubView.entryFilterButtons.find((button) => button.dataset.entryFilter === 'tools'), 'click');
-check('incomplete agent report remains in the tree',
-  incompleteSubView.elements['tree-container'].children.some((n) => nodeText(n).includes('[agent:')));
+check('incomplete agent report remains in the outline',
+  incompleteSubView.elements['outline-container'].children.some((n) => nodeText(n).includes('[agent:')));
 const emptySystemData = JSON.parse(JSON.stringify(sessionData));
 emptySystemData.entries.find((entry) => entry.id === 'root').text = '';
 const emptySystemView = await renderData(emptySystemData);
 fire(emptySystemView.entryFilterButtons.find((button) => button.dataset.entryFilter === 'state'), 'click');
-const emptySystemNode = emptySystemView.elements['tree-container'].children.find((node) => node.dataset.id === 'root');
+const emptySystemNode = emptySystemView.elements['outline-container'].children.find((node) => node.dataset.id === 'root');
 if (emptySystemNode) fire(emptySystemNode, 'click');
 check('empty system prompt remains a navigable State row',
   !!emptySystemNode && emptySystemView.elements['header-container'].innerHTML.includes('id="entry-root"') &&
     emptySystemView.scrolledTargets.includes('entry-root'));
 const lengthToolData = JSON.parse(JSON.stringify(sessionData));
 lengthToolData.entries.find((entry) => entry.id === 'atool').message.stop_reason = 'Length';
+lengthToolData.selected_thread = '4';
 const lengthToolView = await renderData(lengthToolData);
 check('length-limited tool-only assistant stays out of the sidebar',
-  !lengthToolView.elements['tree-container'].children.some((node) => node.dataset.id === 'atool'));
+  !lengthToolView.elements['outline-container'].children.some((node) => node.dataset.id === 'atool'));
 const erroredToolData = JSON.parse(JSON.stringify(sessionData));
 const erroredToolMessage = erroredToolData.entries.find((entry) => entry.id === 'atool').message;
 erroredToolMessage.stop_reason = 'Error';
 erroredToolMessage.error = { category: 'provider', message: 'tool turn failed' };
+erroredToolData.selected_thread = '4';
 const erroredToolView = await renderData(erroredToolData);
 check('errored tool-only assistant remains in the sidebar',
-  erroredToolView.elements['tree-container'].children.some((node) => node.dataset.id === 'atool'));
+  erroredToolView.elements['outline-container'].children.some((node) => node.dataset.id === 'atool'));
 const abortedToolData = JSON.parse(JSON.stringify(sessionData));
 abortedToolData.entries.find((entry) => entry.id === 'atool').message.stop_reason = 'Aborted';
+abortedToolData.selected_thread = '4';
 const abortedToolView = await renderData(abortedToolData);
 check('aborted tool-only assistant remains in the sidebar',
-  abortedToolView.elements['tree-container'].children.some((node) => node.dataset.id === 'atool'));
+  abortedToolView.elements['outline-container'].children.some((node) => node.dataset.id === 'atool'));
 const thinkingToolData = JSON.parse(JSON.stringify(sessionData));
 thinkingToolData.entries.find((entry) => entry.id === 'atool').message.content.unshift({
   type: 'thinking', thinking: 'Need to inspect this file.', redacted: false,
 });
+thinkingToolData.selected_thread = '4';
 const thinkingToolView = await renderData(thinkingToolData);
 check('thinking plus tool calls stays out of the sidebar without assistant text',
-  !thinkingToolView.elements['tree-container'].children.some((node) => node.dataset.id === 'atool'));
+  !thinkingToolView.elements['outline-container'].children.some((node) => node.dataset.id === 'atool'));
 
 console.log('task notification');
 has('task notification block', 'class="task-notification"');
@@ -465,18 +459,19 @@ hasnt('attribute breakout blocked', 'e.com" onmouseover');
 hasnt('raw img not live', '<img src=x onerror');
 hasnt('raw svg not live', '<svg onload');
 
-console.log('tree');
-check('tree has nodes', elements['tree-container'].children.length > 0);
-check('tree user node', treeText.includes('user:'));
-check('tree assistant node', treeText.includes('assistant:'));
-check('assistant with text and tool calls remains visible', treeText.includes('Reading the file.'));
-check('default tree hides tools', !treeText.includes('[bash:') && !treeText.includes('[read:'));
-check('default tree hides sub-agents', !treeText.includes('sub-agent #'));
-check('tree status line', /\d+ \/ \d+ entries/.test(treeStatus));
-check('tree node text escaped', !treeText.includes('<script>alert'));
-check('tree shows branch sibling', treeText.includes('alternative branch'));
-check('tree draws branch connectors', treeText.includes('\u251c') || treeText.includes('\u2514'));
-check('default tree hides state', !treeText.includes('[environment:'));
+console.log('outline');
+check('outline has nodes', elements['outline-container'].children.length > 0);
+check('outline user node', outlineText.includes('user:'));
+check('outline assistant node', outlineText.includes('assistant:'));
+check('assistant with text and tool calls remains visible', outlineText.includes('Reading the file.'));
+check('default outline hides tools', !outlineText.includes('[bash:') && !outlineText.includes('[read:'));
+check('default outline hides sub-agents', !outlineText.includes('sub-agent #'));
+check('outline status line', /\d+ \/ \d+ entries/.test(outlineStatus));
+check('outline node text escaped', !outlineText.includes('<script>alert'));
+check('outline excludes other threads', !outlineText.includes('alternative branch'));
+check('directory shows numbered fork', elements['thread-list'].children[1].textContent.includes('↳ #4 Alternative'));
+check('archive lists unnamed fork', elements['archived-list'].children[0].textContent.includes('#7'));
+check('default outline hides state', !outlineText.includes('[environment:'));
 
 console.log('account choices');
 {
@@ -491,8 +486,10 @@ console.log('account choices');
     { id: 'account4', parent_id: 'u1', thread: 'user', type: 'account_change',
       provider: 'openai', account: 'sibling pin' },
   ];
-  const view = await renderData({ session_id: 'accounts', leaf_id: 'account3', entries: accountEntries });
-  const tree = () => view.elements['tree-container'].children;
+  const view = await renderData({ session_id: 'accounts', leaf_id: 'account3', entries: accountEntries, threads: [
+    {id: '1', head_id: 'account3'}, {id: '2', head_id: 'account4', parent_id: '1', fork_entry_id: 'u1'},
+  ] });
+  const outline = () => view.elements['outline-container'].children;
   const transcript = view.elements['messages'].innerHTML;
   check('account transcript distinguishes named, unnamed, and default',
     transcript.includes('Account for openai&lt;&amp;&gt;: &lt;b&gt;Work 界&lt;/b&gt;') &&
@@ -500,25 +497,25 @@ console.log('account choices');
       transcript.includes('Account for openai: Provider default'));
   check('account labels are inert HTML', !transcript.includes('<b>Work') && !transcript.includes('openai<&>'));
   check('account transcript follows the active branch', !transcript.includes('sibling pin'));
-  check('account rows are hidden by the default state filter', !tree().some((node) => node.dataset.id.startsWith('account')));
+  check('account rows are hidden by the default state filter', !outline().some((node) => node.dataset.id.startsWith('account')));
   const stateToggle = view.entryFilterButtons.find((button) => button.dataset.entryFilter === 'state');
   fire(stateToggle, 'click');
-  check('state filter exposes account rows', tree().filter((node) => node.dataset.id.startsWith('account')).length === 4);
-  check('account tree escapes labels', tree().map(nodeText).join('').includes('&lt;b&gt;Work 界&lt;/b&gt;'));
+  check('state filter exposes account rows', outline().filter((node) => node.dataset.id.startsWith('account')).length === 3);
+  check('account outline escapes labels', outline().map(nodeText).join('').includes('&lt;b&gt;Work 界&lt;/b&gt;'));
   for (const [query, ids] of [
     ['Work 界', ['account1']],
     ['anthropic', ['account2']],
     ['unnamed account', ['account2']],
     ['Provider default', ['account3']],
   ]) {
-    view.elements['tree-search'].value = query;
-    fire(view.elements['tree-search'], 'input');
-    check('account search: ' + query, JSON.stringify(tree().map((node) => node.dataset.id)) === JSON.stringify(ids));
+    view.elements['outline-search'].value = query;
+    fire(view.elements['outline-search'], 'input');
+    check('account search: ' + query, JSON.stringify(outline().map((node) => node.dataset.id).filter(Boolean)) === JSON.stringify(ids));
   }
   fire(stateToggle, 'click');
-  check('account search respects the state filter', tree().length === 0);
+  check('account search respects the state filter', outline().length === 0);
   fire(stateToggle, 'click');
-  const resetNode = tree().find((node) => node.dataset.id === 'account3');
+  const resetNode = outline().find((node) => node.dataset.id === 'account3');
   check('account row is navigable', !!resetNode);
   if (resetNode) {
     fire(resetNode, 'click');
@@ -530,8 +527,8 @@ console.log('filters');
 {
   const byCategory = (category) => entryFilterButtons.find((button) => button.dataset.entryFilter === category);
   const toggle = (category) => fire(byCategory(category), 'click');
-  const currentTree = () => elements['tree-container'].children.map(nodeText).join('\n');
-  const status = () => elements['tree-status'].textContent.match(/(\d+) \/ (\d+)/);
+  const currentOutline = () => elements['outline-container'].children.map(nodeText).join('\n');
+  const status = () => elements['outline-status'].textContent.match(/(\d+) \/ (\d+)/);
   const initialStatus = status();
 
   const reset = elements['filter-default'];
@@ -545,32 +542,32 @@ console.log('filters');
       !byCategory('state').classList.contains('active'));
 
   toggle('user');
-  check('user toggle hides user messages', !currentTree().includes('user:'));
-  check('assistant toggle remains independent', currentTree().includes('assistant:'));
+  check('user toggle hides user messages', !currentOutline().includes('user:'));
+  check('assistant toggle remains independent', currentOutline().includes('assistant:'));
   check('changing a toggle makes Reset available', reset.disabled === false && resetNeverPressed());
   toggle('assistant');
-  check('assistant toggle hides assistant messages', !currentTree().includes('assistant:'));
+  check('assistant toggle hides assistant messages', !currentOutline().includes('assistant:'));
   toggle('tools');
-  check('tools toggle shows tool results', currentTree().includes('[read:') || currentTree().includes('[bash:'));
+  check('tools toggle shows tool results', currentOutline().includes('[read:') || currentOutline().includes('[bash:'));
   check('tools toggle shows task notices by label and outcome',
-    currentTree().includes('task cargo build succeeded') && !currentTree().includes('task_notification'));
-  check('tools include agent results when sub-agents are hidden', currentTree().includes('[agent:'));
+    currentOutline().includes('task cargo build succeeded') && !currentOutline().includes('task_notification'));
+  check('tools include agent results when sub-agents are hidden', currentOutline().includes('[agent:'));
   toggle('subagents');
   check('sub-agent toggle shows complete runs',
-    currentTree().includes('sub-agent #1') && currentTree().includes('sub-agent finding'));
-  check('tools remain visible alongside sub-agents', currentTree().includes('[agent:'));
+    currentOutline().includes('sub-agent #1') && currentOutline().includes('sub-agent finding'));
+  check('tools remain visible alongside sub-agents', currentOutline().includes('[agent:'));
   toggle('user');
   toggle('assistant');
   toggle('state');
   const allStatus = status();
   check('toggle changes keep a stable denominator',
     !!(initialStatus && allStatus) && initialStatus[2] === allStatus[2] && allStatus[1] === allStatus[2]);
-  check('state toggle shows session state and compactions',
-    currentTree().includes('[environment:') && currentTree().includes('[compaction]'));
+  check('state toggle shows only this conversation’s state',
+    currentOutline().includes('[environment:') && !currentOutline().includes('[compaction]'));
   check('environment state shows keys without values',
-    currentTree().includes('BEADS_ACTOR') && currentTree().includes('SECRET_TOKEN') &&
-      !currentTree().includes('[redacted]'));
-  const envNode = elements['tree-container'].children.find((node) => node.dataset.id === 'env1');
+    currentOutline().includes('BEADS_ACTOR') && currentOutline().includes('SECRET_TOKEN') &&
+      !currentOutline().includes('[redacted]'));
+  const envNode = elements['outline-container'].children.find((node) => node.dataset.id === 'env1');
   check('state row is navigable', !!envNode);
   if (envNode) {
     fire(envNode, 'click');
@@ -578,7 +575,7 @@ console.log('filters');
     check('state navigation reaches its scroll target',
       scrollCalls.some((call) => call.id === 'entry-env1'));
   }
-  const systemNode = elements['tree-container'].children.find((node) => node.dataset.id === 'root');
+  const systemNode = elements['outline-container'].children.find((node) => node.dataset.id === 'root');
   check('system prompt state row is navigable', !!systemNode);
   if (systemNode) {
     fire(systemNode, 'click');
@@ -588,9 +585,9 @@ console.log('filters');
   }
 
   fire(elements['filter-default'], 'click');
-  check('Reset restores user and assistant', currentTree().includes('user:') && currentTree().includes('assistant:'));
+  check('Reset restores user and assistant', currentOutline().includes('user:') && currentOutline().includes('assistant:'));
   check('Reset hides tools, sub-agents, and state',
-    !currentTree().includes('[read:') && !currentTree().includes('sub-agent #') && !currentTree().includes('[environment:'));
+    !currentOutline().includes('[read:') && !currentOutline().includes('sub-agent #') && !currentOutline().includes('[environment:'));
   check('Reset restores toggle and accessibility states',
     reset.disabled === true && resetNeverPressed() &&
       byCategory('user').getAttribute('aria-pressed') === 'true' &&
@@ -603,42 +600,22 @@ console.log('filters');
   toggle('subagents');
 }
 
-// Spine layout: a sub-agent run hangs one level in off the message that
-// spawned it and renders before the main thread continues, while the
-// main thread stays on its spine (not indented by the run). sp2 is
-// spawned by a2; a3 is a2's continuation on the main thread.
-console.log('layout');
-{
-  const rows = treeRows();
-  const at = (id) => rows.find((r) => r.id === id);
-  const has2 = (s) => rows.find((r) => r.content.includes(s));
-  const a1 = at('a1'), a2 = at('a2'), a3 = at('a3');
-  const sp1 = has2('sub-agent #1'), sp2 = has2('sub-agent #2');
-  check('sub-agent run hangs one level in off its spawning message', !!(a2 && sp2) && sp2.indent === a2.indent + 1);
-  check('delayed spawn root hangs off its spawning message', !!(a1 && sp1) && sp1.indent === a1.indent + 1);
-  check('main thread is not indented by a sub-agent run', !!(a2 && a3) && a3.indent === a2.indent);
-  check('sub-agent run renders before the main thread continues', !!(sp2 && a3) && rows.indexOf(sp2) < rows.indexOf(a3));
-  // A run followed by a spine continuation keeps the connector open (├)
-  // so the spine threads down to the continuation.
-  check('run before a spine continuation keeps the connector open', !!sp2 && sp2.prefix.includes('\u251c') && !sp2.prefix.includes('\u2514'));
-}
-
 // Sub-agent runs can be independently hidden without changing the other
 // category toggles.
 console.log('sub-agents');
 const subToggle = entryFilterButtons.find((button) => button.dataset.entryFilter === 'subagents');
-const visibleSubs = elements['tree-container'].children.map(nodeText).join('\n');
-check('sub-agent task in tree', visibleSubs.includes('investigate the bug'));
-check('sub-agent message in tree', visibleSubs.includes('sub-agent finding'));
+const visibleSubs = elements['outline-container'].children.map(nodeText).join('\n');
+check('sub-agent task in outline', visibleSubs.includes('investigate the bug'));
+check('sub-agent message in outline', visibleSubs.includes('sub-agent finding'));
 fire(subToggle, 'click');
-const hiddenSubs = elements['tree-container'].children.map(nodeText).join('\n');
+const hiddenSubs = elements['outline-container'].children.map(nodeText).join('\n');
 check('sub-agent hidden after toggle', !hiddenSubs.includes('sub-agent #1'));
 check('main thread remains after hiding sub-agents', hiddenSubs.includes('user:'));
 fire(subToggle, 'click');
 
 // Clicking a sub-agent row opens its inline box and keeps the full
 // main thread visible (it routes to the host assistant's branch).
-const spawnNode = elements['tree-container'].children.find((n) => n.dataset.id === 'sp');
+const spawnNode = elements['outline-container'].children.find((n) => n.dataset.id === 'sp');
 check('sub-agent spawn node present', !!spawnNode);
 if (spawnNode) {
   fire(spawnNode, 'click');
@@ -648,20 +625,18 @@ if (spawnNode) {
     scrollCalls.some((call) => call.id === 'subagent-1' && call.options && call.options.block === 'start'));
 }
 
-// Navigating to a sibling branch must rebuild the tree (not just update
-// markers), so the node set and the status line stay in sync. This
-// guards the stale-tree regression.
 console.log('navigation');
-const branchNode = elements['tree-container'].children.find((n) => n.dataset.id === 'u1b');
+const branchNode = elements['thread-list'].children[1];
 check('sibling branch node present', !!branchNode);
 if (branchNode) {
   fire(branchNode, 'click');
   check('navigation switched branch', elements['messages'].innerHTML.includes('alternative branch'));
-  const m = elements['tree-status'].textContent.match(/(\d+) \/ \d+/);
-  check('tree rebuilt: node count matches status', !!m && Number(m[1]) === elements['tree-container'].children.length);
-  const active = elements['tree-container'].children.find((n) => n.classList.contains('active'));
-  check('active node moved to clicked branch', !!active && active.dataset.id === 'u1b');
-  const toolOnlyNode = elements['tree-container'].children.find((n) => n.dataset.id === 'atool');
+  const m = elements['outline-status'].textContent.match(/(\d+) \/ \d+/);
+  check('outline rebuilt: node count matches status', !!m && Number(m[1]) === elements['outline-container'].children.length);
+  check('shared history and escaped fork boundary', elements.messages.innerHTML.includes('Forked here from smoke-session Fix &lt;bug&gt;') &&
+    elements.messages.innerHTML.includes('entry-u1') && !elements.messages.innerHTML.includes('Done.'));
+  check('active row moved to selected thread', branchNode.getAttribute('aria-current') === 'true');
+  const toolOnlyNode = elements['outline-container'].children.find((n) => n.dataset.id === 'atool');
   check('tool-only assistant stays out of the sidebar', !toolOnlyNode);
 }
 
@@ -705,7 +680,7 @@ console.log('tool activity');
     header.includes('Tool calls:</span><span class="info-value">4</span>') &&
     header.includes('Tokens:</span><span class="info-value">↑999</span>'));
   fire(view.entryFilterButtons.find((b) => b.dataset.entryFilter === 'tools'), 'click');
-  const row = view.elements['tree-container'].children.find((n) => n.dataset.id === 'r1');
+  const row = view.elements['outline-container'].children.find((n) => n.dataset.id === 'r1');
   check('activity is a tools sidebar row with escaped label and no cell id',
     !!row && nodeText(row).includes('activity: [read: &lt;nested&gt;]') && !nodeText(row).includes('cell-one'));
   if (row) fire(row, 'click');
@@ -779,6 +754,7 @@ console.log('focused transcript');
 if (process.argv.includes('--browser')) {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH, args: ['--no-sandbox'] });
+  const directory = mkdtempSync(join(tmpdir(), 'aj-export-'));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const errors = [];
@@ -788,7 +764,9 @@ if (process.argv.includes('--browser')) {
       MARKED_JS: read('vendor/marked.min.js'), LICENSES: '',
       SESSION_DATA: zlib.gzipSync(JSON.stringify(sessionData)).toString('base64'),
     };
-    await page.setContent(read('template.html').replace(/{{(\w+)}}/g, (_, key) => replacements[key]));
+    const file = join(directory, 'session.html');
+    writeFileSync(file, read('template.html').replace(/{{(\w+)}}/g, (_, key) => replacements[key]));
+    await page.goto(pathToFileURL(file).href);
     await page.locator('#entry-a3').waitFor();
     check('browser: focus is selected on load',
       await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true');
@@ -809,23 +787,23 @@ if (process.argv.includes('--browser')) {
     await page.keyboard.press('Alt+o');
     check('browser: Alt+O closes all activity', await page.locator('.activity-group[open]').count() === 0);
     await page.locator('[data-entry-filter="tools"]').click();
-    await page.locator('.tree-node[data-id="r1"]').click();
+    await page.locator('.outline-node[data-id="r1"]').click();
     await page.locator('#tool-call-c1').waitFor({ state: 'visible' });
     check('browser: tool navigation opens its activity ancestors', await page.locator('#tool-call-c1').isVisible());
     await page.locator('[data-entry-filter="subagents"]').click();
-    await page.locator('.tree-node[data-id="sm"]').click();
+    await page.locator('.outline-node[data-id="sm"]').click();
     await page.locator('#entry-sm').waitFor({ state: 'visible' });
     check('browser: child navigation opens nested disclosures', await page.locator('#entry-sm').isVisible());
-    await page.locator('#tree-search').fill('o');
+    await page.locator('#outline-search').fill('o');
     await page.keyboard.press('Alt+o');
     check('browser: shortcut leaves search editing alone', await page.locator('#entry-sm').isVisible());
-    await page.locator('#tree-search').fill('');
+    await page.locator('#outline-search').fill('');
     await page.locator('[data-action="toggle-focus"]').click();
     check('browser: full mode restored without duplicated anchors',
       await groups.count() === 0 && await page.locator('#entry-a1').count() === 1);
     await page.locator('[data-action="toggle-focus"]').click();
     await page.keyboard.press('Alt+o');
-    await page.locator('.tree-node[data-id="u1b"]').click();
+    await page.locator('.thread-row[data-thread="4"]').click();
     check('browser: mode and expansion survive branch navigation',
       await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true' &&
       await page.locator('.activity-group[open]').count() > 0);
@@ -839,13 +817,40 @@ if (process.argv.includes('--browser')) {
     check('browser: Reset returns to the default filters',
       await page.locator('#filter-default').isDisabled() &&
       await page.locator('[data-entry-filter="tools"]').getAttribute('aria-pressed') === 'false');
+    await page.locator('.outline-node[data-id="u1"]').click();
+    check('browser: links keep shared prompts on their selected thread', page.url().endsWith('#thread=4&targetId=u1'));
+    await page.reload();
+    await page.locator('#entry-u1b').waitFor();
+    await page.locator('.fork-point').click();
+    check('browser: parent jump', page.url().endsWith('#thread=1&targetId=u1') && await page.locator('#entry-a3').count() === 1);
+    await page.goBack();
+    await page.locator('#entry-u1b').waitFor();
+    await page.goForward();
+    await page.locator('#entry-a3').waitFor();
+    await page.setViewportSize({ width: 1100, height: 420 });
+    await page.evaluate(() => window.scrollTo(0, 340));
+    await page.locator('[data-thread="4"]').click();
+    await page.locator('[data-thread="1"]').click();
+    check('browser: returning restores thread position', await page.evaluate(() => window.scrollY === 340));
+    await page.locator('#outline-search').fill('Fix the');
+    check('browser: shared search result appears once', await page.locator('.outline-node').count() === 1 &&
+      await page.locator('.result-heading').textContent() === 'smoke-session Fix <bug> (1)');
+    await page.locator('#outline-search').fill('alternative');
+    await page.locator('.outline-node').click();
+    check('browser: search opens sibling', await page.locator('#entry-u1b').isVisible());
     await page.setViewportSize({ width: 390, height: 844 });
     check('browser: the heading clears the sidebar button on a narrow screen', await page.evaluate(() =>
       document.querySelector('.header h1').getBoundingClientRect().top + scrollY >=
         document.getElementById('hamburger').getBoundingClientRect().bottom));
     check('browser: mobile transcript fits viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.locator('#hamburger').click();
+    await page.locator('#archive summary').click();
+    await page.locator('[data-thread="7"]').click();
+    check('browser: archived thread opens and drawer closes', await page.locator('#entry-k2').isVisible() &&
+      await page.locator('#sidebar.open').count() === 0);
     check('browser: no renderer errors', errors.length === 0);
   } finally {
+    rmSync(directory, { recursive: true });
     await browser.close();
   }
 }
