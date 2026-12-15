@@ -3176,7 +3176,7 @@ impl SubAgentIds {
 
     fn next(&self) -> usize {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("sub-agent IDs exhausted")
             + 1
     }

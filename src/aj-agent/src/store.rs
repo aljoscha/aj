@@ -438,7 +438,7 @@ mod memory {
             use std::sync::atomic::Ordering::SeqCst;
             self.0
                 .last_task
-                .fetch_update(SeqCst, SeqCst, |last| last.checked_add(1))
+                .try_update(SeqCst, SeqCst, |last| last.checked_add(1))
                 .map(|last| last + 1)
                 .map_err(|_| "task ids exhausted".into())
         }
