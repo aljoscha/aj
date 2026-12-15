@@ -115,7 +115,7 @@ pub(crate) struct ThreadStatus {
     /// Whether the process that ran Main's last turn ended before the turn
     /// did, cached off the session's stored turn state.
     pub(crate) turn_interrupted: bool,
-    pub(crate) turn_outcome: Option<aj_wire::TurnOutcome>,
+    pub(crate) last_turn: Option<aj_wire::FinishedTurn>,
     /// Session-wide activity for directory rows, independent of Main's turn.
     pub(crate) session_working: bool,
     /// The settings the next main turn runs against, cached off the run
@@ -145,6 +145,13 @@ pub(crate) struct ThreadStatus {
 }
 
 impl ThreadStatus {
+    pub(crate) fn finish_turn(&mut self, outcome: aj_wire::TurnOutcome) {
+        self.last_turn = Some(aj_wire::FinishedTurn {
+            outcome,
+            finished_at: Utc::now(),
+        });
+    }
+
     /// The `state` frame this status describes.
     fn frame(&self, session: &str, thread: Option<i64>) -> Frame {
         Frame::State {
@@ -156,7 +163,7 @@ impl ThreadStatus {
             settings: self.settings.clone(),
             oracle_settings: self.oracle_settings.clone(),
             goal: self.goal.clone(),
-            turn_outcome: self.turn_outcome,
+            turn_outcome: self.last_turn.map(|turn| turn.outcome),
             turn_interrupted: self.turn_interrupted,
             credential_warning: None,
             sub_agents: self.sub_agents.clone(),

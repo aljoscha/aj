@@ -23,6 +23,14 @@ pub struct ThreadCreated {
     pub incomplete: Option<String>,
 }
 
+/// Main's latest result in this runtime. The finish time distinguishes
+/// consecutive results even when a directory update skips the whole turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedTurn {
+    pub outcome: crate::TurnOutcome,
+    pub finished_at: DateTime<Utc>,
+}
+
 /// A thread's directory row. Activity belongs to this thread, not siblings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
@@ -35,6 +43,8 @@ pub struct ThreadSummary {
     pub live: bool,
     #[serde(default)]
     pub working: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<FinishedTurn>,
     /// A turn was cut short and waits for the user to restart it.
     #[serde(default)]
     pub interrupted: bool,

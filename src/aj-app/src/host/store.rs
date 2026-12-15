@@ -138,6 +138,7 @@ impl ColdSessions {
                     archived: thread.archived,
                     live: false,
                     working: false,
+                    last_turn: None,
                     interrupted: thread.has_open_turn,
                     last_seq: None,
                     last_activity: thread.last_activity,

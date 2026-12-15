@@ -23,7 +23,9 @@ mod credentials;
 pub use credentials::*;
 
 mod threads;
-pub use threads::{ForkPoint, ForkRequest, ForkStart, ThreadAddress, ThreadCreated, ThreadSummary};
+pub use threads::{
+    FinishedTurn, ForkPoint, ForkRequest, ForkStart, ThreadAddress, ThreadCreated, ThreadSummary,
+};
 
 mod session_preview;
 pub use session_preview::{SessionPreview, SessionPreviews};

@@ -688,6 +688,7 @@ mod tests {
             archived,
             live: false,
             working: false,
+            last_turn: None,
             interrupted: false,
             last_seq: None,
             last_activity: Utc::now() - Duration::minutes(3),

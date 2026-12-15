@@ -245,6 +245,13 @@ fork point, tag, archive marker, live/working state, interrupted state, last
 position and activity time. Sibling activity does not mark a quiet thread as unseen. The gateway
 namespaces the session component and preserves thread IDs and metadata.
 
+A live thread may include `last_turn: {outcome, finished_at}`. This is Main's
+`turn_outcome` (section 4) and its finish time on the host's clock. It is
+absent during a new Main turn and is not stored. A client can distinguish
+consecutive results even when a whole turn falls between directory updates.
+The first list on connection is a baseline, not a completion event. The list
+reports only the latest result, not a stream of every completion.
+
 A session is addressed by an opaque string id. On a host this is the
 store's session id (the timestamp filename stem). A gateway namespaces
 ids as `<host_id>:<session_id>` and treats them as opaque in its own

@@ -414,7 +414,9 @@ impl Driver {
             Ok(result) => result,
             Err(err) => {
                 if agent == AgentId::Main {
-                    self.session.status().turn_outcome = Some(aj_wire::TurnOutcome::Failed);
+                    self.session
+                        .status()
+                        .finish_turn(aj_wire::TurnOutcome::Failed);
                 }
                 // A panicked turn task is fatal for the turn but not for
                 // the host: other sessions keep running, and the join
@@ -432,7 +434,7 @@ impl Driver {
             }
         };
         if agent == AgentId::Main {
-            self.session.status().turn_outcome = Some(match &result {
+            self.session.status().finish_turn(match &result {
                 Ok(()) if self.waiting_for_input => aj_wire::TurnOutcome::Waiting,
                 Ok(()) => aj_wire::TurnOutcome::Completed,
                 Err(TurnError::Aborted) => aj_wire::TurnOutcome::Cancelled,
@@ -736,7 +738,7 @@ impl Driver {
             status.working = working;
             status.turn_interrupted = turn_interrupted;
             if working {
-                status.turn_outcome = None;
+                status.last_turn = None;
             }
             main_changed
         });

@@ -146,6 +146,7 @@ struct World {
     /// transcript for each session this client attached. Which one is focused
     /// lives here too, so it cannot drift from the fold that serves it.
     directory: SessionDirectory,
+    program_status: crate::program_status::Reporter,
     /// The one stream serving every attached session. `None` while the selected
     /// session is disconnected and an open or retry is pending.
     ///
@@ -377,6 +378,7 @@ async fn build_world(
     };
     *chat.borrow_mut() = ChatState::new(settings);
     let mut world = World {
+        program_status: crate::program_status::Reporter::new(),
         control,
         directory,
         stream: Some(stream),
@@ -545,6 +547,7 @@ async fn build_connect_world(
     // the host's own settings and lands before the first paint.
     let stream = open_stream(&control, &mut directory).await?;
     let mut world = World {
+        program_status: crate::program_status::Reporter::new(),
         control,
         directory,
         stream: Some(stream),
@@ -647,6 +650,9 @@ impl World {
     /// Adopt an initial view's permanent identity alongside its startup notice.
     /// An explicit sibling attachment must not consume the initial view's notice.
     fn apply_frame(&mut self, frame: aj_wire::Frame) -> aj_app::chat::Redraw {
+        if let aj_wire::Frame::List { sessions, .. } = &frame {
+            self.program_status.observe(sessions);
+        }
         let adopted = self.directory.initial_binding(&frame);
         let redraw = self.directory.apply(frame);
         if let Some(address) = adopted
@@ -8082,12 +8088,7 @@ fn acknowledges_program_status(event: &Event) -> bool {
         || matches!(event, Event::Mouse(mouse) if mouse.button != vaxis::mouse::Button::None)
 }
 
-fn sync_program_status(
-    app: &mut AsyncApp,
-    world: &World,
-    reporter: &mut crate::program_status::Reporter,
-    login: Option<&LoginSession>,
-) {
+fn sync_program_status(app: &mut AsyncApp, world: &mut World, login: Option<&LoginSession>) {
     let auth_pending = login.is_some_and(|login| {
         if login.cancel.load(Ordering::Relaxed) || login.handle.is_finished() {
             return false;
@@ -8095,20 +8096,20 @@ fn sync_program_status(
         let state = login.state.lock().expect("login dialog state poisoned");
         state.input_prompt.is_some() || state.url.is_some()
     });
-    let working = world
-        .directory
-        .rows()
-        .iter()
-        .any(|row| row.id == world.session() && row.working);
-    let status = crate::program_status::Status::for_session(
-        world.client(),
-        &world.chat.borrow(),
-        working,
-        world.connection == Connection::Connected && world.client().attach_phase() == Attach::Live,
-        auth_pending,
-    );
+    let focus = world.directory.focused_address();
+    let status = if world.connection == Connection::Connected
+        && world.client().attach_phase() == Attach::Live
+    {
+        crate::program_status::Status::focused(world.client(), &world.chat.borrow())
+    } else {
+        crate::program_status::Status::Clear
+    };
     // Status is optional terminal metadata. Its failure must not stop a turn.
-    let _ = app.with_writer(|writer| reporter.update(writer, status));
+    let _ = app.with_writer(|writer| {
+        world
+            .program_status
+            .sync(writer, focus, status, auth_pending)
+    });
 }
 
 async fn drive(
@@ -8119,8 +8120,10 @@ async fn drive(
     theme_watch: &mut ThemeWatch,
     prompt_history_rx: &mut Option<UnboundedReceiver<Vec<String>>>,
 ) -> Result<SessionExit> {
-    let mut program_status = crate::program_status::Reporter::new();
     // Selecting a session is deliberate attention, not a new completion.
+    world
+        .program_status
+        .acknowledge(world.directory.focused_address());
     world.client_mut().acknowledge_turn_outcome();
     // The receiver stays with its editor across switches and early exits.
     let view = shell.borrow().view();
@@ -8276,7 +8279,7 @@ async fn drive(
             app.request_redraw();
         }
         sync_sidebar(world, shell);
-        sync_program_status(app, world, &mut program_status, login_session.as_ref());
+        sync_program_status(app, world, login_session.as_ref());
         // Entry ids restart when the model is replaced. Clear image lookups
         // and terminal allocations before painting, while the terminal handle
         // is available. Widget reconciliation has its own generation because
@@ -8447,6 +8450,7 @@ async fn drive(
                 match event {
                     Some(event) => {
                         if acknowledges_program_status(&event) {
+                            world.program_status.acknowledge(world.directory.focused_address());
                             world.client_mut().acknowledge_turn_outcome();
                         }
                         // Every global chord (the ctrl+c ladder, the
@@ -9050,8 +9054,9 @@ async fn drive(
     // Every loop exit, including errors, passes this barrier: leaving the UI
     // must not detach a credential writer, so a store in flight is awaited.
     // Authorization stops at once and stores nothing.
-    let _ = app
-        .with_writer(|writer| program_status.update(writer, crate::program_status::Status::Clear));
+    if matches!(exit, Ok(SessionExit::Quit) | Err(_)) {
+        let _ = app.with_writer(|writer| world.program_status.clear(writer));
+    }
     if let Some(session) = login_session.as_mut() {
         session.token.cancel();
         let outcome = (&mut session.handle).await;
@@ -18939,6 +18944,7 @@ mod tests {
 
     fn program_reports(output: &Rc<RefCell<Vec<u8>>>) -> Vec<String> {
         String::from_utf8_lossy(&output.borrow())
+            .replace("\x1b\x1b", "\x1b")
             .split("\x1b]7501;")
             .skip(1)
             .map(|part| part.split("\x1b\\").next().unwrap().to_string())
@@ -18949,7 +18955,7 @@ mod tests {
         tokio::time::timeout(SETTLE_DEADLINE, async {
             while program_reports(output)
                 .iter()
-                .filter(|r| r.as_str() == report)
+                .filter(|r| r.starts_with(report))
                 .count()
                 < count
             {
@@ -18980,7 +18986,7 @@ mod tests {
             wait_program_report(&output, "state=working:app=aj", 1).await;
             wait_program_report(&output, "state=done:app=aj", 1).await;
             input.write_all(b"x").unwrap();
-            wait_program_report(&output, "state=idle:app=aj", 2).await;
+            wait_program_report(&output, "state=clear:id=", 1).await;
             drop(input);
         };
         let (result, ()) = tokio::join!(
@@ -18995,22 +19001,17 @@ mod tests {
             user
         );
         assert!(matches!(result.unwrap(), SessionExit::Quit));
-        assert_eq!(
-            program_reports(&output),
-            [
-                "state=idle:app=aj",
-                "state=working:app=aj",
-                "state=done:app=aj",
-                "state=idle:app=aj",
-                "state=clear",
-            ]
-        );
+        let reports = program_reports(&output);
+        let id = reports[2].strip_prefix("state=done:app=aj:id=").unwrap();
+        assert!(id.starts_with("aj/"));
+        assert_eq!(reports.last().unwrap(), "state=clear");
+        assert!(reports.contains(&format!("state=clear:id={id}")));
         app.shutdown().await;
         world.host().shutdown().await;
     }
 
     #[tokio::test]
-    async fn program_status_ignores_other_sessions_and_clears_unavailable_state() {
+    async fn program_status_includes_other_sessions_and_clears_unavailable_state() {
         let dir = TempDir::new().unwrap();
         let output = Rc::new(RefCell::new(Vec::new()));
         let (mut app, _input, mut world, _shell, _root) = init_app_with_world_and_tty(
@@ -19030,18 +19031,73 @@ mod tests {
             .clone();
         other.id = "another-session".into();
         other.working = true;
+        other.threads = vec![aj_wire::ThreadSummary {
+            id: 42,
+            parent: None,
+            tag: Some("review".into()),
+            live: true,
+            working: true,
+            archived: false,
+            last_turn: None,
+            interrupted: false,
+            last_seq: None,
+            last_activity: other.last_activity,
+        }];
         rows.push(other);
         let _ = world.apply_frame(aj_wire::Frame::List {
-            sessions: rows,
+            sessions: rows.clone(),
             hosts: vec![],
         });
-        let mut reporter = crate::program_status::Reporter::new();
-        sync_program_status(&mut app, &world, &mut reporter, None);
+        sync_program_status(&mut app, &mut world, None);
+        let mut update = |rows: &Vec<aj_wire::SessionSummary>, world: &mut World| {
+            let _ = world.apply_frame(aj_wire::Frame::List {
+                sessions: rows.clone(),
+                hosts: vec![],
+            });
+            sync_program_status(&mut app, world, None);
+        };
+        let other = rows.last_mut().unwrap();
+        other.working = false;
+        other.threads[0].working = false;
+        other.threads[0].last_turn = Some(aj_wire::FinishedTurn {
+            outcome: aj_wire::TurnOutcome::Failed,
+            finished_at: chrono::Utc::now(),
+        });
+        update(&rows, &mut world);
+        world
+            .program_status
+            .acknowledge(Some(aj_wire::ThreadAddress {
+                session: "another-session".into(),
+                thread: 42,
+            }));
+        update(&rows, &mut world);
+        // A whole turn can fit between lists, even with the same outcome.
+        rows.last_mut().unwrap().threads[0]
+            .last_turn
+            .as_mut()
+            .unwrap()
+            .finished_at += chrono::Duration::seconds(1);
+        update(&rows, &mut world);
         world.connection = Connection::Reconnecting;
-        sync_program_status(&mut app, &world, &mut reporter, None);
+        sync_program_status(&mut app, &mut world, None);
+        let reports = program_reports(&output);
+        let id = reports[1]
+            .strip_prefix("state=working:app=aj:id=")
+            .unwrap()
+            .strip_suffix(":title=cmV2aWV3")
+            .unwrap();
+        assert!(id.starts_with("aj/") && id.ends_with("/42"));
+        let error = format!("state=error:app=aj:id={id}:title=cmV2aWV3");
         assert_eq!(
-            program_reports(&output),
-            ["state=idle:app=aj", "state=clear"]
+            reports,
+            [
+                "state=idle:app=aj",
+                &reports[1],
+                &error,
+                &format!("state=clear:id={id}"),
+                &error,
+                "state=clear"
+            ]
         );
         app.shutdown().await;
         world.host().shutdown().await;
@@ -19092,12 +19148,11 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut reporter = crate::program_status::Reporter::new();
-        sync_program_status(&mut app, &world, &mut reporter, login.as_ref());
+        sync_program_status(&mut app, &mut world, login.as_ref());
         login.as_ref().unwrap().token.cancel();
         let result = (&mut login.as_mut().unwrap().handle).await;
         finish_login(&mut world, &shell, &mut app, &mut login, result);
-        sync_program_status(&mut app, &world, &mut reporter, None);
+        sync_program_status(&mut app, &mut world, None);
         assert_eq!(
             program_reports(&output),
             ["state=blocked:kind=auth:app=aj", "state=idle:app=aj"]

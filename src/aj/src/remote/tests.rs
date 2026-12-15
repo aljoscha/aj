@@ -651,22 +651,9 @@ struct BashGate {
     process: Option<tokio::net::TcpStream>,
 }
 
-fn assert_terminal_status(client: &Attached, directory_working: bool, expected: &str) {
-    let status = crate::program_status::Status::for_session(
-        &client.client,
-        &client.chat,
-        directory_working,
-        true,
-        false,
-    );
-    let mut bytes = Vec::new();
-    crate::program_status::Reporter::new()
-        .update(&mut bytes, status)
-        .expect("write terminal status");
-    assert_eq!(
-        bytes,
-        format!("\x1b]7501;state={expected}:app=aj\x1b\\").as_bytes()
-    );
+fn assert_terminal_status(client: &Attached, expected: &str) {
+    let status = crate::program_status::Status::focused(&client.client, &client.chat);
+    assert_eq!(status.state(), expected);
 }
 
 async fn finish_status_turn(client: &mut Attached) -> Vec<Frame> {
@@ -700,14 +687,16 @@ async fn assert_turn_terminal_status(
     for client in [&mut local, &mut remote] {
         finish_status_turn(client).await;
         assert_eq!(client.client.turn_outcome(), Some(outcome));
-        assert_terminal_status(client, false, status);
+        let row = client.transport.row(&session).await;
+        assert_eq!(row.threads[0].last_turn.unwrap().outcome, outcome);
+        assert_terminal_status(client, status);
         if matches!(
             outcome,
             aj_wire::TurnOutcome::Completed | aj_wire::TurnOutcome::Failed
         ) {
             client.client.acknowledge_turn_outcome();
             assert_eq!(client.client.turn_outcome(), None);
-            assert_terminal_status(client, false, "idle");
+            assert_terminal_status(client, "idle");
         }
     }
     fixture.shutdown().await;
@@ -776,14 +765,14 @@ async fn terminal_status_keeps_a_yielded_active_goal_idle_after_reattach() {
             GoalStatus::Active
         );
         assert!(client.chat.tasks().is_empty());
-        assert_terminal_status(client, false, "idle");
+        assert_terminal_status(client, "idle");
         client.reattach().await;
         assert_eq!(
             client.client.turn_outcome(),
             Some(aj_wire::TurnOutcome::Waiting)
         );
         client.client.acknowledge_turn_outcome();
-        assert_terminal_status(client, false, "idle");
+        assert_terminal_status(client, "idle");
     }
     fixture.shutdown().await;
 }
@@ -928,7 +917,7 @@ async fn terminal_status_is_idle_when_cancelled_before_provider_output() {
             client.client.turn_outcome(),
             Some(aj_wire::TurnOutcome::Cancelled)
         );
-        assert_terminal_status(client, false, "idle");
+        assert_terminal_status(client, "idle");
     }
     fixture.shutdown().await;
 }
@@ -987,7 +976,7 @@ async fn directory_stays_working_while_main_yields_to_background_work() {
             client.client.turn_outcome(),
             Some(aj_wire::TurnOutcome::Waiting)
         );
-        assert_terminal_status(client, true, "working");
+        assert_terminal_status(client, "working");
         client
             .pump_until("session-wide working list", |frame| {
                 matches!(frame,
@@ -1021,7 +1010,7 @@ async fn directory_stays_working_while_main_yields_to_background_work() {
             client.client.turn_outcome(),
             Some(aj_wire::TurnOutcome::Completed)
         );
-        assert_terminal_status(client, false, "done");
+        assert_terminal_status(client, "done");
         assert!(
             client
                 .chat

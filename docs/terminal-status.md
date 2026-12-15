@@ -1,29 +1,31 @@
 # Terminal program status
 
-The interactive UI reports its selected session through
-[OSC 7501](https://www.superlogical.com/rex/docs/build/program-status), the
-Program Status Protocol supported by Rex. Terminal presentation is up to the
-terminal. AJ sends changes without a capability query or heartbeat.
+The interactive UI reports live threads across the directory through
+[OSC 7501](https://www.superlogical.com/rex/docs/build/program-status).
+Rex and other terminals choose how to present the records.
 
-- `working`: an agent, compaction, or background task is running in the
-  selected session, or an active goal is continuing between turns. An explicit
-  yield without running work is idle even with an active goal. Changing the
-  viewed sub-agent does not change the scope.
-- `done`: Main completed a live turn successfully.
-- `error`: Main's live turn failed. A recoverable tool error alone does not
-  count as a failed turn.
-- `idle`: no work is running, including after cancellation or explicit yield.
-- `blocked`, `kind=auth`: the login flow requires browser authorization or
-  input. Ordinary idle time and waiting for background work are not blocked.
+The root (`app=aj`) is idle unless login needs input or browser authorization
+(`blocked`, `kind=auth`). A draft can use the root until it has an address.
+Each active thread has its own record, identified by session and thread,
+with its tag as the title when available. Up to 255 child records fit beside
+the root. Results take priority over running work at that limit.
 
-Deliberate keyboard, paste, or mouse input acknowledges a completion or error.
-Selecting a session and replaying history do not announce fresh completion.
-Disconnected or catching-up sessions clear their status rather than reporting
-stale work. Leaving the selected session's drive loop clears the record,
-including normal exit and render errors.
+- `working`: an agent, compaction, or background task is running. The focused
+  thread also counts an active goal continuing between turns.
+- `done`: Main finished successfully and the result is unseen.
+- `error`: Main failed and the result is unseen. A tool failure alone does
+  not count.
 
-Reports use one root record with `app=aj`. AJ does not send model text, titles,
-percentages, child records, or OSC 9;4 fallback reports. It does not infer
-permission requests or questions from model prose. Headless hosts
+Idle threads need no record. Cancellation and explicit yield are idle unless
+other work continues. AJ never infers a question from model text.
+
+Visiting a thread or interacting with it acknowledges its result for this
+client only. The focused thread uses the live stream. Background threads use
+the latest result in the directory, so several turns between updates show
+only the last result. Startup and reconnect snapshots are not new results.
+AJ clears the records on disconnect and exit.
+
+AJ sends changes without polling or a capability query. Under tmux, enable
+`allow-passthrough` for the reports to reach the terminal. Headless hosts
 send no status escapes. Known VTE versions older than 0.54 are excluded
 because they cannot safely ignore unknown OSC sequences.

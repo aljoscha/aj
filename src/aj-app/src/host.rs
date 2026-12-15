@@ -3151,7 +3151,7 @@ impl SessionHost {
             draft_context: log.draft_context(),
             session_working: false,
             turn_interrupted: core.journal.turn(AgentId::Main) == TurnState::Interrupted,
-            turn_outcome: None,
+            last_turn: None,
             settings,
             oracle_settings,
             goal,
@@ -3360,7 +3360,7 @@ impl SessionHost {
                 status.epoch.clone(),
                 status.working,
                 status.turn_interrupted,
-                status.turn_outcome,
+                status.last_turn.map(|turn| turn.outcome),
                 status.settings.clone(),
                 status.oracle_settings.clone(),
                 status.goal.clone(),
@@ -3561,7 +3561,7 @@ impl SessionHost {
         session.publish_state(&self.inner.shared.fanout, |status| {
             status.working != working_seen
                 || status.turn_interrupted != turn_interrupted_seen
-                || status.turn_outcome != turn_outcome_seen
+                || status.last_turn.map(|turn| turn.outcome) != turn_outcome_seen
                 || status.settings != settings_seen
                 || status.oracle_settings != oracle_settings_seen
                 || status.goal != goal_seen
@@ -3853,6 +3853,7 @@ fn summarize(
                         archived: false,
                         live: false,
                         working: false,
+                        last_turn: None,
                         interrupted: false,
                         last_seq: None,
                         last_activity: status.last_activity,
@@ -3863,6 +3864,7 @@ fn summarize(
         let thread = &mut threads[index];
         thread.live = true;
         thread.working = status.session_working;
+        thread.last_turn = status.last_turn;
         thread.interrupted = interrupted;
         thread.last_seq = Some(status.last_seq);
         thread.last_activity = status.branch_activity;

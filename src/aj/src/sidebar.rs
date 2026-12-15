@@ -4002,6 +4002,7 @@ mod tests {
             archived,
             live: working,
             working,
+            last_turn: None,
             interrupted,
             last_seq: None,
             last_activity: DateTime::UNIX_EPOCH,
