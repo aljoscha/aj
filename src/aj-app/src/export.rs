@@ -12,8 +12,8 @@
 //! - the directory of stored Main threads, with their tags, archive state,
 //!   fork points and heads, and a client-selected initial thread,
 //! - the on-disk entries (`LogEntry`), with session environment
-//!   values redacted, valid diff details normalized, and valid text body
-//!   references expanded one entry at a time,
+//!   values redacted, assistant replay signatures omitted, valid diff
+//!   details normalized, and repeated text bodies stored as references,
 //! - the page renderer (`template.js`),
 //! - `marked` (markdown), vendored under `assets/export/vendor` (see its
 //!   `PROVENANCE.md`).
@@ -29,14 +29,14 @@
 use std::io::Write;
 
 use aj_agent::message::AgentMessageKind;
-use aj_agent::tool::ToolDetails;
-use aj_models::types::{Message, ToolResultMessage, UserContent};
-use aj_session::{EntryId, LogEntry, LogEntryKind, LogSnapshot, resolve_tool_details};
+use aj_models::types::{AssistantContent, Message, UserContent};
+use aj_session::{
+    EntryId, LogEntry, LogEntryKind, LogSnapshot, compact_tool_details, resolve_tool_details,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 /// The HTML shell with `{{KEY}}` placeholders, filled by
@@ -52,9 +52,7 @@ const REDACTED_ENV_VALUE: &str = "[redacted]";
 /// travel with a redistribution.
 const MARKED_LICENSE: &str = include_str!("../assets/export/vendor/marked.LICENSE");
 
-/// The embedded session envelope. Environment values are redacted, valid diff
-/// details are canonicalized, and valid text body references are expanded
-/// during serialization. All other entry data keeps its on-disk shape.
+/// The embedded session envelope. Its entries are for reading, not replay.
 #[derive(Serialize)]
 struct ExportData<'a> {
     session_id: &'a str,
@@ -77,17 +75,6 @@ struct ExportThread<'a> {
 
 struct ExportEntry<'a>(&'a LogEntry);
 
-#[derive(Serialize)]
-struct ExportToolResultMessage<'a> {
-    role: &'static str,
-    tool_call_id: &'a str,
-    tool_name: &'a str,
-    content: &'a [UserContent],
-    details: &'a ToolDetails,
-    is_error: bool,
-    timestamp: i64,
-}
-
 impl Serialize for ExportEntry<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -107,96 +94,67 @@ impl Serialize for ExportEntry<'_> {
         let LogEntryKind::Message { message } = &entry.entry else {
             return entry.serialize(serializer);
         };
-        if let AgentMessageKind::ToolActivity(activity) = &message.kind {
-            let Message::ToolResult(result) = &activity.message else {
-                return entry.serialize(serializer);
-            };
-            let Some(details) = normalized_details(result) else {
-                return entry.serialize(serializer);
-            };
-            let mut normalized = entry.clone();
-            if let LogEntryKind::Message { message } = &mut normalized.entry
-                && let AgentMessageKind::ToolActivity(activity) = &mut message.kind
-                && let Message::ToolResult(result) = &mut activity.message
-            {
-                result.details =
-                    Some(serde_json::to_value(details).map_err(serde::ser::Error::custom)?);
+        let wire = match &message.kind {
+            AgentMessageKind::Wire(wire) => wire,
+            AgentMessageKind::ToolActivity(activity) => &activity.message,
+            _ => return entry.serialize(serializer),
+        };
+        // Most entries already have their export shape. Only copy a changed
+        // entry, and keep the original message wrapper and framing intact.
+        let details = match wire {
+            Message::Assistant(assistant) => {
+                if !assistant.content.iter().any(|block| match block {
+                    AssistantContent::Thinking(t) => t.thinking_signature.is_some(),
+                    AssistantContent::Text(t) => t.text_signature.is_some(),
+                    AssistantContent::ToolCall(_) => false,
+                }) {
+                    return entry.serialize(serializer);
+                }
+                None
             }
-            return normalized.serialize(serializer);
+            Message::ToolResult(result) => {
+                let Some(raw) = &result.details else {
+                    return entry.serialize(serializer);
+                };
+                let replacement = match raw.get("kind").and_then(serde_json::Value::as_str) {
+                    Some("diff") => resolve_tool_details(raw, &result.content)
+                        .map(serde_json::to_value)
+                        .transpose()
+                        .map_err(serde::ser::Error::custom)?,
+                    Some("text") => compact_tool_details(raw, &result.content),
+                    _ => None,
+                };
+                if replacement.is_none() {
+                    return entry.serialize(serializer);
+                }
+                replacement
+            }
+            Message::User(_) => return entry.serialize(serializer),
+        };
+        let mut normalized = entry.clone();
+        let LogEntryKind::Message { message } = &mut normalized.entry else {
+            unreachable!()
+        };
+        let wire = match &mut message.kind {
+            AgentMessageKind::Wire(wire) => wire,
+            AgentMessageKind::ToolActivity(activity) => &mut activity.message,
+            _ => unreachable!(),
+        };
+        match wire {
+            Message::Assistant(assistant) => {
+                for block in &mut assistant.content {
+                    match block {
+                        AssistantContent::Thinking(t) => t.thinking_signature = None,
+                        AssistantContent::Text(t) => t.text_signature = None,
+                        AssistantContent::ToolCall(_) => {}
+                    }
+                }
+            }
+            Message::ToolResult(result) => result.details = details,
+            Message::User(_) => unreachable!(),
         }
-        let Some(Message::ToolResult(result)) = message.as_stored_wire() else {
-            return entry.serialize(serializer);
-        };
-        let Some(details) = normalized_details(result) else {
-            return entry.serialize(serializer);
-        };
-
-        serialize_normalized_tool_result(entry, result, &details, serializer)
+        normalized.serialize(serializer)
     }
-}
-
-fn normalized_details(result: &ToolResultMessage) -> Option<ToolDetails> {
-    let raw = result.details.as_ref()?;
-    let kind = raw.get("kind").and_then(|kind| kind.as_str());
-    if kind == Some("diff") || (kind == Some("text") && raw.get("body_ref").is_some()) {
-        resolve_tool_details(raw, &result.content)
-    } else {
-        None
-    }
-}
-
-fn serialize_normalized_tool_result<S>(
-    entry: &LogEntry,
-    result: &ToolResultMessage,
-    details: &ToolDetails,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    // Keep these patterns exhaustive so new persisted fields cannot disappear
-    // from normalized exports without a compile error.
-    let LogEntry {
-        id,
-        parent_id,
-        timestamp,
-        thread,
-        agent_id,
-        entry: _,
-    } = entry;
-    let ToolResultMessage {
-        tool_call_id,
-        tool_name,
-        content,
-        details: _,
-        is_error,
-        timestamp: message_timestamp,
-    } = result;
-
-    let mut map = serializer.serialize_map(None)?;
-    map.serialize_entry("id", id)?;
-    if let Some(parent_id) = parent_id {
-        map.serialize_entry("parent_id", parent_id)?;
-    }
-    map.serialize_entry("timestamp", timestamp)?;
-    map.serialize_entry("thread", thread)?;
-    if let Some(agent_id) = agent_id {
-        map.serialize_entry("agent_id", agent_id)?;
-    }
-    map.serialize_entry("type", "message")?;
-    map.serialize_entry(
-        "message",
-        &ExportToolResultMessage {
-            role: "tool_result",
-            tool_call_id,
-            tool_name,
-            content,
-            details,
-            is_error: *is_error,
-            timestamp: *message_timestamp,
-        },
-    )?;
-    map.end()
 }
 
 fn export_data(log: &LogSnapshot, focus: Option<i64>) -> ExportData<'_> {
@@ -762,7 +720,86 @@ mod tests {
     }
 
     #[test]
-    fn export_expands_compact_text_details_without_mutating_log() {
+    fn export_omits_only_assistant_replay_signatures() {
+        for nested in [false, true] {
+            let mut source: serde_json::Value = serde_json::from_str(ASSISTANT).unwrap();
+            source["message"]["content"] = serde_json::json!([
+                {"type":"thinking", "thinking":"visible", "thinking_signature":"opaque", "redacted":false},
+                {"type":"thinking", "thinking":"", "thinking_signature":"encrypted", "redacted":true},
+                {"type":"text", "text":"answer", "text_signature":"provider"},
+                {"type":"tool_call", "id":"call-1", "name":"lookup", "arguments":{"thinking_signature":"user data"}},
+            ]);
+            if nested {
+                source["message"] = serde_json::json!({
+                    "role":"tool_activity", "cell_id":"cell-1", "message":source["message"].clone()
+                });
+            }
+            let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, &source.to_string()]);
+            let snapshot = log.all();
+            let original = serde_json::to_value(snapshot.entries_in_order()[2]).unwrap();
+            let mut expected = original.clone();
+            let path = if nested {
+                "/message/message/content"
+            } else {
+                "/message/content"
+            };
+            let blocks = expected.pointer_mut(path).unwrap().as_array_mut().unwrap();
+            for block in blocks.iter_mut() {
+                let object = block.as_object_mut().unwrap();
+                object.remove("thinking_signature");
+                object.remove("text_signature");
+            }
+            assert_ne!(expected, original);
+            let exported: serde_json::Value =
+                serde_json::from_str(&decoded_island(&render_session_html(&snapshot))).unwrap();
+            assert_eq!(exported["entries"][2], expected);
+            assert_eq!(
+                serde_json::to_value(snapshot.entries_in_order()[2]).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn export_compacts_legacy_text_for_both_tool_wrappers() {
+        for nested in [false, true] {
+            let mut source: serde_json::Value = serde_json::from_str(TOOL_RESULT).unwrap();
+            let text = "a".repeat(200);
+            source["message"]["content"] = serde_json::json!([
+                {"type":"text", "text":text}, {"type":"text", "text":"last"}
+            ]);
+            source["message"]["details"]["body"] = format!("{text}\nlast\n").into();
+            if nested {
+                source["message"] = serde_json::json!({
+                    "role":"tool_activity", "cell_id":"cell-1", "message":source["message"].clone()
+                });
+            }
+            let entry: LogEntry = serde_json::from_value(source).unwrap();
+            let exported = serde_json::to_value(ExportEntry(&entry)).unwrap();
+            let path = if nested {
+                "/message/message/details"
+            } else {
+                "/message/details"
+            };
+            assert_eq!(
+                exported.pointer(path).unwrap(),
+                &serde_json::json!({
+                    "kind":"text", "summary":"read_file /tmp/x",
+                    "body_ref":{"source":"content_text", "join":"\n", "append_newline":true}
+                })
+            );
+            assert_eq!(
+                serde_json::to_string(&exported)
+                    .unwrap()
+                    .matches(&text)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn export_keeps_compact_text_details_without_mutating_log() {
         let compact_text = r#"{"id":"t0000001","parent_id":"a0000001","thread":"user","type":"message","message":{"role":"tool_result","tool_call_id":"call-1","tool_name":"read_file","content":[{"type":"text","text":"first block"},{"type":"text","text":"second block"}],"details":{"kind":"text","summary":"read_file x.rs","body_ref":{"source":"content_text","append_newline":true}},"is_error":false,"timestamp":0}}"#;
         let (_dir, log) = log_from_jsonl(&[SYSTEM, USER, ASSISTANT, compact_text]);
 
@@ -774,7 +811,7 @@ mod tests {
             serde_json::json!({
                 "kind": "text",
                 "summary": "read_file x.rs",
-                "body": "first blocksecond block\n",
+                "body_ref": {"source": "content_text", "append_newline": true},
             })
         );
 
@@ -813,8 +850,7 @@ mod tests {
             assert_eq!(wrapper["message"]["tool_call_id"], "call-1");
             let normalized = &wrapper["message"]["details"];
             if details["kind"] == "text" {
-                assert_eq!(normalized["body"], "the file body\n");
-                assert!(normalized.get("body_ref").is_none());
+                assert_eq!(normalized, &details);
             } else {
                 assert_eq!(normalized["format"], "display-v1");
             }

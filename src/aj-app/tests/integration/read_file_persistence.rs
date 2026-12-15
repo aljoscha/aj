@@ -246,8 +246,11 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
 
     let export = decoded_export(&render_session_html(&resumed.all()));
     let exported_canonical = exported_details(&export, CANONICAL_ID);
-    assert_eq!(text_body(exported_canonical), expected_body);
-    assert!(exported_canonical.get("body_ref").is_none());
+    assert_eq!(exported_canonical, canonical_details);
+    assert_eq!(
+        persisted_result(export["entries"].as_array().unwrap(), CANONICAL_ID)["message"]["content"],
+        canonical["message"]["content"]
+    );
     assert_eq!(
         text_body(exported_details(&export, HOOKED_ID)),
         legacy_local_body,

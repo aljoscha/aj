@@ -117,7 +117,9 @@ session row displays Main's tag. Sessions have no separate name.
 **Session export** saves one offline HTML file. It opens on the selected
 thread. Choose another thread in the sidebar, follow a fork back to its
 parent, or search across the session. The file includes archived threads
-and tool output, so check the whole session before sharing it.
+and tool output, so check the whole session before sharing it. The HTML
+and its JSONL download omit provider replay signatures. They are transcripts,
+not session backups.
 
 ## Features
 

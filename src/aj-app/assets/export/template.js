@@ -8,9 +8,8 @@
   // The session is embedded in a <script> island as gzip-compressed,
   // base64-encoded JSON:
   //   { session_id, selected_thread, threads, entries: [LogEntry, ...] }
-  // Entries keep their on-disk shape except that session environment values
-  // are redacted and valid diff details are canonicalized by the Rust exporter
-  // before embedding.
+  // The Rust exporter redacts environment values, omits provider replay
+  // signatures and compacts repeated tool output.
   //
   // The load is async (inflate is stream-based) and fails on a browser
   // without DecompressionStream, so we bail with a visible message
@@ -30,7 +29,14 @@
   // inert in its script element. We reverse both steps here.
   async function loadSessionData() {
     const raw = document.getElementById('session-data').textContent.trim();
-    const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
+    let bytes;
+    if (Uint8Array.fromBase64) {
+      bytes = Uint8Array.fromBase64(raw);
+    } else {
+      const binary = atob(raw);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    }
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
     return JSON.parse(await new Response(stream).text());
   }
@@ -83,7 +89,7 @@
   }
 
   // Tool-result lookup so an assistant's tool call can render its result
-  // inline; tool-call lookup so a outline node can name a tool result.
+  // inline; tool-call lookup so an outline node can name a tool result.
   const resultByCallId = new Map();
   const toolCallById = new Map();
   for (const e of entries) {
@@ -373,8 +379,43 @@
     return text ? outputBlock(text, 'head', TEXT_LINES) : '';
   }
 
+  // Mirror the compact content_text reference in aj-session/tool_details.
+  // Leave unknown shapes alone, including extensions on inline details.
+  function toolDetails(result) {
+    const d = result?.details;
+    if (!d || (!d.body_ref && !d.stdout_ref && !d.stderr_ref)) return d;
+    if (!Array.isArray(result.content) || !result.content.every((c) => c.type === 'text' && typeof c.text === 'string')) return d;
+    const blocks = result.content.map((c) => c.text);
+    if (d.kind === 'bash') {
+      // Stream offsets are UTF-8 bytes, not JS string indices.
+      const bytes = new TextEncoder().encode(blocks.join(''));
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      const expanded = { ...d };
+      for (const field of ['stdout', 'stderr']) {
+        const key = field + '_ref';
+        if (!(key in d)) continue;
+        const ref = d[key];
+        if (field in d || ref?.source !== 'content_text' || Object.keys(ref).length !== 3 ||
+            !Number.isSafeInteger(ref.start) || ref.start < 0 ||
+            !Number.isSafeInteger(ref.len) || ref.len < 0 || ref.start + ref.len > bytes.length) return d;
+        try {
+          expanded[field] = decoder.decode(bytes.subarray(ref.start, ref.start + ref.len));
+        } catch { return d; }
+        delete expanded[key];
+      }
+      return expanded;
+    }
+    const ref = d.body_ref;
+    if (d?.kind !== 'text' || Object.keys(d).length !== 3 || typeof d.summary !== 'string' ||
+        ref?.source !== 'content_text' || typeof ref.append_newline !== 'boolean' ||
+        Object.keys(ref).length !== (ref.join === undefined ? 2 : 3) ||
+        (ref.join !== undefined && typeof ref.join !== 'string')) return d;
+    const body = blocks.join(ref.join || '') + (ref.append_newline ? '\n' : '');
+    return { kind: 'text', summary: d.summary, body };
+  }
+
   function renderToolDetails(name, result) {
-    const details = result && result.details;
+    const details = toolDetails(result);
     if (!details || !details.kind) {
       return renderToolResultFallback(result);
     }
@@ -527,12 +568,36 @@
     return html;
   }
 
+  // Keep only a summary in the DOM until a disclosure is opened. Both
+  // maps belong to one rendering of the current thread.
+  const deferred = new Map();
+  const groupForEntry = new Map();
+  let nextGroup = 0;
+
+  function disclosure(id, cls, summary, render) {
+    if (!toolsExpanded) deferred.set(id, render);
+    return '<details class="' + cls + '" id="' + escapeHtml(id) + '"' +
+      (toolsExpanded ? ' open' : '') + '><summary>' + summary + '</summary>' +
+      (toolsExpanded ? render() : '') + '</details>';
+  }
+
+  function populate(box) {
+    const render = deferred.get(box.id);
+    if (!render) return;
+    deferred.delete(box.id);
+    box.insertAdjacentHTML('beforeend', render());
+    applyDisplayState(box);
+  }
+
+  document.getElementById('messages').addEventListener('toggle', (event) => {
+    if (event.target.open) populate(event.target);
+  }, true);
+
   function renderSubAgent(spawn) {
-    let html = '<details class="subagent" id="subagent-' + escapeHtml(String(spawn.agent_id)) + '"' + (toolsExpanded ? ' open' : '') + '><summary>' +
-      '<span class="sub-head">Sub-agent #' + escapeHtml(String(spawn.agent_id)) + '</span> ' +
-      '<span class="sub-task">' + escapeHtml(normalize(spawn.task || '')) + '</span></summary>';
-    html += renderTranscript(subThread.get(spawn.agent_id) || []);
-    return html + '</details>';
+    const summary = '<span class="sub-head">Sub-agent #' + escapeHtml(String(spawn.agent_id)) + '</span> ' +
+      '<span class="sub-task">' + escapeHtml(normalize(spawn.task || '')) + '</span>';
+    return disclosure('subagent-' + spawn.agent_id, 'subagent', summary,
+      () => renderTranscript(subThread.get(spawn.agent_id) || []));
   }
 
   function renderUser(entry) {
@@ -732,7 +797,7 @@
       '" title="Show thinking">Thinking (T)</button>' +
       '<button type="button" class="header-toggle-btn" data-action="toggle-tools" aria-pressed="' + toolsExpanded +
       '" title="Expand tool activity and output">Tools (Alt+O)</button>' +
-      '<button type="button" class="download-json-btn" data-action="download-json" title="Download session as JSONL">\u2193 JSONL</button>' +
+      '<button type="button" class="download-json-btn" data-action="download-json" title="Download transcript as JSONL (without replay signatures)">\u2193 JSONL</button>' +
       '</div>' +
       '<details class="stats"><summary>Usage &amp; session details</summary><div class="header-info">' +
       infoItem('Session', data.session_id || 'unknown') +
@@ -760,9 +825,10 @@
     if (!focused) return transcript.map(renderEntrySafe).join('');
     let html = '';
     let group = null;
-    function activity(body, names = [], failures = 0, outcomes = []) {
-      if (!group) group = { body: '', counts: new Map(), failures: 0, outcomes: [] };
-      group.body += body;
+    function activity(entry, render, names = [], failures = 0, outcomes = []) {
+      if (!group) group = { id: 'group-' + nextGroup++, parts: [], counts: new Map(), failures: 0, outcomes: [] };
+      groupForEntry.set(entry.id, group.id);
+      group.parts.push(render);
       for (const name of names) group.counts.set(name, (group.counts.get(name) || 0) + 1);
       group.failures += failures;
       group.outcomes.push(...outcomes);
@@ -776,9 +842,10 @@
         const count = group.outcomes.filter((o) => o === outcome).length;
         if (count) fields.push(count + ' task' + (count === 1 ? '' : 's') + ' ' + outcome);
       }
-      html += '<details class="activity-group' + (group.failures || group.outcomes.length ? ' err' : '') +
-        '"' + (toolsExpanded ? ' open' : '') + '><summary>' +
-        escapeHtml(fields.join(' · ')) + '</summary>' + group.body + '</details>';
+      const cls = 'activity-group' + (group.failures || group.outcomes.length ? ' err' : '');
+      const parts = group.parts;
+      html += disclosure(group.id, cls, escapeHtml(fields.join(' · ')),
+        () => parts.map((render) => render()).join(''));
       group = null;
     }
     for (const entry of transcript) {
@@ -793,10 +860,10 @@
             if (block.type !== 'thinking' && block.type !== 'text') continue;
             if (block.type === 'text' && !block.text?.trim()) continue;
             const attach = anchor && (block.type === 'text' || !hasProse);
-            const body = renderAssistant({ ...entry, message: { ...m, content: [block], error: null } }, true, attach);
+            const render = () => renderAssistant({ ...entry, message: { ...m, content: [block], error: null } }, true, attach);
             if (attach) anchor = false;
-            if (block.type === 'thinking') activity(body, ['thinking']);
-            else if (block.text) { finish(); html += body; }
+            if (block.type === 'thinking') activity(entry, render, ['thinking']);
+            else if (block.text) { finish(); html += render(); }
           }
           if (m.error) {
             finish();
@@ -804,22 +871,20 @@
             anchor = false;
           }
           const calls = (m.content || []).filter((b) => b.type === 'tool_call');
-          const runs = renderSpawnedRuns(entry);
-          if (calls.length || runs) {
-            activity((anchor ? '<span id="entry-' + escapeHtml(entry.id) + '"></span>' : '') +
-              calls.map(renderToolCall).join('') + runs, calls.map((c) => c.name),
+          if (calls.length || spawnsByParent.has(entry.id)) {
+            activity(entry, () => (anchor ? '<span id="entry-' + escapeHtml(entry.id) + '"></span>' : '') +
+              calls.map(renderToolCall).join('') + renderSpawnedRuns(entry), calls.map((c) => c.name),
               calls.filter((c) => resultByCallId.get(c.id)?.is_error).length);
           }
         } else if (m && m.role === 'tool_activity') {
-          const body = renderEntrySafe(entry);
-          if (!body) continue;
-          const inner = m.message || {};
+          const inner = m.message;
+          if (!inner || (inner.role === 'tool_result' && activityCalls.has(activityKey(entry, inner.tool_call_id)))) continue;
           const calls = (inner.content || []).filter((b) => b.type === 'tool_call');
-          activity(body, calls.map((c) => c.name),
+          activity(entry, () => renderEntrySafe(entry), calls.map((c) => c.name),
             calls.filter((c) => activityResults.get(activityKey(entry, c.id))?.is_error).length);
         } else if (m && m.role === 'task_notification') {
           const o = m.outcome || {};
-          activity(renderEntrySafe(entry), ['task results'], 0,
+          activity(entry, () => renderEntrySafe(entry), ['task results'], 0,
             o.status === 'killed' ? ['stopped'] : o.status === 'failed' && o.code == null ? ['failed'] : []);
         } else {
           const body = renderEntrySafe(entry);
@@ -1162,7 +1227,35 @@
     return 'entry-' + entryId;
   }
 
+  // A deep link may point inside two unopened disclosures. Materialize
+  // the delegation first, then the group that contains the actual call.
+  function revealTarget(entry) {
+    if (!entry) return;
+    if (entry.thread === 'subagent') {
+      const spawn = spawnByAgentId.get(entry.agent_id);
+      if (spawn) openBox(groupForEntry.get(spawnHostId(spawn)));
+      openBox('subagent-' + entry.agent_id);
+    }
+    const m = entry.message;
+    let host = entry.id;
+    if (m?.role === 'tool_result') host = toolCallById.get(m.tool_call_id)?.entry_id;
+    if (m?.role === 'tool_activity' && m.message?.role === 'tool_result') {
+      host = activityCalls.get(activityKey(entry, m.message.tool_call_id))?.entry.id || host;
+    }
+    openBox(groupForEntry.get(host));
+  }
+
+  function openBox(id) {
+    const box = id && document.getElementById(id);
+    if (box) {
+      box.open = true;
+      populate(box);
+    }
+  }
+
   function renderConversation(thread) {
+    deferred.clear();
+    groupForEntry.clear();
     const path = pathTo(thread.head_id);
     const ids = new Set(path.map((entry) => entry.id));
     conversation = entries.filter((e) => ids.has(e.id) ||
@@ -1201,6 +1294,7 @@
     if (changed) renderConversation(thread);
     closeSidebar();
     if (target) {
+      if (!document.getElementById(scrollTargetId(target))) revealTarget(byId.get(target));
       const el = document.getElementById(scrollTargetId(target)) || document.getElementById('entry-' + target);
       if (el) {
         for (let parent = el; parent; parent = parent.parentElement) {
@@ -1253,21 +1347,20 @@
     applyDisplayState();
   }
 
-  function applyDisplayState() {
-    document.querySelectorAll('.thinking-text').forEach((el) => { el.style.display = thinkingExpanded ? '' : 'none'; });
-    document.querySelectorAll('.thinking-collapsed').forEach((el) => { el.style.display = thinkingExpanded ? 'none' : 'block'; });
-    applyToolOutputState();
+  function applyDisplayState(root = document) {
+    root.querySelectorAll('.thinking-text').forEach((el) => { el.style.display = thinkingExpanded ? '' : 'none'; });
+    root.querySelectorAll('.thinking-collapsed').forEach((el) => { el.style.display = thinkingExpanded ? 'none' : 'block'; });
+    root.querySelectorAll('.tool-output.expandable').forEach((el) => { el.classList.toggle('expanded', toolsExpanded); });
   }
 
   function toggleTools() {
     toolsExpanded = !toolsExpanded;
     if (toolsButton) toolsButton.setAttribute('aria-pressed', String(toolsExpanded));
-    document.querySelectorAll('.activity-group, .subagent').forEach((el) => { el.open = toolsExpanded; });
+    document.querySelectorAll('.activity-group, .subagent').forEach((el) => {
+      el.open = toolsExpanded;
+      if (toolsExpanded) populate(el);
+    });
     applyDisplayState();
-  }
-
-  function applyToolOutputState() {
-    document.querySelectorAll('.tool-output.expandable').forEach((el) => { el.classList.toggle('expanded', toolsExpanded); });
   }
 
   function attachHeaderHandlers() {
@@ -1332,7 +1425,14 @@
 
   // Download the redacted entries, not the thread directory.
   function downloadSessionJson() {
-    const jsonl = entries.map((e) => JSON.stringify(e)).join('\n');
+    const jsonl = entries.map((e) => {
+      const m = e.message?.role === 'tool_activity' ? e.message.message : e.message;
+      if (m?.role !== 'tool_result') return JSON.stringify(e);
+      const details = toolDetails(m);
+      if (details === m.details) return JSON.stringify(e);
+      const result = { ...m, details };
+      return JSON.stringify({ ...e, message: m === e.message ? result : { ...e.message, message: result } });
+    }).join('\n');
     const blob = new Blob([jsonl], { type: 'application/x-ndjson' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

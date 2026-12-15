@@ -21,9 +21,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = (p) => readFileSync(join(here, p), 'utf8');
 
 // ---- Fixture: exercises every renderer path, including both diff formats. ----
-// `projectedTextBody` is the full shape the Rust exporter emits after resolving
-// a compact Text body reference.
+// A compact text body split across two blocks with a trailing newline.
 const projectedTextBody = Array.from({ length: 20 }, (_, i) => 'line ' + (i + 1)).join('\n');
+const output = Array.from({ length: 12 }, (_, i) => 'out ' + (i + 1)).join('\n');
 const entries = [
   { id: 'root', thread: 'meta', type: 'system_prompt', text: 'You are aj.', timestamp: '2024-01-01T00:00:00Z' },
   { id: 'u1', parent_id: 'root', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:01Z',
@@ -51,13 +51,13 @@ const entries = [
       stop_reason: 'ToolUse', timestamp: 0 } },
   { id: 'r1', parent_id: 'a1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:03Z',
     message: { role: 'tool_result', tool_call_id: 'c1', tool_name: 'read_file',
-      content: [{ type: 'text', text: projectedTextBody }],
-      details: { kind: 'text', summary: 'read_file /home/me/x.rs', body: projectedTextBody + '\n' },
+      content: projectedTextBody.split('\n').map((text) => ({ type: 'text', text })),
+      details: { kind: 'text', summary: 'read_file /home/me/x.rs', body_ref: { source: 'content_text', join: '\n', append_newline: true } },
       is_error: false, timestamp: 0 } },
   { id: 'r2', parent_id: 'r1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:04Z',
     message: { role: 'tool_result', tool_call_id: 'c2', tool_name: 'bash',
-      content: [{ type: 'text', text: 'out' }],
-      details: { kind: 'bash', command: 'cargo test', stdout: Array.from({ length: 12 }, (_, i) => 'out ' + (i + 1)).join('\n'), stderr: Array.from({ length: 7 }, (_, i) => 'warn ' + (i + 1)).join('\n'), exit_code: 1, truncated: false },
+      content: [{ type: 'text', text: '€' + output }],
+      details: { kind: 'bash', command: 'cargo test', stdout_ref: {source: 'content_text', start: 3, len: output.length}, stderr: Array.from({ length: 7 }, (_, i) => 'warn ' + (i + 1)).join('\n'), exit_code: 1, truncated: false },
       is_error: true, timestamp: 0 } },
   { id: 'r3', parent_id: 'r2', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:05Z',
     message: { role: 'tool_result', tool_call_id: 'c3', tool_name: 'edit',
@@ -140,7 +140,8 @@ const entries = [
     summary: 'legacy unaccounted compaction', first_kept_entry_id: 'a2', tokens_before: 2000 },
   // A sibling thread sharing only the first prompt.
   { id: 'u1b', parent_id: 'u1', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:02Z',
-    message: { role: 'user', content: [{ type: 'text', text: 'alternative branch' }], timestamp: 0 } },
+    message: { role: 'user', content: [{ type: 'text', text: 'alternative branch\n\n' + 'x'.repeat(140) +
+        '\n\n| ' + Array(18).fill('col').join(' | ') + ' |\n| ' + Array(18).fill('---').join(' | ') + ' |' }], timestamp: 0 } },
   { id: 'atool', parent_id: 'u1b', thread: 'user', type: 'message', timestamp: '2024-01-01T00:00:03Z',
     message: { role: 'assistant', model: 'claude-test', content: [
       { type: 'tool_call', id: 'c10', name: 'read_file', arguments: { path: '/home/me/pending.rs' } }],
@@ -241,6 +242,8 @@ async function renderData(data) {
   // Web APIs the data loader needs to inflate the gzip+base64 island. A
   // fresh vm context has the ECMAScript intrinsics but none of these.
   sandbox.atob = atob;
+  sandbox.TextEncoder = TextEncoder;
+  sandbox.TextDecoder = TextDecoder;
   sandbox.Blob = Blob;
   sandbox.Response = Response;
   sandbox.DecompressionStream = DecompressionStream;
@@ -256,6 +259,19 @@ async function renderData(data) {
   if (!elements['messages'].innerHTML) {
     throw new Error('renderer did not produce output (data load failed?)');
   }
+  // Exercise native disclosure handlers for the markup assertions below.
+  // The shim has no parser, so substitute each inserted body in place.
+  function expand(html) {
+    return html.replace(/(<details class="(?:activity-group[^"]*|subagent)" id="([^"]+)"><summary>.*?<\/summary>)<\/details>/gs,
+      (_, heading, id) => {
+        let body = '';
+        const target = Object.assign(makeEl('details'), { id, open: true,
+          insertAdjacentHTML(_, content) { body = content; } });
+        for (const fn of elements.messages._on.toggle) fn({ target });
+        return heading + expand(body) + '</details>';
+      });
+  }
+  elements.messages.innerHTML = expand(elements.messages.innerHTML);
   return { elements, entryFilterButtons, scrolledTargets, scrollCalls, headerButtons };
 }
 
@@ -356,6 +372,7 @@ console.log('tools');
 has('read_file summary', 'read_file /home/me/x.rs');
 has('read_file head truncation', 'more lines');
 has('read_file keeps head', 'line 1');
+has('byte range restores bash stdout', 'out 12');
 has('bash command', '$ cargo test');
 has('bash tail truncation', 'earlier lines');
 has('bash error styling', 'tool-execution error');
@@ -735,7 +752,7 @@ console.log('focused transcript');
   check('thinking forms a group before prose', /<summary>thinking ×1<\/summary>[\s\S]*Let me look around.[\s\S]*<\/details>[\s\S]*Reading the file/.test(html));
   check('activity counts calls once and preserves failures and task results',
     html.includes('read_file ×2 · bash ×1 · edit ×1 · edit_file ×3 · agent ×1 · task results ×1 · 1 failed'));
-  check('activity groups start collapsed', !html.includes('class="activity-group" open') && !html.includes('class="activity-group err" open'));
+  check('activity groups start collapsed', !/<details class="activity-group[^"]*"[^>]* open/.test(html));
   check('prose remains outside activity', /<\/details><div class="msg assistant"[^>]*id="entry-a2"/.test(html));
   check('delegated transcript remains available', html.includes('sub-agent finding'));
   check('mixed assistant has unique entry anchor', html.split('id="entry-a1"').length === 2);
@@ -746,7 +763,7 @@ console.log('focused transcript');
   fire(view.headerButtons['toggle-tools'], 'click');
   check('the tools button reports its state', view.headerButtons['toggle-tools'].getAttribute('aria-pressed') === 'true');
   fire(view.headerButtons['toggle-focus'], 'click');
-  check('global expansion carries into focus mode', view.elements.messages.innerHTML.includes('class="activity-group" open'));
+  check('global expansion carries into focus mode', /<details class="activity-group"[^>]* open/.test(view.elements.messages.innerHTML));
   check('a rebuilt header keeps the tools state',
     /data-action="toggle-tools" aria-pressed="true"/.test(view.elements['header-container'].innerHTML));
 }
@@ -771,11 +788,28 @@ if (process.argv.includes('--browser')) {
     check('browser: focus is selected on load',
       await page.locator('[data-action="toggle-focus"]').getAttribute('aria-pressed') === 'true');
     const groups = page.locator('.activity-group');
+    check('browser: hidden bodies are absent, not merely invisible',
+      await page.locator('.tool-execution, .thinking-block, .subagent').count() === 0);
     check('browser: focused groups are collapsed', await groups.count() > 0 && await page.locator('.activity-group[open]').count() === 0);
     check('browser: prose visible, thinking hidden',
       await page.getByText('Reading the file.', { exact: true }).isVisible() &&
       !await page.getByText('Let me look around.', { exact: true }).isVisible());
+    const download = page.waitForEvent('download');
+    await page.locator('[data-action="download-json"]').click();
+    const rows = readFileSync(await (await download).path(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    const details = (id) => rows.find((e) => e.id === id).message.details;
+    check('browser: JSONL expands tool output even before display',
+      details('r1').body === projectedTextBody + '\n' && details('r2').stdout === output &&
+      !details('r1').body_ref && !details('r2').stdout_ref);
+    await page.goto(pathToFileURL(file).href + '#thread=1&targetId=sm');
+    await page.reload();
+    await page.locator('#entry-sm').waitFor();
+    check('browser: direct child link hydrates only its run', await page.locator('#subagent-2').count() === 0);
+    await page.goto(pathToFileURL(file).href);
+    await page.reload();
+    await page.locator('#entry-a3').waitFor();
     await groups.first().locator(':scope > summary').click();
+    await page.getByText('Let me look around.', { exact: true }).waitFor({ timeout: 2500 });
     check('browser: individual summary opens thinking', await page.getByText('Let me look around.', { exact: true }).isVisible());
     await page.keyboard.press('Alt+o');
     check('browser: Alt+O marks the tools button pressed',
@@ -842,6 +876,7 @@ if (process.argv.includes('--browser')) {
     check('browser: the heading clears the sidebar button on a narrow screen', await page.evaluate(() =>
       document.querySelector('.header h1').getBoundingClientRect().top + scrollY >=
         document.getElementById('hamburger').getBoundingClientRect().bottom));
+    check('browser: wide table scrolls within the transcript', await page.locator('#entry-u1b table').evaluate(el => el.scrollWidth > el.clientWidth));
     check('browser: mobile transcript fits viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.locator('#hamburger').click();
     await page.locator('#archive summary').click();
