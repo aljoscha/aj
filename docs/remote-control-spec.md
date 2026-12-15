@@ -1877,7 +1877,10 @@ unseen-output indicators. A single-branch session looks unchanged. Renaming
 any row edits that thread's tag, including Main. A visible fork keeps its main row visible for context even when that row
 would otherwise be archived or capped. The history tree is not a navigation
 surface. Fork-from-message stays in the transcript, where the user chooses
-the point to diverge.
+the point to diverge. The `thread fork` command instead prepares an empty
+prompt after the last completed main assistant reply in loaded history.
+The point is fixed when the command runs, even if another reply finishes
+before submission.
 
 - **The attach set is retention.** Attached background branches receive live
   frames over the same stream. Changing focus swaps views and never changes

@@ -4,19 +4,19 @@
 use aj_agent::events::AgentId;
 use aj_app::host::{SettingsAxis, SettingsChange};
 use aj_app::settings::PersistAction;
-use aj_wire::{ThreadChanges, ThreadSettings};
+use aj_wire::{ForkPoint, ThreadChanges, ThreadSettings};
 
 #[derive(Clone, Debug)]
 pub(crate) struct BranchDraft {
-    pub(crate) message: String,
+    pub(crate) target: ForkPoint,
     pub(crate) inherited: Option<ThreadSettings>,
     pub(crate) changes: ThreadChanges,
 }
 
 impl BranchDraft {
-    pub(crate) fn new(message: String, inherited: Option<ThreadSettings>) -> Self {
+    pub(crate) fn new(target: ForkPoint, inherited: Option<ThreadSettings>) -> Self {
         Self {
-            message,
+            target,
             inherited,
             changes: ThreadChanges::default(),
         }

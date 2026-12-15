@@ -200,6 +200,11 @@ impl SessionClient {
         }
     }
 
+    /// Last completed main reply in loaded history and the settings at that entry.
+    pub fn last_reply(&self) -> Option<(String, aj_wire::ThreadSettings)> {
+        self.view.as_ref()?.last_reply()
+    }
+
     /// The session these frames belong to.
     pub fn session(&self) -> &str {
         &self.session

@@ -61,7 +61,7 @@ pub(crate) fn open_goal(
                         thread,
                     },
                     aj_wire::ForkRequest {
-                        at: aj_wire::ForkPoint::Before(draft.message.clone()),
+                        at: draft.target.clone(),
                         changes: draft.changes.clone(),
                         start: aj_wire::ForkStart::Goal {
                             objective: objective.clone(),

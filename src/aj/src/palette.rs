@@ -266,6 +266,7 @@ mod tests {
             .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect();
         for caption in [
+            "thread fork",
             "thread tag",
             "thread switch",
             "agent view",

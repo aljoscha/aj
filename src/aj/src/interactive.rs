@@ -1754,7 +1754,7 @@ async fn branch_focused_session(
         .as_ref()
         .map(|draft| draft.changes.clone())
         .unwrap_or_default();
-    let branching = matches!(target, ForkPoint::Before(_));
+    let before = matches!(target, ForkPoint::Before(_));
     let request = aj_wire::ForkRequest {
         at: target,
         changes,
@@ -1796,7 +1796,7 @@ async fn branch_focused_session(
                 .set_text(&prompt.draft);
             shell.borrow().show_toast(format!(
                 "{}. Your message is back in the editor.",
-                head_refusal(branching, &error).trim_end_matches('.')
+                head_refusal(before, &error).trim_end_matches('.')
             ));
         }
     }
@@ -1805,23 +1805,13 @@ async fn branch_focused_session(
 
 /// What a refused fork target tells the user.
 ///
-/// The host quotes the entry id it was handed, which is a hash the user has
-/// never seen. The caller knows whether it pointed at a message to fork
-/// before (`branching`) or at a thread tip to switch to, so it says that.
-/// Anything the two arms below do not recognize is reported in the peer's own
-/// words rather than guessed at.
-///
-/// NOTE: the malformed arm reads as "the first message" because the thread
-/// gesture only arms on a main-thread user message, so the root is the only
-/// entry whose parent the host can refuse. A gesture that could fork before
-/// a sub-agent entry would have to tell the two 400s apart.
-fn head_refusal(branching: bool, err: &ControlError) -> String {
-    if branching && err.unknown_entry() {
+/// Report missing entries without exposing their opaque ids. Only a
+/// before-message fork needs a parent entry.
+fn head_refusal(before: bool, err: &ControlError) -> String {
+    if err.unknown_entry() {
         "Can't fork: that message is no longer in this session.".to_string()
-    } else if branching && err.invalid() {
+    } else if before && err.invalid() {
         "Can't fork at the first message.".to_string()
-    } else if err.unknown_entry() {
-        "Can't switch: that thread is no longer in this session.".to_string()
     } else {
         format!("Failed to fork the thread: {}", peer_refusal(err))
     }
@@ -3248,7 +3238,7 @@ async fn stage_branch_setting(
 ) -> String {
     let staged = if let Some(thread) = &owner.fork
         && let Some(draft) = thread.borrow_mut().as_mut()
-        && owner.branch_message.as_ref() == Some(&draft.message)
+        && owner.branch_target.as_ref() == Some(&draft.target)
     {
         draft.set(axis);
         true
@@ -3737,14 +3727,14 @@ async fn submit_with_armed_anchor(
     if text.trim().is_empty() {
         return ArmedSubmit::Stay;
     }
-    let message_id = shell
+    let target = shell
         .borrow()
         .view()
         .branch_anchor
         .borrow()
         .as_ref()
-        .map(|draft| draft.message.clone());
-    let Some(message_id) = message_id else {
+        .map(|draft| draft.target.clone());
+    let Some(target) = target else {
         // No anchor: the caller gates on `is_some`, so this is unreachable in
         // practice. Treat it as a plain submit rather than panicking.
         handle_editor_submit(world, shell, text).await;
@@ -3753,14 +3743,7 @@ async fn submit_with_armed_anchor(
     let Some(prompt) = prepare_editor_prompt(world, shell, &text).await else {
         return ArmedSubmit::Stay;
     };
-    // The anchor names the message, and the host moves the head to its
-    // parent: a thread replaces the message rather than continuing after it.
-    // Resolving it here would need the log, which a connection
-    // does not have, and would race an append besides.
-    ArmedSubmit::Fork {
-        target: ForkPoint::Before(message_id),
-        prompt,
-    }
+    ArmedSubmit::Fork { target, prompt }
 }
 
 /// Write rendered session HTML to `~/.aj/exports/aj-session-<id>.html`,
@@ -3972,6 +3955,7 @@ async fn apply_command_action(
             Some("change Oracle settings")
         }
         CommandAction::OpenAccountSelector => Some("change the account"),
+        CommandAction::ForkThread => Some("fork the thread"),
         CommandAction::OpenThreadTag => Some("change the name"),
         CommandAction::OpenThreadEnv => Some("edit the thread environment"),
         _ => None,
@@ -4168,6 +4152,24 @@ async fn apply_command_action(
                 world.directory.hosts(),
             );
             ActionEffect::OpenedOverlay
+        }
+
+        CommandAction::ForkThread => {
+            let shell = shell.borrow();
+            if shell.view().branch_anchor.borrow().is_some() {
+                shell.show_toast("Finish or cancel the current fork first.");
+            } else if world.chat.borrow().active_view() != AgentId::Main {
+                shell.show_toast("Return to the main conversation to fork this thread.");
+            } else if let Some((id, settings)) = world.client().last_reply() {
+                replace_editor_preserving_draft(&shell.view().editor, "");
+                *shell.view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+                    ForkPoint::Entry(id),
+                    Some(settings),
+                ));
+            } else {
+                shell.show_toast("No completed assistant reply to fork from.");
+            }
+            ActionEffect::Redraw
         }
 
         // Read-only to open and safe mid-work: relabelling a thread touches
@@ -4554,7 +4556,7 @@ pub(crate) struct SettingsOwner {
     models: Arc<Vec<ModelInfo>>,
     fork: Option<Rc<RefCell<Option<crate::branch::BranchDraft>>>>,
     // A rearmed anchor must not redirect a queued choice to another thread.
-    branch_message: Option<String>,
+    branch_target: Option<ForkPoint>,
     // Callbacks own this context, so the return link must not keep the list alive.
     rows: std::rc::Weak<RefCell<crate::settings_ui::SettingList>>,
 }
@@ -4567,7 +4569,7 @@ impl SettingsOwner {
             thread: None,
             models,
             fork: None,
-            branch_message: None,
+            branch_target: None,
             rows: std::rc::Weak::new(),
         }
     }
@@ -4577,7 +4579,7 @@ impl SettingsOwner {
         owner.thread = world.client().thread();
         let thread = Rc::clone(&shell.borrow().view().branch_anchor);
         if thread.borrow().is_some() {
-            owner.branch_message = thread.borrow().as_ref().map(|draft| draft.message.clone());
+            owner.branch_target = thread.borrow().as_ref().map(|draft| draft.target.clone());
             owner.fork = Some(Rc::clone(&thread));
         }
         owner
@@ -9349,7 +9351,10 @@ mod tests {
     }
 
     fn arm_branch(anchor: &Rc<RefCell<Option<crate::branch::BranchDraft>>>, message_id: String) {
-        *anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(message_id, None));
+        *anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+            ForkPoint::Before(message_id),
+            None,
+        ));
     }
 
     fn arm_recorded_branch(world: &World, shell: &Rc<RefCell<Shell>>, message: &str) {
@@ -9374,7 +9379,7 @@ mod tests {
             "host supplied recorded settings"
         );
         *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
-            message.to_string(),
+            ForkPoint::Before(message.to_string()),
             user.branch_settings.clone(),
         ));
     }
@@ -19686,7 +19691,7 @@ mod tests {
             shell.borrow().overlays.borrow_mut().close_all();
         }
         *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
-            "historical-message".into(),
+            ForkPoint::Before("historical-message".into()),
             None,
         ));
         assert!(matches!(
@@ -19789,7 +19794,7 @@ mod tests {
             name: info.id.clone(),
         };
         *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
-            "historical-message".into(),
+            ForkPoint::Before("historical-message".into()),
             Some(aj_wire::ThreadSettings {
                 oracle_model: Some(selection.clone()),
                 oracle_thinking: Some("high".into()),
@@ -23440,6 +23445,64 @@ mod tests {
         shut_down(&world).await;
     }
 
+    #[tokio::test]
+    async fn thread_fork_keeps_the_reply_selected_when_the_command_ran() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell, mut app, _writer, _root) =
+            world_shell_app(&dir, "streaming-text", default_layers()).await;
+        let editor = Rc::clone(&shell.borrow().view().editor);
+        editor.borrow_mut().set_text("unfinished");
+        apply_command(&mut world, &shell, CommandAction::ForkThread).await;
+        assert!(shell.borrow().view().branch_anchor.borrow().is_none());
+        assert_eq!(editor.borrow().text(), "unfinished");
+
+        install_unpaced_demo(&world, "streaming-text");
+        persist_session(&mut world).await;
+        let source = world.client().thread().unwrap();
+        let reply = world
+            .chat
+            .borrow()
+            .transcript(AgentId::Main)
+            .unwrap()
+            .entries()
+            .iter()
+            .find_map(|e| match &e.kind {
+                aj_app::chat::EntryKind::Assistant(a) => a.message_id.clone(),
+                _ => None,
+            })
+            .unwrap();
+        apply_command(&mut world, &shell, CommandAction::ForkThread).await;
+        assert_eq!(editor.borrow().text(), "");
+        assert_eq!(world.client().thread(), Some(source));
+
+        // Another client can advance the source while the fork is a draft.
+        install_unpaced_demo(&world, "streaming-text");
+        assert!(handle_submit(&mut world, "source only".into()).await);
+        settle(&mut world).await;
+        assert_ne!(world.client().last_reply().unwrap().0, reply);
+        let ArmedSubmit::Fork { target, prompt } =
+            submit_with_armed_anchor(&mut world, &shell, "new direction".into()).await
+        else {
+            panic!("expected a fork");
+        };
+        assert_eq!(target, ForkPoint::Entry(reply.clone()));
+        branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
+        assert_eq!(
+            settle_pending_transition(&mut app, &shell, &mut world).await,
+            CatchUp::Caught
+        );
+        assert_ne!(world.client().thread().unwrap(), source);
+        {
+            let chat = world.chat.borrow();
+            let entries = chat.transcript(AgentId::Main).unwrap().entries();
+            assert!(entries.iter().any(|e| matches!(&e.kind,
+                aj_app::chat::EntryKind::Assistant(a) if a.message_id.as_ref() == Some(&reply))));
+            assert!(!entries.iter().any(|e| matches!(&e.kind,
+                aj_app::chat::EntryKind::User(u) if u.joined_text() == "source only")));
+        }
+        shut_down(&world).await;
+    }
+
     /// Submitting with an anchor armed on a persisted user message resolves to
     /// a thread exit naming that message as the one to fork before, so the
     /// host moves the head to its parent, carrying the edited prompt. The
@@ -24651,7 +24714,7 @@ mod tests {
         assert_eq!(
             toasts,
             vec![
-                "Can't switch: that thread is no longer in this session. \
+                "Can't fork: that message is no longer in this session. \
                  Your message is back in the editor."
                     .to_string()
             ],
@@ -26695,8 +26758,8 @@ mod tests {
                 .branch_anchor
                 .borrow()
                 .as_ref()
-                .map(|draft| draft.message.clone()),
-            Some(head),
+                .map(|draft| draft.target.clone()),
+            Some(ForkPoint::Before(head)),
             "an armed thread survives a switch that did not happen",
         );
         shut_down(&world).await;

@@ -174,6 +174,14 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::OpenSessionInfo,
     },
     Command {
+        name: "thread-fork",
+        title: "fork",
+        category: "thread",
+        description: "Start a thread after the last completed assistant reply.",
+        action_id: None,
+        action: CommandAction::ForkThread,
+    },
+    Command {
         name: "thread-tag",
         title: "tag",
         category: "thread",
@@ -391,6 +399,8 @@ pub enum CommandAction {
     /// Enter changes the viewed thread.
     /// Esc cancels.
     OpenThreadSelector,
+    /// Prepare a fork after the last completed assistant reply.
+    ForkThread,
     /// Open the one-line editor for the focused sidebar row's name,
     /// prefilled with the label it currently carries. `Enter` sets it
     /// (an empty submission clears it), `Esc` cancels. A label the
@@ -536,6 +546,7 @@ mod tests {
     fn command_captions_express_scope_and_distinguish_navigation() {
         for (action, category, title) in [
             (CommandAction::Goal, "thread", "goal"),
+            (CommandAction::ForkThread, "thread", "fork"),
             (CommandAction::OpenThreadTag, "thread", "tag"),
             (CommandAction::OpenThreadEnv, "thread", "environment"),
             (CommandAction::DeleteThread, "thread", "delete"),

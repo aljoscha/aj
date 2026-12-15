@@ -570,7 +570,7 @@ impl EntryBuilder {
             .branch_armed
             .borrow()
             .as_ref()
-            .is_some_and(|draft| user.message_id.as_ref() == Some(&draft.message))
+            .is_some_and(|draft| matches!(&draft.target, aj_wire::ForkPoint::Before(id) if user.message_id.as_ref() == Some(id)))
         {
             EntryBorder::Branch
         } else if self.focus_mode.get() && idx == cursor {
@@ -2802,7 +2802,7 @@ impl TranscriptView {
             // is no log entry to fork from.
             EntryKind::User(user) => Some((
                 crate::branch::BranchDraft::new(
-                    user.message_id.clone()?,
+                    aj_wire::ForkPoint::Before(user.message_id.clone()?),
                     user.branch_settings.clone(),
                 ),
                 user.joined_text(),
@@ -6660,9 +6660,10 @@ mod tests {
                 _ => panic!("the second turn starts with its user message"),
             }
         };
-        let branch_armed = Rc::new(RefCell::new(
-            armed_id.map(|id| crate::branch::BranchDraft::new(id, None)),
-        ));
+        let branch_armed =
+            Rc::new(RefCell::new(armed_id.map(|id| {
+                crate::branch::BranchDraft::new(aj_wire::ForkPoint::Before(id), None)
+            })));
         let theme = Theme::bundled_dark_with_mode(aj_app::theme::ColorMode::Truecolor);
         // Tall viewport so the whole transcript fits and the assertions are
         // exact.

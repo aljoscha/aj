@@ -124,6 +124,10 @@ impl ClientView {
         }
     }
 
+    pub(crate) fn last_reply(&self) -> Option<(String, aj_wire::ThreadSettings)> {
+        self.fold.last_reply.clone()
+    }
+
     /// Hold entries of an attach block or a commit. Nothing shows until
     /// [`Self::show`].
     pub fn hold(&mut self, entries: Entries) -> Result<(), UnknownThread> {
@@ -223,6 +227,9 @@ impl ClientView {
         };
         fold.walk(&self.log, 1..page.end, shown_after, &mut out);
         fold.settle(out.chat, live_subs);
+        if page.agent == AgentId::Main && self.fold.last_reply.is_none() {
+            self.fold.last_reply = fold.last_reply;
+        }
         self.log.release_messages();
         Ok(())
     }
@@ -287,6 +294,8 @@ struct Fold {
     /// the entries before the shown ones. Sub-agent entries never
     /// contribute.
     branch_settings: SessionSettings,
+    /// Keep the last complete reply and its settings after releasing messages.
+    last_reply: Option<(String, aj_wire::ThreadSettings)>,
     /// Name and arguments of each tool call whose result the walk has not
     /// met, by call id.
     tool_calls: HashMap<String, (String, Value)>,
@@ -673,6 +682,13 @@ impl Fold {
                 }
             }
             AgentMessageKind::Wire(Message::Assistant(response)) => {
+                if agent == AgentId::Main
+                    && response.stop_reason == StopReason::Stop
+                    && response.error.is_none()
+                    && let Some(id) = durable_id(message.id())
+                {
+                    self.last_reply = Some((id, branch_settings(self.branch_settings.clone())));
+                }
                 let shows = out.shows(keep, agent);
                 if shows {
                     show_message(out.chat, agent, message.clone(), None);
