@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use openai_sdk::client::{Client, ClientError, ResponsesConnection};
 use openai_sdk::types::responses::{CreateResponseRequest, ResponseInput, ResponseStreamEvent};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, timeout};
 
 use super::{
@@ -52,7 +52,33 @@ impl InferenceSession for Session {
 #[derive(Default)]
 struct Slot {
     disabled: bool,
-    idle: Option<Connection>,
+    idle: Option<IdleConnection>,
+}
+
+struct IdleConnection {
+    checkout: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<Connection>>,
+}
+
+impl IdleConnection {
+    fn park(mut connection: Connection) -> Self {
+        let (checkout, requested) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                // Drain queued control frames before handing back the socket.
+                biased;
+                _ = connection.socket.wait_until_unusable() => None,
+                _ = tokio::time::sleep_until(connection.opened + Duration::from_secs(55 * 60)) => None,
+                result = requested => result.ok().map(|()| connection),
+            }
+        });
+        Self { checkout, task }
+    }
+
+    async fn take(self) -> Option<Connection> {
+        self.checkout.send(()).ok()?;
+        self.task.await.ok()?
+    }
 }
 
 struct Connection {
@@ -171,9 +197,11 @@ impl Transport {
             if slot.disabled {
                 return Ok(None);
             }
-            let mut connection = match slot.idle.take().filter(|c| {
-                c.identity == identity && c.opened.elapsed() < Duration::from_secs(55 * 60)
-            }) {
+            let idle = match slot.idle.take() {
+                Some(idle) => idle.take().await,
+                None => None,
+            };
+            let mut connection = match idle.filter(|c| c.identity == identity) {
                 Some(c) => c,
                 None => {
                     let Ok(Ok(socket)) =
@@ -254,7 +282,7 @@ impl Transport {
                             });
                         }
                     }
-                    slot.idle = Some(connection);
+                    slot.idle = Some(IdleConnection::park(connection));
                 }
                 terminal
             }

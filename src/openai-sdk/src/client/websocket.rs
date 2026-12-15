@@ -112,6 +112,18 @@ enum State {
 }
 
 impl ResponsesConnection {
+    /// Drive automatic pong replies until the idle socket must be discarded.
+    /// Cancel this future to resume using the connection.
+    pub async fn wait_until_unusable(&mut self) {
+        while matches!(self.state, State::Idle) {
+            match self.socket.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // Even a data frame is unsafe: it cannot belong to the next request.
+                _ => self.state = State::Unusable,
+            }
+        }
+    }
+
     pub async fn create(&mut self, request: &CreateResponseRequest) -> Result<(), ClientError> {
         if !matches!(self.state, State::Idle) {
             return Err(ClientError::InternalError(

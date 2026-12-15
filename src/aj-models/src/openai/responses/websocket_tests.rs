@@ -148,3 +148,45 @@ async fn rejected_upgrade_pins_only_this_session_to_sse() {
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn idle_ping_and_close_reconnect_with_full_context() {
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    let (listener, model, opts) = fixture().await;
+    let mut session = OpenAiResponsesProvider::default()
+        .inference_session()
+        .unwrap();
+    let mut ctx = Context::new("one");
+    ctx.messages.push(Message::User(UserMessage::text("hello")));
+    let first = session.stream_simple(&model, &ctx, &opts);
+    let mut socket = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let body = read(&mut socket).await;
+    finish(&mut socket).await;
+    ctx.messages.push(Message::Assistant(first.result().await));
+
+    socket.send(Frame::Ping(vec![42].into())).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Frame::Pong(vec![42].into())
+    );
+    socket.close(None).await.unwrap();
+    // Wait for the peer to drop the connection before starting the next turn.
+    assert!(!matches!(socket.next().await, Some(Ok(Frame::Text(_)))));
+
+    ctx.messages.push(Message::User(UserMessage::text("again")));
+    let second = session.stream_simple(&model, &ctx, &opts);
+    let mut fresh = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let full = read(&mut fresh).await;
+    assert!(full["previous_response_id"].is_null());
+    assert_eq!(
+        full["input"].as_array().unwrap().len(),
+        body["input"].as_array().unwrap().len() + 2
+    );
+    finish(&mut fresh).await;
+    assert_eq!(second.result().await.stop_reason, StopReason::Stop);
+}
