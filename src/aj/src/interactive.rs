@@ -8706,12 +8706,7 @@ async fn drive(
                         // block waiting for a frame already gone by.
                         let redraw = match resume.as_mut().and_then(Resume::block_mut) {
                             Some(block) => block.fold(world, frame),
-                            None => {
-                                world
-                                    .directory
-                                    .apply(frame)
-                                    .0
-                            }
+                            None => world.apply_frame(frame).0,
                         };
                         if redraw {
                             app.request_redraw();
@@ -19008,6 +19003,59 @@ mod tests {
         assert!(reports.contains(&format!("state=clear:id={id}")));
         app.shutdown().await;
         world.host().shutdown().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "slow-tests"),
+        ignore = "slow: paced thinking-long demo across directory updates"
+    )]
+    async fn program_status_drive_tracks_an_unattached_session_without_input() {
+        let dir = TempDir::new().unwrap();
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let (mut app, input, mut world, shell, root) = init_app_with_world_and_tty(
+            &dir,
+            "thinking-long",
+            Box::new(CapturedTty {
+                inner: TestTty::new(),
+                output: Rc::clone(&output),
+            }),
+        )
+        .await;
+        let host = world.host().clone();
+        let other = host.create().await.unwrap();
+        assert!(!world.directory.is_attached(&other));
+        let (mut theme, mut history) = drive_parts();
+        let background = async {
+            wait_program_report(&output, "state=idle:app=aj", 1).await;
+            host.command(
+                &other,
+                Command::Prompt {
+                    agent: AgentId::Main,
+                    content: vec![UserContent::text("hello")],
+                },
+            )
+            .await
+            .unwrap();
+            wait_program_report(&output, "state=working:app=aj:id=", 1).await;
+            wait_program_report(&output, "state=done:app=aj:id=", 1).await;
+            drop(input);
+        };
+        let (result, ()) = tokio::join!(
+            drive(
+                &mut app,
+                &root,
+                &shell,
+                &mut world,
+                &mut theme,
+                &mut history
+            ),
+            background
+        );
+        assert!(matches!(result.unwrap(), SessionExit::Quit));
+        assert!(!world.directory.is_attached(&other));
+        app.shutdown().await;
+        host.shutdown().await;
     }
 
     #[tokio::test]
