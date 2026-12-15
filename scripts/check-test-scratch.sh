@@ -20,29 +20,12 @@
 # since nextest does not run them. Remaining arguments then go to cargo test.
 set -euo pipefail
 
-# State that legitimately outlives a test lives under one named per-process
-# root, which the test process itself cannot remove: it is gone. The pattern
-# must be specific enough that a new leak cannot hide behind it.
-#
-#   aj-task-lifetime-XXXXXX
-#                    fixtures whose work can outlive their test use this
-#                    process-lifetime root: composed host tests whose detached
-#                    tasks can still reach persisted session state, the OAuth
-#                    cancellation race's non-yielding poll, and the usage
-#                    overlay's fetch on a deliberately leaked runtime, which
-#                    writes its credential store afterwards. Each fixture uses
-#                    a distinct subdirectory below this root. The name ends in
-#                    six alphanumeric characters, and the next test process
-#                    removes the root (`aj_agent::test_scratch`).
-allowed=(
-    'aj-task-lifetime-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]'
-)
-
-scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
-
-scan="$(mktemp)"
-trap 'rm -rf "$scratch" "$scan"' EXIT
+run="$(mktemp -d)"
+trap 'rm -rf "$run"' EXIT
+scratch="$run/tmp"
+home="$run/home"
+scan="$run/scan"
+mkdir "$scratch" "$home"
 
 # The tests run with an empty home directory. Code under test reads user state
 # from `~/.aj`, such as the model catalog, custom models, and skills, and a
@@ -55,9 +38,6 @@ trap 'rm -rf "$scratch" "$scan"' EXIT
 # found through the real home, so its locations are pinned before `HOME` moves.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-home="$(mktemp -d)"
-trap 'rm -rf "$scratch" "$scan" "$home"' EXIT
-
 runner=(cargo nextest run)
 if [[ ${1:-} == --doc ]]; then
     shift
@@ -83,14 +63,13 @@ fi
 
 residue=()
 while IFS= read -r -d '' entry; do
-    # Command substitution strips trailing newlines from filenames.
+    # Detached fixtures can write until process exit. Only real roots
+    # published by aj_agent::test_scratch may survive the suite.
     name="${entry##*/}"
-    for pattern in "${allowed[@]}"; do
-        # shellcheck disable=SC2053 # the pattern is meant to glob
-        if [[ $name == $pattern ]]; then
-            continue 2
-        fi
-    done
+    if [[ $name =~ ^aj-task-lifetime-[0123456789abcdef]{6}$ &&
+          -d $entry && ! -L $entry && -f $entry/.owner && ! -L $entry/.owner ]]; then
+        continue
+    fi
     residue+=("$name")
 done <"$scan"
 
@@ -104,10 +83,23 @@ if [ ${#residue[@]} -ne 0 ]; then
     exit 1
 fi
 
-written="$(find "$home" -mindepth 1 ! -path "$home/.aj" -print | head -n 20)"
-if [ -n "$written" ]; then
+if ! find "$home" -mindepth 1 -print0 >"$scan"; then
+    echo "error: could not scan test home for residue" >&2
+    exit 1
+fi
+
+written=()
+while IFS= read -r -d '' entry; do
+    # Resolving a config path may create ~/.aj. Its contents still count.
+    if [[ $entry == "$home/.aj" && -d $entry && ! -L $entry ]]; then
+        continue
+    fi
+    written+=("~${entry#"$home"}")
+done <"$scan"
+
+if [ "${#written[@]}" -ne 0 ]; then
     echo "error: the test suite wrote into the home directory:" >&2
-    printf '%s\n' "$written" | sed "s|^$home|  ~|" >&2
+    printf '  %s\n' "${written[@]:0:20}" >&2
     echo >&2
     echo "A test's state belongs under a directory the test owns. A host under" >&2
     echo "test takes every path from its store or its config, never from HOME." >&2

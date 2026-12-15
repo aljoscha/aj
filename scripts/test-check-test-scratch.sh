@@ -22,15 +22,23 @@ case "${SCRATCH_FIXTURE:-clean}" in
     clean) ;;
     test-failure) exit 73 ;;
     allowed)
-        mkdir -p "$TMPDIR/aj-task-lifetime-D4e5F6"
+        mkdir "$TMPDIR/aj-task-lifetime-d4e5f6" "$HOME/.aj"
+        touch "$TMPDIR/aj-task-lifetime-d4e5f6/.owner"
         ;;
+    file) touch "$TMPDIR/aj-task-lifetime-abcdef" ;;
+    unpublished) mkdir "$TMPDIR/aj-task-lifetime-abcdef" ;;
+    home-file) touch "$HOME/.aj" ;;
+    home-link) ln -s "$TMPDIR" "$HOME/.aj" ;;
+    home-write) mkdir "$HOME/.aj"; touch "$HOME/.aj/config.toml" ;;
     lexical)
         mkdir -p \
             "$TMPDIR/aj-task-lifetime-collect-leak" \
             "$TMPDIR/aj-task-lifetime-test-A-leak"
+        touch "$TMPDIR/aj-task-lifetime-collect-leak/.owner"
         ;;
     punctuation)
         mkdir -p "$TMPDIR/aj-task-lifetime-A1b2!3"
+        touch "$TMPDIR/aj-task-lifetime-A1b2!3/.owner"
         ;;
     newline)
         mkdir -p "$TMPDIR/"$'aj-task-lifetime-A1b2C3\n'
@@ -183,6 +191,17 @@ reject_residue_case() {
     fi
 }
 
+for mode in home-file home-link home-write; do
+    if SCRATCH_FIXTURE="$mode" PATH="$fixture/cargo-bin:$PATH" \
+        "$repo/scripts/check-test-scratch.sh" >"$fixture/out" 2>"$fixture/err"; then
+        echo "error: scratch guard accepted $mode" >&2
+        exit 1
+    fi
+    grep -Fqx "error: the test suite wrote into the home directory:" "$fixture/err"
+done
+
+reject_residue_case file
+reject_residue_case unpublished
 reject_residue_case lexical
 for name in aj-task-lifetime-collect-leak aj-task-lifetime-test-A-leak; do
     if ! grep -Fqx "  $name" "$fixture/lexical-stderr"; then
