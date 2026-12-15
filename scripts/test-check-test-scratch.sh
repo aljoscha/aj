@@ -12,12 +12,7 @@ if [[ -n ${SCRATCH_CARGO_LOG:-} ]]; then
     printf '<%s>' "$@" >>"$SCRATCH_CARGO_LOG"
     printf '\n' >>"$SCRATCH_CARGO_LOG"
 fi
-if [[ " $* " == *" --no-run "* ]]; then
-    if [[ ${SCRATCH_FIXTURE:-} == build-failure ]]; then
-        exit 72
-    fi
-    exit 0
-fi
+[[ -d $HOME && $HOME != "$original_home" && -z $AJ_HOME && -d $TMPDIR ]] || exit 74
 case "${SCRATCH_FIXTURE:-clean}" in
     clean) ;;
     test-failure) exit 73 ;;
@@ -37,11 +32,13 @@ case "${SCRATCH_FIXTURE:-clean}" in
         touch "$TMPDIR/aj-task-lifetime-collect-leak/.owner"
         ;;
     punctuation)
-        mkdir -p "$TMPDIR/aj-task-lifetime-A1b2!3"
-        touch "$TMPDIR/aj-task-lifetime-A1b2!3/.owner"
+        mkdir -p "$TMPDIR/aj-task-lifetime-a1b2!3"
+        touch "$TMPDIR/aj-task-lifetime-a1b2!3/.owner"
         ;;
     newline)
-        mkdir -p "$TMPDIR/"$'aj-task-lifetime-A1b2C3\n'
+        dir="$TMPDIR/"$'aj-task-lifetime-a1b2c3\n'
+        mkdir "$dir"
+        touch "$dir/.owner"
         ;;
     *)
         echo "error: unknown scratch fixture ${SCRATCH_FIXTURE}" >&2
@@ -59,76 +56,38 @@ exit 71
 EOF
 chmod +x "$fixture/cargo-bin/cargo" "$fixture/scan-failure-bin/find"
 
-for mode in workspace full gateway docs docs-package integration; do
-    args=()
-    if [[ $mode == full ]]; then
-        args=(--workspace --features slow-tests)
-    elif [[ $mode == gateway ]]; then
-        args=(-p aj --test-threads=1 gateway::tests)
-    elif [[ $mode == docs ]]; then
-        args=(--doc)
-    elif [[ $mode == docs-package ]]; then
-        args=(--doc -p vaxis --features slow-tests)
-    elif [[ $mode == integration ]]; then
-        args=(-p aj-agent --test code_mode)
-    fi
-    SCRATCH_CARGO_LOG="$fixture/$mode-commands" PATH="$fixture/cargo-bin:$PATH" \
-        "$repo/scripts/check-test-scratch.sh" "${args[@]}" >"$fixture/$mode-stdout"
-done
-cat >"$fixture/workspace-expected" <<'EOF'
-<nextest><run><--no-run><--workspace>
-<nextest><run><--status-level><fail><--workspace>
-EOF
-cat >"$fixture/full-expected" <<'EOF'
-<nextest><run><--no-run><--workspace><--features><slow-tests>
-<nextest><run><--status-level><fail><--workspace><--features><slow-tests>
-EOF
-cat >"$fixture/gateway-expected" <<'EOF'
-<nextest><run><--no-run><-p><aj><--test-threads=1><gateway::tests>
-<nextest><run><--status-level><fail><-p><aj><--test-threads=1><gateway::tests>
-EOF
-cat >"$fixture/docs-expected" <<'EOF'
-<test><--quiet><--no-run><--workspace>
-<test><--quiet><--doc><--workspace>
-EOF
-cat >"$fixture/docs-package-expected" <<'EOF'
-<test><--quiet><--no-run><-p><vaxis><--features><slow-tests>
-<test><--quiet><--doc><-p><vaxis><--features><slow-tests>
-EOF
-cat >"$fixture/integration-expected" <<'EOF'
-<nextest><run><--no-run><-p><aj-agent><--test><code_mode>
-<nextest><run><--status-level><fail><-p><aj-agent><--test><code_mode>
-EOF
-for mode in workspace full gateway docs docs-package integration; do
-    if ! cmp -s "$fixture/$mode-expected" "$fixture/$mode-commands"; then
-        echo "error: scratch guard did not build and run $mode exactly once" >&2
-        exit 1
-    fi
-done
+export original_home="$HOME"
+# Assert exactly one invocation with the requested selectors. A duplicated
+# status flag is an error in nextest, even when both values are identical.
+check_run() {
+    local expected=$1
+    shift
+    : >"$fixture/commands"
+    SCRATCH_CARGO_LOG="$fixture/commands" PATH="$fixture/cargo-bin:$PATH" \
+        "$repo/scripts/check-test-scratch.sh" "$@" >"$fixture/out"
+    printf '%s\n' "$expected" | diff -u - "$fixture/commands"
+}
+
+check_run '<nextest><run><--workspace>'
+check_run '<nextest><run><--workspace><--features><slow-tests>' --workspace --features slow-tests
+check_run '<nextest><run><-p><aj><--test-threads=1><gateway::tests>' -p aj --test-threads=1 gateway::tests
+check_run '<nextest><run><--status-level><pass>' --status-level pass
+check_run '<nextest><run><-p><aj-agent><--test><code_mode>' -p aj-agent --test code_mode
+check_run '<test><--quiet><--doc><--workspace>' --doc
+check_run '<test><--quiet><--doc><-p><vaxis><--features><slow-tests>' --doc -p vaxis --features slow-tests
 
 for runner in nextest docs; do
-    for phase in build test; do
-        args=()
-        if [[ $runner == docs ]]; then
-            args=(--doc)
-        fi
-        status=0
-        SCRATCH_FIXTURE="$phase-failure" PATH="$fixture/cargo-bin:$PATH" \
-            "$repo/scripts/check-test-scratch.sh" "${args[@]}" >"$fixture/$phase-failure-stdout" \
-            2>"$fixture/$phase-failure-stderr" || status=$?
-        expected=72
-        if [[ $phase == test ]]; then
-            expected=73
-        fi
-        if [[ $status != "$expected" ]]; then
-            echo "error: scratch guard did not propagate the $phase failure" >&2
-            exit 1
-        fi
-        if grep -Fq "ok: the suite left no scratch residue" "$fixture/$phase-failure-stdout"; then
-            echo "error: scratch guard reported clean after a $phase failure" >&2
-            exit 1
-        fi
-    done
+    args=()
+    if [[ $runner == docs ]]; then
+        args=(--doc)
+    fi
+    status=0
+    SCRATCH_FIXTURE=test-failure PATH="$fixture/cargo-bin:$PATH" \
+        "$repo/scripts/check-test-scratch.sh" "${args[@]}" >"$fixture/out" || status=$?
+    if [[ $status != 73 ]] || grep -Fq "ok: the suite left no scratch residue" "$fixture/out"; then
+        echo "error: scratch guard did not propagate the $runner failure" >&2
+        exit 1
+    fi
 done
 
 scan_stdout="$fixture/scan-stdout"
@@ -210,12 +169,12 @@ for name in aj-task-lifetime-collect-leak aj-task-lifetime-test-A-leak; do
     fi
 done
 reject_residue_case punctuation
-if ! grep -Fqx "  aj-task-lifetime-A1b2!3" "$fixture/punctuation-stderr"; then
+if ! grep -Fqx "  aj-task-lifetime-a1b2!3" "$fixture/punctuation-stderr"; then
     echo "error: scratch guard did not name same-length punctuation residue" >&2
     exit 1
 fi
 reject_residue_case newline
-if ! grep -Fqx "  aj-task-lifetime-A1b2C3" "$fixture/newline-stderr"; then
+if ! grep -Fqx "  aj-task-lifetime-a1b2c3" "$fixture/newline-stderr"; then
     echo "error: scratch guard did not preserve trailing-newline residue" >&2
     exit 1
 fi

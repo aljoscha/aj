@@ -10,8 +10,6 @@
 # The tests also run with `HOME` pointed at an empty directory, so they cannot
 # depend on the developer's own `~/.aj`.
 #
-# The suite is built first, under the ambient temp directory, so that rustc's
-# own scratch files are not mistaken for a test's.
 # Arguments are passed to cargo nextest run. With no arguments, the guard runs
 # the fast workspace suite with nextest's default parallelism.
 # Pass --workspace --features slow-tests to include the slow tier, without
@@ -41,16 +39,10 @@ export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 runner=(cargo nextest run)
 if [[ ${1:-} == --doc ]]; then
     shift
-    runner=(cargo test --quiet)
+    runner=(cargo test --quiet --doc)
 fi
 if (( $# == 0 )); then
     set -- --workspace
-fi
-"${runner[@]}" --no-run "$@"
-if [[ ${runner[1]} == test ]]; then
-    runner+=(--doc)
-else
-    runner+=(--status-level fail)
 fi
 HOME="$home" AJ_HOME="" TMPDIR="$scratch" "${runner[@]}" "$@"
 
