@@ -4,14 +4,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The scratch guard recognizes this prefix followed by six lowercase hex digits.
 const PREFIX: &str = "aj-task-lifetime-";
 
 /// The file in a root that its process holds locked for as long as it lives.
 const OWNER: &str = ".owner";
 const STARTING: &str = ".starting";
 
-/// This test process's scratch root: a directory under the temp directory
+/// This test process's scratch root: a private directory
 /// that nothing removes while the process lives, so work that outlives its
 /// test still has somewhere to write. Each fixture uses a subdirectory of
 /// its own.
@@ -22,11 +21,22 @@ pub fn process_lifetime_root() -> &'static Path {
     // The file is held for its lock and never read.
     static ROOT: OnceLock<(PathBuf, File)> = OnceLock::new();
     let (root, _) = ROOT.get_or_init(|| {
-        let temp = std::env::temp_dir();
-        remove_abandoned(&temp);
-        create(&temp)
+        // The guard owns the whole run. Plain Cargo and editor launches
+        // share a checkout-local area instead of searching the system temp dir.
+        let base = std::env::var_os("AJ_TEST_RUN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        allocate(&base)
     });
     root
+}
+
+fn allocate(base: &Path) -> (PathBuf, File) {
+    let area = base.join("aj-test-processes");
+    std::fs::create_dir_all(&area).expect("create the test process area");
+    assert!(!area.is_symlink(), "refusing to collect through a symlink");
+    remove_abandoned(&area);
+    create(&area)
 }
 
 fn create(temp: &Path) -> (PathBuf, File) {
@@ -97,6 +107,20 @@ fn remove_abandoned(temp: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_is_confined_to_the_test_process_area() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (outside, owner) = create(temp.path());
+        drop(owner);
+        let (inside, owner) = allocate(temp.path());
+        let marker = inside.join("old");
+        std::fs::write(&marker, "").unwrap();
+        drop(owner);
+        let _next = allocate(temp.path());
+        assert!(outside.join(OWNER).exists());
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn collection_during_startup_cannot_remove_the_new_root() {

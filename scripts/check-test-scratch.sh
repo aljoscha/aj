@@ -44,7 +44,8 @@ fi
 if (( $# == 0 )); then
     set -- --workspace
 fi
-HOME="$home" AJ_HOME="" TMPDIR="$scratch" "${runner[@]}" "$@"
+# Only process-lifetime fixtures belong beside the scanned directories.
+AJ_TEST_RUN_DIR="$run" HOME="$home" AJ_HOME="" TMPDIR="$scratch" "${runner[@]}" "$@"
 
 # Bash does not propagate a process substitution's status through its reader,
 # so materialize the NUL stream before accepting an empty scan as clean.
@@ -55,14 +56,7 @@ fi
 
 residue=()
 while IFS= read -r -d '' entry; do
-    # Detached fixtures can write until process exit. Only real roots
-    # published by aj_agent::test_scratch may survive the suite.
-    name="${entry##*/}"
-    if [[ $name =~ ^aj-task-lifetime-[0123456789abcdef]{6}$ &&
-          -d $entry && ! -L $entry && -f $entry/.owner && ! -L $entry/.owner ]]; then
-        continue
-    fi
-    residue+=("$name")
+    residue+=("${entry##*/}")
 done <"$scan"
 
 if [ ${#residue[@]} -ne 0 ]; then
