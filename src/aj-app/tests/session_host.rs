@@ -131,6 +131,15 @@ async fn notices_waiting(harness: &Harness, session: &str, agent: AgentId) -> us
 }
 
 impl Harness {
+    fn main_key(&self, session: &str) -> String {
+        let main = self.persistence.user_threads(session).unwrap().unwrap()[0];
+        format!("{session}:thread:{main}")
+    }
+
+    fn child_key(&self, session: &str, n: usize) -> String {
+        format!("{}:sub:{n}", self.main_key(session))
+    }
+
     /// A host whose sessions run the scripted provider replaying
     /// `messages`. Every session materialized from this host shares that
     /// one script, so a test with two concurrent sessions installs a
@@ -2879,7 +2888,7 @@ async fn two_sessions_on_one_host_stay_independent() {
         }
     }
 
-    // The prompt-cache key is the session's own id, which is exactly what
+    // The prompt-cache key names each session's thread, which is exactly what
     // one shared run-config snapshot used to get wrong.
     for session in [&first, &second] {
         let handles = harness
@@ -2891,11 +2900,10 @@ async fn two_sessions_on_one_host_stay_independent() {
             .run_config
             .lock()
             .expect("run config mutex poisoned");
-        assert_eq!(cfg.session_id.as_deref(), Some(session.as_str()));
-        assert_eq!(
-            cfg.main.stream_options.session_id.as_deref(),
-            Some(session.as_str())
-        );
+        let key = format!("{session}:thread:{}", handles.journal.id().unwrap());
+        assert_eq!(cfg.session_id.as_deref(), Some(key.as_str()));
+        assert_eq!(cfg.main.stream_options.session_id, cfg.session_id);
+        assert_eq!(cfg.oracle.stream_options.session_id, cfg.session_id);
     }
 
     // And a settings change in one session leaves the other's alone.

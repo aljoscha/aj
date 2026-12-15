@@ -40,7 +40,7 @@ pub(crate) fn configure_tool(
 }
 
 /// What an Oracle child running `model` is built from: its read-only tools
-/// and advisory prompt. `session_id` is the session's prompt-cache key.
+/// and advisory prompt. `session_id` is the parent thread's identity.
 pub(crate) fn child_config(
     config: &Config,
     model: &ModelConfig,

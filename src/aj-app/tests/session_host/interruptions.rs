@@ -509,7 +509,8 @@ async fn interrupting_then_killing_one_foreground_sibling_leaves_the_other_live(
     next(&mut requests).await.answer(calls);
     let a = next(&mut requests).await;
     let b = next(&mut requests).await;
-    let first_clue = |request: &Inference| request.cache_key == Some(format!("{session}:sub:1"));
+    let child_key = h.child_key(&session, 1);
+    let first_clue = |request: &Inference| request.cache_key.as_deref() == Some(child_key.as_str());
     assert_ne!(first_clue(&a), first_clue(&b));
     let (first, sibling) = if first_clue(&a) { (a, b) } else { (b, a) };
     let mut frames = interrupt(&h, &session, &mut client, 1).await;

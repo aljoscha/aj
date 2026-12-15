@@ -94,7 +94,10 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
 
     let mut client = Client::attach_branch(&fork.host, &alternative).await;
     let main = next(&mut requests).await;
-    assert_ne!(main.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        main.cache_key,
+        Some(format!("{session}:thread:{}", alternative.thread))
+    );
     assert!(said(&main).contains(&"independent fork question".to_owned()));
     assert!(requests.try_recv().is_err(), "no inherited child inference");
     main.answer(finalized_text_message("independent fork answer"));
@@ -114,7 +117,10 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
     let mut client = Client::attach_branch(&active.host, &alternative).await;
     branch_prompt(&active.host, &alternative, "another fork question").await;
     let main = next(&mut requests).await;
-    assert_ne!(main.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        main.cache_key,
+        Some(format!("{session}:thread:{}", alternative.thread))
+    );
     main.answer(finalized_text_message("another independent answer"));
     client.pump_until_idle().await;
     let mut client = Client::attach_branch(&active.host, &source).await;
@@ -138,7 +144,10 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
     assert!(requests.try_recv().is_err(), "parent waits for its report");
     child.answer(finalized_text_message("unique original evidence report"));
     let parent = next(&mut requests).await;
-    assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        parent.cache_key,
+        Some(format!("{session}:thread:{}", source.thread))
+    );
     assert_eq!(
         said(&parent)
             .iter()

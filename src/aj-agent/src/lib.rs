@@ -61,12 +61,34 @@ use std::sync::Arc;
 use tokio_retry2::strategy::{ExponentialBackoff, jitter};
 use tokio_util::sync::CancellationToken;
 
+/// The correlation identity doubles as the default prompt-cache key. Most
+/// fit the Responses limit as-is. Hash longer ones rather than truncating
+/// the thread or child number that distinguishes them.
+fn scoped_id(id: String) -> String {
+    use sha2::{Digest, Sha256};
+    if id.len() <= 64 {
+        id
+    } else {
+        use std::fmt::Write;
+        let mut key = String::with_capacity(64);
+        for byte in Sha256::digest(id.as_bytes()) {
+            write!(key, "{byte:02x}").unwrap();
+        }
+        key
+    }
+}
+
+/// Derive a user thread's correlation identity, including the original thread.
+pub fn thread_session_id(session: &str, thread: i64) -> String {
+    scoped_id(format!("{session}:thread:{thread}"))
+}
+
 /// Derive a child's correlation identity. Fresh children also use this as
 /// their cache-routing key. Inherited forks can route caches with their parent
 /// while retaining this identity for task ownership and request correlation.
 /// OpenAI's cache-routing keys are limited to 64 characters.
 pub fn sub_agent_session_id(base: &str, agent_id: usize) -> String {
-    format!("{base}:sub:{agent_id}")
+    scoped_id(format!("{base}:sub:{agent_id}"))
 }
 
 /// Map a terminal [`TaskStatus`] onto a persisted [`TaskOutcome`].
@@ -231,9 +253,10 @@ pub struct Agent {
     disabled_tools: Vec<String>,
     /// Unified provider handle used by the inference loop. Supplied
     /// directly by [`Agent::with_provider`] / [`Agent::set_provider`].
-    /// The inference loop only ever reaches for this field; sub-agents
-    /// inherit the same handle through [`SessionContextWrapper`].
+    /// Children may share this handle, but not the conversation below.
     provider: Arc<dyn Provider>,
+    /// Retained across turns. Compaction uses the provider directly.
+    inference_session: Option<Box<dyn aj_models::provider::InferenceSession>>,
     /// Identity / capability metadata stamped onto the [`Context`]
     /// passed to [`Provider::stream_simple`]. Resolved against the
     /// model registry (or synthesised by a `LegacyProviderAdapter`
@@ -247,6 +270,7 @@ pub struct Agent {
     /// top inside `run_inference_streaming`; everything else flows
     /// through verbatim.
     stream_options: StreamOptions,
+    deferred_session_id: Option<Box<dyn FnOnce() -> String + Send + Sync>>,
     session_state: SessionState,
     default_thinking: Option<ThinkingConfig>,
     /// Inference speed mode reported on sub-agent spawn events and
@@ -412,9 +436,11 @@ impl Agent {
             allowed_tool_names: None,
             inherit_parent_tools: false,
             disabled_tools,
+            inference_session: provider.inference_session(),
             provider,
             model_info,
             stream_options,
+            deferred_session_id: None,
             session_state,
             default_thinking,
             speed: None,
@@ -906,9 +932,15 @@ impl Agent {
     }
 
     /// This agent's correlation identity, independent of cache routing.
-    /// The main agent uses the session id and a child uses its scoped id.
+    /// Main uses the thread's identity and a child uses its scoped id.
     pub fn session_id(&self) -> Option<&str> {
         self.stream_options.session_id.as_deref()
+    }
+
+    /// A draft gets its thread id only when its first input commits. Resolve
+    /// it once after that commit, before inference or delegation.
+    pub fn defer_session_id(&mut self, resolve: impl FnOnce() -> String + Send + Sync + 'static) {
+        self.deferred_session_id = Some(Box::new(resolve));
     }
 
     /// Replace the provider handle, model metadata, and per-call
@@ -924,6 +956,15 @@ impl Agent {
         model_info: Arc<ModelInfo>,
         stream_options: StreamOptions,
     ) {
+        // Turn setup refreshes options even when the provider is unchanged.
+        if !Arc::ptr_eq(&self.provider, &provider)
+            || self.model_info.id != model_info.id
+            || self.model_info.api != model_info.api
+            || self.model_info.provider != model_info.provider
+            || self.model_info.base_url != model_info.base_url
+        {
+            self.inference_session = provider.inference_session();
+        }
         self.provider = provider;
         self.model_info = model_info;
         self.stream_options = stream_options;
@@ -1384,6 +1425,14 @@ impl Agent {
     ///    the transcript never carries a `tool_use` without a
     ///    matching `tool_result`.
     async fn execute_turn(&mut self) -> Result<(), TurnError> {
+        if let Some(resolve) = self.deferred_session_id.take() {
+            self.stream_options.session_id = Some(resolve());
+            // Code Mode captured its delegation context before the draft
+            // committed. Give cells the same identity as direct tool calls.
+            if let Some(mode) = &self.code_mode {
+                mode.refresh(self.tool_runner());
+            }
+        }
         self.session_state.lock().wait_requested = false;
 
         // Number of streaming retries observed for the current
@@ -2073,7 +2122,7 @@ impl Agent {
     /// to [`Provider::stream_simple`]. The agent does not block
     /// on the stream here: it's returned to the caller, which
     /// polls it inside [`Self::execute_turn`]'s outer retry loop.
-    fn run_inference_streaming(&self) -> AssistantMessageEventStream {
+    fn run_inference_streaming(&mut self) -> AssistantMessageEventStream {
         let thinking = self.default_thinking.clone();
 
         tracing::debug!(?thinking, "thinking effort");
@@ -2121,8 +2170,12 @@ impl Agent {
             reasoning: thinking_config_to_level(thinking.as_ref()),
         };
 
-        self.provider
-            .stream_simple(&self.model_info, &context, &options)
+        match &mut self.inference_session {
+            Some(session) => session.stream_simple(&self.model_info, &context, &options),
+            None => self
+                .provider
+                .stream_simple(&self.model_info, &context, &options),
+        }
     }
 
     /// Capture the runtime capabilities used by direct and composed calls.
@@ -3280,7 +3333,20 @@ mod session_state_tests {
 
 #[cfg(test)]
 mod sub_agent_session_id_tests {
-    use super::sub_agent_session_id;
+    use super::{sub_agent_session_id, thread_session_id};
+
+    #[test]
+    fn long_identities_remain_distinct_within_the_responses_limit() {
+        let session = "s".repeat(128);
+        let first = thread_session_id(&session, 1);
+        assert!(first.len() <= 64);
+        assert_eq!(first, thread_session_id(&session, 1));
+        assert_ne!(first, thread_session_id(&session, 2));
+        let child = sub_agent_session_id(&first, 1);
+        assert!(child.len() <= 64);
+        assert_ne!(child, first);
+        assert_ne!(child, sub_agent_session_id(&first, 2));
+    }
 
     #[test]
     fn scopes_base_key_to_agent_id() {
@@ -3995,6 +4061,14 @@ impl SessionContextWrapper {
             };
             let started = self.store.sub_agent_start(&start).await;
             let started = started.map_err(store::Refused)?;
+            // A tool's bundle (notably Oracle's) may have been built while
+            // the parent was still a draft, before it had a thread identity.
+            if config.stream_options.session_id.is_none() {
+                config
+                    .stream_options
+                    .session_id
+                    .clone_from(&self.stream_options.session_id);
+            }
             config.stream_options.prompt_cache_key =
                 if inherit_context && context_matches_model(&started.context, &config.model_info) {
                     self.stream_options

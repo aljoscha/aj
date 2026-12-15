@@ -261,6 +261,8 @@ impl AssistantMessageEvent {
 /// concurrent polls panic on lock acquisition.
 pub struct AssistantMessageEventStream {
     inner: Arc<EventStreamInner>,
+    // Only consumer handles hold this guard, never the producer task.
+    cancel_on_drop: Option<Arc<tokio_util::sync::DropGuard>>,
 }
 
 struct EventStreamInner {
@@ -283,6 +285,7 @@ impl Clone for AssistantMessageEventStream {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            cancel_on_drop: self.cancel_on_drop.clone(),
         }
     }
 }
@@ -298,6 +301,7 @@ impl AssistantMessageEventStream {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
+            cancel_on_drop: None,
             inner: Arc::new(EventStreamInner {
                 sender: Mutex::new(Some(tx)),
                 receiver: Mutex::new(rx),
@@ -306,6 +310,10 @@ impl AssistantMessageEventStream {
                 terminated: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub(crate) fn cancel_on_drop(&mut self, token: tokio_util::sync::CancellationToken) {
+        self.cancel_on_drop = Some(Arc::new(token.drop_guard()));
     }
 
     /// Push an event onto the stream. Pushes after a terminal event (or after

@@ -113,22 +113,23 @@ async fn probe(override_key: Option<&str>) {
     );
     h.command(&session, prompt()).await.unwrap();
     let request = next(&mut requests).await;
+    let handles = h.local_handles(&session).await.unwrap();
+    let main = ThreadAddress {
+        session: session.clone(),
+        thread: handles.journal.id().unwrap(),
+    };
+    let main_key = format!("{session}:thread:{}", main.thread);
     check(
         &request,
         "draft Main first request",
-        &session,
-        override_key.unwrap_or(&session),
+        &main_key,
+        override_key.unwrap_or(&main_key),
     );
     request.answer(finalized_text_message("first answer"));
     until(&mut stream, |f| {
         matches!(f, Frame::State { working: false, .. })
     })
     .await;
-    let handles = h.local_handles(&session).await.unwrap();
-    let main = ThreadAddress {
-        session: session.clone(),
-        thread: handles.journal.id().unwrap(),
-    };
     h.shutdown().await;
 
     let (h, mut requests) = host(&dir, override_key);
@@ -138,8 +139,8 @@ async fn probe(override_key: Option<&str>) {
     check(
         &request,
         "explicit Main cold reopen",
-        &session,
-        override_key.unwrap_or(&session),
+        &main_key,
+        override_key.unwrap_or(&main_key),
     );
     request.answer(calling(
         "delegate",
@@ -151,8 +152,8 @@ async fn probe(override_key: Option<&str>) {
     check(
         &child,
         "inherited subagent",
-        &format!("{session}:sub:1"),
-        override_key.unwrap_or(&session),
+        &format!("{main_key}:sub:1"),
+        override_key.unwrap_or(&main_key),
     );
     child.answer(finalized_text_message("child answer"));
     next(&mut requests)
@@ -243,7 +244,7 @@ async fn probe(override_key: Option<&str>) {
     .await
     .unwrap();
     let request = next(&mut requests).await;
-    let expected = &session;
+    let expected = &main_key;
     check(
         &request,
         "default cold reopen",
@@ -266,4 +267,41 @@ async fn main_and_fork_cache_identity_at_provider_boundary() {
 #[tokio::test]
 async fn explicit_override_cache_identity_at_provider_boundary() {
     probe(Some("explicit-cache-override")).await;
+}
+
+#[tokio::test]
+async fn first_turn_oracle_gets_the_committed_thread_identity_without_inheriting_affinity() {
+    let dir = TempDir::new().unwrap();
+    let (h, mut requests) = host(&dir, Some("parent-override"));
+    let session = h.create().await.unwrap();
+    let mut stream = attach(&h, &session, None).await;
+    h.command(&session, prompt()).await.unwrap();
+    let parent = next(&mut requests).await;
+    let thread = h
+        .local_handles(&session)
+        .await
+        .unwrap()
+        .journal
+        .id()
+        .unwrap();
+    let key = format!("{session}:thread:{thread}");
+    check(&parent, "first parent", &key, "parent-override");
+    parent.answer(calling(
+        "consult",
+        "oracle-call",
+        "oracle",
+        serde_json::json!({"task":"check evidence"}),
+    ));
+    let child = next(&mut requests).await;
+    let child_key = format!("{key}:sub:1");
+    check(&child, "first Oracle", &child_key, &child_key);
+    child.answer(finalized_text_message("evidence"));
+    let parent = next(&mut requests).await;
+    check(&parent, "after Oracle", &key, "parent-override");
+    parent.answer(finalized_text_message("done"));
+    until(&mut stream, |f| {
+        matches!(f, Frame::State { working: false, .. })
+    })
+    .await;
+    h.shutdown().await;
 }

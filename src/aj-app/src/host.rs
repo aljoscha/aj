@@ -2753,12 +2753,7 @@ impl SessionHost {
                 head::prepare(defaults, &settings, &self.inner.shared, &Default::default()).await?
             }
         };
-        stamp_branch_run(
-            &mut run,
-            &self.inner.persistence,
-            &address.session,
-            address.thread,
-        )?;
+        run.tasks_dir = Some(self.inner.persistence.tasks_dir());
         let log = Arc::clone(&resources.log);
         let ids = resources.sub_agent_ids.clone();
         let restore = self.inner.shared.restore.clone();
@@ -3088,7 +3083,7 @@ impl SessionHost {
             .map_err(internal)?
             .map_err(internal)?;
             let mut run = run_config;
-            stamp_branch_run(&mut run, &persistence, id.unwrap(), thread)?;
+            run.tasks_dir = Some(persistence.tasks_dir());
             let guard = claimed.clone();
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
@@ -4781,31 +4776,4 @@ mod tests {
 
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> HostError {
     HostError::Internal(Box::new(error))
-}
-
-fn stamp_branch_run(
-    run: &mut RunConfigSnapshot,
-    store: &ProjectSessions,
-    session: &str,
-    thread: i64,
-) -> Result<(), HostError> {
-    let rows = store
-        .user_threads(session)
-        .map_err(internal)?
-        .unwrap_or_default();
-    if !rows.contains(&thread) {
-        return Err(HostError::UnknownThread(thread));
-    }
-    // Legacy history can begin with a sub-agent, so original Main need not
-    // be parentless. Use the same stored identity as navigation and naming.
-    let key = if rows.first() == Some(&thread) {
-        session.to_owned()
-    } else {
-        format!("{session}:thread:{thread}")
-    };
-    run.session_id = Some(key.clone());
-    run.main.stream_options.session_id = Some(key.clone());
-    run.oracle.stream_options.session_id = Some(key);
-    run.tasks_dir = Some(store.tasks_dir());
-    Ok(())
 }

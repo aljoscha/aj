@@ -33,11 +33,12 @@ use openai_sdk::types::responses::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::websocket::Transport;
 use crate::cancel::{SelectOutcome, select_cancel};
 use crate::errors::classify_openai_stream_failure;
 use crate::openai::errors::{account_for_client_error, classify_client_error};
 use crate::partial_json::parse_streaming_json;
-use crate::provider::{HttpClient, Provider};
+use crate::provider::Provider;
 use crate::registry::{
     ModelCost, ModelInfo, SpeedMode, calculate_cost, resolve_speed, supports_verbosity,
     validate_thinking_level,
@@ -61,10 +62,14 @@ pub(super) const ID_LIMIT: usize = 64;
 /// Provider with a reusable HTTP transport for the OpenAI Responses API.
 #[derive(Default)]
 pub struct OpenAiResponsesProvider {
-    http: HttpClient,
+    transport: Transport,
 }
 
 impl Provider for OpenAiResponsesProvider {
+    fn inference_session(&self) -> Option<Box<dyn crate::provider::InferenceSession>> {
+        Some(self.transport.session(spawn_stream))
+    }
+
     fn supports_freeform_tools(&self) -> bool {
         true
     }
@@ -80,7 +85,7 @@ impl Provider for OpenAiResponsesProvider {
             context.clone(),
             options.clone(),
             ThinkingLevel::Off,
-            HttpClient::clone(&self.http),
+            self.transport.clone(),
         )
     }
 
@@ -95,7 +100,7 @@ impl Provider for OpenAiResponsesProvider {
             context.clone(),
             options.base.clone(),
             options.reasoning.clone(),
-            HttpClient::clone(&self.http),
+            self.transport.clone(),
         )
     }
 }
@@ -202,12 +207,28 @@ fn spawn_stream(
     context: Context,
     options: StreamOptions,
     reasoning: ThinkingLevel,
-    http: HttpClient,
+    transport: Transport,
 ) -> AssistantMessageEventStream {
-    let stream = AssistantMessageEventStream::new();
+    let mut stream = AssistantMessageEventStream::new();
     let producer = stream.clone();
+    let mut options = options;
+    let token = options
+        .cancel
+        .as_ref()
+        .map(|t| t.child_token())
+        .unwrap_or_default();
+    stream.cancel_on_drop(token.clone());
+    options.cancel = Some(token);
     tokio::spawn(async move {
-        run_stream(producer.clone(), model, context, options, reasoning, http).await;
+        run_stream(
+            producer.clone(),
+            model,
+            context,
+            options,
+            reasoning,
+            transport,
+        )
+        .await;
         producer.end();
     });
     stream
@@ -219,10 +240,12 @@ async fn run_stream(
     context: Context,
     options: StreamOptions,
     reasoning: ThinkingLevel,
-    http: HttpClient,
+    transport: Transport,
 ) {
-    if let Err(err) =
-        run_stream_inner(&producer, &model, &context, &options, &reasoning, &http).await
+    if let Err(err) = run_stream_inner(
+        &producer, &model, &context, &options, &reasoning, &transport,
+    )
+    .await
     {
         producer.push(error_message(API_NAME, &model, None, err));
     }
@@ -234,7 +257,7 @@ async fn run_stream_inner(
     context: &Context,
     options: &StreamOptions,
     reasoning: &ThinkingLevel,
-    http: &HttpClient,
+    transport: &Transport,
 ) -> Result<(), AssistantError> {
     if let Some(token) = options.cancel.as_ref()
         && token.is_cancelled()
@@ -276,9 +299,9 @@ async fn run_stream_inner(
         .clone()
         .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let mut client = Client::with_http_client(
-        base_url_opt,
-        credential.key,
-        http.get_or_init(reqwest::Client::new).clone(),
+        base_url_opt.as_deref().map(super::websocket::http_url),
+        credential.key.clone(),
+        transport.http.get_or_init(reqwest::Client::new).clone(),
     );
 
     // Forward session_id as session-correlation headers when the
@@ -292,22 +315,32 @@ async fn run_stream_inner(
         }
     }
 
-    let request = build_request(model, context, options, reasoning);
+    let mut request = build_request(model, context, options, reasoning);
 
-    if let Some(cb) = options.on_payload.as_ref() {
-        match serde_json::to_value(&request) {
-            Ok(body) => cb.call(&body),
-            Err(err) => tracing::warn!("on_payload serialization failed: {err}"),
-        }
-    }
-
-    let mut state = StreamState::new_with_tier(
+    let state = StreamState::new_with_tier(
         API_NAME,
         model,
         request.service_tier.clone(),
         responses_cost_multiplier,
         credential.account.clone(),
     );
+    let mut state = match transport
+        .try_websocket(
+            &client,
+            model,
+            options,
+            &credential,
+            &mut request,
+            state,
+            producer,
+            false,
+        )
+        .await
+    {
+        Some(state) => state,
+        None => return Ok(()),
+    };
+    super::websocket::notify_payload(options, &request);
     let mut sse =
         match select_cancel(options.cancel.as_ref(), client.responses_stream(request)).await {
             SelectOutcome::Ready(Ok(sse)) => sse,
@@ -2046,6 +2079,9 @@ pub(super) fn finalize_usage(
 
 #[cfg(test)]
 mod tests {
+    mod websocket_tests {
+        include!("responses/websocket_tests.rs");
+    }
     use super::*;
     use crate::registry::InputModality;
     use crate::types::{

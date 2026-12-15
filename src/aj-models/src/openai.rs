@@ -14,3 +14,5 @@ pub mod responses;
 pub use codex::OpenAiCodexResponsesProvider;
 pub use provider::OpenAiCompletionsProvider;
 pub use responses::OpenAiResponsesProvider;
+
+mod websocket;

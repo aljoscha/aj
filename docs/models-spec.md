@@ -135,10 +135,33 @@ Codex adapter also uses it in the backend's `session_id` affinity header, while
 keeping `x-client-request-id` agent-specific. Other providers retain their
 existing cache behavior. A key never substitutes for matching prompt content.
 
+Every user thread, including the first, gets `<session>:thread:<thread-id>`
+when its first action commits. Resuming the same thread reconstructs the same
+key. A fork gets its own. A child appends `:sub:<agent-id>`. Identities longer
+than 64 bytes use their SHA-256 hex digest to fit the Responses limit.
+
 Compatible inherited children can share the parent's routing while retaining
 separate identities, task ownership and accounting. Fresh children and Oracle
 use their own routing. No provider-side conversation identifier is reused to
 resume another agent's work.
+
+### 1.6 Responses transport
+
+Agents prefer WebSockets on the native OpenAI and Codex Responses endpoints.
+Other HTTP endpoints continue to use SSE. A custom Responses endpoint can opt
+in with a `wss://` base URL (`ws://` for local tests). Set
+`AJ_OPENAI_TRANSPORT=http` to force SSE. One-shot calls, including compaction
+summaries, always use HTTP.
+
+A connection belongs to one agent, never to the prompt-cache key. AJ sends
+the full input on a new connection. It sends a previous response ID and only
+the new input when the request extends the last successful response with
+unchanged settings. There is no persisted connection state.
+
+A failed upgrade selects SSE for that agent session. A missing previous
+response can be retried once with full input before streaming begins.
+Interrupting a stream discards the connection. The transport does not
+replay partial output. Normal inference retry rules apply.
 
 ## 2. User-defined models
 

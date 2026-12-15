@@ -60,27 +60,19 @@ use crate::settings::ConfigLayers;
 /// turn reads those from the effective config itself, so a settings
 /// change cannot leave a stale copy behind here.
 ///
-/// One of these belongs to exactly one session. A process serving
-/// several live sessions resolves its process-wide defaults per session
-/// (see [`SessionCore::build`]), because the fields below are mutated
-/// per session: the log stamps `session_id` on it, and a resume
-/// overwrites the whole model bundle from the log's entries. A shared
-/// snapshot would cross-contaminate prompt-cache keys and model
-/// selection between sessions.
-///
-/// [`SessionCore::build`]: crate::session::SessionCore::build
+/// Each user thread has its own snapshot. Model choices and cache
+/// identities must not bleed across threads, even in one session.
 #[derive(Clone)]
 pub struct RunConfigSnapshot {
     pub main: ModelConfig,
     pub oracle: ModelConfig,
     /// Provider-local choices shared by every model in this session.
     pub accounts: crate::model::SessionAccounts,
-    /// Stable prompt-cache key, stamped when the session log is opened and
+    /// Thread identity, available after the first commit and
     /// restored to each turn's stream options after any model-bundle rebuild.
     pub session_id: Option<String>,
-    /// Where the session's background tasks write their files, stamped
-    /// with `session_id` from the session's store. `None` before that:
-    /// commands then write to the temp directory.
+    /// Where the session's background tasks write their files. Before opening the store,
+    /// commands write to the temp directory.
     pub tasks_dir: Option<PathBuf>,
 }
 
@@ -119,6 +111,12 @@ impl ModelConfig {
 }
 
 impl RunConfigSnapshot {
+    pub(crate) fn set_thread_identity(&mut self, identity: Option<String>) {
+        self.main.stream_options.session_id.clone_from(&identity);
+        self.oracle.stream_options.session_id.clone_from(&identity);
+        self.session_id = identity;
+    }
+
     /// Set one session preference while keeping model-specific resolution in providers.
     pub fn set_speed(&mut self, speed: Option<Speed>) {
         for model in [&mut self.main, &mut self.oracle] {
@@ -863,20 +861,14 @@ pub fn prepare_log(
         }
     }
 
-    // Stamp the session's stable prompt-cache key onto the run config
-    // now that the log exists. We do it after the restore block above:
-    // a resume rebuilds `stream_options` from registry defaults (which
-    // carry no cache key), so stamping earlier would be undone here.
-    // `session_id` is the durable source the per-turn apply re-stamps
-    // from after a mid-session model swap; the direct `stream_options`
-    // stamp covers the initial agent build, which reads
-    // these options without going through the per-turn apply.
+    // Restoring settings can replace the whole model bundle. Stamp the
+    // selected thread afterwards. A draft has no identity until first input.
     {
         let mut cfg = run_config.lock().expect("run config mutex poisoned");
-        let session_id = log.session_id().to_string();
-        cfg.main.stream_options.session_id = Some(session_id.clone());
-        cfg.oracle.stream_options.session_id = Some(session_id.clone());
-        cfg.session_id = Some(session_id);
+        cfg.set_thread_identity(
+            log.current_branch_id()
+                .map(|id| aj_agent::thread_session_id(log.session_id(), id)),
+        );
         cfg.tasks_dir = Some(persistence.tasks_dir());
     }
 
@@ -1509,13 +1501,8 @@ mod tests {
         );
     }
 
-    /// `prepare_log` stamps the opened log's id onto the run config as
-    /// the session's prompt-cache key. The initial resolve runs before
-    /// a log exists, so the field starts empty and is filled here; the
-    /// stamp lands on both the durable `session_id` and the
-    /// `stream_options` the agent build reads directly.
     #[test]
-    fn prepare_log_stamps_session_id_onto_run_config() {
+    fn a_draft_has_no_thread_identity_before_its_first_commit() {
         let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
         let args = Args::parse_from(["aj", "--scripted", "streaming-text"]);
@@ -1542,13 +1529,11 @@ mod tests {
         )
         .expect("prepare log");
 
-        let session_id = prepared.log.session_id().to_string();
+        assert!(prepared.log.current_branch_id().is_none());
         let cfg = run_config.lock().expect("run config mutex poisoned");
-        assert_eq!(cfg.session_id.as_deref(), Some(session_id.as_str()));
-        assert_eq!(
-            cfg.main.stream_options.session_id.as_deref(),
-            Some(session_id.as_str())
-        );
+        assert!(cfg.session_id.is_none());
+        assert!(cfg.main.stream_options.session_id.is_none());
+        assert!(cfg.oracle.stream_options.session_id.is_none());
     }
 
     /// The CLI value outranks config and `off` means no reasoning request,

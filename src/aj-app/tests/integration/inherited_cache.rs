@@ -229,8 +229,6 @@ async fn exercise(api: &str, code_mode: bool, inherit: bool) {
         None,
     )
     .unwrap();
-    let parent_id = core.session_id.clone();
-    let child_id = format!("{parent_id}:sub:1");
     core.agent
         .lock()
         .await
@@ -243,6 +241,9 @@ async fn exercise(api: &str, code_mode: bool, inherit: bool) {
         .prompt("Delegate the check.".into(), CancellationToken::new())
         .await
         .unwrap();
+    let thread = core.log.lock().await.current_branch_id().unwrap();
+    let parent_id = format!("{}:thread:{thread}", core.session_id);
+    let child_id = format!("{parent_id}:sub:1");
     let requests = server.await.unwrap();
     let parent = &requests[1].1;
     let child = &requests[2].1;

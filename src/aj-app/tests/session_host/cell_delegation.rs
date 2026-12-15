@@ -487,7 +487,7 @@ async fn cancelling_a_restored_parent_ends_its_assignments_before_it_stops() {
     let parent = next(&mut requests).await;
     assert_ne!(
         parent.cache_key,
-        Some(format!("{session}:sub:1")),
+        Some(again.child_key(session, 1)),
         "Continue resumes Main, not the killed child"
     );
     parent.answer(finalized_text_message("continued after cancellation"));
@@ -574,7 +574,7 @@ async fn yielded_cell_inherits_its_original_spawning_context() {
     client.pump_until_idle().await;
     release.notify_one();
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(harness.child_key(&session, 1)));
     let text = said(&child).join("\n");
     assert!(text.contains("Original constraint"));
     assert!(!text.contains("Later parent"), "{text}");
@@ -652,7 +652,7 @@ async fn inherited_child_can_collect_its_own_code_mode_cell() {
         "yield_control(); text('child cell result');",
     ));
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(harness.child_key(&session, 1)));
     let (_, opened) = result_of(&entries(&harness, &session), "child-exec");
     let cell = opened.split("cell ID ").nth(1).expect("yielded child cell");
     let cell: String = cell
@@ -691,7 +691,7 @@ async fn inherited_child_can_collect_its_own_code_mode_cell() {
                 _ = client.pump_until_idle() => break,
                 request = requests.recv() => {
                     let request = request.expect("provider request");
-                    assert_eq!(request.cache_key.as_deref(), Some(session.as_str()));
+                    assert_eq!(request.cache_key.as_deref(), Some(harness.main_key(&session).as_str()));
                     parent_answers += 1;
                     assert_eq!(parent_answers, 1);
                     request.answer(finalized_text_message("Done."));

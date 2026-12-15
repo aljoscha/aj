@@ -5,6 +5,9 @@ use futures::{Stream, StreamExt};
 use reqwest::{Client as ReqwestClient, StatusCode};
 use thiserror::Error;
 
+mod websocket;
+pub use websocket::ResponsesConnection;
+
 use crate::types::chat_completions::{
     CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
 };

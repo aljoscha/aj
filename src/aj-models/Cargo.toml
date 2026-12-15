@@ -35,6 +35,7 @@ tracing.workspace = true
 test-support = []
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 # Integration tests in `tests/roundtrip/` re-use the live SDK shapes
 # directly so the round-trip fixtures stay in sync with the wire.
 anthropic-sdk = { path = "../anthropic-sdk" }

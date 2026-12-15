@@ -381,9 +381,7 @@ impl SessionCore {
                 session_id: session_id.clone(),
             },
         };
-        // Wrapped up front because the steps below share it: `prepare_log`
-        // stamps the session's prompt-cache key onto it, and the turn
-        // driver reads it at every turn start.
+        // The initial agent and each turn read this thread's settings.
         let run_config = Arc::new(StdMutex::new(run_config));
 
         // Resolve and settle the log and, on a resume with restoration
@@ -465,6 +463,20 @@ impl SessionCore {
             journal.store(),
             task_registry.clone(),
         );
+        if journal.id().is_none() {
+            let journal = journal.clone();
+            let session_id = session_id.clone();
+            let run_config = Arc::clone(&run_config);
+            agent.defer_session_id(move || {
+                let thread = journal.id().expect("input commits before inference");
+                let key = aj_agent::thread_session_id(&session_id, thread);
+                run_config
+                    .lock()
+                    .expect("run config mutex poisoned")
+                    .set_thread_identity(Some(key.clone()));
+                key
+            });
+        }
         agent.set_sub_agent_ids(sub_agent_ids.clone());
         agent.set_session_env(session_env.unwrap_or_default());
         // The settled main agent's transcript and Code Mode values.
@@ -553,6 +565,11 @@ impl SessionCore {
                 &run_config.lock().expect("run config mutex poisoned"),
             ),
         };
+        let thread = journal.id().expect("a bound branch has a stored thread");
+        run_config
+            .lock()
+            .expect("run config mutex poisoned")
+            .set_thread_identity(Some(aj_agent::thread_session_id(&session_id, thread)));
         let AgentParts {
             tools,
             env,

@@ -36,6 +36,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 aj-tools = { path = "../aj-tools/", features = ["testing"] }
+futures = { workspace = true }
+tokio-tungstenite = { workspace = true }
 # Tests signal the detached background commands they start.
 nix = { workspace = true }
 tempfile = { workspace = true }

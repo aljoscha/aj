@@ -184,10 +184,10 @@ async fn a_finished_sub_agent_is_prompted_after_a_reopen() {
         inference.context.system_prompt.as_deref(),
         Some(system_prompt.as_str())
     );
-    assert_eq!(inference.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(inference.cache_key, Some(revived.child_key(&session, 1)));
     assert_eq!(
         inference.prompt_cache_key.as_deref(),
-        Some(session.as_str())
+        Some(revived.main_key(&session).as_str())
     );
     let tools: Vec<_> = inference
         .context
@@ -347,7 +347,7 @@ async fn a_sub_agent_stays_promptable_on_its_owner_after_an_independent_fork() {
     .await;
     let mut fork_client = Client::attach_branch(&revived.host, &fork).await;
     let own = next(&mut requests).await;
-    assert_ne!(own.cache_key, Some(format!("{session}:sub:1")));
+    assert_ne!(own.cache_key, Some(revived.child_key(&session, 1)));
     own.answer(finalized_text_message("independent fork ready"));
     fork_client.pump_until_idle().await;
 
@@ -579,7 +579,9 @@ async fn background_run() -> (Harness, String, Inference) {
     // The parent's next inference and the sub-agent's first, in either
     // order. The parent's turn ends and the sub-agent's stays open.
     let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let parents = |inference: &Inference| inference.cache_key.as_deref() == Some(session.as_str());
+    let parent_key = harness.main_key(&session);
+    let parents =
+        |inference: &Inference| inference.cache_key.as_deref() == Some(parent_key.as_str());
     let (parent, running) = if parents(&first) {
         (first, second)
     } else {
@@ -641,7 +643,7 @@ async fn a_background_run_resumes_uncommitted_work_and_reports_once() {
         command(&again, &session, Command::Continue).await;
         {
             let child = next(&mut requests).await;
-            assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+            assert_eq!(child.cache_key, Some(again.child_key(&session, 1)));
             assert!(said(&child).contains(&"look into it".to_owned()));
             assert!(
                 requests.try_recv().is_err(),
@@ -650,7 +652,7 @@ async fn a_background_run_resumes_uncommitted_work_and_reports_once() {
             child.answer(finalized_text_message("finished checklist"));
         }
         let parent = next(&mut requests).await;
-        assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+        assert_ne!(parent.cache_key, Some(again.child_key(&session, 1)));
         assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
         assert_eq!(
             said(&parent)
@@ -814,7 +816,7 @@ async fn a_foreground_assignment_survives_restart_and_reports_before_parent_infe
             resume(&again, &session, 1, "carry on").await;
         }
         let child = next(&mut requests).await;
-        assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(child.cache_key, Some(again.child_key(&session, 1)));
         assert!(said(&child).contains(&"look into it".to_owned()));
         if stopped {
             assert!(
@@ -834,7 +836,7 @@ async fn a_foreground_assignment_survives_restart_and_reports_before_parent_infe
                 .any(|text| text.contains("assignment remains outstanding")),
             "the completed child must not leave a stale recovery notification"
         );
-        assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+        assert_ne!(parent.cache_key, Some(again.child_key(&session, 1)));
         assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
         assert_eq!(
             said(&parent)
@@ -886,7 +888,7 @@ async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
     let handles = revived.host.local_handles(&session).await.unwrap();
     command(&revived, &session, Command::Continue).await;
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(revived.child_key(&session, 1)));
     revived.persistence.refuse_sqlite_pending_writes();
     child.answer(finalized_text_message("durable direct evidence"));
     eventually("the report transaction to fail", || {
@@ -921,7 +923,7 @@ async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
     assert!(requests.try_recv().is_err(), "opening starts no inference");
     command(&again, &session, Command::Continue).await;
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(again.child_key(&session, 1)));
     assert!(
         requests.try_recv().is_err(),
         "parent still waits for a committed report"
@@ -929,7 +931,7 @@ async fn a_restored_direct_report_must_commit_before_the_parent_can_infer() {
     child.answer(finalized_text_message("durable direct evidence"));
     let parent = next(&mut requests).await;
     assert_eq!(stored_count(&again, &session, "sub_agent_end"), 1);
-    assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+    assert_ne!(parent.cache_key, Some(again.child_key(&session, 1)));
     assert_eq!(
         said(&parent)
             .iter()
@@ -1329,7 +1331,7 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
 
     // Both sub-agents' first inferences, told apart by their cache keys.
     let (one, other) = (next(&mut requests).await, next(&mut requests).await);
-    let of = |n: usize| Some(format!("{session}:sub:{n}"));
+    let of = |n: usize| Some(harness.child_key(&session, n));
     let (first, second) = if one.cache_key == of(1) {
         (one, other)
     } else {
@@ -1626,7 +1628,7 @@ async fn continue_recovers_a_spawn_before_its_first_prompt() {
         command(&revived, &session, Command::Continue).await;
         let first = next(&mut requests).await;
         let second = next(&mut requests).await;
-        let (child, parent) = if first.cache_key == Some(format!("{session}:sub:1")) {
+        let (child, parent) = if first.cache_key == Some(revived.child_key(&session, 1)) {
             (first, second)
         } else {
             (second, first)
@@ -1803,7 +1805,7 @@ async fn opening_a_fork_does_not_move_the_original_foreground_assignment() {
     .await;
     let mut fork_client = Client::attach_branch(&revived.host, &fork).await;
     let own = next(&mut requests).await;
-    assert_ne!(own.cache_key, Some(format!("{session}:sub:1")));
+    assert_ne!(own.cache_key, Some(revived.child_key(&session, 1)));
     own.answer(finalized_text_message("independent fork ready"));
     fork_client.pump_until_idle().await;
 
@@ -1819,7 +1821,7 @@ async fn opening_a_fork_does_not_move_the_original_foreground_assignment() {
     assert!(requests.try_recv().is_err());
     command(&revived, &session, Command::Continue).await;
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(revived.child_key(&session, 1)));
     child.answer(finalized_text_message("thread report"));
     let parent = next(&mut requests).await;
     assert!(
@@ -1843,7 +1845,7 @@ async fn a_failed_turn_whose_run_end_was_not_saved_is_an_interrupted_turn() {
     let handles = revived.host.local_handles(&session).await.unwrap();
     command(&revived, &session, Command::Continue).await;
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(revived.child_key(&session, 1)));
     revived.persistence.refuse_sqlite_pending_writes();
     let mut failed = finalized_text_message("partial");
     failed.stop_reason = StopReason::Error;
@@ -1865,7 +1867,7 @@ async fn a_failed_turn_whose_run_end_was_not_saved_is_an_interrupted_turn() {
     assert_eq!(stored_count(&again, &session, "sub_agent_end"), 0);
     command(&again, &session, Command::Continue).await;
     let child = next(&mut requests).await;
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(again.child_key(&session, 1)));
     again.host.shutdown().await;
 }
 
@@ -1889,7 +1891,7 @@ async fn an_interrupted_background_assignment_can_be_killed_without_resuming_it(
     )
     .await;
     let parent = next(&mut requests).await;
-    assert_ne!(parent.cache_key, Some(format!("{session}:sub:1")));
+    assert_ne!(parent.cache_key, Some(revived.child_key(&session, 1)));
     assert!(
         said(&parent)
             .iter()
@@ -1982,11 +1984,11 @@ async fn fork_turns_freezes_context_and_reconstructs_it_after_reopen() {
         expected.push(Message::Assistant(spawning.clone()));
         parent.answer(spawning);
         let child = next(&mut requests).await;
-        assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(child.cache_key, Some(harness.child_key(&session, 1)));
         let routing = if inherit {
-            session.clone()
+            harness.main_key(&session)
         } else {
-            format!("{session}:sub:1")
+            harness.child_key(&session, 1)
         };
         assert_eq!(child.prompt_cache_key.as_deref(), Some(routing.as_str()));
         if inherit {
@@ -2087,7 +2089,7 @@ async fn inherited_children_compact_locally_on_threshold_and_overflow() {
             child.answer(error);
         }
         let summary = next(&mut requests).await;
-        assert_eq!(summary.cache_key, Some(format!("{session}:sub:1")));
+        assert_eq!(summary.cache_key, Some(harness.child_key(&session, 1)));
         assert_eq!(
             summary.context.system_prompt.as_deref(),
             Some(aj_session::compaction::SUMMARIZATION_SYSTEM_PROMPT)
@@ -2256,7 +2258,8 @@ async fn a_background_child_reports_a_repeated_overflow_without_retrying_again()
     ));
     let first = next(&mut requests).await;
     let second = next(&mut requests).await;
-    let (parent, child) = if first.cache_key.as_deref() == Some(session.as_str()) {
+    let (parent, child) = if first.cache_key.as_deref() == Some(harness.main_key(&session).as_str())
+    {
         (first, second)
     } else {
         (second, first)
@@ -2279,7 +2282,7 @@ async fn a_background_child_reports_a_repeated_overflow_without_retrying_again()
     );
     summary.answer(finalized_text_message("Evidence summarized."));
     let retry = next(&mut requests).await;
-    assert_eq!(retry.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(retry.cache_key, Some(harness.child_key(&session, 1)));
     assert!(
         said(&retry)
             .iter()
@@ -2289,7 +2292,7 @@ async fn a_background_child_reports_a_repeated_overflow_without_retrying_again()
     let report = next(&mut requests).await;
     assert_eq!(
         report.cache_key.as_deref(),
-        Some(session.as_str()),
+        Some(harness.main_key(&session).as_str()),
         "the child must not infer a third time"
     );
     assert!(
@@ -2398,7 +2401,10 @@ async fn child_model_overrides_and_incompatible_reopen_do_not_share_parent_cache
         serde_json::json!({"task":"Check."}),
     ));
     let child = next(&mut requests).await;
-    assert_eq!(child.prompt_cache_key.as_deref(), Some(session.as_str()));
+    assert_eq!(
+        child.prompt_cache_key.as_deref(),
+        Some(harness.main_key(&session).as_str())
+    );
     child.answer(finalized_text_message("Checked."));
     next(&mut requests)
         .await
@@ -2408,7 +2414,7 @@ async fn child_model_overrides_and_incompatible_reopen_do_not_share_parent_cache
         let mut bundle = handles.run_config.lock().unwrap().main.clone();
         Arc::make_mut(&mut bundle.model_info).id = "another-model".into();
         // A bundle swap must not accidentally carry an earlier routing hint.
-        bundle.stream_options.prompt_cache_key = Some(session.clone());
+        bundle.stream_options.prompt_cache_key = Some(harness.main_key(&session));
         handles.sub_overrides.lock().unwrap().insert(
             1,
             aj_app::session::SubAgentOverrides {
@@ -2424,7 +2430,10 @@ async fn child_model_overrides_and_incompatible_reopen_do_not_share_parent_cache
     }
     resume(&harness, &session, 1, "Use the new model.").await;
     let changed = next(&mut requests).await;
-    assert_eq!(changed.prompt_cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        changed.prompt_cache_key,
+        Some(harness.child_key(&session, 1))
+    );
     assert!(
         changed
             .context
@@ -2451,7 +2460,10 @@ async fn child_model_overrides_and_incompatible_reopen_do_not_share_parent_cache
     )
     .await;
     let reopened = next(&mut requests).await;
-    assert_eq!(reopened.prompt_cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(
+        reopened.prompt_cache_key,
+        Some(revived.child_key(&session, 1))
+    );
     assert!(
         said(&reopened).contains(&"Delegate.".to_owned()),
         "incompatibility changes cache routing, not inherited history"

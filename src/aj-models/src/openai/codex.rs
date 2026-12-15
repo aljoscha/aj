@@ -43,9 +43,10 @@ use openai_sdk::types::responses::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::websocket::Transport;
 use crate::cancel::{SelectOutcome, select_cancel};
 use crate::oauth::openai::extract_account_id;
-use crate::provider::{HttpClient, Provider};
+use crate::provider::Provider;
 use crate::registry::{ModelInfo, validate_thinking_level};
 use crate::streaming::{AssistantMessageEvent, AssistantMessageEventStream};
 use crate::transform::transform_messages;
@@ -84,8 +85,6 @@ pub(super) const CODEX_COST_MULTIPLIER: CostMultiplierFn = codex_cost_multiplier
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
 /// Required `OpenAI-Beta` header value for the SSE Codex endpoint.
-/// The WebSocket transport uses a different beta tag
-/// and is explicitly out of scope.
 const OPENAI_BETA: &str = "responses=experimental";
 
 /// Originator identifier sent on every Codex request. Matches the
@@ -95,10 +94,14 @@ const ORIGINATOR: &str = "aj";
 /// Provider with a reusable HTTP transport for the Codex Responses API.
 #[derive(Default)]
 pub struct OpenAiCodexResponsesProvider {
-    http: HttpClient,
+    transport: Transport,
 }
 
 impl Provider for OpenAiCodexResponsesProvider {
+    fn inference_session(&self) -> Option<Box<dyn crate::provider::InferenceSession>> {
+        Some(self.transport.session(spawn_stream))
+    }
+
     fn supports_freeform_tools(&self) -> bool {
         true
     }
@@ -114,7 +117,7 @@ impl Provider for OpenAiCodexResponsesProvider {
             context.clone(),
             options.clone(),
             ThinkingLevel::Off,
-            HttpClient::clone(&self.http),
+            self.transport.clone(),
         )
     }
 
@@ -129,7 +132,7 @@ impl Provider for OpenAiCodexResponsesProvider {
             context.clone(),
             options.base.clone(),
             options.reasoning.clone(),
-            HttpClient::clone(&self.http),
+            self.transport.clone(),
         )
     }
 }
@@ -143,12 +146,28 @@ fn spawn_stream(
     context: Context,
     options: StreamOptions,
     reasoning: ThinkingLevel,
-    http: HttpClient,
+    transport: Transport,
 ) -> AssistantMessageEventStream {
-    let stream = AssistantMessageEventStream::new();
+    let mut stream = AssistantMessageEventStream::new();
     let producer = stream.clone();
+    let mut options = options;
+    let token = options
+        .cancel
+        .as_ref()
+        .map(|t| t.child_token())
+        .unwrap_or_default();
+    stream.cancel_on_drop(token.clone());
+    options.cancel = Some(token);
     tokio::spawn(async move {
-        run_stream(producer.clone(), model, context, options, reasoning, http).await;
+        run_stream(
+            producer.clone(),
+            model,
+            context,
+            options,
+            reasoning,
+            transport,
+        )
+        .await;
         producer.end();
     });
     stream
@@ -160,10 +179,12 @@ async fn run_stream(
     context: Context,
     options: StreamOptions,
     reasoning: ThinkingLevel,
-    http: HttpClient,
+    transport: Transport,
 ) {
-    if let Err(err) =
-        run_stream_inner(&producer, &model, &context, &options, &reasoning, &http).await
+    if let Err(err) = run_stream_inner(
+        &producer, &model, &context, &options, &reasoning, &transport,
+    )
+    .await
     {
         producer.push(error_message(API_NAME, &model, None, err));
     }
@@ -175,7 +196,7 @@ async fn run_stream_inner(
     context: &Context,
     options: &StreamOptions,
     reasoning: &ThinkingLevel,
-    http: &HttpClient,
+    transport: &Transport,
 ) -> Result<(), AssistantError> {
     if let Some(token) = options.cancel.as_ref()
         && token.is_cancelled()
@@ -234,9 +255,9 @@ async fn run_stream_inner(
     };
 
     let mut client = Client::with_http_client(
-        Some(base_url),
+        Some(super::websocket::http_url(&base_url)),
         credential.key.clone(),
-        http.get_or_init(reqwest::Client::new).clone(),
+        transport.http.get_or_init(reqwest::Client::new).clone(),
     )
     .with_extra_header("chatgpt-account-id", account_id)
     .with_extra_header("originator", ORIGINATOR)
@@ -252,22 +273,32 @@ async fn run_stream_inner(
         client = client.with_extra_header("x-client-request-id", sid);
     }
 
-    let request = build_request(model, context, options, reasoning);
+    let mut request = build_request(model, context, options, reasoning);
 
-    if let Some(cb) = options.on_payload.as_ref() {
-        match serde_json::to_value(&request) {
-            Ok(body) => cb.call(&body),
-            Err(err) => tracing::warn!("on_payload serialization failed: {err}"),
-        }
-    }
-
-    let mut state = StreamState::new_with_tier(
+    let state = StreamState::new_with_tier(
         API_NAME,
         model,
         request.service_tier.clone(),
         CODEX_COST_MULTIPLIER,
         credential.account.clone(),
     );
+    let mut state = match transport
+        .try_websocket(
+            &client,
+            model,
+            options,
+            &credential,
+            &mut request,
+            state,
+            producer,
+            true,
+        )
+        .await
+    {
+        Some(state) => state,
+        None => return Ok(()),
+    };
+    super::websocket::notify_payload(options, &request);
     let mut sse = match select_cancel(
         options.cancel.as_ref(),
         client.codex_responses_stream(request),
@@ -341,7 +372,7 @@ fn user_agent() -> String {
 
 /// Overlay the Codex-specific friendly 429 message on the
 /// shared OpenAI client-error classifier.
-fn classify_codex_client_error(err: &ClientError) -> AssistantError {
+pub(super) fn classify_codex_client_error(err: &ClientError) -> AssistantError {
     classify_client_error_with(err, |code, r#type, http_status, message| {
         friendly_codex_message(code, r#type, http_status, message)
             .unwrap_or_else(|| message.to_string())
@@ -469,7 +500,7 @@ fn format_friendly_message(plan_type: Option<&str>, mins: Option<u64>) -> String
 ///
 /// Terminal recognition deliberately stays in the shared [`StreamState`].
 /// This function translates wire dialect only.
-fn normalize_codex_event(ev: ResponseStreamEvent) -> ResponseStreamEvent {
+pub(super) fn normalize_codex_event(ev: ResponseStreamEvent) -> ResponseStreamEvent {
     match ev {
         ResponseStreamEvent::Other(value) => {
             // Catch the legacy `response.done` shape (older event name

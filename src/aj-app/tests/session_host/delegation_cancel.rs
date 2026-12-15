@@ -292,7 +292,9 @@ async fn a_cancel_leaves_a_background_sub_agent_running() {
     // The parent's next inference and the sub-agent's first, in either
     // order. Both stay open.
     let (first, second) = (next(&mut requests).await, next(&mut requests).await);
-    let parents = |inference: &Inference| inference.cache_key.as_deref() == Some(session.as_str());
+    let parent_key = harness.main_key(&session);
+    let parents =
+        |inference: &Inference| inference.cache_key.as_deref() == Some(parent_key.as_str());
     let child = if parents(&first) { second } else { first };
 
     command(&harness, &session, MAIN_CANCEL).await;
@@ -339,7 +341,7 @@ async fn a_run_its_parents_turn_dropped_is_closed_when_the_turn_is_joined() {
         next(&mut requests).await.answer(batch);
         let (first, second) = (next(&mut requests).await, next(&mut requests).await);
         let (run, pid_file) = endless(&scratch, "call-run");
-        let first_id = if first.cache_key == Some(format!("{session}:sub:1")) {
+        let first_id = if first.cache_key == Some(harness.child_key(&session, 1)) {
             1
         } else {
             2

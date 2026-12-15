@@ -69,7 +69,7 @@ async fn runtime_presentation_survives_reopen_resume_and_compaction() {
     // through a different builder handoff from the host's resume path.
     resume(&h, &session, 1, "read the notice").await;
     let live_child = next(&mut requests).await;
-    assert_eq!(live_child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(live_child.cache_key, Some(h.child_key(&session, 1)));
     assert_presented(&live_child);
     live_child.answer(finalized_text_message("live child read the notice"));
     client.pump_until_idle().await;
@@ -115,7 +115,7 @@ async fn runtime_presentation_survives_reopen_resume_and_compaction() {
         !Arc::ptr_eq(&original_child, &handles.registry.get(1).unwrap()),
         "the reopened host must rebuild the child"
     );
-    assert_eq!(child.cache_key, Some(format!("{session}:sub:1")));
+    assert_eq!(child.cache_key, Some(revived.child_key(&session, 1)));
     let text = said(&child).join("\n");
     for prior in [
         "original child task",

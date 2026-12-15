@@ -27,6 +27,17 @@ use crate::types::{
 /// No credentials, endpoint headers or request options belong on this client.
 pub(crate) type HttpClient = Arc<OnceLock<reqwest::Client>>;
 
+/// Private to one conversation. Callers always supply the complete context,
+/// even when a transport can continue a previous response incrementally.
+pub trait InferenceSession: Send + Sync {
+    fn stream_simple(
+        &mut self,
+        model: &ModelInfo,
+        context: &Context,
+        options: &SimpleStreamOptions,
+    ) -> AssistantMessageEventStream;
+}
+
 /// A provider knows how to stream inference for a specific API type.
 ///
 /// Each variant of [`ModelInfo::api`] (e.g. `"anthropic-messages"`,
@@ -38,6 +49,11 @@ pub(crate) type HttpClient = Arc<OnceLock<reqwest::Client>>;
 /// [`AssistantMessageEvent`]s onto the returned
 /// [`AssistantMessageEventStream`].
 pub trait Provider: Send + Sync {
+    /// Stateless transports use the provider directly.
+    fn inference_session(&self) -> Option<Box<dyn InferenceSession>> {
+        None
+    }
+
     /// Whether this adapter accepts grammar-constrained raw tool definitions.
     /// Tool owners supply JSON fallbacks when unsupported. Wrappers should
     /// delegate this capability to the provider that handles their requests.
