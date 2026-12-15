@@ -4,12 +4,12 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// What every root's name starts with. `scripts/check-test-scratch.sh`
-/// allows this prefix followed by six alphanumeric characters.
+/// The scratch guard recognizes this prefix followed by six lowercase hex digits.
 const PREFIX: &str = "aj-task-lifetime-";
 
 /// The file in a root that its process holds locked for as long as it lives.
 const OWNER: &str = ".owner";
+const STARTING: &str = ".starting";
 
 /// This test process's scratch root: a directory under the temp directory
 /// that nothing removes while the process lives, so work that outlives its
@@ -30,6 +30,12 @@ pub fn process_lifetime_root() -> &'static Path {
 }
 
 fn create(temp: &Path) -> (PathBuf, File) {
+    let (root, owner) = start(temp);
+    publish(&root, &owner);
+    (root, owner)
+}
+
+fn start(temp: &Path) -> (PathBuf, File) {
     loop {
         let name = format!("{PREFIX}{:06x}", rand::random::<u32>() & 0x00ff_ffff);
         let root = temp.join(name);
@@ -38,10 +44,16 @@ fn create(temp: &Path) -> (PathBuf, File) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => panic!("create the scratch root {}: {error}", root.display()),
         }
-        let owner = File::create_new(root.join(OWNER)).expect("create the scratch root's lock");
-        owner.lock().expect("lock the scratch root");
+        let owner = File::create_new(root.join(STARTING)).expect("create the scratch root's lock");
         return (root, owner);
     }
+}
+
+// A collector must never see an unlocked owner until the process exits.
+// Renaming the file preserves the lock on the open handle.
+fn publish(root: &Path, owner: &File) {
+    owner.lock().expect("lock the scratch root");
+    std::fs::rename(root.join(STARTING), root.join(OWNER)).expect("publish the scratch root");
 }
 
 /// Remove every root in `temp` whose process has ended.
@@ -56,11 +68,21 @@ fn remove_abandoned(temp: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(PREFIX) {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
+            continue;
+        };
+        if id.len() != 6 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             continue;
         }
         let root = entry.path();
-        let Ok(owner) = File::open(root.join(OWNER)) else {
+        let marker = root.join(OWNER);
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !marker.symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let Ok(owner) = File::open(marker) else {
             continue;
         };
         // The lock is held across the removal, so no other process removes
@@ -76,6 +98,20 @@ fn remove_abandoned(temp: &Path) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn collection_during_startup_cannot_remove_the_new_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (root, owner) = start(temp.path());
+        remove_abandoned(temp.path());
+        publish(&root, &owner);
+        remove_abandoned(temp.path());
+        assert!(root.join(OWNER).is_file());
+
+        drop(owner);
+        remove_abandoned(temp.path());
+        assert!(!root.exists());
+    }
+
     /// Only a root whose owner file exists and is unlocked is removed.
     #[test]
     fn only_a_root_whose_process_has_ended_is_removed() {
@@ -84,9 +120,10 @@ mod tests {
         let (abandoned, held) = create(temp.path());
         std::fs::write(abandoned.join("left-behind"), "x").unwrap();
         drop(held);
-        let starting = temp.path().join(format!("{PREFIX}starting"));
-        std::fs::create_dir(&starting).unwrap();
-        let other = temp.path().join("aj-other");
+        let (starting, pending) = start(temp.path());
+        drop(pending);
+        std::fs::remove_file(starting.join(STARTING)).unwrap();
+        let other = temp.path().join(format!("{PREFIX}not-a-root"));
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join(OWNER), "").unwrap();
 
