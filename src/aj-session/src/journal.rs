@@ -6,7 +6,7 @@
 //! lock: it appends, then sends the entries it committed to the journal's
 //! [`Journal::stream`], still under that lock. The stream's order is
 //! therefore the order of commits. Each branch subscriber is given the
-//! entries its branch displays, with their session-wide positions and threads.
+//! entries its branch displays, with their epoch-local cursors and threads.
 //!
 //! Two kinds of write do not take the log lock, because their callers
 //! cannot wait for whoever holds it. A task record
@@ -100,6 +100,7 @@ struct Binding {
 }
 
 struct JournalInner {
+    timeline: crate::sqlite::Timeline,
     log: Arc<TokioMutex<SessionLog>>,
     stream: StdMutex<Vec<Subscription>>,
     writer: crate::log::SharedStore,
@@ -118,7 +119,7 @@ pub struct JournalGuard<'a> {
 
 impl Journal {
     pub fn new(log: Arc<TokioMutex<SessionLog>>) -> Self {
-        let (writer, held, binding) = {
+        let (writer, held, binding, timeline) = {
             let mut log = log.try_lock().expect("a new journal's log is not held");
             log.take_committed();
             let id = log.current_branch_id();
@@ -126,10 +127,16 @@ impl Journal {
                 log.bind_branch(id)
                     .expect("the current branch is already open");
             }
-            (log.share_writer(), log.share_held(), log.runtime_binding())
+            (
+                log.share_writer(),
+                log.share_held(),
+                log.runtime_binding(),
+                log.timeline.clone(),
+            )
         };
         Self {
             inner: Arc::new(JournalInner {
+                timeline,
                 log,
                 stream: StdMutex::new(Vec::new()),
                 writer,
@@ -140,6 +147,13 @@ impl Journal {
                 forwarding: StdMutex::new(None),
             }),
         }
+    }
+
+    /// The Main-local activity number at a publication cursor. Directory
+    /// activity must remain comparable after a new epoch reorders forks.
+    pub fn activity_at(&self, cursor: u64) -> u64 {
+        self.id()
+            .map_or(0, |id| self.inner.timeline.local(id, cursor))
     }
 
     /// The owning Main thread, absent only before an initial draft is saved.
@@ -211,7 +225,7 @@ impl Journal {
 
     /// Subscribe to this branch's commits and announcements in publication
     /// order. Commits contain only entries visible on this branch, retaining
-    /// their session-wide positions. Sibling announcements are not delivered.
+    /// their epoch-local cursor positions. Sibling announcements are not delivered.
     /// Opening another branch never steals an existing receiver.
     pub fn subscribe(&self) -> UnboundedReceiver<Committed> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -975,6 +989,9 @@ mod tests {
             TaskOutcome::Succeeded,
             "owned result".into(),
         ));
+        let before = fork.lock().await.client_read();
+        let cursor = before.last_seq();
+        let activity = fork.activity_at(cursor);
         let mut stream = journal.stream();
         original
             .sub_agent_end(
@@ -984,6 +1001,28 @@ mod tests {
             )
             .await
             .unwrap();
+        // A live inherited result advances a cursor, never the fork's
+        // own activity. A read planned before that commit stays frozen.
+        let after = fork.lock().await.client_read();
+        let delta = after.block(Some(cursor)).unwrap();
+        assert_eq!(delta.entries.entries.len(), 1);
+        assert!(delta.entries.entries[0].seq > cursor);
+        assert_eq!(fork.activity_at(delta.last_seq), activity);
+        assert!(
+            before
+                .block(Some(cursor))
+                .unwrap()
+                .entries
+                .entries
+                .is_empty()
+        );
+        fork.message(AgentId::Main, &user_msg("next"))
+            .await
+            .unwrap();
+        let tail = fork.lock().await.client_read().block(Some(cursor)).unwrap();
+        assert_eq!(tail.entries.entries.len(), 2);
+        assert_eq!(tail.entries.entries[0].seq, delta.entries.entries[0].seq);
+        assert_eq!(fork.activity_at(tail.last_seq), activity + 1);
         assert_eq!(original.waiting(AgentId::Main).notifications(), 1);
         assert!(fork.waiting(AgentId::Main).is_empty());
         let Committed::Entries(entries, _) = stream.recv().await.unwrap() else {

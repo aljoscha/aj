@@ -74,6 +74,10 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
    rebuilt from it. A client that attaches late converges with one that
    watched from the start.
 
+   A Main and its sub-agents share one durable order. Independent forks
+   have no durable order relative to one another. A client cursor belongs
+   to one live epoch.
+
 9. **One host per session.** Several hosts may share the store.
 
 ## Cost

@@ -1,0 +1,220 @@
+//! Client cursors live for an epoch, not for the lifetime of the database.
+//! On open, concatenate each Main's sequence in creation order (parents
+//! precede forks). Thereafter append runs of consecutive commits from the
+//! same Main. A late response from an inherited agent can then advance a
+//! fork's cursor without advancing its clock. Mapping a range in either
+//! direction takes two binary searches, even for interleaved streams.
+
+use super::{Connection, SqliteError, ThreadId, unsigned_column};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+
+#[derive(Clone, Default)]
+pub(crate) struct Timeline(Arc<RwLock<Layout>>);
+
+#[derive(Default)]
+struct Layout {
+    loaded: HashSet<i64>,
+    owners: HashMap<ThreadId, ThreadId>,
+    streams: HashMap<ThreadId, Vec<Run>>,
+    by_cursor: BTreeMap<(i64, u64), ThreadId>,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    first: u64,
+    last: u64,
+    offset: u64,
+}
+
+impl Layout {
+    fn append(&mut self, session: i64, owner: ThreadId, first: u64, last: u64, cursor: u64) {
+        let runs = self.streams.entry(owner).or_default();
+        let offset = cursor - first;
+        if let Some(run) = runs.last_mut()
+            && run.offset == offset
+        {
+            run.last = last;
+        } else {
+            runs.push(Run {
+                first,
+                last,
+                offset,
+            });
+            self.by_cursor.insert((session, cursor), owner);
+        }
+    }
+
+    fn local(&self, thread: ThreadId, cursor: u64) -> u64 {
+        let owner = self.owners.get(&thread).unwrap_or(&thread);
+        let Some(runs) = self.streams.get(owner) else {
+            return 0;
+        };
+        let end = runs.partition_point(|r| r.first + r.offset <= cursor);
+        runs[..end]
+            .last()
+            .map_or(0, |r| r.last.min(cursor - r.offset))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Changes {
+    pub threads: Vec<(ThreadId, Option<ThreadId>)>,
+    pub entries: Vec<(ThreadId, u64, u64)>,
+}
+
+impl Timeline {
+    pub(super) fn load(&self, db: &Connection, session: i64) -> Result<(), SqliteError> {
+        if self.0.read().unwrap().loaded.contains(&session) {
+            return Ok(());
+        }
+        let mut stmt = db.prepare_cached(
+            "SELECT id,kind,parent,clock FROM threads WHERE session=?1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([session])?;
+        let mut layout = self.0.write().unwrap();
+        if layout.loaded.contains(&session) {
+            return Ok(());
+        }
+        let mut cursor = 0;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let parent: Option<i64> = row.get(2)?;
+            let main = row.get_ref(1)?.as_str().ok() == Some("main") || parent.is_none();
+            let owner = if main {
+                id
+            } else {
+                *layout
+                    .owners
+                    .get(&parent.unwrap())
+                    .ok_or_else(|| SqliteError::Invalid("missing spawning thread".into()))?
+            };
+            layout.owners.insert(id, owner);
+            let n = unsigned_column(row, 3)?;
+            if n > 0 {
+                layout.append(session, owner, 1, n, cursor + 1);
+                cursor += n;
+            }
+        }
+        layout.loaded.insert(session);
+        Ok(())
+    }
+
+    pub(super) fn end(&self, session: i64) -> u64 {
+        let layout = self.0.read().unwrap();
+        layout
+            .by_cursor
+            .range((session, 0)..=(session, u64::MAX))
+            .next_back()
+            .and_then(|(_, owner)| layout.streams[owner].last())
+            .map_or(0, |run| run.last + run.offset)
+    }
+
+    pub(super) fn reset(&self) {
+        *self.0.write().unwrap() = Layout::default();
+    }
+
+    pub(super) fn commit(&self, session: i64, changes: Changes) {
+        let mut layout = self.0.write().unwrap();
+        layout.loaded.insert(session);
+        for (id, parent) in changes.threads {
+            let owner = parent.map_or(id, |p| layout.owners[&p]);
+            layout.owners.insert(id, owner);
+        }
+        for (thread, local, cursor) in changes.entries {
+            let owner = layout.owners[&thread];
+            layout.append(session, owner, local, local, cursor);
+        }
+    }
+
+    pub(super) fn cursor(&self, thread: ThreadId, seq: u64) -> u64 {
+        if seq == 0 {
+            return 0;
+        }
+        let layout = self.0.read().unwrap();
+        let owner = layout.owners.get(&thread).unwrap_or(&thread);
+        let Some(runs) = layout.streams.get(owner) else {
+            return u64::MAX;
+        };
+        let start = runs.partition_point(|r| r.last < seq);
+        runs.get(start).map_or(u64::MAX, |r| r.offset + seq)
+    }
+
+    pub(crate) fn local(&self, thread: ThreadId, cursor: u64) -> u64 {
+        self.0.read().unwrap().local(thread, cursor)
+    }
+
+    pub(super) fn address(&self, session: i64, cursor: u64) -> Option<(ThreadId, u64)> {
+        let layout = self.0.read().unwrap();
+        let (_, &owner) = layout
+            .by_cursor
+            .range((session, 0)..=(session, cursor))
+            .next_back()?;
+        let local = layout.local(owner, cursor);
+        let run = layout.streams.get(&owner)?.last()?;
+        (cursor <= run.last + run.offset).then_some((owner, local))
+    }
+}
+
+impl Timeline {
+    /// Legacy metadata can name a parent in a later stream. Merge only
+    /// when necessary, taking each stream in order and never emitting
+    /// an entry before its parent. Keep the original cursor on each row
+    /// for the exporter to translate fork points to file offsets.
+    pub(super) fn order_for_export(
+        &self,
+        rows: &mut [(u64, ThreadId, super::LogEntry)],
+    ) -> Result<(), SqliteError> {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashMap};
+        let indices: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.2.id.as_str(), i))
+            .collect();
+        if !rows.iter().enumerate().any(|(i, row)| {
+            row.2
+                .parent_id
+                .as_deref()
+                .is_some_and(|id| indices.get(id).is_some_and(|p| *p > i))
+        }) {
+            return Ok(());
+        }
+        let layout = self.0.read().unwrap();
+        let mut tips = HashMap::new();
+        let mut dependencies = vec![0u8; rows.len()];
+        let mut children = vec![Vec::new(); rows.len()];
+        let mut ready = BinaryHeap::new();
+        for (i, (_, thread, entry)) in rows.iter().enumerate() {
+            let prev = tips.insert(layout.owners[thread], i);
+            let parent = entry
+                .parent_id
+                .as_deref()
+                .and_then(|id| indices.get(id))
+                .copied();
+            for before in [prev, parent].into_iter().flatten() {
+                children[before].push(i);
+                dependencies[i] += 1;
+            }
+            if dependencies[i] == 0 {
+                ready.push(Reverse(i));
+            }
+        }
+        drop(layout);
+        let mut rank = HashMap::new();
+        while let Some(Reverse(i)) = ready.pop() {
+            rank.insert(rows[i].0, rank.len());
+            for &child in &children[i] {
+                dependencies[child] -= 1;
+                if dependencies[child] == 0 {
+                    ready.push(Reverse(child));
+                }
+            }
+        }
+        if rank.len() != rows.len() {
+            return Err(SqliteError::Invalid("cyclic export ancestry".into()));
+        }
+        rows.sort_unstable_by_key(|r| rank[&r.0]);
+        Ok(())
+    }
+}

@@ -301,7 +301,11 @@ impl Driver {
             }
         }
         if let Some((seq, entry_at)) = last_owned {
-            self.advance(seq, at, entry_at.unwrap_or(at));
+            self.advance(
+                self.session.core.journal.activity_at(seq),
+                at,
+                entry_at.unwrap_or(at),
+            );
         }
         // A commit stores the session, so it is no draft from here on and
         // its `Context` entry shows what the `state` said of it.

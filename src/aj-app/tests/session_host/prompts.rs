@@ -419,7 +419,8 @@ async fn explicit_branch_addresses_survive_reopen_without_persisting_selection()
     original_view.pump_until_idle().await;
     assert_eq!(
         stored_prompts(&revived, &session),
-        ["first", "second", "third"]
+        // Cold reads group each Main's work in creation order.
+        ["first", "third", "second"]
     );
     revived.host.shutdown().await;
 }

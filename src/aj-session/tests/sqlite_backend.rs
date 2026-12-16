@@ -499,7 +499,11 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
     let written = exported
         .iter()
         .map(|entry| (entry.id.clone(), entry.parent_id.clone()));
-    assert_eq!(written.collect::<Vec<_>>(), links);
+    // Independent Main streams need not retain their relative order.
+    let mut written = written.collect::<Vec<_>>();
+    written.sort();
+    links.sort();
+    assert_eq!(written, links);
 
     let records =
         |store: &ProjectSessions| serde_json::to_value(store.read_entries(&id).unwrap()).unwrap();

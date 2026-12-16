@@ -51,7 +51,7 @@ cut short between complete records. Threads are listed in creation order, each w
 `[thread_id, entry_position]`, `tag` and `archived`. Entry positions are
 one-based positions in the file's entry records, even if deletion left gaps
 in the database sequence numbers. Each following line is
-`{"thread": thread_id, "entry": LogEntry}` in append order. Every record ends
+`{"thread": thread_id, "entry": LogEntry}` in causal order. Every record ends
 with a newline. No sidecars are needed.
 
 An export uses version 2 if it contains deleted Main threads whose history
@@ -60,7 +60,8 @@ Import keeps them as ancestors, not selectable branches. Older readers
 refuse the file rather than restore deleted branches. All other exports
 use version 1.
 
-Import preserves entry IDs, order, exact thread ownership, ancestry, empty
+Import preserves entry IDs, order within each Main and its agents, exact
+thread ownership, ancestry, empty
 threads, labels and archive flags. Numeric thread IDs may be remapped in the
 destination. Invalid or unsupported new-format files fail atomically, without
 falling back to legacy thread reconstruction. Plain entry JSONL files with
@@ -106,12 +107,20 @@ JSONL session that is not imported yet is not in it.
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
-Schema 009 stores each entry under its thread. A Main and the agents it
-owns share one sequence. Forks start independent sequences. Search joins
-on `(thread, seq)`. The wire cursor is a publication position, not this
-sequence: a view can receive live entries from inherited agents on another
-sequence. Each thread records its last publication and activity time.
-Session activity is derived. The session row is unchanged by an append.
+Schema 010 removes the publication positions used in schema 009. Each
+Main and its sub-agents share a sequence. A fork starts its own sequence.
+An entry is addressed by `(thread, seq)`. The fork point is the parent's
+address. A thread with no entries has a zero tip, even if it has a parent.
+The index and fork anchors use these native sequences, not wire cursors.
+The session directory derives activity from the threads.
+
+A host projects streams into one in-memory timeline for its readers.
+On open, it reads streams in Main creation order. It then projects new
+commits in arrival order, including inherited agent transcripts. A new
+epoch may interleave the same streams differently. No export or reader
+can rely on the relative order of independent forks. Export keeps parents
+before children and translates anchors to file positions. Legacy entry
+IDs remain unique within an export because parent links use them.
 
 Schema 008 moves task allocation to the owning Main and records commands
 on their originating threads. Migration seeds existing Main threads from
@@ -213,7 +222,7 @@ run or named. A surviving spawn anchor keeps the child's whole transcript,
 not its pending work if its owner was deleted. Deleting the last dependent
 reclaims that history too. Reopen defaults to the first surviving Main in
 creation order. Stored sequence numbers may have gaps. New entries advance
-the high-water mark, and new threads never reuse deleted addresses.
+their Main’s clock, and new threads never reuse deleted addresses.
 
 ## Branch ownership
 

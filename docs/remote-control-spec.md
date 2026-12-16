@@ -96,8 +96,8 @@ interface and the same commands.
   session: HTTP 409 `locked`, or the `error` frame of section 5.5 on an
   attach. The lock file records its holder (pid and host id) and the
   refusal names it.
-- **Positions.** The store assigns an entry its position (`seq`) when it
-  commits. Per thread address, the `entries` frames of commits reach any given
+- **Positions.** The journal assigns an entry its epoch-local position
+  (`seq`) after commit. This is not the SQLite sequence. Per thread address, the `entries` frames of commits reach any given
   stream in strictly increasing position order, and never at or below the
   position its attach block was read at (section 5.5).
 - **Commands.** Section 5.6. A settings change is applied by the host,
@@ -273,7 +273,7 @@ internally tagged with `kind`:
   Committed entries of the session, by position. `entries` is
   `[{seq, thread, entry}]` in position order: `entry` is the entry as
   the store holds it (its id, kind, payload and timestamp), `seq` its
-  position and `thread` the id of the thread it is filed in. The
+  epoch-local position and `thread` the id of the thread it is filed in. The
   protocol does not define what is in `entry`: the session format does
   ([session storage](session-storage.md)), and a client reads the
   entry with it. A gateway forwards an entry as it came, without
@@ -514,7 +514,7 @@ that watched shows.
 
 Positions belong to the session. Runtime epochs belong to branches:
 
-- **seq**: an entry's position in the store. A client's cursor is the
+- **seq**: an entry's position in the current epoch. A client's cursor is the
   position of the last entry it was given. An entry is applied whole,
   so the cursor is also what the client holds. A `last_seq` observed in
   a `list` frame is never a cursor.
@@ -1353,8 +1353,9 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   or switching the viewed branch without a commit does not. A draft uses
   its creation time until its first commit. A JSONL session not yet imported
   uses its file's modification time.
-- `last_seq`: only on live rows. A cold row never carries one. A
-  list-observed position is never a cursor (section 5.5).
+- `last_seq`: only on live rows. A thread row tracks its Main's own
+  activity including owned agents. Activity in inherited transcripts does
+  not advance it. A list-observed number is never a cursor (section 5.5).
 - `tag`: the first surviving Main thread's optional user-set name, display metadata,
   never an id or an independent session label. A draft holds its name in memory
   until its first durable action. Stored names belong to threads.

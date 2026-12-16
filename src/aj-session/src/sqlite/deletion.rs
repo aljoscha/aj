@@ -148,12 +148,13 @@ impl super::SqliteStore {
             // continuation. Keep it even for a fork at the system prompt.
             plan.entries += tx
                 .prepare_cached(
-                    "SELECT COUNT(*) FROM entries WHERE thread = ?1 AND position > ?2
+                    "SELECT COUNT(*) FROM entries WHERE thread = ?1 AND seq > ?2
                  AND (?2 = 0 OR json_extract(entry, '$.thread') IS NOT 'meta')",
                 )?
-                .query_row(params![row.id, super::integer(end)?], |r| {
-                    super::unsigned_column(r, 0)
-                })?;
+                .query_row(
+                    params![row.id, super::integer(self.timeline.local(row.id, end))?],
+                    |r| super::unsigned_column(r, 0),
+                )?;
         }
         plan.revision = format!("{:016x}", revision.finish());
         let Some(expected) = confirm else {
@@ -170,20 +171,6 @@ impl super::SqliteStore {
                 "UPDATE retired_ids SET highest = MAX(highest, ?1)",
                 [last.id],
             )?;
-        }
-        // A removed writer's publication positions must never be reused.
-        // Transfer its boundary only, not its head or local sequence.
-        if let Some(root) = keep.keys().next() {
-            let (last, cursor, at): (ThreadId, i64, Option<String>) = tx.query_row(
-                "SELECT id, published, updated_at FROM threads WHERE session = ?1 ORDER BY published DESC LIMIT 1",
-                [session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            )?;
-            if !keep.contains_key(&last) {
-                tx.execute(
-                    "UPDATE threads SET published = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![root, cursor, at],
-                )?;
-            }
         }
         // Children first: never rely on a recursive cascade down an
         // arbitrarily deep fork tree. Cascades remove entries and inputs.
@@ -204,14 +191,14 @@ impl super::SqliteStore {
                 }
                 Some(end) => {
                     tx.execute(
-                        "DELETE FROM entries WHERE thread = ?1 AND position > ?2
+                        "DELETE FROM entries WHERE thread = ?1 AND seq > ?2
                                 AND json_extract(entry, '$.thread') IS NOT 'meta'",
-                        params![row.id, super::integer(end)?],
+                        params![row.id, super::integer(self.timeline.local(row.id, end))?],
                     )?;
                     tx.execute(
                         "UPDATE threads SET history_only = 1, label = NULL, archived = 0,
                                 last_seq = ?2, turn = 'idle' WHERE id = ?1",
-                        params![row.id, super::integer(end)?],
+                        params![row.id, super::integer(self.timeline.local(row.id, end))?],
                     )?;
                 }
             }
@@ -225,6 +212,7 @@ impl super::SqliteStore {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
         }
         tx.commit()?;
+        self.timeline.reset();
         Ok(plan)
     }
 }

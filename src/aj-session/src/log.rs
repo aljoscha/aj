@@ -353,10 +353,8 @@ pub(crate) fn validate_recorded_session_env(
 
 /// Position and id of one log entry.
 ///
-/// `seq` is 1-based: the entry's index in the log's append order plus
-/// one, so `0` reads as "nothing appended yet" and needs no `Option`.
-/// It is the entry's position in the store once the session is
-/// stored.
+/// `seq` is a one-based cursor in the current log epoch. Zero means
+/// nothing has been appended. Only the identity survives reopening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryRef {
     pub seq: u64,
@@ -844,6 +842,7 @@ type DraftRead = Vec<Arc<LogEntry>>;
 /// [`SessionLog::client_read`]). Planned under the log lock, it reads
 /// what the session held then, whatever is committed while it runs.
 pub struct ThreadRead {
+    timeline: crate::sqlite::Timeline,
     database: PathBuf,
     project_id: String,
     session_id: String,
@@ -904,7 +903,10 @@ impl ThreadRead {
 
     /// A connection of this read's own.
     fn store(&self) -> Result<crate::sqlite::SqliteStore, SqliteError> {
-        crate::sqlite::SqliteStore::open_project_read_only(&self.database, &self.project_id)
+        let mut store =
+            crate::sqlite::SqliteStore::open_project_read_only(&self.database, &self.project_id)?;
+        store.timeline = self.timeline.clone();
+        Ok(store)
     }
 
     /// Run the read on `store`, which is absent for a session that is
@@ -2024,6 +2026,7 @@ pub const DISPLAY_TAIL: u64 = 400;
 /// metadata mutation can proceed. Recovery belongs to a
 /// newly opened object under the session lock.
 pub struct SessionLog {
+    pub(crate) timeline: crate::sqlite::Timeline,
     session_id: String,
     /// The session's stored threads: fork points and last entries. An
     /// append moves a thread's end after its commit.
@@ -2688,6 +2691,7 @@ impl ThreadRead {
     ) -> Result<Self, SessionError> {
         let not_stored = || SessionError::NotStored(session_id.to_owned());
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
+        let _snapshot = store.snapshot()?;
         let metadata = store.session_metadata(session_id)?.ok_or_else(not_stored)?;
         let threads = crate::threads::Threads::stored(store.threads(session_id)?)?;
         let first = store.entries_at(session_id, &[1])?.pop();
@@ -2715,6 +2719,7 @@ impl ThreadRead {
             })
         });
         Ok(Self {
+            timeline: store.timeline.clone(),
             database: persistence.sqlite_path(),
             project_id: persistence.project_id().to_owned(),
             session_id: session_id.to_owned(),
@@ -2804,6 +2809,11 @@ impl SessionLog {
     fn open(persistence: &crate::persistence::ProjectSessions, writer: StoreHandle) -> Self {
         let draft = writer.held().main.is_none().then(Draft::default);
         Self {
+            timeline: writer
+                .store
+                .as_ref()
+                .map(|s| s.timeline.clone())
+                .unwrap_or_default(),
             session_id: writer.session_id.clone(),
             threads: crate::threads::Threads::default(),
             count: 0,
@@ -3406,7 +3416,8 @@ impl SessionLog {
         let draft = self.draft.as_ref().filter(|_| branch.is_none());
         let draft = draft.filter(|draft| for_draft || !draft.entries.is_empty());
         if shared.store.is_none() {
-            let store = crate::sqlite::SqliteStore::open_project(&self.path, &self.project_id)?;
+            let mut store = crate::sqlite::SqliteStore::open_project(&self.path, &self.project_id)?;
+            store.timeline = self.timeline.clone();
             store.set_busy_timeout(self.busy_wait)?;
             shared.store = Some(store);
         }
@@ -3744,6 +3755,7 @@ impl SessionLog {
             ),
         };
         ThreadRead {
+            timeline: self.timeline.clone(),
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -3767,6 +3779,7 @@ impl SessionLog {
     /// [`Self::branch_read_at`] for the entry `id` that sits at `at`.
     fn read_at(&self, id: &EntryId, at: (usize, u64)) -> ThreadRead {
         ThreadRead {
+            timeline: self.timeline.clone(),
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -4784,6 +4797,7 @@ impl SessionLog {
         let thread = self.threads.get(index).expect("validated branch");
         let head = self.branch_tip(id);
         let mut read = ThreadRead {
+            timeline: self.timeline.clone(),
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -5708,7 +5722,8 @@ mod tests {
                 (
                     thread.owner,
                     thread.parent,
-                    thread.tip,
+                    log.timeline
+                        .local(thread.id.expect("stored thread"), thread.tip),
                     thread.tip_id.clone(),
                 )
             })

@@ -721,9 +721,12 @@ impl std::ops::Deref for Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let Some(reader) = self.0.take() else {
+        let Some(mut reader) = self.0.take() else {
             return;
         };
+        // Reuse only the SQLite connection. Another host may have appended
+        // since this snapshot and the next reader starts a fresh epoch.
+        reader.store.timeline = Default::default();
         let mut idle = IDLE_READERS.lock().expect("idle readers mutex poisoned");
         if idle.len() < MAX_IDLE_READERS {
             idle.push(reader);
@@ -738,7 +741,7 @@ pub struct SessionMetadata {
     /// When a stored session last changed. For a session file that was
     /// never imported, the file's modification time.
     pub modified_at: DateTime<Utc>,
-    /// The highest append position ever assigned, including deleted entries. Paired with
+    /// Aggregate of the surviving Main clocks, not a cursor. Paired with
     /// `modified_at` this fingerprints the session for callers caching
     /// values derived from it.
     ///
