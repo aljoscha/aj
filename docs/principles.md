@@ -18,12 +18,12 @@ flight, or when it is one client's view.
 | A background command, before it starts | Live output of a running tool |
 | The end of a task, until its agent is told | Spinners, timers, running counts |
 | A goal and its status | Which branch, overlay or view a client shows |
-| Settings, account and environment of a thread | A new session or branch, and settings chosen for it, before its first durable action |
+| Settings, account and environment of a thread | A new session or fork, and settings chosen for it, before its first durable action |
 | A sub-agent's thread | The running state of work that lives in the host |
 | Whether a turn is open | |
 | Labels and archive markers | |
 
-A new session or a new branch is a draft until the user acts on it: sends a
+A new session or a new fork is a draft until the user acts on it: sends a
 prompt, sets a goal. That action creates it and is stored with it. A draft that
 is left leaves nothing behind.
 
@@ -38,7 +38,7 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
 1. **The store is the truth.** Memory is a cache of it. Any of it can be
    dropped and read again. The store assigns order and identity. Entries are
    immutable. Only explicit user deletion removes entries, and only those
-   no surviving branch needs. Reading changes nothing.
+   no surviving thread needs. Reading changes nothing.
 
 2. **Commit, then act.** Accepting something means committing it. Nothing is
    held, announced or started before the commit. A commit that fails fails
@@ -96,11 +96,12 @@ machine loses power. That is enough.
 ## Words
 
 - **Session**: a group of related threads, owned by one host.
-- **Thread**: one line of entries with one agent working on it: the main
-  line, a line that continues from an entry of another, or a sub-agent's.
-- **Branch**: a thread plus the ones it continues from. The UI calls this
-  conversation a thread. Forking creates a new thread that continues from a
-  chosen point. Several branches of a session can work concurrently.
+- **Thread**: one conversation with one agent. A Main thread is user-facing.
+  A sub-agent thread belongs to the Main that spawned it.
+- **Fork**: start a Main thread from a chosen point in another thread.
+  The two can work concurrently. Neither owns the other's work.
+- **Thread history**: a thread's own entries plus inherited history up to
+  each fork point. Inherited sub-agent transcripts stay live and read-only.
 - **Entry**: one committed item of a thread.
 - **Input**: a prompt the host accepted while its agent was busy. It waits,
   then becomes a message.

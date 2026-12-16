@@ -7,13 +7,13 @@ use aj_app::settings::PersistAction;
 use aj_wire::{ForkPoint, ThreadChanges, ThreadSettings};
 
 #[derive(Clone, Debug)]
-pub(crate) struct BranchDraft {
+pub(crate) struct ThreadDraft {
     pub(crate) target: ForkPoint,
     pub(crate) inherited: Option<ThreadSettings>,
     pub(crate) changes: ThreadChanges,
 }
 
-impl BranchDraft {
+impl ThreadDraft {
     pub(crate) fn new(target: ForkPoint, inherited: Option<ThreadSettings>) -> Self {
         Self {
             target,

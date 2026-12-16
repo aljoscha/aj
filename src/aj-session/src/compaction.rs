@@ -15,7 +15,7 @@ use aj_models::types::{AssistantContent, Message, UserContent, UserMessage};
 
 pub use aj_session_format::CompactionDetails;
 
-use crate::log::{BranchView, EntryId, LogEntry, LogEntryKind};
+use crate::log::{EntryId, LogEntry, LogEntryKind, ThreadHistory};
 use crate::tool_details::expand_message;
 
 /// Estimated context occupancy of a message list.
@@ -229,7 +229,7 @@ fn usage_anchor_is_stale(entries: &[LogEntry]) -> bool {
 /// footer occupancy go through here, so the reported numbers match what
 /// the next request will actually send.
 pub fn estimate_branch_context(
-    branch: &BranchView,
+    branch: &ThreadHistory,
     present: NotificationPresenter,
 ) -> ContextEstimate {
     let messages = branch.messages(present);
@@ -251,7 +251,7 @@ pub fn estimate_branch_context(
 /// the projection, as [`estimate_branch_context`] reports for the branch
 /// once the checkpoint is its last entry.
 pub fn estimate_compacted_context(
-    branch: &BranchView,
+    branch: &ThreadHistory,
     plan: &CompactionPlan,
     summary: &str,
     present: NotificationPresenter,
@@ -605,7 +605,7 @@ pub fn extract_file_ops(
 /// across the full ancestry. The remaining budget keeps a tool-safe suffix,
 /// charging selected users only once. This does not call the model.
 pub fn prepare_compaction(
-    branch: &BranchView,
+    branch: &ThreadHistory,
     keep_recent_tokens: u64,
     present: NotificationPresenter,
 ) -> Option<CompactionPlan> {
@@ -884,7 +884,7 @@ mod tests {
             msg_entry("3", assistant_with_usage("recent reply", 100_000)),
             compaction_entry("4", "2", "SUMMARY"),
         ];
-        let conv = BranchView::from_entries("t".to_string(), entries);
+        let conv = ThreadHistory::from_entries("t".to_string(), entries);
         let est = estimate_branch_context(&conv, TaskNotification::as_stored);
         assert_eq!(est.last_usage_index, None);
         assert!(
@@ -905,7 +905,7 @@ mod tests {
             msg_entry("3", user("new request")),
             msg_entry("4", assistant_with_usage("new reply", 5_000)),
         ];
-        let conv = BranchView::from_entries("t".to_string(), entries);
+        let conv = ThreadHistory::from_entries("t".to_string(), entries);
         let est = estimate_branch_context(&conv, TaskNotification::as_stored);
         assert!(est.last_usage_index.is_some());
         assert!(
@@ -986,7 +986,7 @@ mod tests {
             msg_entry("3", user(&"r".repeat(400))), // 100 tokens (recent)
             msg_entry("4", assistant_text(&"s".repeat(400))), // 100 tokens
         ];
-        let conv = BranchView::from_entries("t".to_string(), entries);
+        let conv = ThreadHistory::from_entries("t".to_string(), entries);
         let plan = prepare_compaction(&conv, 10, TaskNotification::as_stored).expect("plan");
         let joined = serialize_messages(&plan.messages_to_summarize);
         assert!(
@@ -1006,7 +1006,7 @@ mod tests {
             msg_entry("5", tool_result("c1", "read_file", &"x".repeat(4000))),
             msg_entry("6", assistant_text("recent work")),
         ];
-        let conv = BranchView::from_entries("t".to_string(), entries);
+        let conv = ThreadHistory::from_entries("t".to_string(), entries);
         let plan = prepare_compaction(&conv, 100, TaskNotification::as_stored)
             .expect("the active turn has a summarizable prefix");
         assert_eq!(plan.previous_summary.as_deref(), Some("prior checkpoint"));
@@ -1033,7 +1033,7 @@ mod tests {
             msg_entry("6", assistant_text(&"z".repeat(800))),
             msg_entry("7", assistant_text("tail")),
         ];
-        let branch = BranchView::from_entries("t".into(), entries);
+        let branch = ThreadHistory::from_entries("t".into(), entries);
         let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored).unwrap();
         assert_eq!(plan.retained_user_entry_ids, ["2", "5"]);
         assert_eq!(plan.first_kept_entry_id, "7");
@@ -1050,7 +1050,7 @@ mod tests {
                 msg_entry("4", tool_result("c", "read_file", &"y".repeat(tail_chars))),
                 msg_entry("5", assistant_text("done")),
             ];
-            let branch = BranchView::from_entries("t".into(), entries);
+            let branch = ThreadHistory::from_entries("t".into(), entries);
             let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored).unwrap();
             assert_eq!(
                 plan.first_kept_entry_id, "2",
@@ -1085,7 +1085,7 @@ mod tests {
             msg_entry("2", user(&huge)),
             msg_entry("3", assistant_text("tail")),
         ];
-        let branch = BranchView::from_entries("t".into(), entries);
+        let branch = ThreadHistory::from_entries("t".into(), entries);
         for (budget, expected) in [(2400, vec![]), (2500, vec!["0"])] {
             let plan = prepare_compaction(&branch, budget, TaskNotification::as_stored).unwrap();
             assert_eq!(plan.retained_user_entry_ids, expected);
@@ -1122,7 +1122,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, message)| msg_entry(&format!("tail-{i}"), message.clone())),
         );
-        let branch = BranchView::from_entries("t".into(), entries.clone());
+        let branch = ThreadHistory::from_entries("t".into(), entries.clone());
         let plan = prepare_compaction(&branch, 100, TaskNotification::as_stored)
             .expect("the request can be summarized");
         assert_eq!(plan.first_kept_entry_id, "tail-0");
@@ -1132,7 +1132,7 @@ mod tests {
             "summary",
         ));
         let projected =
-            BranchView::from_entries("t".into(), entries).messages(TaskNotification::as_stored);
+            ThreadHistory::from_entries("t".into(), entries).messages(TaskNotification::as_stored);
         assert_eq!(
             serde_json::to_value(&projected[projected.len() - tail.len()..]).unwrap(),
             serde_json::to_value(tail).unwrap()
@@ -1143,14 +1143,15 @@ mod tests {
     fn occupancy_counts_a_notice() {
         // `messages()` projects the notice, so occupancy estimation sees
         // its tokens rather than dropping it.
-        let with_notice = BranchView::from_entries(
+        let with_notice = ThreadHistory::from_entries(
             "t".to_string(),
             vec![
                 msg_entry("0", user("hi")),
                 notification_entry("1", &"z".repeat(400)),
             ],
         );
-        let without = BranchView::from_entries("t".to_string(), vec![msg_entry("0", user("hi"))]);
+        let without =
+            ThreadHistory::from_entries("t".to_string(), vec![msg_entry("0", user("hi"))]);
         assert!(
             estimate_branch_context(&with_notice, TaskNotification::as_stored).tokens
                 > estimate_branch_context(&without, TaskNotification::as_stored).tokens,
@@ -1166,7 +1167,7 @@ mod tests {
             Cow::Borrowed("presented notice")
         }
 
-        let branch = BranchView::from_entries(
+        let branch = ThreadHistory::from_entries(
             "t".into(),
             vec![
                 msg_entry("0", user("request")),

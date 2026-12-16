@@ -195,10 +195,10 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let append = |log: &mut aj_session::BranchLog<'_>, text: &str| {
+    let append = |log: &mut aj_session::ThreadLog<'_>, text: &str| {
         log.append(AgentId::Main, message(text)).unwrap().id
     };
-    let add = |log: &mut aj_session::BranchLog<'_>, message: Message| {
+    let add = |log: &mut aj_session::ThreadLog<'_>, message: Message| {
         log.append(
             AgentId::Main,
             LogEntryKind::Message {
@@ -208,13 +208,13 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
         .unwrap()
         .id
     };
-    let tool_turn = |log: &mut aj_session::BranchLog<'_>, n: usize| {
+    let tool_turn = |log: &mut aj_session::ThreadLog<'_>, n: usize| {
         let prompt = append(log, &format!("prompt {n}"));
         add(log, call(&format!("call-{n}")));
         add(log, result(&format!("call-{n}"), &format!("output {n}")));
         prompt
     };
-    let sub = |log: &mut aj_session::BranchLog<'_>, n: usize, message: Message| {
+    let sub = |log: &mut aj_session::ThreadLog<'_>, n: usize, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(n), entry).unwrap();

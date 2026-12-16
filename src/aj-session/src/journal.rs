@@ -81,7 +81,7 @@ pub enum Committed {
     /// entry shows, a client shows from the entry.
     Event { event: AgentEvent },
     /// An announcement from a permanently bound branch runtime.
-    BranchEvent { branch: i64, event: AgentEvent },
+    ThreadEvent { branch: i64, event: AgentEvent },
 }
 
 /// A permanently bound runtime store over the session's one writer.
@@ -204,7 +204,7 @@ impl Journal {
 
     pub fn announce(&self, event: AgentEvent) {
         self.send(match self.id() {
-            Some(branch) => Committed::BranchEvent { branch, event },
+            Some(branch) => Committed::ThreadEvent { branch, event },
             None => Committed::Event { event },
         });
     }
@@ -314,24 +314,22 @@ impl Journal {
         self.writer().set_turn_for(self.owner(agent)?.1, turn)
     }
     pub fn allocate_task(&self) -> Result<usize, SessionError> {
-        self.writer().allocate_task()
+        self.writer().allocate_task(self.owner(AgentId::Main)?.1)
     }
     pub fn start_task(&self, task: &TaskRecord) -> Result<(), SessionError> {
         self.writer().start_task_for(self.owner(task.owner)?, task)
     }
     /// Replace the task record with its pending notification atomically.
-    /// A recorded task determines its own owner. Only an unrecorded completion
-    /// uses this binding's `owner`. This takes no log lock and publishes no entry.
+    /// The task number is meaningful only on this Main thread. Resolve
+    /// `owner` here even when a sibling is currently selected.
     pub fn finish_task(
         &self,
         id: usize,
         owner: AgentId,
         notification: &AgentMessage,
     ) -> Result<(), SessionError> {
-        // A recorded task carries its owner even if this handle is still a
-        // draft. Only an unrecorded completion needs the bound fallback.
         self.writer()
-            .finish_task_for(id, self.owner(owner).ok(), notification)
+            .finish_task_for(id, Some(self.owner(owner)?), notification)
     }
     pub async fn lock(&self) -> JournalGuard<'_> {
         JournalGuard {
@@ -341,13 +339,13 @@ impl Journal {
     }
     pub async fn record<T>(
         &self,
-        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, SessionError>,
+        write: impl FnOnce(&mut crate::log::ThreadLog<'_>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         self.lock().await.record(write)
     }
     pub async fn record_with<T, E: From<SessionError>>(
         &self,
-        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, E>,
+        write: impl FnOnce(&mut crate::log::ThreadLog<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         self.lock().await.record_with(write)
     }
@@ -388,7 +386,7 @@ impl Journal {
                 if subscription.sink.is_closed() {
                     return false;
                 }
-                let view = crate::log::BranchAccess {
+                let view = crate::log::ThreadAccess {
                     log: &*log,
                     id: subscription.branch.get().copied(),
                 };
@@ -412,7 +410,7 @@ impl Journal {
                 return false;
             }
             let matches = match &item {
-                Committed::BranchEvent { branch, .. } => subscription.branch.get() == Some(branch),
+                Committed::ThreadEvent { branch, .. } => subscription.branch.get() == Some(branch),
                 Committed::Event { .. } => Arc::ptr_eq(&subscription.branch, &self.binding.id),
                 Committed::Entries(..) => unreachable!("commits are filtered under the log lock"),
             };
@@ -423,18 +421,18 @@ impl Journal {
 
 impl JournalGuard<'_> {
     /// Read this branch without permitting an unpublished write.
-    pub fn branch(&self) -> crate::log::BranchReadLog<'_> {
+    pub fn branch(&self) -> crate::log::ThreadReadLog<'_> {
         self.view()
     }
-    fn view(&self) -> crate::log::BranchReadLog<'_> {
-        crate::log::BranchAccess {
+    fn view(&self) -> crate::log::ThreadReadLog<'_> {
+        crate::log::ThreadAccess {
             log: &*self.log,
             id: self.journal.id(),
         }
     }
     pub fn record<T>(
         &mut self,
-        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, SessionError>,
+        write: impl FnOnce(&mut crate::log::ThreadLog<'_>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         self.record_with(write)
     }
@@ -443,7 +441,7 @@ impl JournalGuard<'_> {
     /// Its committed entries are published even if a later step fails.
     pub fn record_with<T, E: From<SessionError>>(
         &mut self,
-        write: impl FnOnce(&mut crate::log::BranchLog<'_>) -> Result<T, E>,
+        write: impl FnOnce(&mut crate::log::ThreadLog<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         self.journal.writer().ensure_writable()?;
         if self.journal.id().is_none() && !self.log.owns_draft_binding(&self.journal.binding.id) {
@@ -451,7 +449,7 @@ impl JournalGuard<'_> {
                 SessionError::InvalidAppend("the initial draft was abandoned".into()).into(),
             );
         }
-        let result = write(&mut crate::log::BranchAccess {
+        let result = write(&mut crate::log::ThreadAccess {
             log: &mut *self.log,
             id: self.journal.id(),
         });
@@ -467,10 +465,10 @@ impl JournalGuard<'_> {
     pub fn head(&self) -> Option<&crate::EntryId> {
         self.log.bound_head(self.journal.id())
     }
-    pub fn branch_read(&self, agent: AgentId) -> crate::BranchRead {
+    pub fn branch_read(&self, agent: AgentId) -> crate::ThreadRead {
         self.view().branch_read(agent)
     }
-    pub fn client_read(&self) -> crate::BranchRead {
+    pub fn client_read(&self) -> crate::ThreadRead {
         self.view().client_read()
     }
     pub fn state(&self) -> Result<crate::LogSnapshot, SessionError> {
@@ -488,7 +486,7 @@ impl JournalGuard<'_> {
     pub fn find(&self, id: &crate::EntryId) -> Result<Option<crate::log::Found>, SessionError> {
         self.log.find(id)
     }
-    pub fn whole(&self) -> crate::BranchRead {
+    pub fn whole(&self) -> crate::ThreadRead {
         self.view().whole()
     }
     pub fn last_seq(&self) -> u64 {
@@ -528,7 +526,7 @@ impl JournalGuard<'_> {
     pub fn branch_read_at(
         &self,
         id: &crate::EntryId,
-    ) -> Result<Option<crate::BranchRead>, SessionError> {
+    ) -> Result<Option<crate::ThreadRead>, SessionError> {
         self.log.branch_read_at(id)
     }
     pub fn storage_metadata(&self) -> Result<Option<crate::SessionMetadata>, SessionError> {
@@ -543,7 +541,7 @@ impl JournalGuard<'_> {
 }
 
 fn append_message(
-    log: &mut crate::log::BranchLog<'_>,
+    log: &mut crate::log::ThreadLog<'_>,
     agent: AgentId,
     message: &AgentMessage,
 ) -> Result<u64, SessionError> {
@@ -1095,14 +1093,14 @@ mod tests {
             .unwrap();
         journal.close();
         let before = persistence.committed_writes();
-        let read = crate::BranchRead::of_stored_branch(&persistence, &session, fork.id().unwrap())
+        let read = crate::ThreadRead::of_stored_branch(&persistence, &session, fork.id().unwrap())
             .unwrap()
             .read()
             .unwrap();
         let shown = serde_json::to_string(&read.entries_in_order()).unwrap();
         assert!(shown.contains("shared"));
         assert!(!shown.contains("source only"));
-        assert!(crate::BranchRead::of_stored_branch(&persistence, &session, i64::MAX).is_err());
+        assert!(crate::ThreadRead::of_stored_branch(&persistence, &session, i64::MAX).is_err());
         assert_eq!(
             persistence.committed_writes(),
             before,
@@ -1185,15 +1183,15 @@ mod tests {
         };
         original.announce(notice());
         assert!(
-            matches!(a.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == original.id())
+            matches!(a.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == original.id())
         );
         assert!(
-            matches!(another_a.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == original.id())
+            matches!(another_a.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == original.id())
         );
         assert!(b.try_recv().is_err());
         fork.announce(notice());
         assert!(
-            matches!(b.try_recv().unwrap(), Committed::BranchEvent { branch, .. } if Some(branch) == fork.id())
+            matches!(b.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == fork.id())
         );
         assert!(a.try_recv().is_err());
         assert!(another_a.try_recv().is_err());
@@ -1597,7 +1595,7 @@ mod tests {
         for (n, conclusion, expected) in cases {
             agent.start(sub_start(n, "task")).await.expect("start");
             assert_eq!(turns.turn(AgentId::Sub(n)), crate::TurnState::Working);
-            let ended = |log: &mut crate::log::BranchLog<'_>| {
+            let ended = |log: &mut crate::log::ThreadLog<'_>| {
                 let ended = log.append_subagent_end(n, conclusion, "report", None)?;
                 Ok(ended.map(drop))
             };
@@ -2052,7 +2050,7 @@ mod tests {
                     let entries = entries.entries.into_iter();
                     out.extend(entries.map(|placed| Sent::Entry(placed.seq, placed.entry)));
                 }
-                Committed::Event { event, .. } | Committed::BranchEvent { event, .. } => {
+                Committed::Event { event, .. } | Committed::ThreadEvent { event, .. } => {
                     out.push(Sent::Event(event))
                 }
             }
@@ -2091,7 +2089,7 @@ mod tests {
                     let ids = ids.collect();
                     (entries.entries.iter().map(|e| e.seq).collect(), ids)
                 }
-                Committed::Event { .. } | Committed::BranchEvent { .. } => (Vec::new(), Vec::new()),
+                Committed::Event { .. } | Committed::ThreadEvent { .. } => (Vec::new(), Vec::new()),
             });
         }
         out
@@ -2651,7 +2649,7 @@ mod tests {
                 Committed::Entries(entries, _) => {
                     ("entries", entries.entries.iter().map(|e| e.seq).collect())
                 }
-                Committed::Event { .. } | Committed::BranchEvent { .. } => ("event", Vec::new()),
+                Committed::Event { .. } | Committed::ThreadEvent { .. } => ("event", Vec::new()),
             });
         }
         assert_eq!(entry.seq, 3);

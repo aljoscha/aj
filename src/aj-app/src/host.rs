@@ -55,7 +55,7 @@ use aj_models::registry::{ModelInfo, default_thinking_level, validate_thinking_l
 use aj_models::types::{Speed, UserContent};
 use aj_models::{speed_from_name, thinking_config_from_name, verbosity_from_name};
 use aj_session::{
-    BranchRead, LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog,
+    LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog, ThreadRead,
     TurnState, normalize_tag, validate_session_env,
 };
 use aj_wire::{
@@ -639,7 +639,7 @@ impl SessionHost {
 }
 
 /// One thread runtime and its supervised driver.
-struct BranchEntry {
+struct ThreadEntry {
     session: Arc<ThreadRuntime>,
     /// Joined before removing the runtime. Its supervisor retains the shared
     /// session resources until the driver and its task cleanup have ended.
@@ -687,7 +687,7 @@ impl Drop for SessionResources {
 /// One session owner with independently retained thread runtimes.
 struct LiveEntry {
     resources: Arc<SessionResources>,
-    threads: Vec<BranchEntry>,
+    threads: Vec<ThreadEntry>,
 }
 
 impl LiveEntry {
@@ -695,7 +695,7 @@ impl LiveEntry {
         self.runtimes().map(|r| Arc::clone(&r.session)).collect()
     }
 
-    fn runtimes(&self) -> impl Iterator<Item = &BranchEntry> {
+    fn runtimes(&self) -> impl Iterator<Item = &ThreadEntry> {
         self.threads.iter()
     }
 
@@ -1723,7 +1723,7 @@ impl SessionHost {
     async fn read_branch<T: Send + 'static>(
         &self,
         address: &aj_wire::ThreadAddress,
-        answer: impl FnOnce(BranchRead) -> Result<T, aj_session::SessionError> + Send + 'static,
+        answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<(T, String), HostError> {
         self.alive()?;
         validate_session_id(&address.session)?;
@@ -1748,7 +1748,7 @@ impl SessionHost {
             let (read, epoch) = match planned {
                 Some(planned) => planned,
                 None => (
-                    BranchRead::of_stored_branch(&persistence, &address.session, address.thread)
+                    ThreadRead::of_stored_branch(&persistence, &address.session, address.thread)
                         .map_err(internal)?,
                     String::new(),
                 ),
@@ -1988,18 +1988,42 @@ impl SessionHost {
     pub async fn task_output(
         &self,
         session: &str,
+        thread: Option<i64>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, HostError> {
-        self.live_or_cold(session).await?;
-        let registry = self
-            .inner
-            .sessions
-            .runtimes(session)
-            .into_iter()
-            .find(|runtime| runtime.core.task_registry.summary(task).is_some())
-            .map(|runtime| runtime.core.task_registry.clone())
-            .ok_or(HostError::UnknownTask(task))?;
+        self.alive()?;
+        validate_session_id(session)?;
+        // An explicitly addressed live reader polls without touching the store.
+        // Never open a cold thread or scan siblings for a matching task number.
+        let runtime = thread.and_then(|id| {
+            self.inner
+                .sessions
+                .slots()
+                .get(session)?
+                .live
+                .as_ref()?
+                .thread(id)
+        });
+        let runtime = match runtime {
+            Some(runtime) => runtime,
+            None => {
+                let runtimes = self.inner.sessions.runtimes(session);
+                let live = !runtimes.is_empty();
+                let host = self.clone();
+                let session = session.to_owned();
+                let target = tokio::task::spawn_blocking(move || {
+                    host.validate_target(&session, thread, live, thread.is_none())
+                })
+                .await
+                .map_err(internal)??;
+                runtimes
+                    .into_iter()
+                    .find(|r| r.thread() == target)
+                    .ok_or(HostError::UnknownTask(task))?
+            }
+        };
+        let registry = &runtime.core.task_registry;
         if registry.summary(task).is_some_and(|summary| {
             matches!(summary.kind, aj_agent::tool::TaskKind::CodeMode { .. })
         }) {
@@ -2240,7 +2264,7 @@ impl SessionHost {
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, HostError> {
         let limit = limit.min(MAX_HISTORY_PAGE);
-        let page = move |read: BranchRead| read.for_client().page(agent, before, limit);
+        let page = move |read: ThreadRead| read.for_client().page(agent, before, limit);
         let (page, epoch) = self.read(session, page).await?;
         let page = page.sent();
         Ok(aj_wire::HistoryPage { epoch, page })
@@ -2259,7 +2283,7 @@ impl SessionHost {
         session: &str,
         thread: Option<i64>,
     ) -> Result<aj_wire::SessionExport, HostError> {
-        let render = move |read: BranchRead| {
+        let render = move |read: ThreadRead| {
             let html = crate::export::render_session_html_at(&read.whole().read()?, thread);
             Ok(aj_wire::SessionExport { html })
         };
@@ -2269,7 +2293,7 @@ impl SessionHost {
     /// The selected thread's environment overlay, read from the store
     /// without opening the session (see [`Self::read`]).
     pub async fn environment(&self, session: &str) -> Result<BTreeMap<String, String>, HostError> {
-        let environment = |read: BranchRead| {
+        let environment = |read: ThreadRead| {
             let state = read.state_only().read()?;
             Ok(state.session_env().cloned().unwrap_or_default())
         };
@@ -2340,7 +2364,7 @@ impl SessionHost {
         &self,
         session: &str,
     ) -> Result<Arc<StdMutex<RunConfigSnapshot>>, HostError> {
-        let settings = |read: BranchRead| {
+        let settings = |read: ThreadRead| {
             let thread = read.state_only().read()?.agent_branch(AgentId::Main);
             Ok(thread.map(|thread| thread.settings()))
         };
@@ -2878,7 +2902,7 @@ impl SessionHost {
     async fn read<T: Send + 'static>(
         &self,
         session: &str,
-        answer: impl FnOnce(BranchRead) -> Result<T, aj_session::SessionError> + Send + 'static,
+        answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<(T, String), HostError> {
         let planned = match self.live_or_cold(session).await? {
             Some(live) => {
@@ -2892,7 +2916,7 @@ impl SessionHost {
             let (read, epoch) = match planned {
                 Some(planned) => planned,
                 None => (
-                    BranchRead::of_stored(&persistence, &session)?,
+                    ThreadRead::of_stored(&persistence, &session)?,
                     String::new(),
                 ),
             };
@@ -2915,7 +2939,7 @@ impl SessionHost {
     async fn read_group<T: Send + 'static>(
         &self,
         session: &str,
-        answer: impl FnOnce(BranchRead) -> Result<T, aj_session::SessionError> + Send + 'static,
+        answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<T, HostError> {
         let draft = match self.live_or_cold(session).await? {
             Some(live) => !live.core.journal.lock().await.is_durable(),
@@ -2926,7 +2950,7 @@ impl SessionHost {
         }
         let store = self.inner.persistence.clone();
         let session = session.to_owned();
-        tokio::task::spawn_blocking(move || answer(BranchRead::of_stored(&store, &session)?))
+        tokio::task::spawn_blocking(move || answer(ThreadRead::of_stored(&store, &session)?))
             .await
             .map_err(internal)?
             .map_err(|error| match error {
@@ -3241,7 +3265,7 @@ impl SessionHost {
         archived: bool,
         (last_seq, branch_activity, last_activity): (u64, DateTime<Utc>, DateTime<Utc>),
         resources: Arc<SessionResources>,
-    ) -> BranchEntry {
+    ) -> ThreadEntry {
         let session_id = core.session_id.clone();
         core.prepare_host_notices();
         // Subscribe before the supervised driver can start task watchers.
@@ -3379,7 +3403,7 @@ impl SessionHost {
             crate::drop_background_tasks(&task_registry);
             drop(resources);
         });
-        BranchEntry {
+        ThreadEntry {
             session,
             driver: handle,
             abort: driver_abort,

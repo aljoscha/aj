@@ -41,11 +41,12 @@ const HEADER_ROWS: u16 = 3;
 
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// A single in-flight read. Its future owns only the addressed host and session,
+/// A single in-flight read. Its future owns only the addressed host and thread,
 /// so a focus change cannot redirect an answer to another task.
 struct OutputReader {
     control: Control,
     session: String,
+    thread: Option<i64>,
     read: LocalBoxFuture<'static, Result<TaskOutput, ControlError>>,
     retry_delay: Duration,
 }
@@ -54,11 +55,12 @@ impl OutputReader {
     fn request(&mut self, task: TaskId, offset: u64, delay: Duration) {
         let control = self.control.clone();
         let session = self.session.clone();
+        let thread = self.thread;
         self.read = async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            control.task_output(&session, task, offset).await
+            control.task_output(&session, thread, task, offset).await
         }
         .boxed_local();
     }
@@ -184,10 +186,11 @@ impl TaskOutputView {
         }
     }
 
-    pub(crate) fn read_from(&mut self, control: Control, session: String) {
+    pub(crate) fn read_from(&mut self, control: Control, session: String, thread: Option<i64>) {
         let mut reader = OutputReader {
             control,
             session,
+            thread,
             read: futures::future::pending().boxed_local(),
             retry_delay: POLL_INTERVAL,
         };
@@ -752,6 +755,7 @@ mod tests {
                 crate::remote::RemoteClient::new("http://127.0.0.1:9").expect("client"),
             ),
             session: "session".to_string(),
+            thread: Some(1),
             read: futures::future::ready(result).boxed_local(),
             retry_delay: POLL_INTERVAL,
         });

@@ -405,7 +405,7 @@ internally tagged with `kind`:
   attach block (section 5.5). `last_seq` is the position of the
   session's last entry when the block was read. A client must not take
   a cursor, or the tables, from a `caught_up` it did not ask for.
-  `tasks` is the session's background task table, `[{id, owner, call_id,
+  `tasks` is the addressed Main thread's background task table, `[{id, owner, call_id,
   kind, label, status, started_at}]` with wall-clock `started_at`,
   running and retained finished tasks alike. `queues` is the pending
   messages per agent, `[{agent_id, steering, follow_up}]`, main first,
@@ -1120,7 +1120,11 @@ thread ID, so the client retains its requested namespaced session ID.
   stored as well as live, with a liveness flag. Attaching to or
   commanding a session that is not live opens it (lock permitting). A
   read never does. This is the discovery surface.
-- `GET /v1/sessions/{id}/tasks/{task_id}/output?offset=N`: `TaskOutput` in
+- `GET /v1/sessions/{id}/threads/{thread}/tasks/{task_id}/output?offset=N`:
+  Task numbers are local to the Main thread and its owned sub-agents.
+  Neither reads nor kills search other threads. The session-only route
+  `GET /v1/sessions/{id}/tasks/{task_id}/output?offset=N` requires an
+  unambiguous Main thread, like a session-only kill. The response is `TaskOutput` in
   `aj-wire`, `{id, status, offset, total_bytes, bytes}`. Reads the retained
   task's full interleaved spill output, or a Code Mode cell's append-only
   observed textual output, at the required unsigned byte offset.

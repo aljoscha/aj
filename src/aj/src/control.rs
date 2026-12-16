@@ -612,12 +612,19 @@ impl Control {
     pub(crate) async fn task_output(
         &self,
         session: &str,
+        thread: Option<i64>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.task_output(session, task, offset).await?),
-            Self::Remote(remote) => Ok(remote.client.task_output(session, task, offset).await?),
+            Self::Local(local) => Ok(local
+                .host
+                .task_output(session, thread, task, offset)
+                .await?),
+            Self::Remote(remote) => Ok(remote
+                .client
+                .task_output(session, thread, task, offset)
+                .await?),
         }
     }
 

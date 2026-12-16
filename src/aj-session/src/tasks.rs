@@ -33,7 +33,7 @@ use crate::sqlite::{SqliteError, TaskRow, ThreadId};
 /// A task record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRecord {
-    /// The task id users see, unique in the session.
+    /// The task id users see, unique within one Main thread and its sub-agents.
     pub id: usize,
     /// The agent that started the command and receives its notification.
     pub owner: AgentId,
@@ -51,19 +51,23 @@ pub struct TaskRecord {
 }
 
 impl crate::log::StoreHandle {
-    /// The highest task id this session minted, zero when it has minted
-    /// none.
+    /// Highest task ID minted on the selected Main thread.
     pub(crate) fn last_task_id(&self) -> Result<usize, SessionError> {
-        let last = match &self.store {
-            Some(store) => store.last_task(&self.session_id)?,
-            None => 0,
+        let main = self.held().main;
+        self.last_task_id_for(main)
+    }
+
+    pub(crate) fn last_task_id_for(&self, main: Option<ThreadId>) -> Result<usize, SessionError> {
+        let last = match (&self.store, main) {
+            (Some(store), Some(main)) => store.last_task(&self.session_id, main)?,
+            _ => 0,
         };
         Ok(usize::try_from(last).unwrap_or(usize::MAX))
     }
 
     /// Allocate a committed task id. A draft cannot start a task.
-    pub(crate) fn allocate_task(&self) -> Result<usize, SessionError> {
-        let id = self.writable()?.allocate_task(&self.session_id)?;
+    pub(crate) fn allocate_task(&self, main: ThreadId) -> Result<usize, SessionError> {
+        let id = self.writable()?.allocate_task(&self.session_id, main)?;
         usize::try_from(id)
             .map_err(|_| crate::sqlite::SqliteError::Invalid("task id exceeds usize".into()).into())
     }
@@ -90,10 +94,6 @@ impl crate::log::StoreHandle {
     /// End task `id` of `owner`: remove its record, if it has one, and save
     /// its notification in one transaction, then hold the notification as
     /// waiting for the owner's agent. On an error nothing happened.
-    /// A recorded task's notification goes to the thread of its record,
-    /// also when its owner has left that thread or is on a draft. A task
-    /// without a record, a sub-agent run for example, only has its
-    /// notification saved, on its owner's thread, which it then needs.
     pub(crate) fn finish_task(
         &self,
         id: usize,
@@ -110,12 +110,12 @@ impl crate::log::StoreHandle {
         owner: Option<(AgentId, ThreadId)>,
         notification: &AgentMessage,
     ) -> Result<(), SessionError> {
+        let store = self.writable()?;
+        let owner =
+            owner.ok_or_else(|| crate::sqlite::SqliteError::NoThread(format!("task {id}")))?;
         let item = aj_agent::queue::Waiting::TaskNotification(notification.clone());
         let row = crate::pending::row(&item)?;
-        let session = &self.session_id;
-        let saved = self
-            .writable()?
-            .finish_task(session, owner, wide(id), &row)?;
+        let saved = store.finish_task(&self.session_id, owner, wide(id), &row)?;
         if let Some(thread) = saved {
             self.held().hold(thread, item);
         }

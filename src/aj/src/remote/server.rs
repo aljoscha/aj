@@ -270,8 +270,12 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/threads/{thread}/delete", post(delete))
         .route("/v1/sessions/{id}/threads/{thread}/fork", post(fork_thread))
         .route(
+            "/v1/sessions/{id}/threads/{thread}/tasks/{task_id}/output",
+            get(task_output),
+        )
+        .route(
             "/v1/sessions/{id}/threads/{thread}/tasks/{task_id}/kill",
-            post(thread_kill_task),
+            post(kill_task),
         )
         .route(
             "/v1/sessions/{id}/threads/{thread}/history",
@@ -383,26 +387,38 @@ struct TaskOutputQuery {
     offset: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct TaskPath {
+    task_id: String,
+}
+
 async fn task_output(
     State(state): State<Arc<ServerState>>,
-    Path((session, task)): Path<(String, String)>,
+    target: CommandTarget,
+    Path(path): Path<TaskPath>,
     query: Result<Query<TaskOutputQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let task = task_id(&task)?;
+    let task = task_id(&path.task_id)?;
     let Query(query) = query.map_err(|_| ApiError::invalid("invalid task output offset query"))?;
-    Ok(Json(state.host.task_output(&session, task, query.offset).await?).into_response())
+    Ok(Json(
+        state
+            .host
+            .task_output(&target.id, target.thread, task, query.offset)
+            .await?,
+    )
+    .into_response())
 }
 
 async fn kill_task(
     State(state): State<Arc<ServerState>>,
-    Path((session, task)): Path<(String, String)>,
+    target: CommandTarget,
+    Path(path): Path<TaskPath>,
     Body(_request): Body<EmptyRequest>,
 ) -> Result<Response, ApiError> {
-    let task = task_id(&task)?;
+    let task = task_id(&path.task_id)?;
     accepted(
-        state
-            .host
-            .command(&session, Command::KillTask { task })
+        target
+            .command(&state.host, Command::KillTask { task })
             .await?,
     )
 }
@@ -772,29 +788,6 @@ async fn thread_history(
             .await?,
     )
     .into_response())
-}
-
-async fn thread_kill_task(
-    State(state): State<Arc<ServerState>>,
-    target: CommandTarget,
-    Path(params): Path<std::collections::HashMap<String, String>>,
-    Body(_request): Body<EmptyRequest>,
-) -> Result<Response, ApiError> {
-    accepted(
-        state
-            .host
-            .thread_command(
-                &target.address()?,
-                Command::KillTask {
-                    task: task_id(
-                        params
-                            .get("task_id")
-                            .ok_or_else(|| ApiError::invalid("missing task"))?,
-                    )?,
-                },
-            )
-            .await?,
-    )
 }
 
 async fn prompt(

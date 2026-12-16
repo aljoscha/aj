@@ -639,7 +639,7 @@ pub struct HostState {
 pub fn attach_frames(
     session: &str,
     epoch: &str,
-    read: &aj_session::BranchRead,
+    read: &aj_session::ThreadRead,
     after: Option<u64>,
     settings: AgentSettings,
     host: &HostState,
@@ -716,7 +716,7 @@ pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Fra
             start: None,
             entries: entries.sent(),
         },
-        Committed::Event { event } | Committed::BranchEvent { event, .. } => {
+        Committed::Event { event } | Committed::ThreadEvent { event, .. } => {
             aj_wire::Frame::Event {
                 thread: None,
                 session: session.to_string(),
@@ -788,7 +788,7 @@ impl View {
     /// Apply the attach block a host serves under `epoch` for the cursor
     /// this client offers. A cursor from another epoch says nothing about
     /// this one, so the block then starts afresh.
-    pub fn attach(&mut self, read: &aj_session::BranchRead, epoch: &str, host: &HostState) {
+    pub fn attach(&mut self, read: &aj_session::ThreadRead, epoch: &str, host: &HostState) {
         let cursor = self.client.cursor().filter(|cursor| cursor.epoch == epoch);
         let after = cursor.map(|cursor| cursor.seq);
         let settings = self.settings();

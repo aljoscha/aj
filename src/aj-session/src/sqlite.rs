@@ -73,10 +73,10 @@ static STATE: LazyLock<String> =
 fn walk_sql(descending: bool) -> String {
     let order = if descending { "DESC" } else { "ASC" };
     format!(
-        "SELECT seq, type FROM entries INDEXED BY entries_path
-         WHERE thread = ?1 AND seq > ?2 AND seq <= ?3
+        "SELECT position, type FROM entries INDEXED BY entries_path
+         WHERE thread = ?1 AND position > ?2 AND position <= ?3
            AND (?4 IS NULL OR type = ?4)
-         ORDER BY seq {order} LIMIT 1"
+         ORDER BY position {order} LIMIT 1"
     )
 }
 
@@ -87,14 +87,14 @@ fn walk_sql(descending: bool) -> String {
 fn entries_sql(state: bool) -> String {
     if state {
         format!(
-            "SELECT seq, entry FROM entries
-             WHERE thread = ?1 AND seq > ?2 AND seq <= ?3 AND {}
-             ORDER BY seq",
+            "SELECT position, entry FROM entries
+             WHERE thread = ?1 AND position > ?2 AND position <= ?3 AND {}
+             ORDER BY position",
             *STATE
         )
     } else {
-        "SELECT seq, entry FROM entries INDEXED BY entries_path
-         WHERE thread = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq"
+        "SELECT position, entry FROM entries INDEXED BY entries_path
+         WHERE thread = ?1 AND position > ?2 AND position <= ?3 ORDER BY position"
             .to_owned()
     }
 }
@@ -103,11 +103,11 @@ fn entries_sql(state: bool) -> String {
 /// [`SqliteStore::usage`]. The two expressions are the keys of
 /// `entries_usage`, written as the index writes them, so the index
 /// answers the query and no entry is read.
-const USAGE_SQL: &str = "SELECT seq, json_extract(entry, '$.message.usage'),
+const USAGE_SQL: &str = "SELECT position, json_extract(entry, '$.message.usage'),
             json_extract(entry, '$.message.stop_reason')
      FROM entries INDEXED BY entries_usage
-     WHERE thread = ?1 AND seq > ?2 AND seq <= ?3 AND type = 'assistant'
-     ORDER BY seq";
+     WHERE thread = ?1 AND position > ?2 AND position <= ?3 AND type = 'assistant'
+     ORDER BY position";
 
 /// Recovery candidates, including a run whose turn ended before its report committed.
 const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM threads th
@@ -115,7 +115,7 @@ const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM 
              WHERE th.session = ?1 AND th.kind = 'sub' AND (
                  th.turn <> 'idle'
                  OR EXISTS (SELECT 1 FROM tasks t
-                            WHERE t.session = th.session AND t.thread = th.id)
+                            WHERE t.thread = th.id)
                  OR EXISTS (SELECT 1 FROM pending p
                             WHERE p.thread = th.id))
              ORDER BY th.id";
@@ -136,7 +136,37 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("005-thread-tags", THREAD_TAGS_005),
     ("006-deletion", DELETION_006),
     ("007-thread-pending", THREAD_PENDING_007),
+    ("008-thread-tasks", THREAD_TASKS_008),
+    ("009-thread-entries", include_str!("sqlite/009.sql")),
 ];
+
+// Only running commands still have records. Seed every existing Main
+// from the old counter to cover completed tasks and allocation-only IDs.
+const THREAD_TASKS_008: &str = r#"
+ALTER TABLE threads ADD COLUMN last_task INTEGER NOT NULL DEFAULT 0
+    CHECK (last_task >= 0 AND (kind = 'main' OR last_task = 0));
+UPDATE threads SET last_task = (SELECT last_task FROM sessions WHERE id = threads.session)
+WHERE kind = 'main';
+ALTER TABLE sessions DROP COLUMN last_task;
+
+CREATE TABLE thread_tasks (
+    thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL CHECK (id > 0),
+    call_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    pid INTEGER NOT NULL CHECK (pid > 1),
+    process_start INTEGER NOT NULL,
+    output_path TEXT NOT NULL,
+    exit_path TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    PRIMARY KEY (thread, id)
+) STRICT;
+INSERT INTO thread_tasks
+    SELECT thread, id, call_id, command, pid, process_start, output_path, exit_path, started_at
+    FROM tasks;
+DROP TABLE tasks;
+ALTER TABLE thread_tasks RENAME TO tasks;
+"#;
 
 // Preserve queue order, including edits that kept their original place.
 const THREAD_PENDING_007: &str = r#"
@@ -233,9 +263,8 @@ CREATE TRIGGER entry_text_delete BEFORE DELETE ON sessions BEGIN
 END;
 "#;
 
-/// `sessions.name` is the session id users see. `sessions.last_seq` is the
-/// position of the session's last entry. Which main thread a reopen lands
-/// on is read off the threads (see [`crate::SessionLog::resume`]).
+/// `sessions.name` is the session id users see. Activity is derived
+/// from thread publications (see `session_activity`).
 ///
 /// A thread's id is assigned by SQLite, so within a session id order is the
 /// order threads started. `parent` and `forked_at` name the fork point, the
@@ -251,9 +280,8 @@ END;
 /// Every append maintains the primary key, entry-id and path indexes.
 /// The state, usage and run-end indexes hold only their respective entry kinds:
 ///
-/// - the primary key `(session, seq)` reads a whole session in append
-///   order and one entry by position
-/// - the unique `(session, entry_id)` finds an entry by its id
+/// - `(thread, seq)` addresses an entry within the Main's sequence
+/// - `(thread, entry_id)` finds an entry on its owning thread
 /// - `entries_path` reads one thread over a range of positions, which is
 ///   how a branch is read: its thread, then the one it continues from up
 ///   to the fork point, and so on. It carries the row type, so choosing
@@ -279,9 +307,8 @@ END;
 ///
 /// `tasks` holds the task records of the running commands that outlive
 /// the process (see [`TaskRow`]). A row is deleted when its task ends, in
-/// the transaction that saves the task notification. `sessions.last_task`
-/// is the highest task id the session minted, so ids are not used twice
-/// and `(session, id)` is a task's key.
+/// the transaction that saves the task notification. The Main thread
+/// allocates task IDs for itself and its sub-agents (see [`THREAD_TASKS_008`]).
 const INITIAL_001: &str = r#"
 CREATE TABLE sessions (
     id INTEGER PRIMARY KEY,
@@ -350,7 +377,7 @@ CREATE TABLE tasks (
 "#;
 
 /// The id SQLite assigned a stored thread.
-pub(crate) type ThreadId = i64;
+pub(crate) use crate::ThreadId;
 
 /// One stored thread, as [`SqliteStore::threads`] reads it.
 pub(crate) struct ThreadRow {
@@ -449,7 +476,7 @@ pub(crate) struct PendingRow {
 /// the command, as a pending row does, and the task notification is saved there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TaskRow {
-    /// The task id users see, unique in the session.
+    /// The task id users see, unique within the owning Main and its sub-agents.
     pub id: u64,
     /// The tool call that launched the command.
     pub call_id: String,
@@ -550,8 +577,7 @@ impl SqliteError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMetadata {
     pub id: String,
-    /// Position of the last entry, which is how many the session
-    /// holds. Zero if empty.
+    /// Latest publication cursor, zero if empty. Deletion can leave gaps.
     pub last_seq: u64,
     /// When the last batch of entries was appended, as its writer supplied
     /// it. An import can preserve the source's modification time.
@@ -712,7 +738,7 @@ impl SqliteStore {
             .filter_map(|thread| thread.parent.map(|(_, at)| (at, None)))
             .collect();
         let mut statement = self.connection.prepare_cached(
-            "SELECT thread, entry, seq FROM entries WHERE session = ?1 ORDER BY seq",
+            "SELECT thread, entry, seq FROM session_entries WHERE session = ?1 ORDER BY seq",
         )?;
         let mut rows = statement.query([session])?;
         let mut entries = Vec::new();
@@ -759,7 +785,7 @@ impl SqliteStore {
             return Err(SqliteError::SessionExists(id.into()));
         }
         tx.execute(
-            "INSERT INTO sessions (id, project, name, archived, updated_at)
+            "INSERT INTO sessions (id, project, name, archived, created_at)
              VALUES ((SELECT id FROM next_session), ?1, ?2, ?3, ?4)",
             params![
                 self.project_id,
@@ -789,13 +815,13 @@ impl SqliteStore {
             let mut statement = tx.prepare_cached(INSERT_ENTRY)?;
             for owned in &data.entries {
                 let entry = &owned.entry;
-                let seq = next_seq(&metadata, entry)?;
+                let seq = next_publication(&metadata, entry)?;
                 let thread = remap[&owned.thread];
                 let text = serde_json::to_string(entry)?;
                 insert(
                     &mut statement,
                     params![
-                        session,
+                        advance(&tx, thread, integer(seq)?, updated_at)?,
                         integer(seq)?,
                         thread,
                         entry.id,
@@ -814,7 +840,7 @@ impl SqliteStore {
                 metadata.last_seq = seq;
             }
         }
-        touch_session(&tx, session, &metadata)?;
+
         tx.commit()?;
         Ok(())
     }
@@ -845,7 +871,7 @@ impl SqliteStore {
             return Err(SqliteError::SessionExists(session_id.to_owned()));
         }
         tx.execute(
-            "INSERT INTO sessions (id, project, name, archived, updated_at)
+            "INSERT INTO sessions (id, project, name, archived, created_at)
              VALUES ((SELECT id FROM next_session), ?1, ?2, ?3, ?4)",
             params![
                 self.project_id,
@@ -890,7 +916,9 @@ impl SqliteStore {
     ) -> Result<Write<'_>, SqliteError> {
         let (tx, session) = self.write(session_id)?;
         let found = tx
-            .prepare_cached("SELECT id, name, last_seq, updated_at FROM sessions WHERE id = ?1")?
+            .prepare_cached(
+                "SELECT id, name, last_seq, updated_at FROM session_activity WHERE id = ?1",
+            )?
             .query_row([session], metadata_row)
             .optional()?;
         let (_, metadata) =
@@ -924,7 +952,7 @@ impl SqliteStore {
             return Err(SqliteError::SessionExists(session_id.to_owned()));
         }
         tx.execute(
-            "INSERT INTO sessions (id, project, name, archived, updated_at)
+            "INSERT INTO sessions (id, project, name, archived, created_at)
              VALUES ((SELECT id FROM next_session), ?1, ?2, ?3, ?4)",
             params![
                 self.project_id,
@@ -969,8 +997,8 @@ impl SqliteStore {
     pub fn list_sessions(&self) -> Result<Vec<(SessionMetadata, SessionAnnotations)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
             "SELECT id, name, last_seq, updated_at,
-                    (SELECT label FROM threads WHERE session = sessions.id AND kind = 'main' AND NOT history_only ORDER BY id LIMIT 1),
-                    archived FROM sessions WHERE project = ?1 ORDER BY name",
+                    (SELECT label FROM threads WHERE session = s.id AND kind = 'main' AND NOT history_only ORDER BY id LIMIT 1),
+                    archived FROM session_activity s WHERE project = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([&self.project_id], |row| {
             let annotations = SessionAnnotations {
@@ -1087,7 +1115,7 @@ impl SqliteStore {
     pub(crate) fn branches(
         &self,
         session_id: &str,
-    ) -> Result<Vec<crate::BranchSummary>, SqliteError> {
+    ) -> Result<Vec<crate::ThreadSummary>, SqliteError> {
         validate_session_id(session_id)?;
         Ok(self
             .branch_directory(Some(session_id))?
@@ -1099,27 +1127,27 @@ impl SqliteStore {
     pub(crate) fn branch_directory(
         &self,
         session_id: Option<&str>,
-    ) -> Result<Vec<(String, crate::BranchSummary)>, SqliteError> {
+    ) -> Result<Vec<(String, crate::ThreadSummary)>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
             "WITH child_activity AS (
-                 SELECT parent, MAX(last_seq) AS tip, MAX(turn = 'working') AS working FROM threads
+                 SELECT parent, id AS child_id, MAX(last_seq) AS tip, SUM(turn = 'working') > 0 AS working FROM threads
                  WHERE kind = 'sub' AND session IN (SELECT id FROM sessions WHERE project = ?1 AND (?2 IS NULL OR name = ?2)) GROUP BY parent
              )
              SELECT th.id, th.parent, th.forked_at, head.entry_id,
-                    th.label, th.archived, COALESCE(e.seq, th.last_seq),
+                    th.label, th.archived, COALESCE(e.position, th.last_seq),
                     COALESCE(CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END,
-                        (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first INDEXED BY entries_directory
+                        (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM session_entries first
                          WHERE first.session = th.session ORDER BY first.seq LIMIT 1),
                         CASE WHEN s.last_seq = 0 THEN s.updated_at
                              ELSE '1970-01-01T00:00:00Z' END),
                     s.name,
                     th.turn = 'working' OR COALESCE(child.working, 0)
              FROM threads th INDEXED BY threads_session
-             JOIN sessions s ON s.id = th.session
+             JOIN session_activity s ON s.id = th.session
              LEFT JOIN child_activity child ON child.parent = th.id
-             LEFT JOIN entries head INDEXED BY entries_directory ON head.session = th.session AND head.seq = th.last_seq
-             LEFT JOIN entries e INDEXED BY entries_directory ON e.session = th.session
-                 AND e.seq = MAX(th.last_seq, COALESCE(child.tip, 0))
+             LEFT JOIN entries head INDEXED BY entries_directory ON head.thread = CASE WHEN th.last_seq = th.forked_at THEN th.parent ELSE th.id END AND head.position = th.last_seq
+             LEFT JOIN entries e INDEXED BY entries_directory ON e.thread = CASE WHEN child.tip > th.last_seq THEN child.child_id WHEN th.last_seq = th.forked_at THEN th.parent ELSE th.id END
+                 AND e.position = MAX(th.last_seq, COALESCE(child.tip, 0))
              WHERE s.project = ?1 AND (?2 IS NULL OR s.name = ?2) AND th.kind = 'main' AND NOT th.history_only ORDER BY s.name, th.id",
         )?;
         let mut rows = stmt.query(params![self.project_id, session_id])?;
@@ -1133,7 +1161,7 @@ impl SqliteStore {
             validate_tag(tag.as_deref())?;
             branches.push((
                 row.get(8)?,
-                crate::BranchSummary {
+                crate::ThreadSummary {
                     id: row.get(0)?,
                     parent,
                     head: row.get(3)?,
@@ -1210,7 +1238,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         self.query_entries(
-            "SELECT entry FROM entries WHERE session = ?1 ORDER BY seq",
+            "SELECT entry FROM session_entries WHERE session = ?1 ORDER BY seq",
             params![session],
         )
     }
@@ -1234,7 +1262,7 @@ impl SqliteStore {
             }
         }
         let mut stmt = self.connection.prepare_cached(
-            "SELECT thread, entry, seq FROM entries WHERE session = ?1 ORDER BY seq",
+            "SELECT thread, entry, seq FROM session_entries WHERE session = ?1 ORDER BY seq",
         )?;
         let mut rows = stmt.query(params![session])?;
         let mut entries = Vec::new();
@@ -1252,7 +1280,7 @@ impl SqliteStore {
             return Ok(0);
         };
         Ok(self.connection.query_row(
-            "SELECT COALESCE(SUM(octet_length(entry)), 0) FROM entries WHERE session = ?1",
+            "SELECT COALESCE(SUM(octet_length(entry)), 0) FROM session_entries WHERE session = ?1",
             [session],
             |row| unsigned_column(row, 0),
         )?)
@@ -1268,7 +1296,7 @@ impl SqliteStore {
         let mut stmt = self.connection.prepare_cached(
             "SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.last_seq, e.entry_id, th.history_only, th.label, th.archived
              FROM threads th INDEXED BY threads_session
-             LEFT JOIN entries e ON e.session = th.session AND e.seq = th.last_seq
+             LEFT JOIN entries e ON e.thread = CASE WHEN th.last_seq = th.forked_at THEN th.parent ELSE th.id END AND e.position = th.last_seq
              WHERE th.session = ?1 ORDER BY th.id",
         )?;
         let mut rows = stmt.query(params![session])?;
@@ -1429,7 +1457,7 @@ impl SqliteStore {
             return Ok(None);
         };
         let mut stmt = self.connection.prepare_cached(
-            "SELECT json_extract(entry, '$.timestamp') FROM entries
+            "SELECT json_extract(entry, '$.timestamp') FROM session_entries
              WHERE session = ?1 AND seq = ?2",
         )?;
         let text: Option<Option<String>> = stmt
@@ -1454,7 +1482,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT seq, thread, json_extract(entry, '$.parent_id'), type,
                         json_extract(entry, '$.thread') = 'meta'
-                 FROM entries WHERE session = ?1 AND entry_id = ?2",
+                 FROM session_entries WHERE session = ?1 AND entry_id = ?2",
                 params![session, id],
                 |row| {
                     Ok(Located {
@@ -1480,7 +1508,7 @@ impl SqliteStore {
         };
         let positions = serde_json::to_string(positions).expect("integers serialize");
         self.query_entries(
-            "SELECT entry FROM entries WHERE session = ?1
+            "SELECT entry FROM session_entries WHERE session = ?1
              AND seq IN (SELECT value FROM json_each(?2)) ORDER BY seq",
             params![session, positions],
         )
@@ -1510,7 +1538,7 @@ impl SqliteStore {
             .connection
             .query_row(
                 &format!(
-                    "SELECT json_extract(entry, '$.timestamp') FROM entries
+                    "SELECT json_extract(entry, '$.timestamp') FROM session_entries
                      WHERE session = ?1 AND type IN {} ORDER BY seq DESC LIMIT 1",
                     *MESSAGES
                 ),
@@ -1562,7 +1590,7 @@ impl SqliteStore {
         let spans: Vec<Span> = spans.collect::<Result<_, _>>()?;
         let mut read_entry = self
             .connection
-            .prepare_cached("SELECT entry FROM entries WHERE session = ?1 AND seq = ?2")?;
+            .prepare_cached("SELECT entry FROM session_entries WHERE session = ?1 AND seq = ?2")?;
         let mut failed = None;
         self.walk(&spans, false, Some(kind), |row| {
             let read = read_entry.query_row(params![session, bound(row.seq)], |row| {
@@ -1589,61 +1617,55 @@ impl SqliteStore {
         cancel: &dyn Fn() -> bool,
         mut visit: impl FnMut(&str, Vec<crate::prompt_history::RecordedPrompt>),
     ) -> Result<(), SqliteError> {
-        // LEFT JOIN keeps sessions outermost and supplies a boundary even for
-        // sessions with no prompts. The identity and sequence indexes supply
-        // the order without sorting the whole store before the first result.
-        let scope = if all { "" } else { "WHERE s.project = ?1" };
+        // Keep a single snapshot, but do not materialize the store-wide
+        // history view before displaying the first project's results.
+        let scope = if all { "" } else { "WHERE project = ?1" };
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT s.project, s.name, s.updated_at, e.entry
-             FROM sessions s LEFT JOIN entries e ON e.session = s.id
-               AND e.type = 'user' AND EXISTS (
-                 SELECT 1 FROM threads t WHERE t.id = e.thread AND t.kind = 'main')
-             {scope} ORDER BY s.project, s.name, e.seq DESC",
+            "SELECT project, name, updated_at, id FROM session_activity
+             {scope} ORDER BY project, name",
         ))?;
-        let mut rows = statement
-            .query_map(
-                rusqlite::params_from_iter((!all).then_some(&self.project_id)),
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        time_column(row, 2),
-                        row.get::<_, Option<String>>(3),
-                    ))
-                },
-            )?
-            .peekable();
-        while let Some(row) = rows.next() {
-            let (project, session, updated_at, mut text) = row?;
+        let mut inputs = self.connection.prepare_cached(
+            "SELECT e.entry FROM threads t INDEXED BY threads_session
+             JOIN entries e INDEXED BY entries_path ON e.thread = t.id
+             WHERE t.session = ?1 AND t.kind = 'main' AND e.type = 'user'
+             ORDER BY e.position DESC",
+        )?;
+        let mut sessions = statement.query(rusqlite::params_from_iter(
+            (!all).then_some(&self.project_id),
+        ))?;
+        while let Some(row) = sessions.next()? {
+            if cancel() {
+                return Ok(());
+            }
+            let project = row.get::<_, String>(0)?;
+            let session = row.get::<_, String>(1)?;
+            let updated_at = time_column(row, 2);
+            let mut rows = inputs.query([row.get::<_, i64>(3)?])?;
             let mut prompts = updated_at.map_err(SqliteError::from).map(|at| {
                 (
                     crate::persistence::parse_session_id_created_at(&session).unwrap_or(at),
                     Vec::new(),
                 )
             });
-            loop {
+            while let Some(row) = rows.next()? {
                 if cancel() {
                     return Ok(());
                 }
                 if let Ok((fallback, batch)) = &mut prompts {
-                    let entry = text
+                    match row
+                        .get::<_, String>(0)
                         .map_err(SqliteError::from)
-                        .and_then(|text| text.map(|text| parse_entry(&text)).transpose());
-                    match entry {
-                        Ok(Some(entry)) => {
+                        .and_then(|text| parse_entry(&text))
+                    {
+                        Ok(entry) => {
                             batch.extend(crate::prompt_history::recorded_prompt(&entry, *fallback))
                         }
-                        Ok(None) => {}
-                        Err(error) => prompts = Err(error),
+                        Err(error) => {
+                            prompts = Err(error);
+                            break;
+                        }
                     }
                 }
-                if !rows.peek().is_some_and(|next| {
-                    next.as_ref()
-                        .is_ok_and(|next| next.0 == project && next.1 == session)
-                }) {
-                    break;
-                }
-                text = rows.next().expect("peeked row")?.3;
             }
             if cancel() {
                 return Ok(());
@@ -1716,27 +1738,31 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The highest task id the session minted. Zero for a session that is
-    /// not stored.
-    pub(crate) fn last_task(&self, session_id: &str) -> Result<u64, SqliteError> {
+    /// The highest task ID allocated for a Main thread and its agents.
+    pub(crate) fn last_task(&self, session_id: &str, main: ThreadId) -> Result<u64, SqliteError> {
         let Some(session) = self.session(session_id)? else {
             return Ok(0);
         };
         Ok(self.connection.query_row(
-            "SELECT last_task FROM sessions WHERE id = ?1",
-            [session],
+            "SELECT last_task FROM threads WHERE id = ?1 AND session = ?2 AND kind = 'main'",
+            params![main, session],
             |row| unsigned_column(row, 0),
         )?)
     }
 
-    /// Allocate an id in the transaction that advances the session's counter.
-    pub(crate) fn allocate_task(&self, session_id: &str) -> Result<u64, SqliteError> {
+    /// Commit the new high-water mark before returning the task ID.
+    pub(crate) fn allocate_task(
+        &self,
+        session_id: &str,
+        main: ThreadId,
+    ) -> Result<u64, SqliteError> {
         let (tx, session) = self.write(session_id)?;
         let id = tx
             .query_row(
-                "UPDATE sessions SET last_task = last_task + 1
-             WHERE id = ?1 AND last_task < 9223372036854775807 RETURNING last_task",
-                [session],
+                "UPDATE threads SET last_task = last_task + 1
+                 WHERE id = ?1 AND session = ?2 AND kind = 'main' AND history_only = 0
+                   AND last_task < 9223372036854775807 RETURNING last_task",
+                params![main, session],
                 |row| unsigned_column(row, 0),
             )
             .optional()?
@@ -1747,7 +1773,7 @@ impl SqliteStore {
 
     /// Record a running task in its owner's thread, chosen as
     /// [`Self::save_pending`] chooses it, and that its id is taken. An owner
-    /// that names no thread of the session and an id the session
+    /// that names no thread of the session and an id the thread
     /// already has a task under are errors, and record nothing.
     pub(crate) fn insert_task(
         &self,
@@ -1762,14 +1788,24 @@ impl SqliteStore {
                 task.id, task.call_id
             )));
         };
+        // Manual records also reserve numbers. The registry addresses
+        // commands by number across the Main and all of its children.
+        if tx.query_row(
+            "WITH owner(main) AS (SELECT CASE kind WHEN 'main' THEN id ELSE parent END FROM threads WHERE id = ?1)
+             SELECT EXISTS (SELECT 1 FROM owner JOIN threads t
+                ON t.id = owner.main OR (t.parent = owner.main AND t.kind = 'sub')
+                JOIN tasks task ON task.thread = t.id AND task.id = ?2)",
+            params![thread, signed(task.id)?], |row| row.get::<_, bool>(0)
+        )? {
+            return Err(SqliteError::Invalid(format!("task {} already recorded", task.id)));
+        }
         tx.execute(
-            "INSERT INTO tasks (session, id, thread, call_id, command, pid,
+            "INSERT INTO tasks (thread, id, call_id, command, pid,
                                 process_start, output_path, exit_path, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                session,
-                signed(task.id)?,
                 thread,
+                signed(task.id)?,
                 task.call_id,
                 task.command,
                 task.pid,
@@ -1779,49 +1815,27 @@ impl SqliteStore {
                 timestamp(task.started_at),
             ],
         )?;
-        reserve_task(&tx, session, task.id)?;
+        reserve_task(&tx, thread, task.id)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// End task `id`: delete its row and save its notification `row` in
-    /// one transaction, so the task is either still recorded or has its
-    /// notification saved, never neither and never both. The notification
-    /// goes to the thread the task was recorded in, wherever its owner is
-    /// now. A task without a row was not recorded, and its notification is
-    /// saved as [`Self::save_pending`] saves it, with the same answer. Only
-    /// then is `owner` needed, and an owner without a thread is an error.
+    /// Atomically replace a command record with its notification. Some
+    /// tasks, such as a sub-agent run, never have a command record.
     pub(crate) fn finish_task(
         &self,
         session_id: &str,
-        owner: Option<(AgentId, ThreadId)>,
+        owner: (AgentId, ThreadId),
         id: u64,
         row: &PendingRow,
     ) -> Result<Option<ThreadId>, SqliteError> {
         let (tx, session) = self.write(session_id)?;
-        let recorded: Option<ThreadId> = tx
-            .query_row(
-                "DELETE FROM tasks WHERE session = ?1 AND id = ?2 RETURNING thread",
-                params![session, signed(id)?],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let saved = match recorded {
-            Some(thread) => {
-                tx.execute(
-                    "INSERT INTO pending (thread, id, kind, body)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![thread, row.id, row.kind, row.body],
-                )?;
-                Some(thread)
-            }
-            None => {
-                let owner = owner.ok_or_else(|| {
-                    SqliteError::NoThread(format!("the owner of unrecorded task {id}"))
-                })?;
-                insert_pending(&tx, session, owner, row)?
-            }
-        };
+        let saved = insert_pending(&tx, session, owner, row)?;
+        tx.execute(
+            "DELETE FROM tasks WHERE thread = ?1 AND id = ?2
+             AND EXISTS (SELECT 1 FROM threads WHERE id = ?1 AND session = ?3)",
+            params![owner.1, signed(id)?, session],
+        )?;
         tx.commit()?;
         Ok(saved)
     }
@@ -1837,7 +1851,7 @@ impl SqliteStore {
         };
         let mut statement = self.connection.prepare_cached(
             "SELECT id, call_id, command, pid, process_start, output_path, exit_path, started_at
-             FROM tasks WHERE session = ?1 AND thread = ?2 ORDER BY id",
+             FROM tasks WHERE thread = ?2 AND EXISTS (SELECT 1 FROM threads WHERE id = ?2 AND session = ?1) ORDER BY id",
         )?;
         let rows = statement.query_map(params![session, thread], |row| {
             Ok(TaskRow {
@@ -1930,7 +1944,7 @@ impl SqliteStore {
         let mut sql = String::from("DROP TRIGGER IF EXISTS refuse_task_allocation;");
         if refuse {
             sql.push_str(
-                "CREATE TRIGGER refuse_task_allocation BEFORE UPDATE OF last_task ON sessions
+                "CREATE TRIGGER refuse_task_allocation BEFORE UPDATE OF last_task ON threads
                 BEGIN SELECT RAISE(ABORT, 'injected task allocation failure'); END;",
             );
         }
@@ -2004,7 +2018,7 @@ impl SqliteStore {
         };
         let mut statement = self
             .connection
-            .prepare("SELECT id, pid FROM tasks WHERE session = ?1 ORDER BY id")?;
+            .prepare("SELECT id, pid FROM tasks WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY id, thread")?;
         let rows = statement.query_map([session], |row| {
             let id = unsigned_column(row, 0)?;
             Ok((usize::try_from(id).unwrap_or(usize::MAX), row.get(1)?))
@@ -2029,7 +2043,7 @@ impl SqliteStore {
             "SELECT 'pending ' || thread || ' ' || id || ' ' || kind || ' ' || body
                  FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY rowid",
             "SELECT 'task ' || thread || ' ' || id || ' ' || call_id || ' ' || pid
-                 FROM tasks WHERE session = ?1 ORDER BY id",
+                 FROM tasks WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY id, thread",
         ] {
             let mut statement = self.connection.prepare(sql)?;
             let rows = statement.query_map([session], |row| row.get::<_, String>(0))?;
@@ -2069,7 +2083,7 @@ impl SqliteStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn all_task_pids(&self) -> Result<Vec<u32>, SqliteError> {
         let mut statement = self.connection.prepare(
-            "SELECT t.pid FROM tasks t JOIN sessions s ON s.id = t.session
+            "SELECT t.pid FROM tasks t JOIN threads th ON th.id = t.thread JOIN session_activity s ON s.id = th.session
              WHERE s.project = ?1",
         )?;
         let rows = statement.query_map([&self.project_id], |row| row.get(0))?;
@@ -2210,9 +2224,9 @@ pub(crate) fn task_records(
         "SELECT s.project, s.name, th.agent, t.id, t.call_id, t.command, t.pid,
                 t.process_start, t.output_path, t.exit_path, t.started_at
          FROM tasks t
-         JOIN sessions s ON s.id = t.session
          JOIN threads th ON th.id = t.thread
-         ORDER BY s.project, s.name, t.id",
+         JOIN session_activity s ON s.id = th.session
+         ORDER BY s.project, s.name, t.id, t.thread",
     )?;
     let rows = statement.query_map([], |row| {
         let agent = optional_unsigned_column(row, 2)?;
@@ -2388,13 +2402,22 @@ fn owner_thread(
     Ok(found.optional()?)
 }
 
-/// Raise the session's task id counter to at least `id`, inside the
-/// caller's write transaction.
-fn reserve_task(connection: &Connection, session: i64, id: u64) -> Result<(), SqliteError> {
-    connection.execute(
-        "UPDATE sessions SET last_task = MAX(last_task, ?2) WHERE id = ?1",
-        params![session, signed(id)?],
+/// A command recorded without a preceding allocation also reserves its
+/// number. A sub-agent draws from its spawning Main, not the fork parent
+/// of a Main thread.
+fn reserve_task(connection: &Connection, thread: ThreadId, id: u64) -> Result<(), SqliteError> {
+    let count = connection.execute(
+        "UPDATE threads SET last_task = MAX(last_task, ?2)
+         WHERE kind = 'main' AND id = (
+             SELECT CASE kind WHEN 'main' THEN id ELSE parent END FROM threads WHERE id = ?1
+         )",
+        params![thread, signed(id)?],
     )?;
+    if count != 1 {
+        return Err(SqliteError::NoThread(format!(
+            "task {id} has no Main thread"
+        )));
+    }
     Ok(())
 }
 
@@ -2411,7 +2434,7 @@ fn insert_pending(
     row: &PendingRow,
 ) -> Result<Option<ThreadId>, SqliteError> {
     let delivered: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM entries WHERE session = ?1 AND entry_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM session_entries WHERE session = ?1 AND entry_id = ?2)",
         params![session, row.id],
         |row| row.get(0),
     )?;
@@ -2563,7 +2586,7 @@ fn stored_session(
 ) -> Result<Option<(i64, SessionMetadata)>, SqliteError> {
     Ok(connection
         .query_row(
-            "SELECT id, name, last_seq, updated_at FROM sessions
+            "SELECT id, name, last_seq, updated_at FROM session_activity
              WHERE project = ?1 AND name = ?2",
             params![project_id, session_id],
             metadata_row,
@@ -2662,7 +2685,7 @@ impl Write<'_> {
             .tx
             .prepare_cached(
                 "INSERT INTO threads (id, session, kind, agent, parent, forked_at, last_seq)
-                 SELECT (SELECT id FROM next_thread), session, ?1, ?2, thread, seq, seq FROM entries
+                 SELECT (SELECT id FROM next_thread), session, ?1, ?2, thread, seq, seq FROM session_entries
                  WHERE session = ?3 AND seq = ?4 AND thread = ?5",
             )?
             .execute(params![kind, agent, self.session, integer(at)?, thread])?;
@@ -2711,7 +2734,7 @@ impl Write<'_> {
         let mut landed = Vec::with_capacity(entries.len());
         for entry in entries {
             let text = serde_json::to_string(entry)?;
-            let seq = next_seq(metadata, entry)?;
+            let seq = next_publication(metadata, entry)?;
             let at = integer(seq)?;
             let ends = threads::ends_thread(entry.thread, seq);
             let turn = ends.then(|| crate::turn::after(entry)).flatten();
@@ -2736,7 +2759,14 @@ impl Write<'_> {
             }
             // Delivering a pending row is appending the entry that carries its id.
             retire_pending.execute(params![thread, entry.id])?;
-            let row = params![*session, at, thread, entry.id, row_type(entry)?, text];
+            let row = params![
+                advance(tx, thread, at, self.updated_at)?,
+                at,
+                thread,
+                entry.id,
+                row_type(entry)?,
+                text
+            ];
             insert(&mut insert_entry, row, metadata, entry)?;
             metadata.last_seq = seq;
             landed.push(Landed { seq, turn });
@@ -2774,18 +2804,42 @@ impl Write<'_> {
         if self.appended {
             // Match the microsecond precision stored by `timestamp`.
             self.metadata.updated_at = chrono::SubsecRound::trunc_subsecs(self.updated_at, 6);
-            touch_session(&self.tx, self.session, &self.metadata)?;
         }
         self.tx.commit()?;
         Ok(self.metadata)
     }
 }
 
-const INSERT_ENTRY: &str = "INSERT INTO entries (session, seq, thread, entry_id, type, entry)
+const INSERT_ENTRY: &str = "INSERT INTO entries (seq, position, thread, entry_id, type, entry)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
+/// Number a main thread and its owned agents together. Publication positions
+/// merge live, inherited transcripts without making them part of this clock.
+fn advance(
+    connection: &Connection,
+    thread: ThreadId,
+    position: i64,
+    updated_at: DateTime<Utc>,
+) -> Result<i64, SqliteError> {
+    connection
+        .prepare_cached("UPDATE threads SET published = ?2, updated_at = ?3 WHERE id = ?1")?
+        .execute(params![thread, position, timestamp(updated_at)])?;
+    Ok(connection
+        .prepare_cached(
+            "WITH RECURSIVE path(id, parent, kind) AS (
+           SELECT id, parent, kind FROM threads WHERE id = ?1
+           UNION ALL SELECT t.id, t.parent, t.kind FROM threads t JOIN path p ON p.parent = t.id
+           WHERE p.kind = 'sub'
+         )
+         UPDATE threads SET clock = clock + 1
+         WHERE id = (SELECT id FROM path WHERE kind = 'main' OR parent IS NULL)
+         RETURNING clock",
+        )?
+        .query_row([thread], |row| row.get(0))?)
+}
+
 /// The position `entry` takes after the session's last.
-fn next_seq(metadata: &SessionMetadata, entry: &LogEntry) -> Result<u64, SqliteError> {
+fn next_publication(metadata: &SessionMetadata, entry: &LogEntry) -> Result<u64, SqliteError> {
     if entry.id.is_empty() {
         return Err(SqliteError::Invalid("empty entry identity".into()));
     }
@@ -2803,8 +2857,9 @@ fn insert(
 ) -> Result<(), SqliteError> {
     match statement.execute(row) {
         Ok(_) => Ok(()),
-        Err(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        Err(rusqlite::Error::SqliteFailure(error, detail))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || detail.as_deref() == Some("duplicate entry identity") =>
         {
             Err(SqliteError::EntryExists {
                 session_id: metadata.id.clone(),
@@ -2815,25 +2870,6 @@ fn insert(
     }
 }
 
-/// Store the session's last position and when it was written.
-fn touch_session(
-    connection: &Connection,
-    session: i64,
-    metadata: &SessionMetadata,
-) -> Result<(), SqliteError> {
-    connection.execute(
-        "UPDATE sessions SET last_seq = ?2, updated_at = ?3 WHERE id = ?1",
-        params![
-            session,
-            integer(metadata.last_seq)?,
-            timestamp(metadata.updated_at)
-        ],
-    )?;
-    Ok(())
-}
-
-/// How [`place`] files an imported entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Landing {
     /// It becomes the last entry of a thread that exists.
     Continues(ThreadId),
@@ -2890,7 +2926,7 @@ fn place(
         Some(parent) => {
             let mut find = connection.prepare_cached(
                 "SELECT e.seq, th.id, th.agent, th.last_seq
-                 FROM entries e JOIN threads th ON th.id = e.thread
+                 FROM session_entries e JOIN threads th ON th.id = e.thread
                  WHERE e.session = ?1 AND e.entry_id = ?2",
             )?;
             let found = find.query_row(params![session, parent], |row| {
@@ -2956,7 +2992,7 @@ fn import_entries(
         connection.prepare_cached("UPDATE threads SET last_seq = ?2 WHERE id = ?1")?;
     let mut insert_entry = connection.prepare_cached(INSERT_ENTRY)?;
     for (entry, text) in entries.iter().zip(stored) {
-        let seq = next_seq(&metadata, entry)?;
+        let seq = next_publication(&metadata, entry)?;
         let at = integer(seq)?;
         let thread = match place(connection, session, entry, seq == 1)? {
             Landing::Continues(thread) => {
@@ -2973,13 +3009,18 @@ fn import_entries(
                 connection.last_insert_rowid()
             }
         };
-        let row = params![session, at, thread, entry.id, row_type(entry)?, text];
+        let row = params![
+            advance(connection, thread, at, updated_at)?,
+            at,
+            thread,
+            entry.id,
+            row_type(entry)?,
+            text
+        ];
         insert(&mut insert_entry, row, &metadata, entry)?;
         metadata.last_seq = seq;
     }
-    if !entries.is_empty() {
-        touch_session(connection, session, &metadata)?;
-    }
+
     Ok(())
 }
 
@@ -3050,6 +3091,56 @@ mod tests {
 
     fn open(dir: &Path, project: &str) -> SqliteStore {
         SqliteStore::open_project(&dir.join("sessions.sqlite3"), project).unwrap()
+    }
+
+    #[test]
+    fn forks_number_work_independently_while_live_child_history_keeps_publishing() {
+        let mut store = SqliteStore::in_memory("p").unwrap();
+        let main = create(&mut store, &plain("root", None));
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER no_session_write BEFORE UPDATE ON sessions
+            BEGIN SELECT RAISE(ABORT, 'writing work touched session metadata'); END;",
+            )
+            .unwrap();
+        let mut write = store.begin("s", time()).unwrap();
+        let sub = write.start_run(1, main, 1).unwrap();
+        write
+            .append(
+                sub,
+                &[&owned("start", Some("root"), ThreadKind::Sub, Some(1))],
+            )
+            .unwrap();
+        let fork = write.fork(main, 1).unwrap();
+        write.append(fork, &[&plain("fork", Some("root"))]).unwrap();
+        write
+            .append(
+                sub,
+                &[&owned("result", Some("start"), ThreadKind::Sub, Some(1))],
+            )
+            .unwrap();
+        write
+            .append(main, &[&plain("answer", Some("root"))])
+            .unwrap();
+        write.commit().unwrap();
+        let mut query = store
+            .connection
+            .prepare("SELECT thread, seq FROM entries ORDER BY position")
+            .unwrap();
+        let addresses = query
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            addresses,
+            [(main, 1), (sub, 2), (fork, 1), (sub, 3), (main, 4)]
+        );
+        assert_eq!(
+            ids(&store, "s"),
+            ["root", "start", "fork", "result", "answer"]
+        );
     }
 
     #[test]
@@ -3160,15 +3251,15 @@ mod tests {
         store
             .connection
             .execute_batch(
-                "CREATE TRIGGER fail BEFORE UPDATE OF last_seq ON sessions
+                "CREATE TRIGGER fail AFTER INSERT ON entries WHEN new.entry_id = 'sub'
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
             )
             .unwrap();
         let mut write = store.begin("s", later).unwrap();
         write.append(main, &[&good]).unwrap();
         let run = write.start_run(1, main, 1).unwrap();
-        write.append(run, &[&sub]).unwrap();
-        assert!(write.commit().is_err());
+        assert!(write.append(run, &[&sub]).is_err());
+        drop(write);
         assert_eq!(store.session_metadata("s").unwrap(), before);
         assert_eq!(store.threads("s").unwrap().len(), 1);
         assert_eq!(ids(&store, "s"), ["root"]);
@@ -3197,7 +3288,7 @@ mod tests {
             append(&store, main, &[&next]).err(),
             store.save_pending("s", owner, &pending).err(),
             store.delete_pending("s", owner.1, "q").err(),
-            store.allocate_task("s").err(),
+            store.allocate_task("s", main).err(),
             store.set_turn("s", main, crate::TurnState::Working).err(),
             store.begin_session("new", &none, time()).err(),
         ];
@@ -3209,7 +3300,7 @@ mod tests {
 
         assert_eq!(ids(&store, "s"), ["root"]);
         assert_eq!(store.turn("s", main).unwrap(), crate::TurnState::Idle);
-        assert_eq!(store.last_task("s").unwrap(), 0);
+        assert_eq!(store.last_task("s", main).unwrap(), 0);
         assert!(!store.contains_session("new").unwrap());
         // The same writes land once the lock is gone.
         append(&store, main, &[&next]).unwrap();
@@ -3512,6 +3603,40 @@ mod tests {
         write.commit().unwrap();
         assert_eq!(project.user_threads("s").unwrap(), Some(vec![first, fork]));
         assert_eq!(project.resolve_open("s").unwrap(), Some(first));
+    }
+
+    #[test]
+    fn task_migration_preserves_running_commands_and_allocated_numbers() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let prior = &MIGRATIONS[..7];
+        for (_, sql) in prior {
+            db.execute_batch(sql).unwrap();
+        }
+        db.pragma_update(None, "user_version", 7).unwrap();
+        db.pragma_update(None, "application_id", fingerprint(prior))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions(id, project, name, last_task, updated_at)
+             VALUES (1, 'p', 's', 12, '2026-01-01T00:00:00Z');
+             INSERT INTO threads(id, session, kind, last_seq) VALUES (1, 1, 'main', 0), (2, 1, 'main', 0);
+             INSERT INTO tasks(session, id, thread, call_id, command, pid, process_start, output_path, exit_path, started_at)
+             VALUES (1, 5, 2, 'call', 'make', 1234, 99, 'out', 'exit', '2026-01-01T00:00:00Z');"
+        ).unwrap();
+        migrate(&mut db).unwrap();
+        let store = SqliteStore {
+            connection: db,
+            project_id: "p".into(),
+            read_only: false,
+        };
+        assert!(store.tasks("s", 1).unwrap().is_empty());
+        let tasks = store.tasks("s", 2).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            (tasks[0].id, tasks[0].pid, tasks[0].call_id.as_str()),
+            (5, 1234, "call")
+        );
+        assert_eq!(store.allocate_task("s", 1).unwrap(), 13);
+        assert_eq!(store.allocate_task("s", 2).unwrap(), 13);
     }
 
     #[test]
@@ -4215,7 +4340,7 @@ mod tests {
     /// What the full-text index holds, as its readers query it: the
     /// session and position of each entry matching `query`.
     fn matches(store: &SqliteStore, query: &str) -> Vec<(String, i64)> {
-        let sql = "SELECT s.name, t.seq FROM entry_text t JOIN sessions s ON s.id = t.session
+        let sql = "SELECT s.name, t.seq FROM entry_text t JOIN threads th ON th.id = t.thread JOIN sessions s ON s.id = th.session
                    WHERE entry_text MATCH ?1 ORDER BY s.name, t.seq";
         let mut statement = store.connection.prepare(sql).unwrap();
         let rows = statement.query_map([query], |row| Ok((row.get(0)?, row.get(1)?)));
@@ -4308,31 +4433,31 @@ mod tests {
         };
         assert_eq!(indexed(&store), 4);
 
-        // The same database as a build without the index left it.
-        store
-            .connection
-            .execute_batch(
-                "DROP VIEW next_session; DROP VIEW next_thread; DROP TABLE retired_ids;
-                 DROP INDEX threads_parent;
-                 ALTER TABLE threads DROP COLUMN history_only;
-                 DROP TRIGGER entry_text_insert; DROP TRIGGER entry_text_delete;
-                 DROP TABLE entry_text;
-                 DROP INDEX entries_directory;
-                 ALTER TABLE sessions ADD COLUMN label TEXT;
-                 CREATE INDEX sessions_annotated ON sessions(project, name) WHERE label IS NOT NULL OR archived;
-                 ALTER TABLE threads DROP COLUMN label;
-                 ALTER TABLE threads DROP COLUMN archived;",
-            )
-            .unwrap();
+        // A genuine pre-index database with the same entries. Do not
+        // simulate a downgrade by undoing every subsequent migration.
+        let old_path = dir.path().join("pre-index.sqlite3");
         let before = &MIGRATIONS[..2];
-        assert_eq!(MIGRATIONS[2].0, "003-entry-text");
-        let connection = &store.connection;
+        let connection = Connection::open(&old_path).unwrap();
+        for (_, sql) in before {
+            connection.execute_batch(sql).unwrap();
+        }
+        connection
+            .execute("ATTACH ?1 AS current", [path.to_str().unwrap()])
+            .unwrap();
+        connection.execute_batch(
+            "INSERT INTO sessions(id, project, name, archived, last_seq, updated_at)
+                SELECT id, project, name, archived, last_seq, updated_at FROM current.session_activity;
+             INSERT INTO threads(id,session,kind,agent,parent,forked_at,last_seq,turn)
+                SELECT id,session,kind,agent,parent,forked_at,last_seq,turn FROM current.threads;
+             INSERT INTO entries SELECT * FROM current.session_entries;
+             DETACH current;"
+        ).unwrap();
         connection.pragma_update(None, "user_version", 2).unwrap();
         connection
             .pragma_update(None, "application_id", fingerprint(before))
             .unwrap();
-        drop(store);
-        let store = SqliteStore::open_project(&path, "p").unwrap();
+        drop(connection);
+        let store = SqliteStore::open_project(&old_path, "p").unwrap();
         assert_eq!(matches(&store, "walrus"), walrus);
         assert_eq!(matches(&store, "\"migrates in winter\""), [s(3)]);
         assert_eq!(indexed(&store), 4);
@@ -4477,6 +4602,7 @@ mod tests {
         assert_eq!(store.threads("s").unwrap().len(), 1);
         let write = store.begin("s", time()).unwrap();
         let next = write.fork(main, 1).unwrap();
+        assert_eq!(write.metadata.last_seq, 5);
         assert!(next > child);
         write.commit().unwrap();
         for id in [next, main] {
@@ -4506,6 +4632,8 @@ mod tests {
             ("005-thread-tags", 739180031),
             ("006-deletion", 1824222615),
             ("007-thread-pending", 1644994739),
+            ("008-thread-tasks", 670282733),
+            ("009-thread-entries", 771396793),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

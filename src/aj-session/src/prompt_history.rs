@@ -336,8 +336,8 @@ mod tests {
             database
                 .execute(
                     &format!(
-                        "UPDATE entries SET entry = {damage} WHERE entry_id = '2' AND session =
-                 (SELECT id FROM sessions WHERE project = 'project' AND name = ?1)"
+                        "UPDATE entries SET entry = {damage} WHERE entry_id = '2' AND thread IN
+                 (SELECT t.id FROM threads t JOIN sessions s ON t.session = s.id WHERE s.project = 'project' AND s.name = ?1)"
                     ),
                     [session],
                 )

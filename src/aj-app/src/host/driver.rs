@@ -274,7 +274,7 @@ impl Driver {
         match committed {
             Committed::Entries(entries, at) => self.on_entries(entries, at),
             Committed::Event { event } => self.on_event(event),
-            Committed::BranchEvent {
+            Committed::ThreadEvent {
                 branch: thread,
                 event,
             } => {

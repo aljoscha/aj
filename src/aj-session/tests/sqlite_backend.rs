@@ -1444,7 +1444,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
     /// the host's read and the whole session hold.
     fn compare(
         seed: u64,
-        log: &aj_session::BranchLog<'_>,
+        log: &aj_session::ThreadLog<'_>,
         whole: &LogSnapshot,
         subs: &std::collections::BTreeSet<usize>,
     ) -> (usize, usize) {
@@ -1517,7 +1517,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
     /// which a host reads when one is planned. Returns whether there was
     /// something to compact and whether a message from before the model
     /// context was kept.
-    fn plan(seed: u64, held: &aj_session::BranchLog<'_>, whole: &LogSnapshot) -> (bool, bool) {
+    fn plan(seed: u64, held: &aj_session::ThreadLog<'_>, whole: &LogSnapshot) -> (bool, bool) {
         let window = held.branch(AgentId::Main).unwrap().window_start();
         let read = held.branch_read(AgentId::Main).with_user_messages();
         let held = read.read().unwrap();
@@ -1643,7 +1643,7 @@ fn a_reopen_lands_on_the_original_main_thread() {
     drop(log);
     let log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&b));
-    let stored = aj_session::BranchRead::of_stored(&store, &id)
+    let stored = aj_session::ThreadRead::of_stored(&store, &id)
         .unwrap()
         .read()
         .unwrap();
@@ -1680,7 +1680,7 @@ async fn a_message_less_original_main_remains_the_default() {
     drop(main);
 
     let before = store.committed_writes();
-    let stored = aj_session::BranchRead::of_stored(&store, &id)
+    let stored = aj_session::ThreadRead::of_stored(&store, &id)
         .unwrap()
         .read()
         .unwrap();
@@ -2322,7 +2322,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     let log = SessionLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert!(restored(&log).is_empty());
-    let stored = aj_session::BranchRead::of_stored(&store, &id)
+    let stored = aj_session::ThreadRead::of_stored(&store, &id)
         .unwrap()
         .read()
         .unwrap();
@@ -2448,6 +2448,7 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
         )
         .await
         .unwrap();
+    assert_eq!(branch.allocate_task().unwrap(), 1);
     branch.start_task(&task).unwrap();
     assert_eq!(
         branch.waiting(Main).input().unwrap().1.text(),
@@ -2478,6 +2479,19 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
         branch.waiting(Main).input().unwrap().1.text(),
         "on the branch"
     );
+    // A restart cannot confuse the two commands numbered one.
+    assert_eq!(main.allocate_task().unwrap(), 1);
+    assert_eq!(branch.allocate_task().unwrap(), 2);
+    main.start_task(&TaskRecord {
+        call_id: "sibling".into(),
+        ..task.clone()
+    })
+    .unwrap();
+    assert_eq!(store.task_records().unwrap().len(), 2);
+    main.finish_task(1, Main, &notice).unwrap();
+    assert_eq!(main.waiting(Main).notifications(), 1);
+    assert_eq!(branch.waiting(Main).notifications(), 0);
+    assert_eq!(store.task_records().unwrap().len(), 1);
     assert_eq!(
         branch.record(|log| log.restore_tasks(Main)).await.unwrap(),
         [task]
@@ -3045,6 +3059,7 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
                 started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             })
             .unwrap();
+        assert_eq!(journal.allocate_task().unwrap(), 2, "sub-agent reserved #1");
         let original_tip = append(&mut log, "original later message");
         assert!(log.owns_sub_agent(1));
         let input = aj_agent::queue::Waiting::Input(
@@ -3370,9 +3385,9 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let raw = rusqlite::Connection::open(source.sqlite_path()).unwrap();
     let inserted = raw
         .execute(
-            "INSERT INTO tasks (session, id, thread, call_id, command, pid, process_start,
+            "INSERT INTO tasks (id, thread, call_id, command, pid, process_start,
                             output_path, exit_path, started_at)
-         SELECT s.id, 9, min(t.id), 'call', 'omit command', 999999, 1,
+         SELECT 9, min(t.id), 'call', 'omit command', 999999, 1,
                 'omit output', 'omit exit', '2026-01-01T00:00:00Z'
          FROM sessions s JOIN threads t ON t.session = s.id
          WHERE s.project = ?1 AND s.name = ?2 GROUP BY s.id",

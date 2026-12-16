@@ -27,10 +27,22 @@ impl ToolEntry {
         }
     }
 
+    /// A fork can reuse a task number shown in inherited history. A stored
+    /// number alone is a badge, not a link to the current thread's work.
+    pub fn launched_task<'a>(&self, tasks: &'a BTreeMap<TaskId, TaskInfo>) -> Option<&'a TaskInfo> {
+        // Only a badge resolved by owner and call can link a task. Separate
+        // agents may also reuse the same provider call id.
+        let id = self.task?;
+        tasks
+            .get(&id)
+            .filter(|_| self.task_id() == Some(id))
+            .filter(|task| !self.call_id.is_empty() && task.call_id == self.call_id)
+    }
+
     /// Current activity, including a task that outlives its launching call.
     /// A known task's status takes precedence over the call's status.
     pub fn running_activity(&self, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<RunningActivity> {
-        let task = self.task_id().and_then(|id| tasks.get(&id));
+        let task = self.launched_task(tasks);
         let running = task.map_or(self.status == ToolStatus::Running, |t| {
             t.status == TaskStatus::Running
         });

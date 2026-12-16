@@ -6,7 +6,7 @@
 //! The modules:
 //!
 //! - [`log`] owns `SessionLog`, the handle of one open session: its
-//!   branch-bound append API and the read-only `BranchView` used to build
+//!   branch-bound append API and the read-only `ThreadHistory` used to build
 //!   inference requests. The writer holds thread indexes, not stored entries.
 //! - `sqlite` is the store: the schema, its migrations, and every query
 //!   and transaction. Nothing outside this crate sees it.
@@ -55,7 +55,7 @@ mod threads;
 mod tool_details;
 mod turn;
 
-pub use branches::{BranchId, BranchSummary};
+pub use branches::{ThreadId, ThreadSummary};
 pub use compaction::{
     CompactionDetails, CompactionPlan, ContextEstimate, estimate_context_tokens,
     prepare_compaction, should_compact,
@@ -63,14 +63,14 @@ pub use compaction::{
 pub use id::is_valid_session_id;
 pub use journal::{Committed, Journal, JournalGuard};
 pub use lock::{LockHolder, SessionLock};
-pub use log::BranchLog;
+pub use log::ThreadLog;
 #[cfg(any(test, feature = "test-support"))]
 pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{
-    BranchRead, BranchView, ClientBlock, ContextFileRecord, ContextSkillRecord, DISPLAY_TAIL,
-    Entries, EntryId, EntryRef, Found, GoalRecord, GoalUsage, LeftSubAgent, LogEntry, LogEntryKind,
-    LogSnapshot, Page, PersistenceFailure, PersistenceFailureSender, PlacedEntry, SessionContext,
-    SessionEnvError, SessionError, SessionLog, SessionSettings, ThreadInfo, ThreadKind,
+    ClientBlock, ContextFileRecord, ContextSkillRecord, DISPLAY_TAIL, Entries, EntryId, EntryRef,
+    Found, GoalRecord, GoalUsage, LeftSubAgent, LogEntry, LogEntryKind, LogSnapshot, Page,
+    PersistenceFailure, PersistenceFailureSender, PlacedEntry, SessionContext, SessionEnvError,
+    SessionError, SessionLog, SessionSettings, ThreadHistory, ThreadInfo, ThreadKind, ThreadRead,
     UnknownThread, ViewStart, WorkClock, tokens_spent, validate_session_env,
 };
 pub use persistence::{ProjectSessions, SessionListing, SessionMetadata, SessionPreview};

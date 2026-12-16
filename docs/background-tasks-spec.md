@@ -21,11 +21,13 @@ The runner of `bash` commands is described in the module docs of
    There are no separate background tools.
 2. `task_stop` is the task-control tool. There is no task polling, list tool,
    or multi-task wait. IDs arrive in started results and task notifications.
-3. One ID space covers bash tasks, background agent runs and Code Mode
-   cells. The store allocates and commits each ID before the task is
-   registered or announced. IDs start at 1 and are shown as `#1`, `#2`.
-   An ID is not used twice, also across restarts. A refused allocation
-   fails the background launch.
+3. A main thread and its sub-agents share one ID space for bash tasks,
+   background agent runs and Code Mode cells. Forks allocate independently,
+   even when they display the same historical calls. The store allocates
+   and commits each ID before the task is registered or announced. IDs
+   start at 1 and are shown as `#1`, `#2`. That main thread never reuses an
+   ID, even across restarts. A refused allocation fails the background
+   launch.
 4. The tool result of the launching call is the "started" result. A command
    that dies right after launch surfaces through its task notification.
 5. A task notification is always delivered, even when the model already
@@ -41,8 +43,8 @@ The runner of `bash` commands is described in the module docs of
 8. Sub-agents may start background `bash` tasks. Only the main agent can
    spawn agents, in the background or not.
 9. A task’s completion notification goes to the agent that started it.
-   The main agent may stop any session task. Sub-agents may stop only their
-   own tasks.
+   The main agent may stop its own tasks and those of its sub-agents.
+   Sub-agents may stop only their own tasks.
 10. Task events (`TaskStart`, `TaskEnd`) are not stored. They carry the
     `call_id` of the launching tool call, so a client updates that call's
     cell in place.
@@ -104,9 +106,9 @@ status and returns the final status and output tail. Stopping a finished
 task is not an error. A stopped sub-agent stays retained and can still be
 prompted.
 
-**Authorization.** IDs are session-wide, so an agent can name a task it did
-not start. The main agent can stop any task in the session, including tasks
-owned by active or finished sub-agents. Sub-agents can stop only their own
+**Authorization.** A main agent can stop its own tasks and those owned
+by its active or finished sub-agents. A task number from another main thread
+does not identify a task here. Sub-agents can stop only their own
 tasks. Ownership and notification routing do not change when
 the main agent stops a task. The two refusals are error results:
 `No background task with id {id}.` and

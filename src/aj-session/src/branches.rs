@@ -1,17 +1,17 @@
-//! Branch directory metadata, independent of loaded transcripts and runtimes.
+//! Thread directory metadata, independent of loaded transcripts and runtimes.
 
 use chrono::{DateTime, Utc};
 
-/// The stored Main thread that owns a branch.
-pub type BranchId = i64;
+/// The stored identity of a thread.
+pub type ThreadId = i64;
 
 /// One durable Main thread, including a branch saved before its first message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BranchSummary {
-    pub id: BranchId,
+pub struct ThreadSummary {
+    pub id: ThreadId,
     /// The thread and position this branch continues from. The parent
     /// may survive only as shared history, absent from the directory.
-    pub parent: Option<(BranchId, u64)>,
+    pub parent: Option<(ThreadId, u64)>,
     /// The tip entry, or the fork point before this branch has an entry.
     /// A root without an entry has no head.
     pub head: Option<String>,
@@ -37,7 +37,7 @@ impl crate::ProjectSessions {
     pub fn user_threads(
         &self,
         session: &str,
-    ) -> Result<Option<Vec<BranchId>>, crate::SessionError> {
+    ) -> Result<Option<Vec<ThreadId>>, crate::SessionError> {
         if !crate::is_valid_session_id(session) {
             return Err(crate::sqlite::SqliteError::InvalidSessionId(session.into()).into());
         }
@@ -49,7 +49,7 @@ impl crate::ProjectSessions {
 
     /// All durable user threads in this project, in creation order per session.
     /// One store query, with no runtime opens or legacy imports.
-    pub fn branch_directory(&self) -> Result<Vec<(String, BranchSummary)>, crate::SessionError> {
+    pub fn branch_directory(&self) -> Result<Vec<(String, ThreadSummary)>, crate::SessionError> {
         match self.sqlite_reader()? {
             Some(store) => Ok(store.branch_directory(None)?),
             None => Ok(Vec::new()),
@@ -59,7 +59,7 @@ impl crate::ProjectSessions {
     /// List stored branches in creation order without importing a legacy file or opening an
     /// agent. An absent session has no branches. Existing database migrations
     /// follow the same upgrade policy as other store reads.
-    pub fn branches(&self, session: &str) -> Result<Vec<BranchSummary>, crate::SessionError> {
+    pub fn branches(&self, session: &str) -> Result<Vec<ThreadSummary>, crate::SessionError> {
         if !crate::is_valid_session_id(session) {
             return Err(crate::sqlite::SqliteError::InvalidSessionId(session.into()).into());
         }
@@ -74,7 +74,7 @@ impl crate::ProjectSessions {
     pub fn read_branch_tag(
         &self,
         session: &str,
-        branch: BranchId,
+        branch: ThreadId,
     ) -> Result<Option<String>, crate::SessionError> {
         Ok(self.branch_annotations(session, branch)?.tag)
     }
@@ -83,7 +83,7 @@ impl crate::ProjectSessions {
     pub fn read_branch_archived(
         &self,
         session: &str,
-        branch: BranchId,
+        branch: ThreadId,
     ) -> Result<bool, crate::SessionError> {
         Ok(self.branch_annotations(session, branch)?.archived)
     }
@@ -91,7 +91,7 @@ impl crate::ProjectSessions {
     fn branch_annotations(
         &self,
         session: &str,
-        branch: BranchId,
+        branch: ThreadId,
     ) -> Result<crate::sqlite::SessionAnnotations, crate::SessionError> {
         let store = self
             .sqlite_reader()?
@@ -106,7 +106,7 @@ impl crate::ProjectSessions {
     pub fn write_branch_tag(
         &self,
         session: &str,
-        branch: BranchId,
+        branch: ThreadId,
         tag: Option<&str>,
     ) -> Result<(), crate::SessionError> {
         if !self.in_database(session)? {
@@ -120,7 +120,7 @@ impl crate::ProjectSessions {
     pub fn write_branch_archived(
         &self,
         session: &str,
-        branch: BranchId,
+        branch: ThreadId,
         archived: bool,
     ) -> Result<(), crate::SessionError> {
         if !self.in_database(session)? {

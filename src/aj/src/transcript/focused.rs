@@ -231,7 +231,13 @@ impl FocusedTranscript {
                     if let Some(activity) = tool.running_activity(chat.tasks()) {
                         g.activity(activity);
                     }
-                    if crate::tool_cell::derive_status(tool, chat.tasks())
+                    let untracked = std::collections::BTreeMap::new();
+                    let tasks = if tool.launched_task(chat.tasks()).is_some() {
+                        chat.tasks()
+                    } else {
+                        &untracked
+                    };
+                    if crate::tool_cell::derive_status(tool, tasks)
                         == crate::tool_cell::VisualStatus::Failed
                     {
                         g.failures += 1;

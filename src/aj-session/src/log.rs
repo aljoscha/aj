@@ -17,15 +17,15 @@
 //! Everything else is read from the store when it is wanted, into a
 //! value the caller uses and drops:
 //!
-//! - [`BranchRead`]: what an agent's transcript is built from, only the
+//! - [`ThreadRead`]: what an agent's transcript is built from, only the
 //!   state at an entry (settings, goal, environment), the whole session,
 //!   for the tree, the totals and an export, or what a client is given at
 //!   an attach and as a page.
 //! - [`SessionLog::find`]: one entry by id.
 //!
-//! A [`BranchRead`] is planned under the log lock from the threads and
+//! A [`ThreadRead`] is planned under the log lock from the threads and
 //! runs on a connection of its own, so a caller runs it off the async
-//! threads. [`BranchRead::read`] returns a [`LogSnapshot`], which answers
+//! threads. [`ThreadRead::read`] returns a [`LogSnapshot`], which answers
 //! the questions about entries. A branch is read by its threads:
 //! the selected one, then each one it continues from up to the fork
 //! point.
@@ -61,7 +61,7 @@
 //! error [`SessionError::is_busy`] recognizes and leaves the log
 //! writable. Any other failed append fuses the log.
 //!
-//! [`BranchView`] is one agent's entries on a branch in order, as
+//! [`ThreadHistory`] is one agent's entries on a branch in order, as
 //! [`LogSnapshot::linearize`] yields them. It carries the materialized
 //! [`AgentMessage`] entries and a small set of helpers (`messages`,
 //! `settings`, etc.) a host reads an agent's transcript and state from.
@@ -372,7 +372,7 @@ impl EntryRef {
 }
 
 /// Session settings recorded on one linearized path, extracted by
-/// [`BranchView::settings`].
+/// [`ThreadHistory::settings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionSettings {
     /// Last (provider, model_id) recorded on this path. Model changes,
@@ -491,14 +491,14 @@ impl SessionSettings {
 /// [`Message`] projection for the wire layer, which only cares
 /// about messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BranchView {
+pub struct ThreadHistory {
     session_id: String,
     entries: Vec<LogEntry>,
 }
 
-impl BranchView {
+impl ThreadHistory {
     /// Construct a read-only view from a session id and a linear list
-    /// of entries. Crate-internal: external callers obtain a `BranchView`
+    /// of entries. Crate-internal: external callers obtain a `ThreadHistory`
     /// from [`LogSnapshot::linearize`], never by hand.
     pub(crate) fn from_entries(session_id: String, entries: Vec<LogEntry>) -> Self {
         Self {
@@ -804,7 +804,7 @@ impl Default for Window {
 
 /// What to read from the store of the branch ending at `head`.
 #[derive(Clone)]
-struct BranchPlan {
+struct HistoryPlan {
     session_id: String,
     threads: crate::threads::Threads,
     /// The head's id, thread and position.
@@ -843,13 +843,13 @@ type DraftRead = Vec<Arc<LogEntry>>;
 /// [`SessionLog::branch_read`], [`SessionLog::whole`] and
 /// [`SessionLog::client_read`]). Planned under the log lock, it reads
 /// what the session held then, whatever is committed while it runs.
-pub struct BranchRead {
+pub struct ThreadRead {
     database: PathBuf,
     project_id: String,
     session_id: String,
     /// `None` for a session the store does not hold, and while a stored
     /// one has no branch to select.
-    plan: Option<BranchPlan>,
+    plan: Option<HistoryPlan>,
     /// Whether the store holds the session.
     stored: bool,
     /// The session's last position when the read was planned.
@@ -861,9 +861,9 @@ pub struct BranchRead {
     draft: Option<DraftRead>,
 }
 
-/// What [`BranchPlan::read`] returned.
+/// What [`HistoryPlan::read`] returned.
 struct LoadedBranch {
-    plan: BranchPlan,
+    plan: HistoryPlan,
     window: Window,
     /// The entries read, each with its position and thread.
     entries: BTreeMap<u64, (usize, LogEntry)>,
@@ -872,10 +872,10 @@ struct LoadedBranch {
     sub_usage: BTreeMap<usize, aj_models::types::Usage>,
 }
 
-impl BranchRead {
+impl ThreadRead {
     /// Keep the read to what settings, the goal and the environment at
     /// the entry are read from. The snapshot then answers
-    /// [`BranchView::settings`] of the branch, [`LogSnapshot::goal_at`]
+    /// [`ThreadHistory::settings`] of the branch, [`LogSnapshot::goal_at`]
     /// and [`LogSnapshot::session_env`], and holds no transcript.
     pub fn state_only(mut self) -> Self {
         self.scope = Scope::State;
@@ -933,7 +933,7 @@ impl BranchRead {
     }
 }
 
-impl BranchPlan {
+impl HistoryPlan {
     /// Read `scope` of the branch by its threads: the head's up to the
     /// head, then each one it continues from up to the fork point. Every
     /// read is a range of one thread, and nothing of a sibling branch or
@@ -1007,7 +1007,7 @@ impl BranchPlan {
                     SqliteError::Invalid("inherited context endpoint is missing".into())
                 })?;
                 let thread = threads.thread_of(at.thread).expect("parent thread is held");
-                let parent = BranchPlan {
+                let parent = HistoryPlan {
                     session_id: session.clone(),
                     threads: threads.clone(),
                     head: (endpoint, thread, at.seq),
@@ -1132,7 +1132,7 @@ impl BranchPlan {
     }
 }
 
-impl BranchPlan {
+impl HistoryPlan {
     /// What the goal at the branch's head has used (see [`GoalUsage`] for
     /// the rule). Zero when the branch has no goal there.
     ///
@@ -1302,7 +1302,7 @@ pub struct UnknownThread(pub i64);
 
 /// What a client is given of the branch a read was planned for (see
 /// [`SessionLog::client_read`]).
-impl BranchRead {
+impl ThreadRead {
     /// Position of the session's last entry when the read was planned.
     pub fn last_seq(&self) -> u64 {
         self.count
@@ -1380,7 +1380,7 @@ impl BranchRead {
     }
 }
 
-impl BranchPlan {
+impl HistoryPlan {
     /// The entries a view of the branch shows after position `after`:
     /// those of its threads, of the sub-agent runs on it and the meta
     /// entries.
@@ -1427,7 +1427,7 @@ impl BranchPlan {
         Ok(entries)
     }
 
-    /// `agent`'s page of history before `before` (see [`BranchRead::page`]).
+    /// `agent`'s page of history before `before` (see [`ThreadRead::page`]).
     /// The main agent's page comes with what a window that starts at it
     /// needs (see [`Window`]) and what the sub-agent runs that reach into
     /// it show there (see [`runs_in_window`]). A sub-agent's page comes
@@ -2032,7 +2032,7 @@ pub struct SessionLog {
     count: u64,
     /// The selected thread's last main entry, including initial draft settings.
     /// A resume derives it from stored state. Other branches carry their
-    /// identity in [`BranchAccess`], never by changing this head.
+    /// identity in [`ThreadAccess`], never by changing this head.
     head: Option<EntryId>,
     /// The session's first stored entry.
     first: Option<First>,
@@ -2360,7 +2360,7 @@ impl LogSnapshot {
     /// An unknown head or a branch without a goal yields `None`.
     ///
     /// A snapshot answers for an entry its read covers: the head of a
-    /// [`BranchRead`] and the entries after its window's start.
+    /// [`ThreadRead`] and the entries after its window's start.
     pub fn goal_at(&self, head: &EntryId) -> Option<GoalRecord> {
         self.goal_from(self.where_is(head)?)
     }
@@ -2383,21 +2383,21 @@ impl LogSnapshot {
 
     /// The branch ending at `head`, keeping only `agent`'s own entries
     /// (no meta entry is an agent's), in chronological (root-first) order, wrapped in a
-    /// read-only [BranchView] view that can be handed to the model.
+    /// read-only [ThreadHistory] view that can be handed to the model.
     ///
     /// The branch is found by the session's threads and their fork
     /// points (see [`Self::branch`]), not by parent links. A head this
     /// snapshot cannot place yields an empty view.
     ///
     /// A snapshot that does not hold its whole session yields what it
-    /// holds of the branch. For the head of a [`BranchRead`] that is the
+    /// holds of the branch. For the head of a [`ThreadRead`] that is the
     /// state entries and the model context.
-    pub fn linearize(&self, head: &EntryId, agent: AgentId) -> BranchView {
+    pub fn linearize(&self, head: &EntryId, agent: AgentId) -> ThreadHistory {
         let branch = self.branch(head);
         let branch = branch.filter(|entry| entry.agent() == Some(agent));
         let mut out: Vec<LogEntry> = branch.cloned().collect();
         out.reverse();
-        BranchView::from_entries(self.session_id.clone(), out)
+        ThreadHistory::from_entries(self.session_id.clone(), out)
     }
 
     /// The last entry of `agent`'s thread, or `None` if it has none. For
@@ -2419,9 +2419,9 @@ impl LogSnapshot {
 
     /// One agent's entries on the selected branch, in order: the branch
     /// for the main agent, its run for a sub-agent. `None` where it has
-    /// none. Of a [`BranchRead`]'s snapshot this is what the agent's
+    /// none. Of a [`ThreadRead`]'s snapshot this is what the agent's
     /// transcript is built from.
-    pub fn agent_branch(&self, agent: AgentId) -> Option<BranchView> {
+    pub fn agent_branch(&self, agent: AgentId) -> Option<ThreadHistory> {
         let end = match agent {
             AgentId::Main => self.head.clone(),
             AgentId::Sub(_) => self.latest_leaf(agent),
@@ -2431,7 +2431,7 @@ impl LogSnapshot {
 
     /// Model context, including a child's frozen parent prefix. Owned history
     /// remains available through `agent_branch` for recovery and accounting.
-    pub fn model_branch(&self, agent: AgentId) -> Option<BranchView> {
+    pub fn model_branch(&self, agent: AgentId) -> Option<ThreadHistory> {
         let own = self.agent_branch(agent)?;
         let inherited = own.entries().iter().find(|entry| {
             matches!(
@@ -2457,14 +2457,17 @@ impl LogSnapshot {
         entries.push(boundary);
         let spawn_id = spawn.id.clone();
         entries.extend(own.entries.into_iter().filter(|entry| entry.id != spawn_id));
-        Some(BranchView::from_entries(self.session_id.clone(), entries))
+        Some(ThreadHistory::from_entries(
+            self.session_id.clone(),
+            entries,
+        ))
     }
 
     /// What `agent`'s operations on the selected branch reported as usage,
     /// in total: its completed responses and its compactions. A client
     /// sums the same from the entries it is given, so an agent that
     /// starts from this reports the totals a client reads back. A
-    /// sub-agent's runs must be held, as a [`BranchRead`] for it holds
+    /// sub-agent's runs must be held, as a [`ThreadRead`] for it holds
     /// them.
     pub fn usage_reported(&self, agent: AgentId) -> aj_models::types::Usage {
         let mut total = match (agent, self.carried()) {
@@ -2648,7 +2651,7 @@ fn main_head(
     })
 }
 
-impl BranchRead {
+impl ThreadRead {
     /// [`SessionLog::branch_read`] for the main agent of a stored session
     /// that no log is open on, planned from the store alone: the branch
     /// an open would land on, as the store holds it now.
@@ -2704,7 +2707,7 @@ impl BranchRead {
         };
         let count = metadata.last_seq;
         let plan = selected.zip(head.clone()).and_then(|(index, id)| {
-            Some(BranchPlan {
+            Some(HistoryPlan {
                 session_id: session_id.to_owned(),
                 head: (id, index, threads.get(index)?.tip),
                 threads: threads.clone(),
@@ -3676,14 +3679,14 @@ impl SessionLog {
     /// entry, then the entries of the draft the main agent is on. For the
     /// tree, the totals and an export. The read takes no lock on the log,
     /// so a caller can run it off the async threads.
-    pub fn whole(&self) -> BranchRead {
+    pub fn whole(&self) -> ThreadRead {
         self.branch_read(AgentId::Main).whole()
     }
 
     /// The plan of a read of the branch ending at the stored entry `id`,
     /// which sits at `at`.
-    fn plan(&self, id: &EntryId, at: (usize, u64)) -> BranchPlan {
-        BranchPlan {
+    fn plan(&self, id: &EntryId, at: (usize, u64)) -> HistoryPlan {
+        HistoryPlan {
             session_id: self.session_id.clone(),
             threads: self.threads.clone(),
             head: (id.clone(), at.0, at.1),
@@ -3694,7 +3697,7 @@ impl SessionLog {
     /// The plan of a read of the branch the main agent is on, as far as
     /// the store holds it. `None` while there is no stored entry to select
     /// a branch by.
-    fn head_plan(&self) -> Option<BranchPlan> {
+    fn head_plan(&self) -> Option<HistoryPlan> {
         let at = self.head_at()?;
         let id = self.head.clone()?;
         Some(self.plan(&id, at))
@@ -3702,12 +3705,12 @@ impl SessionLog {
 
     /// The read that gives a client the selected branch as the store holds
     /// it now: an attach block or a page of history (see
-    /// [`BranchRead::block`] and [`BranchRead::page`]). Planned here, under
+    /// [`ThreadRead::block`] and [`ThreadRead::page`]). Planned here, under
     /// the log lock, from the threads' last positions. The read itself
     /// takes no lock on the log, so a caller runs it off the async threads
     /// while the session goes on committing. A draft's entries are not
     /// stored and are in no such read.
-    pub fn client_read(&self) -> BranchRead {
+    pub fn client_read(&self) -> ThreadRead {
         self.branch_read(AgentId::Main).for_client()
     }
 
@@ -3723,7 +3726,7 @@ impl SessionLog {
     ///
     /// Planned here, under the log lock. The read itself takes no lock on
     /// the log, so a caller can run it off the async threads.
-    pub fn branch_read(&self, agent: AgentId) -> BranchRead {
+    pub fn branch_read(&self, agent: AgentId) -> ThreadRead {
         let (scope, draft) = match agent {
             AgentId::Main => (
                 Scope::Context {
@@ -3740,7 +3743,7 @@ impl SessionLog {
                 None,
             ),
         };
-        BranchRead {
+        ThreadRead {
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -3756,14 +3759,14 @@ impl SessionLog {
     /// [`Self::branch_read`] for the main agent as it would be at the
     /// stored entry `entry`, without moving it there. `None` for an entry
     /// the store does not hold.
-    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<BranchRead>, SessionError> {
+    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<ThreadRead>, SessionError> {
         let at = self.where_is(entry)?;
         Ok(at.map(|at| self.read_at(entry, at)))
     }
 
     /// [`Self::branch_read_at`] for the entry `id` that sits at `at`.
-    fn read_at(&self, id: &EntryId, at: (usize, u64)) -> BranchRead {
-        BranchRead {
+    fn read_at(&self, id: &EntryId, at: (usize, u64)) -> ThreadRead {
+        ThreadRead {
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -3781,14 +3784,14 @@ impl SessionLog {
 
     /// Run `read` on this log's own connection. Blocking database I/O,
     /// for a caller that is off the async threads already or whose read
-    /// is small. Any other runs [`BranchRead::read`] elsewhere.
-    pub fn read(&self, read: BranchRead) -> Result<LogSnapshot, SessionError> {
+    /// is small. Any other runs [`ThreadRead::read`] elsewhere.
+    pub fn read(&self, read: ThreadRead) -> Result<LogSnapshot, SessionError> {
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         Ok(Self::read_with(&writer, read)?)
     }
 
     /// [`Self::read`] with the connection in hand.
-    fn read_with(writer: &StoreHandle, read: BranchRead) -> Result<LogSnapshot, SqliteError> {
+    fn read_with(writer: &StoreHandle, read: ThreadRead) -> Result<LogSnapshot, SqliteError> {
         read.read_on(writer.store.as_ref().filter(|_| writer.stored))
     }
 
@@ -4142,7 +4145,7 @@ impl SessionLog {
     fn settle_turn(
         &self,
         writer: &StoreHandle,
-        read: BranchRead,
+        read: ThreadRead,
         agent: AgentId,
         stored: (crate::TurnState, crate::sqlite::ThreadId),
     ) -> Result<crate::TurnState, SessionError> {
@@ -4151,8 +4154,8 @@ impl SessionLog {
         };
         let snapshot = Self::read_with(writer, read)?;
         let branch = snapshot.agent_branch(agent);
-        let branch =
-            branch.unwrap_or_else(|| BranchView::from_entries(self.session_id.clone(), Vec::new()));
+        let branch = branch
+            .unwrap_or_else(|| ThreadHistory::from_entries(self.session_id.clone(), Vec::new()));
         // The spawn commits before the child's first prompt. That gap is
         // unfinished work too, not an idle turn with nothing to continue.
         let unfinished_run = matches!(agent, AgentId::Sub(_))
@@ -4628,15 +4631,15 @@ fn note_turn(
 /// Access to one branch under the session's log lock. A writable access is
 /// lent only inside a journal's recorded operation. A read access cannot
 /// append entries or change thread state.
-pub struct BranchAccess<L> {
+pub struct ThreadAccess<L> {
     pub(crate) log: L,
     pub(crate) id: Option<crate::sqlite::ThreadId>,
 }
 
 /// The writable facade lent by a journal's recorded operation.
-pub type BranchLog<'a> = BranchAccess<&'a mut SessionLog>;
+pub type ThreadLog<'a> = ThreadAccess<&'a mut SessionLog>;
 /// A branch read while its session's shared log lock is held.
-pub type BranchReadLog<'a> = BranchAccess<&'a SessionLog>;
+pub type ThreadReadLog<'a> = ThreadAccess<&'a SessionLog>;
 
 impl Held {
     pub(crate) fn bound_owner(
@@ -4755,7 +4758,7 @@ impl SessionLog {
 
     /// Bind to an existing main thread. Recovery is performed once per
     /// thread per host, never when another client opens the same branch.
-    pub fn bind_branch(&mut self, id: i64) -> Result<BranchLog<'_>, SessionError> {
+    pub fn bind_branch(&mut self, id: i64) -> Result<ThreadLog<'_>, SessionError> {
         self.branch_index(id)?;
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         if !writer.held().owned_runs.contains_key(&id) {
@@ -4770,17 +4773,17 @@ impl SessionLog {
             writer.held().turns.insert(id, turn);
         }
         drop(writer);
-        Ok(BranchAccess {
+        Ok(ThreadAccess {
             log: self,
             id: Some(id),
         })
     }
 
-    fn read_bound(&self, id: i64, agent: AgentId) -> Result<BranchRead, SessionError> {
+    fn read_bound(&self, id: i64, agent: AgentId) -> Result<ThreadRead, SessionError> {
         let index = self.branch_index(id)?;
         let thread = self.threads.get(index).expect("validated branch");
         let head = self.branch_tip(id);
-        let mut read = BranchRead {
+        let mut read = ThreadRead {
             database: self.path.clone(),
             project_id: self.project_id.clone(),
             session_id: self.session_id.clone(),
@@ -4905,7 +4908,7 @@ impl SessionLog {
     }
 }
 
-impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
+impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
     /// The entries of a committed batch visible on this branch. Filtering
     /// uses the shared thread index, never a transcript read.
     pub fn visible_entries(&self, entries: &Entries) -> Entries {
@@ -4969,14 +4972,14 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
     pub fn storage_metadata(&self) -> Result<Option<crate::SessionMetadata>, SessionError> {
         self.log.storage_metadata()
     }
-    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<BranchRead>, SessionError> {
+    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<ThreadRead>, SessionError> {
         self.log.branch_read_at(entry)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn all(&self) -> LogSnapshot {
         self.whole().read().expect("read the whole session")
     }
-    pub fn read(&self, read: BranchRead) -> Result<LogSnapshot, SessionError> {
+    pub fn read(&self, read: ThreadRead) -> Result<LogSnapshot, SessionError> {
         self.log.read(read)
     }
     pub fn id(&self) -> Option<i64> {
@@ -4999,7 +5002,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
     pub fn last_seq(&self) -> u64 {
         self.log.last_seq()
     }
-    pub fn branch_read(&self, agent: AgentId) -> BranchRead {
+    pub fn branch_read(&self, agent: AgentId) -> ThreadRead {
         if self.id.is_none() {
             return self.log.branch_read(agent);
         }
@@ -5007,7 +5010,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
             .read_bound(self.id.expect("stored branch"), agent)
             .expect("bound branch remains present")
     }
-    pub fn client_read(&self) -> BranchRead {
+    pub fn client_read(&self) -> ThreadRead {
         self.branch_read(AgentId::Main).for_client()
     }
     pub fn state(&self) -> Result<LogSnapshot, SessionError> {
@@ -5022,7 +5025,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
     pub fn system_prompt(&self) -> Result<Option<String>, SessionError> {
         self.log.system_prompt()
     }
-    pub fn whole(&self) -> BranchRead {
+    pub fn whole(&self) -> ThreadRead {
         self.branch_read(AgentId::Main).whole()
     }
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
@@ -5085,7 +5088,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
         self.log.writer().tasks_of(agent, thread)
     }
     pub fn last_task_id(&self) -> Result<usize, SessionError> {
-        self.log.last_task_id()
+        self.log.writer().last_task_id_for(self.id)
     }
     pub fn goal_usage(&self) -> Result<GoalUsage, SessionError> {
         let read = self.branch_read(AgentId::Main);
@@ -5120,7 +5123,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> BranchAccess<L> {
     }
 }
 
-impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
+impl<L: std::ops::DerefMut<Target = SessionLog>> ThreadAccess<L> {
     pub fn finish_task(
         &self,
         id: usize,
@@ -7840,9 +7843,9 @@ mod tests {
         let plan = store.delete(&id, Some(original), None).unwrap();
         store.delete(&id, Some(original), Some(&plan)).unwrap();
         assert_eq!(store.user_threads(&id).unwrap(), Some(vec![fork]));
-        assert!(BranchRead::of_stored_branch(&store, &id, original).is_err());
+        assert!(ThreadRead::of_stored_branch(&store, &id, original).is_err());
         assert!(SessionLog::resume_branch(&store, &id, original).is_err());
-        let cold = BranchRead::of_stored(&store, &id).unwrap().read().unwrap();
+        let cold = ThreadRead::of_stored(&store, &id).unwrap().read().unwrap();
         assert_eq!(cold.head(), Some(&shared.id));
         assert!(cold.contains(&shared.id));
         assert!(!cold.contains(&removed.id));
@@ -9444,7 +9447,7 @@ mod tests {
             let snapshot = log.all();
             let original =
                 serde_json::to_vec(&snapshot.entries_in_order()).expect("snapshot contents");
-            let ids = |conv: &BranchView| -> Vec<EntryId> {
+            let ids = |conv: &ThreadHistory| -> Vec<EntryId> {
                 conv.entries().iter().map(|e| e.id.clone()).collect()
             };
             assert_eq!(snapshot.session_id(), log.session_id());

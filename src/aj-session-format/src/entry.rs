@@ -231,7 +231,7 @@ pub enum LogEntryKind {
     },
     /// A compaction checkpoint: the thread's history before
     /// `first_kept_entry_id` was summarized into `summary`. Projection
-    /// (`BranchView::agent_messages` / `BranchView::messages`)
+    /// (`ThreadHistory::agent_messages` / `ThreadHistory::messages`)
     /// replaces that prefix with selected original user messages and a
     /// summary, and keeps everything from `first_kept_entry_id` onward
     /// verbatim. All original entries stay on disk. Compaction changes

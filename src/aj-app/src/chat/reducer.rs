@@ -2064,9 +2064,8 @@ mod tests {
 
     #[test]
     fn agent_task_start_does_not_claim_a_bash_cell_shown_from_its_result() {
-        // Task ids restart at 1 per session world, so a resumed
-        // session's first background task can collide with a task id
-        // in a replayed launch cell. The `agent` tool has no cell (it
+        // A fork can reuse a task id from an inherited launch cell.
+        // The `agent` tool has no cell (it
         // renders as a sub-agent box), so a background agent task's
         // `TaskStart` misses the live `tool_index`, and the fallback,
         // keyed by the launching `call_id`, must not hand it the
@@ -2114,6 +2113,11 @@ mod tests {
             only_tool(&s, AgentId::Main).task,
             None,
             "the earlier launch's cell stays unclaimed"
+        );
+        assert_eq!(
+            only_tool(&s, AgentId::Main).running_activity(s.tasks()),
+            None,
+            "an inherited launch never shows activity from a different call"
         );
     }
 
@@ -2955,6 +2959,11 @@ mod tests {
         let main_cell = only_tool(&s, AgentId::Main);
         assert_eq!(main_cell.tool, "read_file");
         assert_eq!(main_cell.task, None, "the unrelated cell keeps no badge");
+        assert_eq!(
+            only_tool(&s, AgentId::Sub(1)).running_activity(s.tasks()),
+            None,
+            "matching task and call ids from another agent are unrelated"
+        );
         match main_cell.details.as_ref().expect("details") {
             ToolDetails::Text { body, .. } => assert_eq!(body, "file contents"),
             other => panic!("expected text details, got {other:?}"),

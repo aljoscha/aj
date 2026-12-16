@@ -636,6 +636,16 @@ impl ChatState {
             let renumber = |id: EntryId| EntryId(base + (id.0 - FIRST_ENTRY_ID));
             for entry in &mut entries {
                 entry.id = renumber(entry.id);
+                // This page arrived after the task table. Resolve a stored
+                // launch as we do for the initial window on attach.
+                if let EntryKind::Tool(cell) = &mut entry.kind
+                    && let Some(id) = cell.task_id()
+                    && let Some(task) = self.tasks.get(&id)
+                    && task.owner == agent
+                    && task.call_id == cell.call_id
+                {
+                    cell.task = Some(id);
+                }
             }
             let mut answered = Vec::new();
             for entry in &mut entries {
@@ -908,7 +918,7 @@ impl ChatState {
     /// A live client badges a cell from `TaskStart`, which is transient: a
     /// client that attached after the launch never sees it, so without this
     /// its launch cell would stay unbadged even though it knows the task
-    /// exists. The table is authoritative for the whole session, so a badge
+    /// exists. The table is authoritative for this main thread, so a badge
     /// naming a task it does not list is stale and goes.
     fn rebadge_launch_cells(&mut self) {
         let badges: HashMap<(AgentId, &str), TaskId> = self

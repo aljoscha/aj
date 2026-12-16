@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use aj_models::types::{AssistantContent, Message, StopReason};
 
-use crate::log::{BranchView, LogEntryKind, LogSnapshot};
+use crate::log::{LogEntryKind, LogSnapshot, ThreadHistory};
 
 /// The tool calls in the branch's model context that have no
 /// result, as `(id, tool name)` in call order.
@@ -18,7 +18,7 @@ use crate::log::{BranchView, LogEntryKind, LogSnapshot};
 /// responses by model-context construction and need no result. Neither
 /// does a call the last compaction summarized away: it is not in the
 /// model's context, and a result would have nothing to answer there.
-pub fn unanswered_tool_calls(branch: &BranchView) -> Vec<(String, String)> {
+pub fn unanswered_tool_calls(branch: &ThreadHistory) -> Vec<(String, String)> {
     let mut used: Vec<(String, String)> = Vec::new();
     let mut resolved: HashSet<String> = HashSet::new();
     for entry in branch.context_entries() {
@@ -57,7 +57,10 @@ pub fn unanswered_tool_calls(branch: &BranchView) -> Vec<(String, String)> {
 /// its call is not found here. `log` holds the spawn records, as the
 /// snapshot `branch` was taken from does (see
 /// [`crate::SessionLog::branch_read`]).
-pub fn unanswered_spawns(log: &LogSnapshot, branch: &BranchView) -> Vec<(String, String, usize)> {
+pub fn unanswered_spawns(
+    log: &LogSnapshot,
+    branch: &ThreadHistory,
+) -> Vec<(String, String, usize)> {
     let entries = log.entries_in_order();
     let spawned = |call: &str| {
         entries
@@ -86,7 +89,7 @@ pub fn unanswered_spawns(log: &LogSnapshot, branch: &BranchView) -> Vec<(String,
 /// not distinguish these cases. The stored [`crate::TurnState`] identifies
 /// abandoned turns. An errored or aborted assistant message does not count
 /// as an answer, because model-context construction drops it.
-pub fn turn_unanswered(branch: &BranchView) -> bool {
+pub fn turn_unanswered(branch: &ThreadHistory) -> bool {
     let answered = branch.entries().iter().rev().find_map(|entry| {
         let LogEntryKind::Message { message } = &entry.entry else {
             return None;

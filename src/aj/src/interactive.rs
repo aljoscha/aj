@@ -3178,7 +3178,7 @@ fn branch_settings(shell: &Rc<RefCell<Shell>>) -> Option<aj_wire::ThreadSettings
         .branch_anchor
         .borrow()
         .as_ref()
-        .map(crate::branch::BranchDraft::settings)
+        .map(crate::branch::ThreadDraft::settings)
 }
 
 fn editing_target(world: &World, shell: &Rc<RefCell<Shell>>) -> AgentId {
@@ -4166,7 +4166,7 @@ async fn apply_command_action(
                 shell.show_toast("Return to the main conversation to fork this thread.");
             } else if let Some((id, settings)) = world.client().last_reply() {
                 replace_editor_preserving_draft(&shell.view().editor, "");
-                *shell.view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+                *shell.view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
                     ForkPoint::Entry(id),
                     Some(settings),
                 ));
@@ -4451,7 +4451,7 @@ async fn apply_picker_outcome(
     }
 }
 
-/// Open the shared task viewer and bind its reads to this host and session.
+/// Open the shared task viewer and bind its reads to this host and thread.
 fn open_task_viewer(world: &World, shell: &Rc<RefCell<Shell>>, id: TaskId, command: String) {
     let handles = shell.borrow().overlay_handles();
     let view = open_task_output(
@@ -4468,8 +4468,11 @@ fn open_task_viewer(world: &World, shell: &Rc<RefCell<Shell>>, id: TaskId, comma
         .tasks()
         .get(&id)
         .is_some_and(|task| matches!(task.kind, aj_agent::tool::TaskKind::CodeMode { .. }));
-    view.borrow_mut()
-        .read_from(world.control.clone(), world.session().to_string());
+    view.borrow_mut().read_from(
+        world.control.clone(),
+        world.session().to_string(),
+        world.client().thread(),
+    );
     *shell.borrow().task_view.borrow_mut() = Some(view);
 }
 
@@ -4558,7 +4561,7 @@ pub(crate) struct SettingsOwner {
     session: String,
     thread: Option<i64>,
     models: Arc<Vec<ModelInfo>>,
-    fork: Option<Rc<RefCell<Option<crate::branch::BranchDraft>>>>,
+    fork: Option<Rc<RefCell<Option<crate::branch::ThreadDraft>>>>,
     // A rearmed anchor must not redirect a queued choice to another thread.
     branch_target: Option<ForkPoint>,
     // Callbacks own this context, so the return link must not keep the list alive.
@@ -6098,7 +6101,7 @@ struct SessionView {
     pending: Rc<RefCell<PendingBox>>,
     footer: Rc<RefCell<FooterLine>>,
     focus_mode: Rc<Cell<bool>>,
-    branch_anchor: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
+    branch_anchor: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
     submitted: Rc<RefCell<Option<String>>>,
     image_store: Rc<RefCell<ImageStore>>,
     image_generation: Cell<u64>,
@@ -9359,8 +9362,8 @@ mod tests {
         None
     }
 
-    fn arm_branch(anchor: &Rc<RefCell<Option<crate::branch::BranchDraft>>>, message_id: String) {
-        *anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+    fn arm_branch(anchor: &Rc<RefCell<Option<crate::branch::ThreadDraft>>>, message_id: String) {
+        *anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
             ForkPoint::Before(message_id),
             None,
         ));
@@ -9387,7 +9390,7 @@ mod tests {
             user.branch_settings.is_some(),
             "host supplied recorded settings"
         );
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
             ForkPoint::Before(message.to_string()),
             user.branch_settings.clone(),
         ));
@@ -19706,7 +19709,7 @@ mod tests {
             assert!(!top_overlay_rows(&shell).join("\n").contains("(current)"));
             shell.borrow().overlays.borrow_mut().close_all();
         }
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
             ForkPoint::Before("historical-message".into()),
             None,
         ));
@@ -19809,7 +19812,7 @@ mod tests {
             api: info.provider.clone(),
             name: info.id.clone(),
         };
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::BranchDraft::new(
+        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
             ForkPoint::Before("historical-message".into()),
             Some(aj_wire::ThreadSettings {
                 oracle_model: Some(selection.clone()),
@@ -35212,7 +35215,7 @@ mod tests {
             let started = Arc::new(tokio::sync::Notify::new());
             let signal = Arc::clone(&started);
             let router = Router::new().route(
-                "/v1/sessions/{session}/tasks/{task}/output",
+                "/v1/sessions/{session}/threads/{thread}/tasks/{task}/output",
                 get(move || {
                     let signal = Arc::clone(&signal);
                     async move {

@@ -132,7 +132,7 @@ impl SessionLog {
     /// The whole session is read from the store for this, which is
     /// blocking database I/O. A caller that must not hold the log for
     /// that long plans [`Self::whole`] and runs
-    /// [`BranchRead::stats`](crate::log::BranchRead::stats) elsewhere.
+    /// [`ThreadRead::stats`](crate::log::ThreadRead::stats) elsewhere.
     pub fn stats(&self) -> Result<SessionStats, crate::log::SessionError> {
         self.whole().stats()
     }
@@ -144,10 +144,10 @@ impl SessionStats {
     ///
     /// One pass over every entry in every thread, so message and
     /// tool-call totals include sub-agent activity. `settings` is read
-    /// at the snapshot's head via [`BranchView::settings`], so it
+    /// at the snapshot's head via [`ThreadHistory::settings`], so it
     /// reflects the selected branch.
     ///
-    /// [`BranchView::settings`]: crate::log::BranchView::settings
+    /// [`ThreadHistory::settings`]: crate::log::ThreadHistory::settings
     pub(crate) fn over(
         whole: &crate::log::LogSnapshot,
         database: PathBuf,

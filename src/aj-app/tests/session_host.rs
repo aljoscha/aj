@@ -2336,7 +2336,7 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
 
         let err = harness
             .host
-            .task_output(id, 1, 0)
+            .task_output(id, None, 1, 0)
             .await
             .err()
             .expect("a read names no path");
@@ -3856,7 +3856,7 @@ async fn requests_after_shutdown_are_refused() {
             .to_string(),
         harness
             .host
-            .task_output(&session, 1, 0)
+            .task_output(&session, None, 1, 0)
             .await
             .err()
             .expect("task output")
@@ -11386,7 +11386,7 @@ async fn reads_do_not_materialize_a_cold_session() {
 
     let err = revived
         .host
-        .task_output(&session, 1, 0)
+        .task_output(&session, None, 1, 0)
         .await
         .expect_err("a cold session has no tasks");
     assert!(matches!(err, HostError::UnknownTask(1)), "got {err:?}");
@@ -11404,7 +11404,7 @@ async fn reads_do_not_materialize_a_cold_session() {
     // An unknown session is still a 404 rather than a missing task.
     let err = revived
         .host
-        .task_output("not-a-session", 1, 0)
+        .task_output("not-a-session", None, 1, 0)
         .await
         .expect_err("an unknown session is refused");
     assert!(matches!(err, HostError::UnknownSession(_)), "got {err:?}");

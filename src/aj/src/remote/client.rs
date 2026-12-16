@@ -404,11 +404,13 @@ impl RemoteClient {
     pub(crate) async fn task_output(
         &self,
         session: &str,
+        thread: Option<i64>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, RemoteError> {
+        let target = thread.map_or_else(String::new, |id| format!("/threads/{id}"));
         self.get(&format!(
-            "/v1/sessions/{session}/tasks/{task}/output?offset={offset}"
+            "/v1/sessions/{session}{target}/tasks/{task}/output?offset={offset}"
         ))
         .await
     }

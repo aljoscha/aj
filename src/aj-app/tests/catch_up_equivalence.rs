@@ -24,7 +24,7 @@ use aj_app::test_support::{
     scripted_run_config,
 };
 use aj_models::types::{AssistantContent, AssistantError, ErrorCategory, StopReason, ToolCall};
-use aj_session::{BranchRead, Committed, ProjectSessions};
+use aj_session::{Committed, ProjectSessions, ThreadRead};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -37,7 +37,7 @@ const EPOCH: &str = FIXTURE_EPOCH;
 /// store holds nothing of the session yet, so the block starts afresh
 /// and carries no entry: the turn's first commit creates the session
 /// and publishes its creation entries (its context notice) too.
-fn attached(seeded: &BranchRead) -> View {
+fn attached(seeded: &ThreadRead) -> View {
     let mut client = unattached();
     reattach(&mut client, seeded, EPOCH);
     client
@@ -56,7 +56,7 @@ fn unattached() -> View {
 /// the `working` seed, which no entry can carry: a bracket whose
 /// `AgentEnd` fell into the disconnected window would otherwise leave a
 /// spinner running forever.
-fn reattach(client: &mut View, read: &BranchRead, epoch: &str) {
+fn reattach(client: &mut View, read: &ThreadRead, epoch: &str) {
     client.attach(read, epoch, &HostState::default());
 }
 
@@ -67,7 +67,7 @@ fn is_lossy(item: &Committed) -> bool {
         Committed::Event {
             event: AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. },
             ..
-        } | Committed::BranchEvent {
+        } | Committed::ThreadEvent {
             event: AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. },
             ..
         }
@@ -92,9 +92,9 @@ fn scripted_settings() -> AgentSettings {
 /// session.
 struct Recorded {
     _dir: TempDir,
-    seeded: BranchRead,
+    seeded: ThreadRead,
     frames: Vec<Committed>,
-    log: BranchRead,
+    log: ThreadRead,
 }
 
 async fn scripted_tool_turn() -> Recorded {
@@ -566,7 +566,7 @@ async fn a_reattach_across_a_retried_inference_gains_no_usage_row() {
 ///
 /// The read is planned when the call's start is taken off the stream. The
 /// turn is not polled between the two, so the call cannot have finished.
-async fn tool_turn_read_mid_call() -> (Recorded, usize, BranchRead) {
+async fn tool_turn_read_mid_call() -> (Recorded, usize, ThreadRead) {
     let mut calling = finalized_text_message("let me check");
     calling.content.push(AssistantContent::ToolCall(ToolCall {
         is_raw: false,
@@ -594,7 +594,7 @@ async fn tool_turn_read_mid_call() -> (Recorded, usize, BranchRead) {
                     let started = matches!(
                         &item,
                         Committed::Event { event: AgentEvent::ToolExecutionStart { .. }, .. }
-                        | Committed::BranchEvent { event: AgentEvent::ToolExecutionStart { .. }, .. }
+                        | Committed::ThreadEvent { event: AgentEvent::ToolExecutionStart { .. }, .. }
                     );
                     recorded.push(item);
                     if started && mid.is_none() {

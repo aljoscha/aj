@@ -82,7 +82,7 @@ impl super::SqliteStore {
     ) -> Result<Deletion, SqliteError> {
         let (tx, session) = self.write(name)?;
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE session = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE thread IN (SELECT id FROM threads WHERE session = ?1))",
             [session],
             |r| r.get::<_, bool>(0),
         )? {
@@ -148,7 +148,7 @@ impl super::SqliteStore {
             // continuation. Keep it even for a fork at the system prompt.
             plan.entries += tx
                 .prepare_cached(
-                    "SELECT COUNT(*) FROM entries WHERE thread = ?1 AND seq > ?2
+                    "SELECT COUNT(*) FROM entries WHERE thread = ?1 AND position > ?2
                  AND (?2 = 0 OR json_extract(entry, '$.thread') IS NOT 'meta')",
                 )?
                 .query_row(params![row.id, super::integer(end)?], |r| {
@@ -171,6 +171,20 @@ impl super::SqliteStore {
                 [last.id],
             )?;
         }
+        // A removed writer's publication positions must never be reused.
+        // Transfer its boundary only, not its head or local sequence.
+        if let Some(root) = keep.keys().next() {
+            let (last, cursor, at): (ThreadId, i64, Option<String>) = tx.query_row(
+                "SELECT id, published, updated_at FROM threads WHERE session = ?1 ORDER BY published DESC LIMIT 1",
+                [session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            )?;
+            if !keep.contains_key(&last) {
+                tx.execute(
+                    "UPDATE threads SET published = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![root, cursor, at],
+                )?;
+            }
+        }
         // Children first: never rely on a recursive cascade down an
         // arbitrarily deep fork tree. Cascades remove entries and inputs.
         for row in rows.iter().rev() {
@@ -190,7 +204,7 @@ impl super::SqliteStore {
                 }
                 Some(end) => {
                     tx.execute(
-                        "DELETE FROM entries WHERE thread = ?1 AND seq > ?2
+                        "DELETE FROM entries WHERE thread = ?1 AND position > ?2
                                 AND json_extract(entry, '$.thread') IS NOT 'meta'",
                         params![row.id, super::integer(end)?],
                     )?;
@@ -209,14 +223,6 @@ impl super::SqliteStore {
                 [session],
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
-        } else {
-            // FTS is a virtual table, not a foreign key child. Sweep once
-            // per deletion rather than scanning the index for each entry.
-            tx.execute(
-                "DELETE FROM entry_text WHERE session = ?1 AND NOT EXISTS
-                       (SELECT 1 FROM entries e WHERE e.session = ?1 AND e.seq = entry_text.seq)",
-                [session],
-            )?;
         }
         tx.commit()?;
         Ok(plan)

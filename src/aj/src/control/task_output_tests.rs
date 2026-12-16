@@ -97,12 +97,12 @@ async fn code_mode_cells_stop_through_local_and_remote_control() {
                 "an observed result does not close a cell"
             );
             assert!(!cancel.is_cancelled());
-            let observed = control.task_output(&session, task, 0).await.unwrap();
+            let observed = control.task_output(&session, None, task, 0).await.unwrap();
             assert_eq!(observed.bytes, b"latest observed cell output");
             assert_eq!(observed.status, TaskStatus::Running);
             assert!(
                 control
-                    .task_output(&session, task, observed.total_bytes)
+                    .task_output(&session, None, task, observed.total_bytes)
                     .await
                     .unwrap()
                     .bytes
@@ -110,7 +110,7 @@ async fn code_mode_cells_stop_through_local_and_remote_control() {
             );
             assert!(
                 control
-                    .task_output(&session, task, observed.total_bytes + 1)
+                    .task_output(&session, None, task, observed.total_bytes + 1)
                     .await
                     .is_err()
             );
@@ -120,6 +120,107 @@ async fn code_mode_cells_stop_through_local_and_remote_control() {
                 .unwrap();
             assert!(cancel.is_cancelled());
             assert_eq!(registry.wait_terminal(task).await, Some(TaskStatus::Killed));
+        }
+        host.shutdown().await;
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sibling_task_numbers_never_redirect_reads_or_kills() {
+    bounded("thread task addressing", async {
+        let dir = tempfile::tempdir().unwrap();
+        let host = scripted_host(
+            &dir,
+            scripted(vec![], 0, Duration::ZERO),
+            HostHandles::new(&dir),
+            None,
+        );
+        let session = host.create().await.unwrap();
+        let original = task_registry(&host, &session).await;
+        let journal = host.local_handles(&session).await.unwrap().journal;
+        let main = journal.id().unwrap();
+        let point = journal.lock().await.head().cloned().unwrap();
+        let fork = journal
+            .fork_branch(
+                &point,
+                vec![aj_session::LogEntryKind::EnvChange {
+                    env: Default::default(),
+                }],
+                None,
+            )
+            .await
+            .unwrap()
+            .id()
+            .unwrap();
+        let other = host
+            .thread_local_handles(&aj_wire::ThreadAddress {
+                session: session.clone(),
+                thread: fork,
+            })
+            .await
+            .unwrap()
+            .task_registry;
+        let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
+            .await
+            .unwrap();
+        let local = Control::local(host.clone());
+        let remote = Control::remote(RemoteClient::new(&server.url()).unwrap());
+        for (task, control) in [(1, &local), (2, &remote)] {
+            let start = |registry: &aj_agent::TaskRegistry, label: &str| {
+                let path = dir.path().join(format!("{label}-{task}"));
+                std::fs::write(&path, label).unwrap();
+                let (cancel, driver) = registry
+                    .resume_driver(
+                        task,
+                        AgentId::Main,
+                        label.into(),
+                        TaskKind::Bash {
+                            command: label.into(),
+                        },
+                        label.into(),
+                        Duration::ZERO,
+                        Arc::new(Spill(Some(path))),
+                    )
+                    .unwrap();
+                let stop = cancel.clone();
+                driver.spawn(async move { stop.cancelled().await });
+                cancel
+            };
+            let first = start(&original, "original");
+            let missing = control
+                .task_output(&session, Some(fork), task, 0)
+                .await
+                .unwrap_err();
+            assert!(missing.to_string().contains("unknown background task"));
+            let second = start(&other, "fork");
+            let ambiguous = control
+                .task_output(&session, None, task, 0)
+                .await
+                .unwrap_err();
+            assert!(ambiguous.to_string().contains("multiple threads"));
+            assert!(
+                control
+                    .command(&session, Command::KillTask { task })
+                    .await
+                    .is_err()
+            );
+            assert!(!first.is_cancelled() && !second.is_cancelled());
+            for (thread, expected) in [(main, "original"), (fork, "fork")] {
+                let output = control
+                    .task_output(&session, Some(thread), task, 0)
+                    .await
+                    .unwrap();
+                assert_eq!(output.bytes, expected.as_bytes());
+            }
+            control
+                .command_at(&session, Some(fork), Command::KillTask { task })
+                .await
+                .unwrap();
+            assert!(second.is_cancelled());
+            assert!(!first.is_cancelled());
+            first.cancel();
         }
         host.shutdown().await;
         server.shutdown().await;
@@ -183,7 +284,10 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
             let mut collected = Vec::new();
             while collected.len() < expected.len() {
                 let offset = u64::try_from(collected.len()).unwrap();
-                let chunk = control.task_output(&session, task, offset).await.unwrap();
+                let chunk = control
+                    .task_output(&session, None, task, offset)
+                    .await
+                    .unwrap();
                 assert_eq!(chunk.id, task);
                 assert_eq!(chunk.status, TaskStatus::Running);
                 assert_eq!(chunk.offset, offset);
@@ -195,7 +299,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
             assert_eq!(collected, expected);
             assert!(
                 control
-                    .task_output(&session, task, u64::try_from(expected.len()).unwrap())
+                    .task_output(&session, None, task, u64::try_from(expected.len()).unwrap())
                     .await
                     .unwrap()
                     .bytes
@@ -207,7 +311,10 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
                 (unreadable, 0, "unsupported", "full output unavailable"),
                 (usize::MAX, 0, "unknown_task", "unknown background task"),
             ] {
-                let err = control.task_output(&session, id, offset).await.unwrap_err();
+                let err = control
+                    .task_output(&session, None, id, offset)
+                    .await
+                    .unwrap_err();
                 let actual = match &err {
                     ControlError::Host(err) => Some(err.code()),
                     ControlError::Remote(err) => err.code(),
@@ -216,7 +323,10 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
                 assert_eq!(actual, Some(code), "{err}");
                 assert!(err.to_string().contains(message), "{err}");
             }
-            let cold = control.task_output("cold", task, 0).await.unwrap_err();
+            let cold = control
+                .task_output("cold", None, task, 0)
+                .await
+                .unwrap_err();
             assert!(cold.to_string().contains("unknown background task"));
             assert!(
                 !host
@@ -239,7 +349,10 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
             .write_all(appended)
             .unwrap();
         for control in [&local, &remote] {
-            let chunk = control.task_output(&session, task, offset).await.unwrap();
+            let chunk = control
+                .task_output(&session, None, task, offset)
+                .await
+                .unwrap();
             assert_eq!(chunk.status, TaskStatus::Running);
             assert_eq!(
                 chunk.total_bytes,
@@ -249,7 +362,10 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
         }
         registry.set_status(task, TaskStatus::Exited(Some(0)));
         for control in [&local, &remote] {
-            let chunk = control.task_output(&session, task, offset).await.unwrap();
+            let chunk = control
+                .task_output(&session, None, task, offset)
+                .await
+                .unwrap();
             assert_eq!(chunk.status, TaskStatus::Exited(Some(0)));
             assert_eq!(chunk.bytes, appended);
         }

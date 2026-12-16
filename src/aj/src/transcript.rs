@@ -542,7 +542,7 @@ struct EntryBuilder {
     /// Read live so the thread border stays on the branched-from message while
     /// the editor, not the transcript, holds focus. `Some` iff a thread is
     /// armed.
-    branch_armed: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
+    branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
     /// The pre-styled focus hint (`y to copy  •  b to fork`) and the
     /// fork hint (`forking  •  Esc to cancel`), resolved once through the
     /// keybinding data. Shared by `Rc` so each `CachingEntry` clones a handle
@@ -917,8 +917,8 @@ fn tool_fingerprint(t: &ToolEntry, chat: &ChatState, hasher: &mut DefaultHasher)
     }
     let badge_id = t.task_id();
     badge_id.hash(hasher);
-    if let Some(id) = badge_id {
-        let status = chat.tasks().get(&id).map(|info| info.status);
+    if badge_id.is_some() {
+        let status = t.launched_task(chat.tasks()).map(|info| info.status);
         task_status_fingerprint(status, hasher);
     }
 }
@@ -1166,15 +1166,23 @@ pub(crate) fn build_entry_widget(
     image: ImageRender,
 ) -> EntryWidget {
     match &entry.kind {
-        EntryKind::Tool(tool) => EntryWidget::Bubble(build_tool_cell(
-            tool,
-            chat.tasks(),
-            display.tools_expanded,
-            display.transcript_mode == aj_conf::TranscriptMode::Compact,
-            display.syntax_highlight,
-            styles,
-            image,
-        )),
+        EntryKind::Tool(tool) => {
+            let untracked = std::collections::BTreeMap::new();
+            let tasks = if tool.launched_task(chat.tasks()).is_some() {
+                chat.tasks()
+            } else {
+                &untracked
+            };
+            EntryWidget::Bubble(build_tool_cell(
+                tool,
+                tasks,
+                display.tools_expanded,
+                display.transcript_mode == aj_conf::TranscriptMode::Compact,
+                display.syntax_highlight,
+                styles,
+                image,
+            ))
+        }
         EntryKind::User(user) => EntryWidget::Bubble(build_user_bubble(user, styles, focus)),
         EntryKind::TaskNotification(n) => {
             EntryWidget::Bubble(build_task_notification(n, display.tools_expanded, styles))
@@ -1832,7 +1840,7 @@ pub struct TranscriptView {
     /// (so the thread border tracks the armed message) and the Shell (its
     /// single writer). Kept so [`set_styles`](Self::set_styles) can rebuild the
     /// builder on a theme swap without losing the handle.
-    branch_armed: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
+    branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
     /// Called when Esc exits transcript-focus mode to hand focus
     /// back to the editor. `None` until the host wires it in `Shell::new`.
     /// The resulting `FocusOut` clears the focus flag, exiting the mode.
@@ -2057,7 +2065,7 @@ impl TranscriptView {
         chat: Rc<RefCell<ChatState>>,
         theme: &Theme,
         focused: Rc<std::cell::Cell<bool>>,
-        branch_armed: Rc<RefCell<Option<crate::branch::BranchDraft>>>,
+        branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
         toasts: crate::toasts::ToastStack,
         image_store: Rc<RefCell<ImageStore>>,
         display: Rc<RefCell<TranscriptDisplay>>,
@@ -2786,7 +2794,7 @@ impl TranscriptView {
     /// main-thread head there would splice the main thread onto a
     /// sub-agent thread. We gate the Main-view check here (rather than in the
     /// caller) because `chat.active_view()` is already in hand.
-    pub(crate) fn focused_thread(&self) -> Option<(crate::branch::BranchDraft, String)> {
+    pub(crate) fn focused_thread(&self) -> Option<(crate::branch::ThreadDraft, String)> {
         if !self.in_focus_mode() || self.last_view.height == 0 {
             return None;
         }
@@ -2801,7 +2809,7 @@ impl TranscriptView {
             // one, but the type allows it) is not a thread anchor: there
             // is no log entry to fork from.
             EntryKind::User(user) => Some((
-                crate::branch::BranchDraft::new(
+                crate::branch::ThreadDraft::new(
                     aj_wire::ForkPoint::Before(user.message_id.clone()?),
                     user.branch_settings.clone(),
                 ),
@@ -6662,7 +6670,7 @@ mod tests {
         };
         let branch_armed =
             Rc::new(RefCell::new(armed_id.map(|id| {
-                crate::branch::BranchDraft::new(aj_wire::ForkPoint::Before(id), None)
+                crate::branch::ThreadDraft::new(aj_wire::ForkPoint::Before(id), None)
             })));
         let theme = Theme::bundled_dark_with_mode(aj_app::theme::ColorMode::Truecolor);
         // Tall viewport so the whole transcript fits and the assertions are
@@ -8460,6 +8468,66 @@ mod tests {
             crate::test_support::flatten(&first),
             crate::test_support::flatten(&grown),
             "the render actually changed",
+        );
+    }
+
+    #[test]
+    fn inherited_task_badge_ignores_a_reused_task_number() {
+        let chat = empty_chat();
+        let mut host = Watcher::default();
+        apply(&chat, &mut host, calling(AgentId::Main, "original", "bash"));
+        apply(
+            &chat,
+            &mut host,
+            tool_end(
+                AgentId::Main,
+                "original",
+                "bash",
+                bash("sleep 1", "", None, Some(1)),
+            ),
+        );
+        let builder = caching_builder(&chat);
+        let before = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
+        assert!(
+            crate::test_support::rows(&before)
+                .join("\n")
+                .contains("[task #1]")
+        );
+
+        apply(&chat, &mut host, calling(AgentId::Main, "fork", "bash"));
+        apply(
+            &chat,
+            &mut host,
+            AgentEvent::TaskStart {
+                agent_id: AgentId::Main,
+                task_id: 1,
+                call_id: "fork".into(),
+                kind: TaskKind::Bash {
+                    command: "sleep 2".into(),
+                },
+                label: "sleep 2".into(),
+            },
+        );
+        apply(
+            &chat,
+            &mut host,
+            AgentEvent::TaskEnd {
+                agent_id: AgentId::Main,
+                task_id: 1,
+                call_id: "fork".into(),
+                status: TaskStatus::Killed,
+                label: "sleep 2".into(),
+            },
+        );
+        let after = draw_and_assert_fresh(&builder, AgentId::Main, CALLED, 60);
+        assert_eq!(
+            crate::test_support::rows(&before),
+            crate::test_support::rows(&after)
+        );
+        assert_eq!(
+            misses(&builder),
+            1,
+            "an unrelated task cannot invalidate this cell"
         );
     }
 

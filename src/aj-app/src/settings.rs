@@ -23,7 +23,7 @@ use aj_models::auth::AuthStorage;
 use aj_models::registry::{ModelInfo, validate_thinking_level};
 use aj_models::types::Speed;
 use aj_models::{ThinkingConfig, speed_name, verbosity_name};
-use aj_session::{BranchLog, EntryRef, LogEntryKind, SessionError};
+use aj_session::{EntryRef, LogEntryKind, SessionError, ThreadLog};
 
 use crate::commands::thinking_level_name;
 use crate::model::{
@@ -733,7 +733,7 @@ fn unrecorded(what: &str, error: aj_session::SessionError) -> ConfirmOutcome {
 /// for it, in the command's answer (see [`ConfirmOutcome::unstored`]).
 async fn record_change(
     core: &SessionCore,
-    mut append: impl FnMut(&mut BranchLog<'_>) -> Result<EntryRef, SessionError>,
+    mut append: impl FnMut(&mut ThreadLog<'_>) -> Result<EntryRef, SessionError>,
 ) -> Result<EntryRef, SessionError> {
     core.journal.record(|log| append(log)).await
 }

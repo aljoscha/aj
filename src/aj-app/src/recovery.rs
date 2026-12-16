@@ -117,31 +117,31 @@ impl RecoveryLog for SessionLog {
     }
 }
 
-impl RecoveryLog for aj_session::log::BranchLog<'_> {
+impl RecoveryLog for aj_session::log::ThreadLog<'_> {
     fn append(
         &mut self,
         agent: AgentId,
         entry: LogEntryKind,
     ) -> Result<aj_session::EntryRef, SessionError> {
-        aj_session::log::BranchLog::append(self, agent, entry)
+        aj_session::log::ThreadLog::append(self, agent, entry)
     }
     fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
-        aj_session::log::BranchLog::branch(self, agent)
+        aj_session::log::ThreadLog::branch(self, agent)
     }
     fn state(&self) -> Result<LogSnapshot, SessionError> {
-        aj_session::log::BranchLog::state(self)
+        aj_session::log::ThreadLog::state(self)
     }
     fn goal_usage(&self) -> Result<aj_session::GoalUsage, SessionError> {
-        aj_session::log::BranchLog::goal_usage(self)
+        aj_session::log::ThreadLog::goal_usage(self)
     }
     fn sub_agents_with_work(&self) -> Result<Vec<aj_session::LeftSubAgent>, SessionError> {
-        aj_session::log::BranchLog::sub_agents_with_work(self)
+        aj_session::log::ThreadLog::sub_agents_with_work(self)
     }
     fn owns_sub_agent(&self, n: usize) -> bool {
-        aj_session::log::BranchLog::owns_sub_agent(self, n)
+        aj_session::log::ThreadLog::owns_sub_agent(self, n)
     }
     fn restore_tasks(&self, agent: AgentId) -> Result<Vec<TaskRecord>, SessionError> {
-        aj_session::log::BranchLog::restore_tasks(self, agent)
+        aj_session::log::ThreadLog::restore_tasks(self, agent)
     }
     fn finish_task(
         &self,
@@ -149,16 +149,16 @@ impl RecoveryLog for aj_session::log::BranchLog<'_> {
         owner: AgentId,
         notification: &AgentMessage,
     ) -> Result<(), SessionError> {
-        aj_session::log::BranchLog::finish_task(self, id, owner, notification)
+        aj_session::log::ThreadLog::finish_task(self, id, owner, notification)
     }
     fn turn(&self, agent: AgentId) -> TurnState {
-        aj_session::log::BranchLog::turn(self, agent)
+        aj_session::log::ThreadLog::turn(self, agent)
     }
     fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
-        aj_session::log::BranchLog::waiting(self, agent)
+        aj_session::log::ThreadLog::waiting(self, agent)
     }
     fn pick_up_turn(&mut self, n: usize) -> Result<TurnState, SessionError> {
-        aj_session::log::BranchLog::pick_up_turn(self, n)
+        aj_session::log::ThreadLog::pick_up_turn(self, n)
     }
     fn append_subagent_end(
         &mut self,
@@ -167,7 +167,7 @@ impl RecoveryLog for aj_session::log::BranchLog<'_> {
         report: &str,
         notification: Option<&AgentMessage>,
     ) -> Result<Option<aj_session::EntryRef>, SessionError> {
-        aj_session::log::BranchLog::append_subagent_end(self, n, conclusion, report, notification)
+        aj_session::log::ThreadLog::append_subagent_end(self, n, conclusion, report, notification)
     }
 }
 
@@ -188,7 +188,7 @@ fn answer_tool_call(
 fn repair_interrupted_tool_uses(
     log: &mut impl RecoveryLog,
     agent: AgentId,
-    branch: &aj_session::BranchView,
+    branch: &aj_session::ThreadHistory,
 ) -> Result<bool, SessionError> {
     let dangling = unanswered_tool_calls(branch);
     let changed = !dangling.is_empty();
@@ -282,7 +282,10 @@ pub(crate) struct PendingRun {
 /// A run ends in the commit that ends its last turn, so an idle agent has
 /// no open run. Hosts before that rule left runs without an end record,
 /// all of them idle, and those are over.
-pub(crate) fn pending_run(branch: &aj_session::BranchView, turn: TurnState) -> Option<PendingRun> {
+pub(crate) fn pending_run(
+    branch: &aj_session::ThreadHistory,
+    turn: TurnState,
+) -> Option<PendingRun> {
     let ended = branch
         .entries()
         .iter()
@@ -630,7 +633,7 @@ pub(crate) fn settle_interrupted_calls(
     fn answered(
         log: &impl RecoveryLog,
         agent: AgentId,
-    ) -> Result<(aj_session::BranchView, LogSnapshot), SessionError> {
+    ) -> Result<(aj_session::ThreadHistory, LogSnapshot), SessionError> {
         let read = log.branch(agent)?;
         let branch = read.agent_branch(agent);
         Ok((branch.expect("answering keeps the branch"), read))

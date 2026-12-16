@@ -297,7 +297,7 @@ fn collect_suffix(log: &SessionLog, after: Option<u64>, live_subs: &BTreeSet<usi
 
 fn collect_read(
     session: &str,
-    read: aj_session::BranchRead,
+    read: aj_session::ThreadRead,
     after: Option<u64>,
     live_subs: &BTreeSet<usize>,
 ) -> Walked {

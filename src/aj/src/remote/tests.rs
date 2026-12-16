@@ -3079,7 +3079,7 @@ async fn an_unknown_session_answers_404_on_every_route() {
 
     let mut refusals = vec![
         fixture.client.session_info(missing).await.err(),
-        fixture.client.task_output(missing, 1, 0).await.err(),
+        fixture.client.task_output(missing, None, 1, 0).await.err(),
     ];
     for command in [
         RemoteCommand::Prompt(PromptRequest {
@@ -3198,7 +3198,7 @@ async fn a_traversal_id_is_refused_at_the_wire_boundary() {
     for id in ["..%2Felsewhere%2Freachable", "sneaky.jsonl", "host-id."] {
         let err = fixture
             .client
-            .task_output(id, 1, 0)
+            .task_output(id, None, 1, 0)
             .await
             .err()
             .unwrap_or_else(|| panic!("{id:?} was served"));
@@ -3211,7 +3211,7 @@ async fn a_traversal_id_is_refused_at_the_wire_boundary() {
     // on an endpoint that does not exist. Also 404, and it reaches no store.
     let err = fixture
         .client
-        .task_output("../elsewhere/reachable", 1, 0)
+        .task_output("../elsewhere/reachable", None, 1, 0)
         .await
         .err()
         .expect("a traversal path is served by nothing");
@@ -3515,7 +3515,7 @@ async fn a_session_another_host_holds_answers_409_locked() {
     // session that is cold as far as this host is concerned. A lock refusal
     // here would be wrong: nothing about it takes the log.
     let unknown = rival
-        .task_output(&session, 1, 0)
+        .task_output(&session, None, 1, 0)
         .await
         .expect_err("a session this host does not hold has no task to read");
     assert_eq!(

@@ -90,10 +90,11 @@ AJ itself does not read the index. It is there for tools and agents that open
 the database read-only and query it:
 
 ```sql
-SELECT s.name, e.seq, snippet(entry_text, 0, '[', ']', '…', 32)
+SELECT s.name, e.thread, e.seq, snippet(entry_text, 0, '[', ']', '…', 32)
 FROM entry_text t
-JOIN entries e ON e.session = t.session AND e.seq = t.seq
-JOIN sessions s ON s.id = e.session
+JOIN entries e ON e.thread = t.thread AND e.seq = t.seq
+JOIN threads th ON th.id = e.thread
+JOIN sessions s ON s.id = th.session
 WHERE entry_text MATCH 'atomic completion' ORDER BY t.rank LIMIT 20;
 ```
 
@@ -104,6 +105,17 @@ JSONL session that is not imported yet is not in it.
 
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
+
+Schema 009 stores each entry under its thread. A Main and the agents it
+owns share one sequence. Forks start independent sequences. Search joins
+on `(thread, seq)`. The wire cursor is a publication position, not this
+sequence: a view can receive live entries from inherited agents on another
+sequence. Each thread records its last publication and activity time.
+Session activity is derived. The session row is unchanged by an append.
+
+Schema 008 moves task allocation to the owning Main and records commands
+on their originating threads. Migration seeds existing Main threads from
+the former session counter, including IDs of tasks that already ended.
 
 Schema 007 keys pending inputs and notifications by their destination
 thread and entry ID. Migration preserves queue order. Editing, withdrawing
