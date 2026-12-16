@@ -149,13 +149,17 @@ impl crate::log::StoreHandle {
 
     /// Drop the saved work with this id, as when the user withdraws a
     /// pending input. A session that is not stored has none.
-    pub(crate) fn forget_pending(&self, id: &str) -> Result<(), SessionError> {
+    pub(crate) fn forget_pending(
+        &self,
+        thread: crate::sqlite::ThreadId,
+        id: &str,
+    ) -> Result<(), SessionError> {
         if !self.stored {
             return Ok(());
         }
         let session = &self.session_id;
-        self.writable()?.delete_pending(session, id)?;
-        self.held().let_go(id);
+        self.writable()?.delete_pending(session, thread, id)?;
+        self.held().let_go(thread, id);
         Ok(())
     }
 }

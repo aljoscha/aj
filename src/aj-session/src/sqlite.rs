@@ -117,7 +117,7 @@ const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM 
                  OR EXISTS (SELECT 1 FROM tasks t
                             WHERE t.session = th.session AND t.thread = th.id)
                  OR EXISTS (SELECT 1 FROM pending p
-                            WHERE p.session = th.session AND p.thread = th.id))
+                            WHERE p.thread = th.id))
              ORDER BY th.id";
 
 /// Applied in order, each at most once, and counted in `PRAGMA
@@ -135,7 +135,23 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("004-branch-annotations", BRANCH_ANNOTATIONS_004),
     ("005-thread-tags", THREAD_TAGS_005),
     ("006-deletion", DELETION_006),
+    ("007-thread-pending", THREAD_PENDING_007),
 ];
+
+// Preserve queue order, including edits that kept their original place.
+const THREAD_PENDING_007: &str = r#"
+CREATE TABLE thread_pending (
+    thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('steering', 'follow_up', 'task_notification')),
+    body TEXT NOT NULL,
+    PRIMARY KEY (thread, id)
+) STRICT;
+INSERT INTO thread_pending(rowid, thread, id, kind, body)
+    SELECT rowid, thread, id, kind, body FROM pending;
+DROP TABLE pending;
+ALTER TABLE thread_pending RENAME TO pending;
+"#;
 
 // Thread addresses escape the host. SQLite's default allocator would reuse
 // the highest deleted rowid, letting a stale address name unrelated work.
@@ -1650,7 +1666,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         let mut statement = self.connection.prepare_cached(
-            "SELECT thread, id, kind, body FROM pending WHERE session = ?1 ORDER BY rowid",
+            "SELECT thread, id, kind, body FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY rowid",
         )?;
         let rows = statement.query_map(params![session], |row| {
             let pending = PendingRow {
@@ -1685,11 +1701,16 @@ impl SqliteStore {
     }
 
     /// Drop one pending row that will not be delivered.
-    pub(crate) fn delete_pending(&self, session_id: &str, id: &str) -> Result<(), SqliteError> {
+    pub(crate) fn delete_pending(
+        &self,
+        session_id: &str,
+        thread: ThreadId,
+        id: &str,
+    ) -> Result<(), SqliteError> {
         let (tx, session) = self.write(session_id)?;
         tx.execute(
-            "DELETE FROM pending WHERE session = ?1 AND id = ?2",
-            params![session, id],
+            "DELETE FROM pending WHERE thread = ?1 AND id = ?2 AND thread IN (SELECT id FROM threads WHERE session = ?3)",
+            params![thread, id, session],
         )?;
         tx.commit()?;
         Ok(())
@@ -1788,9 +1809,9 @@ impl SqliteStore {
         let saved = match recorded {
             Some(thread) => {
                 tx.execute(
-                    "INSERT INTO pending (session, id, thread, kind, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![session, row.id, thread, row.kind, row.body],
+                    "INSERT INTO pending (thread, id, kind, body)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![thread, row.id, row.kind, row.body],
                 )?;
                 Some(thread)
             }
@@ -2006,7 +2027,7 @@ impl SqliteStore {
                  || ' ' || turn
                  FROM threads WHERE session = ?1 ORDER BY id",
             "SELECT 'pending ' || thread || ' ' || id || ' ' || kind || ' ' || body
-                 FROM pending WHERE session = ?1 ORDER BY rowid",
+                 FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY rowid",
             "SELECT 'task ' || thread || ' ' || id || ' ' || call_id || ' ' || pid
                  FROM tasks WHERE session = ?1 ORDER BY id",
         ] {
@@ -2402,11 +2423,11 @@ fn insert_pending(
     };
     // A copy saved earlier answers with the thread it stays in.
     let saved = connection.query_row(
-        "INSERT INTO pending (session, id, thread, kind, body)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (session, id) DO UPDATE SET kind = excluded.kind, body = excluded.body
+        "INSERT INTO pending (thread, id, kind, body)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (thread, id) DO UPDATE SET kind = excluded.kind, body = excluded.body
          RETURNING thread",
-        params![session, row.id, thread, row.kind, row.body],
+        params![thread, row.id, row.kind, row.body],
         |row| row.get(0),
     )?;
     Ok(Some(saved))
@@ -2685,7 +2706,7 @@ impl Write<'_> {
                AND (?3 IS NOT NULL OR parent IS NULL)",
         )?;
         let mut retire_pending =
-            tx.prepare_cached("DELETE FROM pending WHERE session = ?1 AND id = ?2")?;
+            tx.prepare_cached("DELETE FROM pending WHERE thread = ?1 AND id = ?2")?;
         let mut insert_entry = tx.prepare_cached(INSERT_ENTRY)?;
         let mut landed = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2714,7 +2735,7 @@ impl Write<'_> {
                 )));
             }
             // Delivering a pending row is appending the entry that carries its id.
-            retire_pending.execute(params![*session, entry.id])?;
+            retire_pending.execute(params![thread, entry.id])?;
             let row = params![*session, at, thread, entry.id, row_type(entry)?, text];
             insert(&mut insert_entry, row, metadata, entry)?;
             metadata.last_seq = seq;
@@ -3175,7 +3196,7 @@ mod tests {
         let refusals = [
             append(&store, main, &[&next]).err(),
             store.save_pending("s", owner, &pending).err(),
-            store.delete_pending("s", "q").err(),
+            store.delete_pending("s", owner.1, "q").err(),
             store.allocate_task("s").err(),
             store.set_turn("s", main, crate::TurnState::Working).err(),
             store.begin_session("new", &none, time()).err(),
@@ -3491,6 +3512,39 @@ mod tests {
         write.commit().unwrap();
         assert_eq!(project.user_threads("s").unwrap(), Some(vec![first, fork]));
         assert_eq!(project.resolve_open("s").unwrap(), Some(first));
+    }
+
+    #[test]
+    fn pending_migration_keeps_queue_order_and_thread_ownership() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let previous = &MIGRATIONS[..6];
+        for (_, sql) in previous {
+            db.execute_batch(sql).unwrap();
+        }
+        db.pragma_update(None, "user_version", 6).unwrap();
+        db.pragma_update(None, "application_id", fingerprint(previous))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions(id, project, name, updated_at) VALUES (1, 'p', 's', '2026-01-01T00:00:00Z');
+             INSERT INTO threads(id, session, kind, last_seq) VALUES (1, 1, 'main', 0), (2, 1, 'main', 0);
+             INSERT INTO pending(session, id, thread, kind, body) VALUES
+                (1, 'z', 1, 'follow_up', 'first'),
+                (1, 'a', 1, 'steering', 'second'),
+                (1, 'b', 2, 'follow_up', 'other');"
+        ).unwrap();
+        migrate(&mut db).unwrap();
+        let store = SqliteStore {
+            connection: db,
+            project_id: "p".into(),
+            read_only: false,
+        };
+        store.delete_pending("s", 2, "z").unwrap();
+        let rows = store.pending("s").unwrap();
+        let queue: Vec<_> = rows
+            .iter()
+            .map(|(thread, row)| (*thread, row.body.as_str()))
+            .collect();
+        assert_eq!(queue, [(1, "first"), (1, "second"), (2, "other")]);
     }
 
     #[test]
@@ -4451,6 +4505,7 @@ mod tests {
             ("004-branch-annotations", 1321727795),
             ("005-thread-tags", 739180031),
             ("006-deletion", 1824222615),
+            ("007-thread-pending", 1644994739),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

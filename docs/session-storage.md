@@ -105,6 +105,10 @@ JSONL session that is not imported yet is not in it.
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
+Schema 007 keys pending inputs and notifications by their destination
+thread and entry ID. Migration preserves queue order. Editing, withdrawing
+or delivering an item affects only its destination thread.
+
 Schema 005 transfers the old session label to its original thread, then
 removes the session label column. The previously visible session name takes
 precedence over a conflicting hidden original-thread name. Without a session

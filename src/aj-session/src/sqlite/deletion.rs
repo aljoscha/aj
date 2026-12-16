@@ -128,8 +128,10 @@ impl super::SqliteStore {
         };
         // Include pending input identities: accepting a prompt need not
         // advance any thread's tip.
-        let mut pending = tx.prepare("SELECT id FROM pending WHERE session = ?1 ORDER BY id")?;
-        for id in pending.query_map([session], |r| r.get::<_, String>(0))? {
+        let mut pending = tx.prepare("SELECT thread, id FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY thread, id")?;
+        for id in pending.query_map([session], |r| {
+            Ok((r.get::<_, ThreadId>(0)?, r.get::<_, String>(1)?))
+        })? {
             id?.hash(&mut revision);
         }
         drop(pending);

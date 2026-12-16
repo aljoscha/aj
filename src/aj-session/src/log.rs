@@ -1950,11 +1950,13 @@ impl Held {
     }
 
     /// Stop holding the item with this id, whose row a commit removed.
-    pub(crate) fn let_go(&mut self, id: &str) {
-        self.waiting.retain(|_, list| {
+    pub(crate) fn let_go(&mut self, thread: crate::sqlite::ThreadId, id: &str) {
+        if let Some(list) = self.waiting.get_mut(&thread) {
             list.remove(id);
-            !list.is_empty()
-        });
+            if list.is_empty() {
+                self.waiting.remove(&thread);
+            }
+        }
     }
 
     /// `agent` with its thread, as the store is told whose work a row is.
@@ -3488,11 +3490,9 @@ impl SessionLog {
                 held.hold(thread, item);
             }
             // An entry that carries the id of a pending row delivered it.
-            if !held.waiting.is_empty() {
-                let draft = draft.iter().flat_map(|draft| draft.entries.iter());
-                let entries = entries.iter().flat_map(|(entries, _)| entries.iter());
-                for delivered in draft.chain(entries) {
-                    held.let_go(&delivered.id);
+            if let (Some((entries, _)), Some((thread, _))) = (&entries, &appended) {
+                for entry in entries.iter() {
+                    held.let_go(*thread, &entry.id);
                 }
             }
             if let Some((thread, landed)) = &created {
@@ -3603,7 +3603,11 @@ impl SessionLog {
                     self.writer().save_pending(agent, item)?;
                 }
             }
-            (None, Some(id)) => self.writer().forget_pending(&id)?,
+            (None, Some(id)) => {
+                let writer = self.writer();
+                let thread = writer.held().owner(agent)?.1;
+                writer.forget_pending(thread, &id)?
+            }
             (None, None) => {}
         }
         Ok(taken)
@@ -5202,7 +5206,14 @@ impl<L: std::ops::DerefMut<Target = SessionLog>> BranchAccess<L> {
                     .bound_owner(self.id.expect("stored branch"), agent)?;
                 writer.save_pending_for(owner, aj_agent::queue::Waiting::Input(kind, input))?;
             }
-            (None, Some(id)) => self.log.writer().forget_pending(&id)?,
+            (None, Some(id)) => {
+                let writer = self.log.writer();
+                let thread = writer
+                    .held()
+                    .bound_owner(self.id.expect("stored thread"), agent)?
+                    .1;
+                writer.forget_pending(thread, &id)?
+            }
             _ => {}
         }
         Ok(taken)

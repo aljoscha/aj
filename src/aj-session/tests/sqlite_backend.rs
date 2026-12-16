@@ -3399,7 +3399,7 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let raw = rusqlite::Connection::open(target.sqlite_path()).unwrap();
     for table in ["pending", "tasks"] {
         let count: i64 = raw.query_row(&format!(
-            "SELECT count(*) FROM {table} p JOIN sessions s ON s.id = p.session WHERE s.project = ?1 AND s.name = ?2"
+            "SELECT count(*) FROM {table} p JOIN threads t ON t.id = p.thread JOIN sessions s ON s.id = t.session WHERE s.project = ?1 AND s.name = ?2"
         ), [target.project_id(), &id], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
