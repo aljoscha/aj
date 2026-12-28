@@ -387,18 +387,21 @@ impl Source {
         &self,
         store: &mut SqliteStore,
         id: &str,
+        legacy_source: Option<&str>,
     ) -> Result<(), SessionError> {
         if let Some(data) = &self.interchange {
-            store.import_interchange(id, data, self.modified)?;
-            Ok(())
+            store.import_interchange(id, data, self.modified, legacy_source)?;
         } else {
-            import_entries(store, id, &self.entries, self.modified, &self.annotations)
+            let entries: Vec<_> = self.entries.iter().collect();
+            store.import_session(
+                id,
+                &entries,
+                self.modified,
+                &self.annotations,
+                legacy_source,
+            )?;
         }
-    }
-
-    /// Store the session as `id` in `store`'s database, in one transaction.
-    pub(crate) fn import(&self, store: &ProjectSessions, id: &str) -> Result<(), SessionError> {
-        self.import_into(&mut store.sqlite_writer()?, id)
+        Ok(())
     }
 
     pub(crate) fn nonempty(self) -> Result<Self, SessionError> {
@@ -414,6 +417,7 @@ impl Source {
 /// Store legacy `entries` as session `id` in one transaction. A legacy file names no
 /// threads, so the store files each entry by its parent link (see
 /// [`SqliteStore::import_session`]). Nothing else is filed that way.
+#[cfg(test)]
 pub(crate) fn import_entries(
     store: &mut SqliteStore,
     id: &str,
@@ -422,7 +426,7 @@ pub(crate) fn import_entries(
     annotations: &SessionAnnotations,
 ) -> Result<(), SessionError> {
     let entries: Vec<&LogEntry> = entries.iter().collect();
-    store.import_session(id, &entries, modified, annotations)?;
+    store.import_session(id, &entries, modified, annotations, None)?;
     Ok(())
 }
 
@@ -484,7 +488,7 @@ impl ProjectSessions {
                 "this project already has a session {id}"
             )));
         }
-        source.import(self, id)?;
+        source.import_into(&mut self.sqlite_writer()?, id, None)?;
         Ok(id.to_owned())
     }
 }

@@ -362,6 +362,16 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
     assert!(one.in_database(&good_one).unwrap());
     assert_eq!(prompts(&one), ["one prompt"]);
     assert_eq!(prompts(&two), ["two prompt"]);
+
+    // Migration is not a restore command. A deleted session must stay gone
+    // even if the original file survives and a later migration runs again.
+    let preview = one.delete(&good_one, None, None).unwrap();
+    one.delete(&good_one, None, Some(&preview)).unwrap();
+    assert!(!one.in_database(&good_one).unwrap());
+    assert_eq!(run(true), expect(MigrationResult::AlreadyImported));
+    assert_eq!(run(false), expect(MigrationResult::AlreadyImported));
+    assert!(!one.in_database(&good_one).unwrap());
+    assert_eq!(prompts(&two), ["two prompt"]);
 }
 
 #[test]

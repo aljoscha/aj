@@ -149,6 +149,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("008-thread-tasks", THREAD_TASKS_008),
     ("009-thread-entries", include_str!("sqlite/009.sql")),
     ("010-local-sequences", include_str!("sqlite/010.sql")),
+    ("011-legacy-imports", include_str!("sqlite/011.sql")),
 ];
 
 // Only running commands still have records. Seed every existing Main
@@ -782,13 +783,44 @@ impl SqliteStore {
         })
     }
 
-    /// Import validated owned history without live append's turn and pending effects.
-    pub(crate) fn import_interchange(
+    /// Dry runs must not upgrade a database just to check the migration record.
+    /// Before schema 011, a session of the same name was the only record.
+    pub(crate) fn migration_seen(
+        path: &Path,
+        project: &str,
+        source: &str,
+    ) -> Result<bool, SqliteError> {
+        validate_project_id(project)?;
+        validate_session_id(source)?;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let tx = db.transaction()?;
+        let applied = MIGRATIONS.len() - pending_migrations(&tx)?.len();
+        if applied == 0 {
+            return Ok(false);
+        }
+        if applied >= 11
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE project=?1 AND original_id=?2)",
+                params![project, source],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(true);
+        }
+        Ok(session_row(&tx, project, source)?.is_some())
+    }
+
+    fn begin_import(
         &mut self,
         id: &str,
-        data: &crate::jsonl::Interchange,
+        archived: bool,
         updated_at: DateTime<Utc>,
-    ) -> Result<(), SqliteError> {
+        legacy_source: Option<&str>,
+    ) -> Result<rusqlite::Transaction<'_>, SqliteError> {
         validate_session_id(id)?;
         self.ensure_writable()?;
         let tx = self
@@ -797,15 +829,33 @@ impl SqliteStore {
         if session_row(&tx, &self.project_id, id)?.is_some() {
             return Err(SqliteError::SessionExists(id.into()));
         }
+        if let Some(source) = legacy_source {
+            tx.execute(
+                "INSERT INTO legacy_imports(project,original_id) VALUES (?1,?2)",
+                params![self.project_id, source],
+            )?;
+        }
         tx.execute(
             "INSERT INTO sessions (id, project, name, archived, created_at)
              VALUES ((SELECT id FROM next_session), ?1, ?2, ?3, ?4)",
-            params![
-                self.project_id,
-                id,
-                data.header.annotations.archived,
-                timestamp(updated_at)
-            ],
+            params![self.project_id, id, archived, timestamp(updated_at)],
+        )?;
+        Ok(tx)
+    }
+
+    /// Import validated owned history without live append's turn and pending effects.
+    pub(crate) fn import_interchange(
+        &mut self,
+        id: &str,
+        data: &crate::jsonl::Interchange,
+        updated_at: DateTime<Utc>,
+        legacy_source: Option<&str>,
+    ) -> Result<(), SqliteError> {
+        let tx = self.begin_import(
+            id,
+            data.header.annotations.archived,
+            updated_at,
+            legacy_source,
         )?;
         let session = tx.last_insert_rowid();
         let mut remap = std::collections::HashMap::new();
@@ -878,27 +928,11 @@ impl SqliteStore {
         entries: &[&LogEntry],
         updated_at: DateTime<Utc>,
         annotations: &SessionAnnotations,
+        legacy_source: Option<&str>,
     ) -> Result<(), SqliteError> {
-        validate_session_id(session_id)?;
         validate_tag(annotations.tag.as_deref())?;
-        self.ensure_writable()?;
         let stored = serialize(entries)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if session_row(&tx, &self.project_id, session_id)?.is_some() {
-            return Err(SqliteError::SessionExists(session_id.to_owned()));
-        }
-        tx.execute(
-            "INSERT INTO sessions (id, project, name, archived, created_at)
-             VALUES ((SELECT id FROM next_session), ?1, ?2, ?3, ?4)",
-            params![
-                self.project_id,
-                session_id,
-                annotations.archived,
-                timestamp(updated_at)
-            ],
-        )?;
+        let tx = self.begin_import(session_id, annotations.archived, updated_at, legacy_source)?;
         let session = tx.last_insert_rowid();
         import_entries(&tx, session, session_id, entries, &stored, updated_at)?;
         if !entries.is_empty()
@@ -3167,7 +3201,9 @@ mod tests {
     /// thread it started.
     fn create(store: &mut SqliteStore, first: &LogEntry) -> ThreadId {
         let none = SessionAnnotations::default();
-        store.import_session("s", &[first], time(), &none).unwrap();
+        store
+            .import_session("s", &[first], time(), &none, None)
+            .unwrap();
         filed_under(store, "s")[0]
     }
 
@@ -3254,7 +3290,7 @@ mod tests {
         ];
         let refs = records.iter().collect::<Vec<_>>();
         store
-            .import_session("s", &refs, time(), &SessionAnnotations::default())
+            .import_session("s", &refs, time(), &SessionAnnotations::default(), None)
             .unwrap();
         let data = store.export_interchange("s").unwrap();
         let names = data
@@ -3269,6 +3305,54 @@ mod tests {
         let fork = store.threads("s").unwrap()[1].id;
         append(&store, fork, &[&plain("more", Some("fork"))]).unwrap();
         assert_eq!(reader.full_entries("s").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn legacy_migration_remembers_old_session_names_and_rolls_back_failed_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        let previous = &MIGRATIONS[..10];
+        for (_, sql) in previous {
+            db.execute_batch(sql).unwrap();
+        }
+        db.pragma_update(None, "user_version", 10).unwrap();
+        db.pragma_update(None, "application_id", fingerprint(previous))
+            .unwrap();
+        db.execute_batch("INSERT INTO sessions(id,project,name,created_at) VALUES (1,'p','s','2026-01-01T00:00:00Z')").unwrap();
+        assert!(SqliteStore::migration_seen(&path, "p", "s").unwrap());
+        assert_eq!(
+            pending_migrations(&db).unwrap().len(),
+            MIGRATIONS.len() - 10
+        );
+        drop(db);
+        let mut store = SqliteStore::open_project(&path, "p").unwrap();
+        store
+            .connection
+            .execute("DELETE FROM sessions WHERE id=1", [])
+            .unwrap();
+        assert!(SqliteStore::migration_seen(&path, "p", "s").unwrap());
+        assert!(!SqliteStore::migration_seen(&path, "another", "s").unwrap());
+
+        let bad = plain("bad", Some("missing"));
+        let none = SessionAnnotations::default();
+        assert!(
+            store
+                .import_session("target", &[&bad], time(), &none, Some("file"))
+                .is_err()
+        );
+        assert!(!SqliteStore::migration_seen(&path, "p", "file").unwrap());
+        store
+            .import_session(
+                "target",
+                &[&plain("root", None)],
+                time(),
+                &none,
+                Some("file"),
+            )
+            .unwrap();
+        assert!(SqliteStore::migration_seen(&path, "p", "file").unwrap());
+        assert!(!store.contains_session("file").unwrap());
     }
 
     #[test]
@@ -3334,7 +3418,7 @@ mod tests {
         let again = plain("root", Some("good"));
         let none = SessionAnnotations::default();
         store
-            .import_session("other", &[&plain("theirs", None)], time(), &none)
+            .import_session("other", &[&plain("theirs", None)], time(), &none, None)
             .unwrap();
         let theirs = filed_under(&store, "other")[0];
         let agent_on_main = owned("mixed", Some("root"), ThreadKind::Main, Some(1));
@@ -3534,7 +3618,7 @@ mod tests {
         let batch = [&root];
         assert!(
             store
-                .import_session("s", &batch, time(), &unnormalized)
+                .import_session("s", &batch, time(), &unnormalized, None)
                 .is_err()
         );
         assert!(store.begin_session("s", &unnormalized, time()).is_err());
@@ -3601,6 +3685,7 @@ mod tests {
                 &[&plain("other-root", None)],
                 time(),
                 &Default::default(),
+                None,
             )
             .unwrap();
         for invalid in [child, i64::MAX] {
@@ -3748,7 +3833,7 @@ mod tests {
         let mut store = open(dir.path(), "p");
         assert_eq!(project.user_threads("s").unwrap(), None);
         store
-            .import_session("broken", &[], time(), &SessionAnnotations::default())
+            .import_session("broken", &[], time(), &SessionAnnotations::default(), None)
             .unwrap();
         assert_eq!(project.user_threads("broken").unwrap(), Some(vec![]));
 
@@ -3983,7 +4068,9 @@ mod tests {
 
         // An import leaves every turn idle.
         let refs: Vec<&LogEntry> = entries.iter().collect();
-        store.import_session("copy", &refs, time(), &none).unwrap();
+        store
+            .import_session("copy", &refs, time(), &none, None)
+            .unwrap();
         let imported = filed_in_store(&store, "copy");
         for row in store.threads("copy").unwrap() {
             assert_eq!(store.turn("copy", row.id).unwrap(), crate::TurnState::Idle);
@@ -4176,7 +4263,7 @@ mod tests {
         let none = SessionAnnotations::default();
         let root = plain("root", None);
         store
-            .import_session("other", &[&root], time(), &none)
+            .import_session("other", &[&root], time(), &none, None)
             .unwrap();
         let other = filed_under(&store, "other")[0];
 
@@ -4297,7 +4384,7 @@ mod tests {
             tag: Some("label".into()),
             archived: true,
         };
-        let imported = store.import_session("s", &refs, time(), &annotations);
+        let imported = store.import_session("s", &refs, time(), &annotations, None);
         imported.unwrap();
         let filed = filed_under(store, "s");
         let (sub, fork) = (filed[6], filed[10]);
@@ -4447,7 +4534,9 @@ mod tests {
             let mut store = SqliteStore::in_memory("p").unwrap();
             let entries = random_session(&mut dice, 40 + round * 150);
             let refs: Vec<&LogEntry> = entries.iter().collect();
-            store.import_session("s", &refs, time(), &none).unwrap();
+            store
+                .import_session("s", &refs, time(), &none, None)
+                .unwrap();
             let filed = filed_under(&store, "s");
             let threads = store.threads("s").unwrap();
             let last = u64::try_from(filed.len()).unwrap();
@@ -4578,7 +4667,9 @@ mod tests {
         ];
         let refs: Vec<&LogEntry> = child.iter().collect();
         let none = SessionAnnotations::default();
-        store.import_session("other", &refs, time(), &none).unwrap();
+        store
+            .import_session("other", &refs, time(), &none, None)
+            .unwrap();
 
         let s = |seq| ("s".to_owned(), seq);
         // Not the thinking, the tool result or the image, and no row for
@@ -4805,6 +4896,7 @@ mod tests {
             ("008-thread-tasks", 670282733),
             ("009-thread-entries", 771396793),
             ("010-local-sequences", 958889023),
+            ("011-legacy-imports", 165168719),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {

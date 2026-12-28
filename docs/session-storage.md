@@ -33,11 +33,11 @@ aj export-session SESSION_ID exported/
 aj import-session exported/SESSION_ID.jsonl
 ```
 
-`migrate-session` takes the session lock, then checks the project and
-filename stem against stored session IDs. A match means already imported.
-It does not compare contents or replace the stored session if the file
-changed. The same stem in another project is independent. A renamed file is
-a new source. Dry runs use the same check without claiming a lock.
+`migrate-session` takes the session lock, then checks the project and filename
+stem. A migration record or a session under that name means already imported.
+It does not compare contents. The same stem in another project is independent.
+A renamed file is a new source. Dry runs use the same check without claiming a
+lock or upgrading the database.
 `--all` continues past failures and exits nonzero if there was one.
 
 Migration accepts a complete final entry without a newline and ignores an
@@ -109,6 +109,12 @@ JSONL session that is not imported yet is not in it.
 
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
+
+Schema 011 records each legacy migration by project and original filename
+stem in the same transaction as the import. The record survives deletion and
+cannot resolve a session. Older stores had no separate record, so the upgrade
+records every session name present at upgrade time. It cannot infer names of
+sessions deleted before the upgrade.
 
 Schema 010 removes the publication positions used in schema 009. Each
 Main and its sub-agents share a sequence. A fork starts its own sequence.
@@ -208,8 +214,8 @@ with the thread, so it holds across hosts and belongs to the branch.
 
 Archive hides a thread. Delete removes its continuation. Deleting a session
 or its last thread removes the whole session from SQLite. Neither operation
-touches JSONL files or their sidecars. Only an explicit import or migration
-can bring that history back.
+touches JSONL files or their sidecars. Repeating migration of a recorded
+source will not restore it. Use `import-session` to restore a file deliberately.
 
 Deletion previews count threads, entries and child transcripts that will
 disappear. Confirmation names the same target and revision. The host holds

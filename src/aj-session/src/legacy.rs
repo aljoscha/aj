@@ -13,21 +13,26 @@ pub(crate) fn session_path(store: &ProjectSessions, id: &str) -> std::path::Path
 }
 
 impl ProjectSessions {
-    /// Import a session file under the ordinary session lock. Commit switches
-    /// authority for entries and annotations together. The file and its
-    /// sidecars remain untouched. A session file is never written after its
-    /// import, so the database holding the session is the whole answer to
-    /// "already imported".
+    fn already_migrated(&self, id: &str) -> Result<bool, SessionError> {
+        Ok(SqliteStore::migration_seen(
+            &self.sqlite_path(),
+            self.project_id(),
+            id,
+        )?)
+    }
+
+    /// The history and its migration record commit together. Only the record
+    /// survives deletion. A retry never needs to open a migrated file.
     pub fn migrate_jsonl(&self, session_id: &str) -> Result<MigrationResult, SessionError> {
         let _lock = SessionLock::try_acquire(self, session_id, "migration")?
             .ok_or_else(|| SessionError::MigrationBusy(session_id.into()))?;
-        if self.in_database(session_id)? {
+        if self.already_migrated(session_id)? {
             return Ok(MigrationResult::AlreadyImported);
         }
         Directory(self.sessions_dir())
             .source(session_id, true)?
             .nonempty()?
-            .import(self, session_id)?;
+            .import_into(&mut self.sqlite_writer()?, session_id, Some(session_id))?;
         Ok(MigrationResult::Imported)
     }
 
@@ -38,7 +43,7 @@ impl ProjectSessions {
         if SessionLock::is_held(self, session_id)? {
             return Err(SessionError::MigrationBusy(session_id.into()));
         }
-        if self.in_database(session_id)? {
+        if self.already_migrated(session_id)? {
             return Ok(MigrationResult::AlreadyImported);
         }
         let source = Directory(self.sessions_dir())
@@ -47,7 +52,11 @@ impl ProjectSessions {
         // Run the actual import against a store in memory, not a weaker
         // parallel validator. No persistent database is created for this
         // check.
-        source.import_into(&mut SqliteStore::in_memory(self.project_id())?, session_id)?;
+        source.import_into(
+            &mut SqliteStore::in_memory(self.project_id())?,
+            session_id,
+            Some(session_id),
+        )?;
         Ok(MigrationResult::WouldImport)
     }
 }

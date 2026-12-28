@@ -22,6 +22,7 @@ flight, or when it is one client's view.
 | A sub-agent's thread | The running state of work that lives in the host |
 | Whether a turn is open | |
 | Labels and archive markers | |
+| Which legacy sources have already migrated, even after deletion | |
 
 A new session or a new fork is a draft until the user acts on it: sends a
 prompt, sets a goal. That action creates it and is stored with it. A draft that

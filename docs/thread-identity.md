@@ -49,5 +49,5 @@ conversation. Users can still group related conversations in a session.
     what clients see by default, not what they can access.
 11. **Discovery.** Only SQLite sessions are listed, opened and exported.
     Legacy files and their sidecars are read only by explicit file commands.
-    Repeating a legacy migration must not duplicate a stored conversation
-    when the store switches to UUIDs.
+    Remember migrated sources permanently by project and original filename
+    stem, even after deletion. These records are not session aliases.
