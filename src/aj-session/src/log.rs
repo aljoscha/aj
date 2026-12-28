@@ -76,6 +76,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ThreadId;
+
 pub use aj_session_format::{
     ContextFileRecord, ContextSkillRecord, Entries, EntryId, GoalRecord, GoalUsage, LogEntry,
     LogEntryKind, Page, PlacedEntry, SessionContext, ThreadInfo, ThreadKind, ViewStart, WorkClock,
@@ -699,14 +701,14 @@ fn retained_user_messages<'a>(entries: &'a [LogEntry], ids: &[EntryId]) -> Vec<&
         .collect()
 }
 
-/// One surviving Main thread in a whole-session snapshot. The parent
+/// One surviving user thread in a whole-session snapshot. The parent
 /// may survive only as shared history, absent from the directory.
 #[derive(Debug, Clone)]
 pub struct SnapshotBranch {
-    pub id: i64,
+    pub id: ThreadId,
     pub tag: Option<String>,
     pub archived: bool,
-    pub parent_id: Option<i64>,
+    pub parent_id: Option<ThreadId>,
     pub fork_entry_id: Option<EntryId>,
     /// An empty fork ends at the entry it continues from.
     pub head_id: Option<EntryId>,
@@ -1293,7 +1295,7 @@ pub struct ClientBlock {
 /// A reader was given an entry of a thread it was never told of.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("an entry names thread {0}, which the reader does not know")]
-pub struct UnknownThread(pub i64);
+pub struct UnknownThread(pub ThreadId);
 
 /// What a client is given of the branch a read was planned for (see
 /// [`SessionLog::client_read`]).
@@ -1901,18 +1903,18 @@ impl StoreHandle {
 #[derive(Default)]
 pub(crate) struct Held {
     /// Runtime state indexed by its actual owner, independent of navigation.
-    pub turns: HashMap<crate::sqlite::ThreadId, crate::TurnState>,
-    pub owned_runs: HashMap<crate::sqlite::ThreadId, HashMap<usize, crate::sqlite::ThreadId>>,
+    pub turns: HashMap<ThreadId, crate::TurnState>,
+    pub owned_runs: HashMap<ThreadId, HashMap<usize, ThreadId>>,
     /// Selection for unhosted setup and legacy log access. Runtime journals
     /// resolve owners by their immutable binding, never through this field.
     /// `None` while the setup log is preparing a draft.
-    pub main: Option<crate::sqlite::ThreadId>,
+    pub main: Option<ThreadId>,
     /// What waits for this host's agents, by the thread it waits on: the
     /// session's pending rows, as an open read them and as this
     /// connection wrote them since (see [`crate::pending`]). Only
     /// [`Self::hold`] and [`Self::let_go`] change it, each after the
     /// commit it reflects.
-    waiting: HashMap<crate::sqlite::ThreadId, aj_agent::queue::WaitingList>,
+    waiting: HashMap<ThreadId, aj_agent::queue::WaitingList>,
 }
 
 pub(crate) type SharedHeld = Arc<std::sync::Mutex<Held>>;
@@ -1921,7 +1923,7 @@ impl Held {
     /// The stored thread of `agent` on the selected branch: the one
     /// the main agent is on, a sub-agent's run. `None` for the main agent
     /// on a draft and for a sub-agent the branch shows no run of.
-    pub(crate) fn thread(&self, agent: AgentId) -> Option<crate::sqlite::ThreadId> {
+    pub(crate) fn thread(&self, agent: AgentId) -> Option<ThreadId> {
         match agent {
             AgentId::Main => self.main,
             AgentId::Sub(n) => self
@@ -1940,12 +1942,12 @@ impl Held {
     }
 
     /// Hold `item` as waiting on `thread`, where a commit saved its row.
-    pub(crate) fn hold(&mut self, thread: crate::sqlite::ThreadId, item: aj_agent::queue::Waiting) {
+    pub(crate) fn hold(&mut self, thread: ThreadId, item: aj_agent::queue::Waiting) {
         self.waiting.entry(thread).or_default().put(item);
     }
 
     /// Stop holding the item with this id, whose row a commit removed.
-    pub(crate) fn let_go(&mut self, thread: crate::sqlite::ThreadId, id: &str) {
+    pub(crate) fn let_go(&mut self, thread: ThreadId, id: &str) {
         if let Some(list) = self.waiting.get_mut(&thread) {
             list.remove(id);
             if list.is_empty() {
@@ -1957,10 +1959,7 @@ impl Held {
     /// `agent` with its thread, as the store is told whose work a row is.
     /// Work is accepted for an agent that has a thread, so one without is
     /// a broken invariant and not a state to wait out.
-    pub(crate) fn owner(
-        &self,
-        agent: AgentId,
-    ) -> Result<(AgentId, crate::sqlite::ThreadId), SqliteError> {
+    pub(crate) fn owner(&self, agent: AgentId) -> Result<(AgentId, ThreadId), SqliteError> {
         let thread_id = self.thread(agent).ok_or_else(|| {
             SqliteError::NoThread(match agent {
                 AgentId::Main => "the main agent".to_owned(),
@@ -1978,7 +1977,7 @@ impl Held {
 struct Draft {
     /// Runtime handles bind to this exact draft. Its first committed action
     /// publishes the thread ID once, even when setup writes through the log.
-    binding: Arc<std::sync::OnceLock<i64>>,
+    binding: Arc<std::sync::OnceLock<ThreadId>>,
     /// The entries the creation writes to the new thread, in order.
     entries: Vec<Arc<LogEntry>>,
     /// The label and archive marker of a session that is not stored.
@@ -2170,7 +2169,7 @@ impl LogSnapshot {
     }
 
     /// The place of a stored thread of this session.
-    fn thread_of(&self, thread_id: crate::sqlite::ThreadId) -> Result<usize, SqliteError> {
+    fn thread_of(&self, thread_id: ThreadId) -> Result<usize, SqliteError> {
         self.threads.thread_of(thread_id).ok_or_else(|| {
             SqliteError::Invalid(format!(
                 "session {:?} changed while it was read",
@@ -2671,7 +2670,7 @@ impl ThreadRead {
     pub fn of_stored_branch(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        branch: i64,
+        branch: ThreadId,
     ) -> Result<Self, SessionError> {
         Self::of_stored_selected(persistence, session_id, Some(branch))
     }
@@ -2679,7 +2678,7 @@ impl ThreadRead {
     fn of_stored_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        branch: Option<i64>,
+        branch: Option<ThreadId>,
     ) -> Result<Self, SessionError> {
         let not_stored = || SessionError::NotStored(session_id.to_owned());
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
@@ -2851,7 +2850,7 @@ impl SessionLog {
     pub fn resume_branch(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        thread: i64,
+        thread: ThreadId,
     ) -> Result<Self, SessionError> {
         Self::resume_selected(persistence, session_id, Some(thread))
     }
@@ -2859,7 +2858,7 @@ impl SessionLog {
     fn resume_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        requested: Option<i64>,
+        requested: Option<ThreadId>,
     ) -> Result<Self, SessionError> {
         if !persistence.in_database(session_id)? {
             return Err(SessionError::NotStored(session_id.into()));
@@ -3028,7 +3027,7 @@ impl SessionLog {
     /// the same commit. Returns the last entry written.
     fn put_chain(
         &mut self,
-        branch: Option<crate::sqlite::ThreadId>,
+        branch: Option<ThreadId>,
         agent: Option<AgentId>,
         start_at: Option<EntryId>,
         entry: LogEntryKind,
@@ -3317,7 +3316,7 @@ impl SessionLog {
 
     fn write_to(
         &mut self,
-        branch: Option<crate::sqlite::ThreadId>,
+        branch: Option<ThreadId>,
         entries: Option<(&[Arc<LogEntry>], Target)>,
         input: Option<aj_agent::queue::Waiting>,
     ) -> Result<(), SessionError> {
@@ -3344,7 +3343,7 @@ impl SessionLog {
     fn write_locked(
         &mut self,
         shared: &mut StoreHandle,
-        branch: Option<crate::sqlite::ThreadId>,
+        branch: Option<ThreadId>,
         entries: Option<(&[Arc<LogEntry>], Target)>,
         input: Option<aj_agent::queue::Waiting>,
     ) -> Result<(), SqliteError> {
@@ -4031,7 +4030,7 @@ impl SessionLog {
 
     /// Name a stored Main thread through this session's writer without
     /// binding or recovering it. The caller holds the session writer lock.
-    pub fn set_branch_tag(&mut self, id: i64, tag: Option<&str>) -> Result<(), SessionError> {
+    pub fn set_branch_tag(&mut self, id: ThreadId, tag: Option<&str>) -> Result<(), SessionError> {
         Ok(self
             .writer()
             .writable()?
@@ -4040,7 +4039,11 @@ impl SessionLog {
 
     /// Archive a stored Main thread without settling its turn or pending work.
     /// The caller holds the session writer lock.
-    pub fn set_branch_archived(&mut self, id: i64, archived: bool) -> Result<(), SessionError> {
+    pub fn set_branch_archived(
+        &mut self,
+        id: ThreadId,
+        archived: bool,
+    ) -> Result<(), SessionError> {
         Ok(self
             .writer()
             .writable()?
@@ -4094,7 +4097,7 @@ impl SessionLog {
         writer: &StoreHandle,
         read: ThreadRead,
         agent: AgentId,
-        stored: (crate::TurnState, crate::sqlite::ThreadId),
+        stored: (crate::TurnState, ThreadId),
     ) -> Result<crate::TurnState, SessionError> {
         let (crate::TurnState::Working, thread_id) = stored else {
             return Ok(stored.0);
@@ -4343,7 +4346,7 @@ impl SessionLog {
     #[allow(clippy::too_many_arguments)]
     fn append_compaction_to(
         &mut self,
-        branch: Option<i64>,
+        branch: Option<ThreadId>,
         agent: AgentId,
         summary: String,
         first_kept_entry_id: EntryId,
@@ -4560,12 +4563,7 @@ impl SessionLog {
 /// An interrupted turn stays so while it is only stored as working:
 /// an open answers its tool calls without running it, and
 /// [`SessionLog::start_turn`] is what takes it up.
-fn note_turn(
-    shared: &mut Held,
-    thread: crate::sqlite::ThreadId,
-    _sub: bool,
-    turn: Option<crate::TurnState>,
-) {
+fn note_turn(shared: &mut Held, thread: ThreadId, _sub: bool, turn: Option<crate::TurnState>) {
     let Some(turn) = turn else {
         return;
     };
@@ -4580,7 +4578,7 @@ fn note_turn(
 /// append entries or change thread state.
 pub struct ThreadAccess<L> {
     pub(crate) log: L,
-    pub(crate) id: Option<crate::sqlite::ThreadId>,
+    pub(crate) id: Option<ThreadId>,
 }
 
 /// The writable facade lent by a journal's recorded operation.
@@ -4591,9 +4589,9 @@ pub type ThreadReadLog<'a> = ThreadAccess<&'a SessionLog>;
 impl Held {
     pub(crate) fn bound_owner(
         &self,
-        branch: i64,
+        branch: ThreadId,
         agent: AgentId,
-    ) -> Result<(AgentId, i64), SqliteError> {
+    ) -> Result<(AgentId, ThreadId), SqliteError> {
         let thread = match agent {
             AgentId::Main => self.owned_runs.contains_key(&branch).then_some(branch),
             AgentId::Sub(n) => self
@@ -4609,7 +4607,7 @@ impl Held {
 
     pub(crate) fn bound_waiting(
         &self,
-        branch: i64,
+        branch: ThreadId,
         agent: AgentId,
     ) -> aj_agent::queue::WaitingList {
         self.bound_owner(branch, agent)
@@ -4619,7 +4617,7 @@ impl Held {
             .unwrap_or_default()
     }
 
-    pub(crate) fn bound_turn(&self, branch: i64, agent: AgentId) -> crate::TurnState {
+    pub(crate) fn bound_turn(&self, branch: ThreadId, agent: AgentId) -> crate::TurnState {
         self.bound_owner(branch, agent)
             .ok()
             .and_then(|(_, thread)| self.turns.get(&thread))
@@ -4627,7 +4625,7 @@ impl Held {
             .unwrap_or_default()
     }
 
-    pub(crate) fn bound_agents(&self, branch: i64) -> Vec<AgentId> {
+    pub(crate) fn bound_agents(&self, branch: ThreadId) -> Vec<AgentId> {
         let mut subs: Vec<_> = self
             .owned_runs
             .get(&branch)
@@ -4642,7 +4640,7 @@ impl Held {
 }
 
 impl SessionLog {
-    pub(crate) fn runtime_binding(&self) -> Arc<std::sync::OnceLock<i64>> {
+    pub(crate) fn runtime_binding(&self) -> Arc<std::sync::OnceLock<ThreadId>> {
         match &self.draft {
             Some(draft) => Arc::clone(&draft.binding),
             None => Arc::new(std::sync::OnceLock::from(
@@ -4650,12 +4648,12 @@ impl SessionLog {
             )),
         }
     }
-    pub(crate) fn owns_draft_binding(&self, binding: &Arc<std::sync::OnceLock<i64>>) -> bool {
+    pub(crate) fn owns_draft_binding(&self, binding: &Arc<std::sync::OnceLock<ThreadId>>) -> bool {
         self.draft
             .as_ref()
             .is_some_and(|draft| Arc::ptr_eq(&draft.binding, binding))
     }
-    pub(crate) fn bound_head(&self, id: Option<i64>) -> Option<&EntryId> {
+    pub(crate) fn bound_head(&self, id: Option<ThreadId>) -> Option<&EntryId> {
         match id {
             Some(id) => {
                 let thread = self.threads.get(self.threads.branch(id)?)?;
@@ -4664,10 +4662,10 @@ impl SessionLog {
             None => self.head(),
         }
     }
-    pub fn current_branch_id(&self) -> Option<i64> {
+    pub fn current_branch_id(&self) -> Option<ThreadId> {
         self.held().main
     }
-    pub fn branch_ids(&self) -> Vec<i64> {
+    pub fn branch_ids(&self) -> Vec<ThreadId> {
         self.threads
             .iter()
             .filter(|thread| thread.is_branch())
@@ -4675,20 +4673,20 @@ impl SessionLog {
             .collect()
     }
 
-    fn branch_index(&self, id: i64) -> Result<usize, SessionError> {
+    fn branch_index(&self, id: ThreadId) -> Result<usize, SessionError> {
         self.threads
             .branch(id)
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown main branch {id}")))
     }
 
-    fn branch_tip(&self, id: i64) -> Option<EntryId> {
+    fn branch_tip(&self, id: ThreadId) -> Option<EntryId> {
         let thread = self.threads.get(self.threads.branch(id)?)?;
         (!thread.tip_id.is_empty())
             .then(|| thread.tip_id.clone())
             .or_else(|| self.system_prompt_id().cloned())
     }
 
-    fn note_bound_runs(&self, writer: &StoreHandle, branch: i64) -> Result<(), SqliteError> {
+    fn note_bound_runs(&self, writer: &StoreHandle, branch: ThreadId) -> Result<(), SqliteError> {
         let index = self
             .threads
             .branch(branch)
@@ -4705,7 +4703,7 @@ impl SessionLog {
 
     /// Bind to an existing main thread. Recovery is performed once per
     /// thread per host, never when another client opens the same branch.
-    pub fn bind_branch(&mut self, id: i64) -> Result<ThreadLog<'_>, SessionError> {
+    pub fn bind_branch(&mut self, id: ThreadId) -> Result<ThreadLog<'_>, SessionError> {
         self.branch_index(id)?;
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         if !writer.held().owned_runs.contains_key(&id) {
@@ -4726,7 +4724,7 @@ impl SessionLog {
         })
     }
 
-    fn read_bound(&self, id: i64, agent: AgentId) -> Result<ThreadRead, SessionError> {
+    fn read_bound(&self, id: ThreadId, agent: AgentId) -> Result<ThreadRead, SessionError> {
         let index = self.branch_index(id)?;
         let thread = self.threads.get(index).expect("validated branch");
         let head = self.branch_tip(id);
@@ -4763,7 +4761,7 @@ impl SessionLog {
         at: &EntryId,
         entries: Vec<LogEntryKind>,
         input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<i64, SessionError> {
+    ) -> Result<ThreadId, SessionError> {
         self.ensure_writable()?;
         if entries.is_empty() && input.is_none() {
             return Err(SessionError::InvalidAppend(
@@ -4930,7 +4928,7 @@ impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
     pub fn read(&self, read: ThreadRead) -> Result<LogSnapshot, SessionError> {
         self.log.read(read)
     }
-    pub fn id(&self) -> Option<i64> {
+    pub fn id(&self) -> Option<ThreadId> {
         self.id.or_else(|| self.log.current_branch_id())
     }
     pub fn session_id(&self) -> &str {

@@ -20,6 +20,7 @@ use std::time::Duration;
 use aj_agent::events::AgentId;
 use aj_agent::tool::TaskId;
 use aj_app::host::{AttachRequest, CommandOutcome, ListFrames};
+use aj_session::ThreadId;
 use aj_wire::{
     AccountList, AccountRequest, ArchiveRequest, CancelRequest, CompactRequest,
     CreateSessionRequest, DecodedFrame, EnvRequest, Frame, Hello, KillAgentRequest,
@@ -204,7 +205,7 @@ pub(crate) fn parse_attachments(params: &[(String, String)]) -> Result<Vec<Attac
     #[serde(deny_unknown_fields)]
     struct Explicit {
         session: String,
-        thread: i64,
+        thread: ThreadId,
         #[serde(default)]
         cursor: Option<aj_wire::Cursor>,
     }
@@ -214,8 +215,8 @@ pub(crate) fn parse_attachments(params: &[(String, String)]) -> Result<Vec<Attac
             "attach" => {
                 let request: Explicit = serde_json::from_str(value)
                     .map_err(|error| format!("invalid thread attachment: {error}"))?;
-                if request.thread <= 0 {
-                    return Err("thread must name a stored Main thread".into());
+                if request.thread.is_nil() {
+                    return Err("thread must name a stored user thread".into());
                 }
                 requests.push(AttachRequest {
                     session: request.session,
@@ -345,8 +346,8 @@ impl RemoteClient {
     pub(crate) async fn open_target(
         &self,
         session: &str,
-        thread: Option<i64>,
-    ) -> Result<Option<i64>, RemoteError> {
+        thread: Option<ThreadId>,
+    ) -> Result<Option<ThreadId>, RemoteError> {
         let response = self
             .post(
                 &format!("/v1/sessions/{session}/open"),
@@ -354,7 +355,8 @@ impl RemoteClient {
             )
             .await?;
         let target: aj_wire::OpenTargetResponse = decode(response).await?;
-        if target.thread.is_some_and(|id| id <= 0) || (thread.is_some() && target.thread != thread)
+        if target.thread.is_some_and(|id| id.is_nil())
+            || (thread.is_some() && target.thread != thread)
         {
             return Err(RemoteError::Decode(serde::de::Error::custom(
                 "the host returned an invalid or different thread address",
@@ -404,7 +406,7 @@ impl RemoteClient {
     pub(crate) async fn task_output(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, RemoteError> {
@@ -459,7 +461,7 @@ impl RemoteClient {
     pub(crate) async fn export_html(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
     ) -> Result<aj_wire::SessionExport, RemoteError> {
         let query = thread.map(|id| format!("?thread={id}")).unwrap_or_default();
         self.get(&format!("/v1/sessions/{session}/export{query}"))
@@ -650,7 +652,7 @@ impl RemoteClient {
     pub(crate) async fn delete(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         confirm: Option<&aj_wire::Deletion>,
     ) -> Result<aj_wire::Deletion, RemoteError> {
         // A session supplied on the command line must not change the route.
@@ -1083,34 +1085,38 @@ mod tests {
     }
     #[test]
     fn explicit_attach_keeps_sibling_ids_and_cursors_together() {
+        let first = ThreadId::from_u128(12);
+        let second = ThreadId::from_u128(11);
         let params = vec![
             (
                 "attach".into(),
-                serde_json::json!({"session":"host:s", "thread":11, "cursor":null}).to_string(),
+                serde_json::json!({"session":"host:s", "thread":first, "cursor":null}).to_string(),
             ),
             (
                 "attach".into(),
-                serde_json::json!({"session":"host:s", "thread":12, "cursor":null}).to_string(),
+                serde_json::json!({"session":"host:s", "thread":second, "cursor":null}).to_string(),
             ),
             ("session".into(), "new-session".into()),
         ];
         let requests = super::parse_attachments(&params).unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].session, "host:s");
-        assert_eq!(requests[0].thread, Some(11));
-        assert_eq!(requests[1].thread, Some(12));
+        assert_eq!(requests[0].thread, Some(first));
+        assert_eq!(requests[1].thread, Some(second));
         assert_eq!(requests[2].thread, None);
         for body in [
             serde_json::json!({"session":"s", "branch":11}),
-            serde_json::json!({"session":"s", "branch":11, "thread":12}),
+            serde_json::json!({"session":"s", "branch":11, "thread":second}),
             serde_json::json!({"session":"s"}),
             serde_json::json!({"session":"s", "thread":null}),
+            serde_json::json!({"session":"s", "thread":ThreadId::nil()}),
+            serde_json::json!({"session":"s", "thread":11}),
             serde_json::json!({"session":"s", "thread":0}),
             serde_json::json!({"session":"s", "thread":-1}),
             serde_json::json!({"session":"s", "thread":1.5}),
             serde_json::json!({"session":"s", "thread":"11"}),
             serde_json::json!({"session":"s", "thread":9223372036854775808_u64}),
-            serde_json::json!({"session":"s", "thread":11, "future":true}),
+            serde_json::json!({"session":"s", "thread":first, "future":true}),
         ] {
             assert!(
                 super::parse_attachments(&[("attach".into(), body.to_string())]).is_err(),

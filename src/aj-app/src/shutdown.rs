@@ -3,7 +3,7 @@
 /// Build a shell-quoted return command for the session and selected thread.
 ///
 /// Returns plain text for the caller to style and print.
-pub fn format_resume_hint(session_id: &str, thread: Option<i64>) -> String {
+pub fn format_resume_hint(session_id: &str, thread: Option<aj_session::ThreadId>) -> String {
     let quoted = format!("'{}'", session_id.replace('\'', "'\\''"));
     let target = thread
         .map(|id| format!(" --thread {id}"))
@@ -18,7 +18,8 @@ mod tests {
     #[test]
     fn local_hint_quotes_opaque_session_ids() {
         let session = "a'b $(echo injected)";
-        let hint = format_resume_hint(session, Some(42));
+        let thread = aj_session::ThreadId::from_u128(42);
+        let hint = format_resume_hint(session, Some(thread));
         let command = hint
             .split_once(" (resume with: ")
             .unwrap()
@@ -33,7 +34,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             output.stdout,
-            format!("continue\0{session}\0--thread\x0042\0").into_bytes()
+            format!("continue\0{session}\0--thread\0{thread}\0").into_bytes()
         );
         assert_eq!(
             format_resume_hint("abc", None),
@@ -43,10 +44,11 @@ mod tests {
 
     #[test]
     fn format_resume_hint_round_trips_session_id() {
-        let hint = format_resume_hint("abc123", Some(7));
+        let thread = aj_session::ThreadId::from_u128(7);
+        let hint = format_resume_hint("abc123", Some(thread));
         assert_eq!(
             hint,
-            "Session: abc123 (resume with: aj continue 'abc123' --thread 7)"
+            format!("Session: abc123 (resume with: aj continue 'abc123' --thread {thread})")
         );
     }
 }

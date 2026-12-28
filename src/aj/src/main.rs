@@ -7,6 +7,7 @@
 
 use aj_app::cli::args::{Args, Command};
 use aj_conf::Config;
+use aj_session::ThreadId;
 use anyhow::{Result, anyhow};
 use tracing_subscriber::EnvFilter;
 
@@ -216,7 +217,7 @@ async fn async_main() -> Result<()> {
 async fn delete(
     args: &Args,
     session: &str,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     confirm: Option<&str>,
 ) -> Result<()> {
     let host = serve::local_host(args)?;

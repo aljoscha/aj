@@ -17,7 +17,7 @@ flight, or when it is one client's view.
 | Responses, tool calls, each tool result as it finishes | Streamed text and thinking of a response in flight |
 | A background command, before it starts | Live output of a running tool |
 | The end of a task, until its agent is told | Spinners, timers, running counts |
-| A goal and its status | Which branch, overlay or view a client shows |
+| A goal and its status | Which thread, overlay or view a client shows |
 | Settings, account and environment of a thread | A new session or fork, and settings chosen for it, before its first durable action |
 | A sub-agent's thread | The running state of work that lives in the host |
 | Whether a turn is open | |
@@ -75,7 +75,7 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
    rebuilt from it. A client that attaches late converges with one that
    watched from the start.
 
-   A Main and its sub-agents share one durable order. Independent forks
+   A user thread and its sub-agents share one durable order. Independent forks
    have no durable order relative to one another. A client cursor belongs
    to one live epoch.
 
@@ -101,9 +101,9 @@ machine loses power. That is enough.
 ## Words
 
 - **Session**: a group of related threads, owned by one host.
-- **Thread**: one conversation with one agent. A Main thread is user-facing.
-  A sub-agent thread belongs to the Main that spawned it.
-- **Fork**: start a Main thread from a chosen point in another thread.
+- **Thread**: one conversation with one agent. A user thread is one the user directs.
+  A sub-agent thread belongs to the user thread that spawned it.
+- **Fork**: start a user thread from a chosen point in another thread.
   The two can work concurrently. Neither owns the other's work.
 - **Thread history**: a thread's own entries plus inherited history up to
   each fork point. Inherited sub-agent transcripts stay live and read-only.

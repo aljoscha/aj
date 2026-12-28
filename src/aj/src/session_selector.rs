@@ -11,6 +11,7 @@ use aj_app::keybindings::{
     ACTION_SESSION_DELETE, ACTION_THREAD_DELETE, ACTION_THREAD_TOGGLE_ARCHIVED, action_shortcut,
 };
 use aj_app::session::SessionRequest;
+use aj_session::ThreadId;
 use aj_wire::{DirectoryHost, SessionSummary};
 use aj_wire::{SessionPreview, ThreadAddress};
 use chrono::{DateTime, Datelike, Utc};
@@ -45,7 +46,7 @@ const TAG_SCOPE_SIGIL: char = '#';
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectorTarget {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
 }
 
 impl SelectorTarget {
@@ -67,7 +68,7 @@ pub(crate) struct SessionScan {
     pub(crate) select: Rc<RefCell<FilterableSelect>>,
     /// The active session id, for its leading marker and pre-selection.
     current: String,
-    current_thread: Option<i64>,
+    current_thread: Option<ThreadId>,
     /// filter_key -> target, indexed on open and preview updates, and read
     /// by the confirm callback (which sees only the row's filter key).
     ids: Rc<RefCell<HashMap<String, SelectorTarget>>>,
@@ -120,7 +121,7 @@ impl SelectorRows {
         &self,
         ids: &Rc<RefCell<HashMap<String, SelectorTarget>>>,
         current: &str,
-        current_thread: Option<i64>,
+        current_thread: Option<ThreadId>,
         reveal: bool,
         now: DateTime<Utc>,
     ) -> Vec<SelectItem> {
@@ -149,7 +150,7 @@ impl SelectorRows {
 pub(crate) fn open_session_selector(
     handles: &OverlayHandles,
     current: String,
-    current_thread: Option<i64>,
+    current_thread: Option<ThreadId>,
     rows: &[SessionSummary],
     hosts: &[DirectoryHost],
 ) {
@@ -244,7 +245,7 @@ pub(crate) struct SessionSelector {
     rows: SelectorRows,
     reveal: Rc<Cell<bool>>,
     current: String,
-    current_thread: Option<i64>,
+    current_thread: Option<ThreadId>,
     /// The window frame, for the subtitle the toggle rewrites. `None` until
     /// the push that creates it returns. The frame owns this widget, so the
     /// back-reference must not retain it and its previews after closing.
@@ -372,7 +373,7 @@ fn build_items(
     rows: &[SessionSummary],
     hosts: &[DirectoryHost],
     previews: &[SessionPreview],
-    current: (&str, Option<i64>),
+    current: (&str, Option<ThreadId>),
     reveal: bool,
     now: DateTime<Utc>,
 ) -> Vec<SelectItem> {
@@ -380,6 +381,7 @@ fn build_items(
         .iter()
         .map(|p| (p.session_id.as_str(), p))
         .collect();
+    let labels = crate::sidebar::ThreadLabels::new(rows);
     let mut ids = ids.borrow_mut();
     ids.clear();
     let mut items = Vec::new();
@@ -423,14 +425,15 @@ fn build_items(
             if thread.interrupted && !row.unreachable {
                 item.columns[1] = SelectColumn::new("interrupted");
             }
-            item.filter_key.push_str(&format!(" #{}", thread.id));
+            let label = labels.label(thread.id);
+            item.filter_key
+                .push_str(&format!(" #{label} {}", thread.id));
             if index != 0 {
                 if let Some(tag) = &thread.tag {
                     item.filter_key.push_str(&format!(" {}", one_line(tag)));
                 }
                 item.label = format!(
-                    "  ↳ #{}{}",
-                    thread.id,
+                    "  ↳ #{label}{}",
                     thread
                         .tag
                         .as_deref()
@@ -439,7 +442,7 @@ fn build_items(
                 );
                 item.prefix = Some(truncate_chars(
                     &item.label,
-                    TAG_COLUMN_MAX_CHARS.max(format!("  ↳ #{}", thread.id).chars().count()),
+                    TAG_COLUMN_MAX_CHARS + label.len(),
                 ));
                 let session_label = row
                     .tag
@@ -705,7 +708,7 @@ mod tests {
 
     use super::*;
 
-    fn thread(id: i64, tag: Option<&str>, archived: bool) -> aj_wire::ThreadSummary {
+    fn thread(id: ThreadId, tag: Option<&str>, archived: bool) -> aj_wire::ThreadSummary {
         aj_wire::ThreadSummary {
             id,
             parent: None,
@@ -723,11 +726,11 @@ mod tests {
     fn family(id: &str) -> SessionSummary {
         SessionSummary {
             threads: vec![
-                thread(3, Some("topic"), false),
-                thread(9, None, false),
+                thread(ThreadId::from_u128(3), Some("topic"), false),
+                thread(ThreadId::from_u128(9), None, false),
                 aj_wire::ThreadSummary {
                     working: true,
-                    ..thread(12, Some("retry"), false)
+                    ..thread(ThreadId::from_u128(12), Some("retry"), false)
                 },
             ],
             working: true,
@@ -747,7 +750,7 @@ mod tests {
         open_session_selector(
             &handles,
             "first".into(),
-            Some(9),
+            Some(ThreadId::from_u128(9)),
             &[family("first"), family("second")],
             &[],
         );
@@ -755,10 +758,10 @@ mod tests {
         scan.select.borrow().select_matching(|item| {
             let ids = scan.ids.borrow();
             let target = &ids[&item.filter_key];
-            target.session == "second" && target.thread == Some(12)
+            target.session == "second" && target.thread == Some(ThreadId::from_u128(12))
         });
         let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
-        for (code, thread) in [('d', Some(12)), ('x', None)] {
+        for (code, thread) in [('d', Some(ThreadId::from_u128(12))), ('x', None)] {
             let key = Key {
                 codepoint: u32::from(code),
                 mods: Modifiers::CTRL,
@@ -778,7 +781,7 @@ mod tests {
     #[test]
     fn stored_threads_route_and_mark_exact_addresses_across_sessions() {
         for session in ["first", "second"] {
-            for id in [3, 9, 12] {
+            for id in [3, 9, 12].map(ThreadId::from_u128) {
                 let handles = OverlayHandles::for_tests();
                 open_session_selector(
                     &handles,
@@ -805,7 +808,7 @@ mod tests {
                         .iter()
                         .map(|item| scan.ids.borrow()[&item.filter_key].thread.unwrap())
                         .collect::<Vec<_>>(),
-                    [3, 9, 12, 3, 9, 12]
+                    [3, 9, 12, 3, 9, 12].map(ThreadId::from_u128)
                 );
                 let picked = scan.select.borrow().selected().unwrap();
                 scan.select.borrow_mut().on_confirm.as_mut().unwrap()(
@@ -825,7 +828,7 @@ mod tests {
         let handles = OverlayHandles::for_tests();
         let mut current = family("current");
         // Directory order, not the smallest id, determines the default.
-        current.threads[0].id = 30;
+        current.threads[0].id = ThreadId::from_u128(30);
         current.archived = true;
         open_session_selector(
             &handles,
@@ -839,7 +842,7 @@ mod tests {
             selected_target(&scan),
             SelectorTarget {
                 session: "current".into(),
-                thread: Some(30)
+                thread: Some(ThreadId::from_u128(30))
             }
         );
     }
@@ -848,10 +851,14 @@ mod tests {
     fn branch_archive_rules_retain_only_current_and_required_group_context() {
         let ids = Rc::new(RefCell::new(HashMap::new()));
         let mut row = family("session");
-        row.threads.iter_mut().find(|b| b.id == 3).unwrap().archived = true;
         row.threads
             .iter_mut()
-            .find(|b| b.id == 12)
+            .find(|b| b.id == ThreadId::from_u128(3))
+            .unwrap()
+            .archived = true;
+        row.threads
+            .iter_mut()
+            .find(|b| b.id == ThreadId::from_u128(12))
             .unwrap()
             .archived = true;
         let targets = |row: &SessionSummary, current, reveal| {
@@ -876,25 +883,39 @@ mod tests {
         };
         assert_eq!(
             targets(&row, ("other", None), false),
-            [(3, true, false), (9, false, false)]
+            [
+                (ThreadId::from_u128(3), true, false),
+                (ThreadId::from_u128(9), false, false)
+            ]
         );
         assert_eq!(
-            targets(&row, ("session", Some(12)), false),
-            [(3, true, false), (9, false, false), (12, true, true)]
+            targets(&row, ("session", Some(ThreadId::from_u128(12))), false),
+            [
+                (ThreadId::from_u128(3), true, false),
+                (ThreadId::from_u128(9), false, false),
+                (ThreadId::from_u128(12), true, true)
+            ]
         );
         row.archived = true;
         assert!(targets(&row, ("other", None), false).is_empty());
         assert_eq!(
-            targets(&row, ("session", Some(12)), false),
-            [(3, true, false), (12, true, true)]
+            targets(&row, ("session", Some(ThreadId::from_u128(12))), false),
+            [
+                (ThreadId::from_u128(3), true, false),
+                (ThreadId::from_u128(12), true, true)
+            ]
         );
         assert_eq!(
-            targets(&row, ("session", Some(3)), false),
-            [(3, true, true)]
+            targets(&row, ("session", Some(ThreadId::from_u128(3))), false),
+            [(ThreadId::from_u128(3), true, true)]
         );
         assert_eq!(
             targets(&row, ("other", None), true),
-            [(3, true, false), (9, true, false), (12, true, false)]
+            [
+                (ThreadId::from_u128(3), true, false),
+                (ThreadId::from_u128(9), true, false),
+                (ThreadId::from_u128(12), true, false)
+            ]
         );
     }
 
@@ -904,7 +925,13 @@ mod tests {
         let handles = OverlayHandles::for_tests();
         let mut row = family("session");
         row.archived = true;
-        open_session_selector(&handles, "session".into(), Some(12), &[row], &[]);
+        open_session_selector(
+            &handles,
+            "session".into(),
+            Some(ThreadId::from_u128(12)),
+            &[row],
+            &[],
+        );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
         let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
         for expected_count in [3, 2, 3] {
@@ -931,7 +958,7 @@ mod tests {
                 selected_target(&scan),
                 SelectorTarget {
                     session: "session".into(),
-                    thread: Some(12)
+                    thread: Some(ThreadId::from_u128(12))
                 }
             );
             assert!(
@@ -949,7 +976,13 @@ mod tests {
     fn grouped_preview_enrichment_preserves_thread_and_scroll() {
         let handles = OverlayHandles::for_tests();
         let rows: Vec<_> = (0..20).map(|i| family(&format!("s{i:02}"))).collect();
-        open_session_selector(&handles, "s15".into(), Some(12), &rows, &[]);
+        open_session_selector(
+            &handles,
+            "s15".into(),
+            Some(ThreadId::from_u128(12)),
+            &rows,
+            &[],
+        );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
         let before = drawn_rows(&handles);
         let anchor = before
@@ -971,7 +1004,7 @@ mod tests {
                 selected_target(&scan),
                 SelectorTarget {
                     session: "s15".into(),
-                    thread: Some(12)
+                    thread: Some(ThreadId::from_u128(12))
                 }
             );
             assert_eq!(
@@ -982,7 +1015,7 @@ mod tests {
             );
         }
         let picked = scan.select.borrow().selected().unwrap();
-        for text in ["prompt s15", "topic", "lab", "#12", "retry"] {
+        for text in ["prompt s15", "topic", "lab", "#0000000c", "retry"] {
             assert!(
                 picked.filter_key.contains(text),
                 "{text}: {}",
@@ -1001,7 +1034,7 @@ mod tests {
             "#",
             "#retry",
             "retry",
-            "12",
+            "0000000c",
             "topic",
             "lab",
             "session",
@@ -1011,7 +1044,7 @@ mod tests {
             open_session_selector(
                 &handles,
                 "session".into(),
-                Some(12),
+                Some(ThreadId::from_u128(12)),
                 &[family("session")],
                 &[],
             );
@@ -1052,16 +1085,16 @@ mod tests {
                     !scan
                         .select
                         .borrow()
-                        .select_matching(
-                            |item| scan.ids.borrow()[&item.filter_key].thread == Some(9)
-                        ),
+                        .select_matching(|item| scan.ids.borrow()[&item.filter_key].thread
+                            == Some(ThreadId::from_u128(9))),
                     "bare # keeps listing only tagged rows"
                 );
             }
             assert!(
                 scan.select
                     .borrow()
-                    .select_matching(|item| scan.ids.borrow()[&item.filter_key].thread == Some(12)),
+                    .select_matching(|item| scan.ids.borrow()[&item.filter_key].thread
+                        == Some(ThreadId::from_u128(12))),
                 "{query}"
             );
         }
@@ -1074,12 +1107,18 @@ mod tests {
 
         let mut session = family("session");
         for thread in &mut session.threads {
-            thread.interrupted = thread.id != 12;
-            thread.archived = thread.id == 9;
-            thread.live = thread.id == 9;
+            thread.interrupted = thread.id != ThreadId::from_u128(12);
+            thread.archived = thread.id == ThreadId::from_u128(9);
+            thread.live = thread.id == ThreadId::from_u128(9);
         }
         let handles = OverlayHandles::for_tests();
-        open_session_selector(&handles, "session".into(), Some(9), &[session.clone()], &[]);
+        open_session_selector(
+            &handles,
+            "session".into(),
+            Some(ThreadId::from_u128(9)),
+            &[session.clone()],
+            &[],
+        );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
         let lines = drawn_rows(&handles);
         println!("{}", lines.join("\n"));
@@ -1087,8 +1126,14 @@ mod tests {
             .iter()
             .find(|line| line.contains("topic") && !line.contains('↳'))
             .unwrap();
-        let current = lines.iter().find(|line| line.contains("↳ #9")).unwrap();
-        let working = lines.iter().find(|line| line.contains("↳ #12")).unwrap();
+        let current = lines
+            .iter()
+            .find(|line| line.contains("↳ #00000009"))
+            .unwrap();
+        let working = lines
+            .iter()
+            .find(|line| line.contains("↳ #0000000c"))
+            .unwrap();
         assert!(main.contains("interrupted"), "{main}");
         assert!(
             current.contains("interrupted") && current.contains(FOCUS_MARKER),
@@ -1098,7 +1143,7 @@ mod tests {
             working.contains("working") && !working.contains("interrupted"),
             "{working}"
         );
-        assert_eq!(selected_target(&scan).thread, Some(9));
+        assert_eq!(selected_target(&scan).thread, Some(ThreadId::from_u128(9)));
 
         let focus = Rc::clone(&handles.stack.borrow().top().unwrap().focus);
         for c in "9".chars() {
@@ -1116,7 +1161,7 @@ mod tests {
         let filtered = drawn_rows(&handles).join("\n");
         println!("{filtered}");
         assert!(
-            filtered.contains("↳ #9")
+            filtered.contains("↳ #00000009")
                 && filtered.contains("interrupted")
                 && filtered.contains("in topic"),
             "{filtered}"
@@ -1128,7 +1173,7 @@ mod tests {
             &[session.clone()],
             &[],
             &[],
-            ("session", Some(3)),
+            ("session", Some(ThreadId::from_u128(3))),
             false,
             Utc::now(),
         );
@@ -1139,7 +1184,7 @@ mod tests {
             &[session],
             &[],
             &[],
-            ("session", Some(9)),
+            ("session", Some(ThreadId::from_u128(9))),
             true,
             Utc::now(),
         );
@@ -1157,7 +1202,7 @@ mod tests {
         open_session_selector(
             &handles,
             "session".into(),
-            Some(12),
+            Some(ThreadId::from_u128(12)),
             &[family("session")],
             &[],
         );
@@ -1182,10 +1227,13 @@ mod tests {
             .iter()
             .find(|line| line.contains("fix authentication"))
             .unwrap();
-        let unnamed = lines.iter().find(|line| line.contains("  ↳ #9")).unwrap();
+        let unnamed = lines
+            .iter()
+            .find(|line| line.contains("  ↳ #00000009"))
+            .unwrap();
         let named = lines
             .iter()
-            .find(|line| line.contains("  ↳ #12 retry"))
+            .find(|line| line.contains("  ↳ #0000000c retry"))
             .unwrap();
         assert!(
             main.contains("topic") && main.contains("idle") && main.contains("42 session msgs"),

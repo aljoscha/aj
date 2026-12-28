@@ -13,7 +13,7 @@ use aj_wire::{
     HostNameError, HostSource, HostSummary, MAX_HOST_NAME_BYTES, MergedDirectory, ModelSelection,
     PROTOCOL_VERSION, PromptInput, PromptRequest, QueueOperation, QueueOutcome, QueueRequest,
     QueueState, RawObject, RequestBody, SessionCreated, SessionList, SessionSettings,
-    SessionSummary, SettingsRequest, SteerRequest, TagRequest, TaskTable, decode_request,
+    SessionSummary, SettingsRequest, SteerRequest, TagRequest, TaskTable, ThreadId, decode_request,
     normalize_host_name,
 };
 use serde_json::value::RawValue;
@@ -51,8 +51,8 @@ const FRAME_KINDS: &[&str] = &[
 ];
 
 #[test]
-fn the_current_hello_is_protocol_generation_seven() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn the_current_hello_is_protocol_generation_eight() {
+    assert_eq!(PROTOCOL_VERSION, 8);
 }
 
 /// Frames in the shapes that make the session reader's and the rewrite's rules
@@ -1373,13 +1373,31 @@ fn every_frame_kind_has_a_pinned_round_trip_fixture() {
     );
 }
 
+const USER_THREAD: ThreadId = ThreadId::from_u128(0x019fd7b5_3ec8_7b11_9e19_3ebae553af42);
+
+#[test]
+fn an_open_target_uses_a_full_uuid_or_a_confirmed_draft() {
+    use aj_wire::{OpenTargetRequest, OpenTargetResponse};
+    let address = br#"{"thread":"019fd7b5-3ec8-7b11-9e19-3ebae553af42"}"#;
+    let request = decode_request::<OpenTargetRequest>(address).unwrap();
+    assert_eq!(request.thread, Some(USER_THREAD));
+    assert_eq!(serde_json::to_vec(&request).unwrap(), address);
+    for legacy_or_short in [r#"{"thread":42}"#, r#"{"thread":"e553af42"}"#] {
+        assert!(decode_request::<OpenTargetRequest>(legacy_or_short.as_bytes()).is_err());
+        assert!(serde_json::from_str::<OpenTargetResponse>(legacy_or_short).is_err());
+    }
+    assert!(serde_json::from_str::<OpenTargetResponse>("{}").is_err());
+    let draft: OpenTargetResponse = serde_json::from_str(r#"{"thread":null}"#).unwrap();
+    assert_eq!(draft.thread, None);
+}
+
 /// An entries frame carries each entry as the JSON its host's store holds.
 /// This crate reads the envelope and leaves the entry alone, so it comes
 /// out of a decode and an encode as it went in, whatever is in it.
 #[test]
 fn an_entries_frame_carries_its_entries_uninterpreted() {
     let mut value = fixture("frames")[0].clone();
-    value["thread"] = json!(42);
+    value["thread"] = json!(USER_THREAD);
     // A kind and a field no build knows.
     value["entries"][0]["entry"]["type"] = json!("kind_from_the_future");
     value["entries"][0]["entry"]["added"] = json!({"n": 1.50});
@@ -1395,18 +1413,18 @@ fn an_entries_frame_carries_its_entries_uninterpreted() {
     let reported = start.as_ref().map(|start| start.sub_usage[&1].input);
     assert_eq!(reported, Some(3));
     assert_eq!(frame.value().durable_seq(), Some(8));
-    assert_eq!(frame.value().thread(), Some(42));
+    assert_eq!(frame.value().thread(), Some(USER_THREAD));
     let placed = &entries.entries[0];
-    assert_eq!((placed.seq, placed.thread), (7, 1));
+    assert_eq!((placed.seq, placed.thread), (7, USER_THREAD));
     // This build cannot read the entry, and holds it all the same.
     assert!(placed.entry.read().is_err());
     let carried = serde_json::to_value(&placed.entry).unwrap();
     assert_eq!(carried, value["entries"][0]["entry"]);
-    assert_eq!(entries.threads[1].parent, Some((1, 7)));
+    assert_eq!(entries.threads[1].parent, Some((USER_THREAD, 7)));
     // Built again from the typed value, the entry is still what it was.
     let rebuilt = serde_json::to_value(frame.value()).unwrap();
-    assert_eq!(rebuilt["thread"], 42);
-    assert_eq!(rebuilt["entries"][0]["thread"], 1);
+    assert_eq!(rebuilt["thread"], json!(USER_THREAD));
+    assert_eq!(rebuilt["entries"][0]["thread"], json!(USER_THREAD));
     assert_eq!(rebuilt["entries"][0]["entry"]["thread"], "user");
     assert_eq!(rebuilt["threads"], value["threads"]);
     assert_eq!(rebuilt["entries"][0]["entry"], value["entries"][0]["entry"]);
@@ -1433,7 +1451,7 @@ fn a_history_page_is_one_flat_object_and_carries_its_entries_as_they_came() {
     assert_eq!(page.epoch, "epoch-1");
     assert_eq!((page.page.start, page.page.end), (7, 9));
     assert_eq!(page.page.sub_usage[&1].input, 3);
-    assert_eq!(page.page.entries.threads[1].parent, Some((1, 7)));
+    assert_eq!(page.page.entries.threads[1].parent, Some((USER_THREAD, 7)));
     assert!(page.page.entries.entries[1].entry.read().is_ok());
     assert_eq!(serde_json::to_value(&page).unwrap(), value);
 
@@ -3100,34 +3118,34 @@ fn local_frames() -> Vec<Frame> {
 fn thread_identity_survives_serialization_and_gateway_namespacing() {
     for mut frame in local_frames() {
         let scoped = frame_carries_session(&frame);
-        frame.set_thread(42);
-        assert_eq!(frame.thread(), scoped.then_some(42));
+        frame.set_thread(USER_THREAD);
+        assert_eq!(frame.thread(), scoped.then_some(USER_THREAD));
         let value = serde_json::to_value(&frame).unwrap();
         assert!(value.get("branch").is_none());
-        assert_eq!(value.get("thread"), scoped.then_some(&json!(42)));
+        assert_eq!(value.get("thread"), scoped.then_some(&json!(USER_THREAD)));
         let json = serde_json::to_string(&frame).unwrap();
         let decoded: Frame = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.address(), frame.address());
 
         let mut forwarded: DecodedFrame = serde_json::from_str(&json).unwrap();
-        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(42));
+        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(USER_THREAD));
         let before = forwarded.clone();
         assert_eq!(forwarded.rewrite_session("host:old").unwrap(), scoped);
-        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(42));
+        assert_eq!(forwarded.thread().unwrap(), scoped.then_some(USER_THREAD));
         if scoped {
             assert_rewrote_session(&before, &forwarded, "host:old");
         }
     }
 
     let mut future: DecodedFrame = serde_json::from_str(
-        r#"{"kind":"future_frame","session":"s","thread":7,"payload":{"thread":8}}"#,
+        r#"{"kind":"future_frame","session":"s","thread":"019fd7b5-3ec8-7b11-9e19-3ebae553af42","payload":{"thread":8}}"#,
     )
     .unwrap();
-    assert_eq!(future.thread().unwrap(), Some(7));
+    assert_eq!(future.thread().unwrap(), Some(USER_THREAD));
     let before = future.clone();
     future.rewrite_session("host:s").unwrap();
     assert_rewrote_session(&before, &future, "host:s");
-    assert_eq!(future.thread().unwrap(), Some(7));
+    assert_eq!(future.thread().unwrap(), Some(USER_THREAD));
 }
 
 /// The session a known frame's typed value reports, which is what a gateway

@@ -93,7 +93,7 @@ const WORKING_SET: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ViewKey {
     session: String,
-    thread: Option<i64>,
+    thread: Option<aj_session::ThreadId>,
 }
 
 impl ViewKey {
@@ -640,7 +640,7 @@ impl SessionDirectory {
 
     /// Drop cached attachments and attention for a confirmed deletion. Move
     /// focus off the target first. The next stream must omit its addresses.
-    pub fn forget_deleted(&mut self, session: &str, thread: Option<i64>) {
+    pub fn forget_deleted(&mut self, session: &str, thread: Option<aj_session::ThreadId>) {
         let deleted =
             |key: &ViewKey| key.session == session && (thread.is_none() || key.thread == thread);
         assert!(!deleted(&self.focused_entry().key()));
@@ -1123,7 +1123,7 @@ mod tests {
         directory
     }
 
-    fn scoped(mut frame: Frame, thread: i64) -> Frame {
+    fn scoped(mut frame: Frame, thread: aj_session::ThreadId) -> Frame {
         frame.set_thread(thread);
         if let Frame::Entries { entries, .. } = &mut frame {
             // These fixtures contain only this branch's Main entries.
@@ -1142,13 +1142,16 @@ mod tests {
     fn a_background_drafts_first_output_preserves_its_unread_identity() {
         let mut directory = two_sessions();
         let original = directory.chat_for(OTHER).unwrap();
-        let _ = directory.apply(scoped(durable(OTHER, 1, "first output"), 11));
+        let _ = directory.apply(scoped(
+            durable(OTHER, 1, "first output"),
+            aj_session::ThreadId::from_u128(11),
+        ));
         let address = ThreadAddress {
             session: OTHER.to_owned(),
-            thread: 11,
+            thread: aj_session::ThreadId::from_u128(11),
         };
         let thread = ThreadSummary {
-            id: 11,
+            id: address.thread,
             parent: None,
             tag: None,
             archived: false,
@@ -1172,11 +1175,11 @@ mod tests {
     fn two_branches() -> (SessionDirectory, ThreadAddress, ThreadAddress) {
         let a = ThreadAddress {
             session: FOCUSED.to_owned(),
-            thread: 11,
+            thread: aj_session::ThreadId::from_u128(11),
         };
         let b = ThreadAddress {
             session: FOCUSED.to_owned(),
-            thread: 12,
+            thread: aj_session::ThreadId::from_u128(12),
         };
         let mut directory = SessionDirectory::new(FOCUSED.to_owned(), chat());
         for address in [&a, &b] {
@@ -1237,7 +1240,7 @@ mod tests {
                 parent: Some((owner.thread, 1)),
             },
             ThreadInfo {
-                id: 13,
+                id: aj_session::ThreadId::from_u128(13),
                 sub_agent: Some(1),
                 parent: Some((owner.thread, 1)),
             },
@@ -1267,7 +1270,7 @@ mod tests {
         let root = entry(1, owner.thread, None, notice("root"));
         let spawn = entry(
             2,
-            13,
+            aj_session::ThreadId::from_u128(13),
             Some(1),
             LogEntryKind::SubAgentSpawn {
                 inherit_context: false,
@@ -1278,7 +1281,12 @@ mod tests {
                 settings: settings(),
             },
         );
-        let child = entry(3, 13, Some(1), notice("child output"));
+        let child = entry(
+            3,
+            aj_session::ThreadId::from_u128(13),
+            Some(1),
+            notice("child output"),
+        );
         let frame = |address: &ThreadAddress, entries: Vec<PlacedEntry>| Frame::Entries {
             session: address.session.clone(),
             thread: Some(address.thread),
@@ -1325,7 +1333,12 @@ mod tests {
         // A fresh reconnect replays seen owned entries and carries newer
         // inherited output. Neither that output nor CaughtUp creates attention
         // on the fork. The owner still learns about output missed offline.
-        let missed = entry(4, 13, Some(1), notice("missed offline"));
+        let missed = entry(
+            4,
+            aj_session::ThreadId::from_u128(13),
+            Some(1),
+            notice("missed offline"),
+        );
         directory.attach_requested();
         for address in [&owner, &fork] {
             let _ = directory.apply(scoped(opening(FOCUSED), address.thread));

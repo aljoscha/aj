@@ -362,18 +362,10 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
                 .await
                 .is_err()
         );
-        for selector in [0, -1] {
-            assert!(
-                control
-                    .open_target(&id, Some(selector))
-                    .await
-                    .unwrap_err()
-                    .invalid()
-            );
-        }
-        let unknown = control.open_target(&id, Some(i64::MAX)).await.unwrap_err();
+        let missing = ThreadId::now_v7();
+        let unknown = control.open_target(&id, Some(missing)).await.unwrap_err();
         match unknown {
-            ControlError::Host(HostError::UnknownThread(i64::MAX)) => {}
+            ControlError::Host(HostError::UnknownThread(id)) => assert_eq!(id, missing),
             ControlError::Remote(error) => {
                 assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
                 assert_eq!(error.code(), Some("unknown_thread"));
@@ -410,7 +402,20 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
             .await
             .unwrap();
         assert_eq!(answer, serde_json::json!({"thread": main}));
-        for thread in ["0", "-1", "not-an-id"] {
+        for invalid in [serde_json::json!(42), serde_json::json!("not-an-id")] {
+            let response = http
+                .post(format!("{base}/v1/sessions/{id}/open"))
+                .json(&serde_json::json!({"thread": invalid}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["code"],
+                "invalid_request"
+            );
+        }
+        for thread in ["0", "-1", "42", "not-an-id"] {
             for route in ["history?before=999&limit=1", "accounts", "info", "env"] {
                 let response = http
                     .get(format!("{base}/v1/sessions/{id}/threads/{thread}/{route}"))
@@ -441,7 +446,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
             let response = http
                 .post(format!(
                     "{base}/v1/sessions/{id}/threads/{}/{route}",
-                    i64::MAX
+                    ThreadId::now_v7()
                 ))
                 .json(&match route {
                     "prompt" => serde_json::json!({"text": "must not run"}),
@@ -490,12 +495,18 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
 
 #[tokio::test]
 async fn open_target_rejects_missing_or_misdirected_response_identity() {
+    let first = ThreadId::from_u128(1);
     for (response, requested) in [
         (serde_json::json!({}), None),
         (serde_json::json!({"thread": 0}), None),
         (serde_json::json!({"thread": -1}), None),
-        (serde_json::json!({"thread": 2}), Some(1)),
-        (serde_json::json!({"thread": null}), Some(1)),
+        (serde_json::json!({"thread": 2}), None),
+        (serde_json::json!({"thread": ThreadId::nil()}), None),
+        (
+            serde_json::json!({"thread": ThreadId::from_u128(2)}),
+            Some(first),
+        ),
+        (serde_json::json!({"thread": null}), Some(first)),
     ] {
         let app = axum::Router::new().route(
             "/v1/sessions/{id}/open",

@@ -65,7 +65,11 @@ async fn until(stream: &mut Attachment, done: impl Fn(&Frame) -> bool) {
     .unwrap();
 }
 
-async fn attach(host: &SessionHost, session: &str, thread: Option<i64>) -> Attachment {
+async fn attach(
+    host: &SessionHost,
+    session: &str,
+    thread: Option<aj_session::ThreadId>,
+) -> Attachment {
     let mut stream = host
         .attach(&[AttachRequest {
             session: session.into(),
@@ -118,7 +122,7 @@ async fn probe(override_key: Option<&str>) {
         session: session.clone(),
         thread: handles.journal.id().unwrap(),
     };
-    let main_key = format!("{session}:thread:{}", main.thread);
+    let main_key = main.thread.to_string();
     check(
         &request,
         "draft Main first request",
@@ -182,7 +186,7 @@ async fn probe(override_key: Option<&str>) {
         .unwrap();
     assert!(fork.incomplete.is_none());
     let fork = fork.address;
-    let fork_key = format!("{session}:thread:{}", fork.thread);
+    let fork_key = fork.thread.to_string();
     let request = next(&mut requests).await;
     check(
         &request,
@@ -284,7 +288,7 @@ async fn first_turn_oracle_gets_the_committed_thread_identity_without_inheriting
         .journal
         .id()
         .unwrap();
-    let key = format!("{session}:thread:{thread}");
+    let key = thread.to_string();
     check(&parent, "first parent", &key, "parent-override");
     parent.answer(calling(
         "consult",

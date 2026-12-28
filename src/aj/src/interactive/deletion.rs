@@ -9,7 +9,7 @@ use vaxis::vxfw::SelectItem;
 #[derive(Clone)]
 pub(crate) struct DeletionRequest {
     pub(crate) session: String,
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
     pub(crate) confirm: Option<aj_wire::Deletion>,
 }
 
@@ -90,9 +90,9 @@ pub(super) async fn preview(
 async fn replacement(
     world: &World,
     session: &str,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     whole: bool,
-) -> Result<Option<(String, Option<i64>, PendingTransition)>, String> {
+) -> Result<Option<(String, Option<ThreadId>, PendingTransition)>, String> {
     if session != world.session() || (!whole && thread != world.client().thread()) {
         return Ok(None);
     }
@@ -142,7 +142,7 @@ pub(super) async fn commit(
     shell: &Rc<RefCell<Shell>>,
     world: &mut World,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     confirm: &aj_wire::Deletion,
 ) {
     let whole = confirm.session_deleted;
@@ -168,8 +168,9 @@ pub(super) async fn commit(
     }
     let target = thread.filter(|_| !whole);
     world.directory.forget_deleted(&session, target);
-    let keep =
-        |key: &(String, Option<i64>)| key.0 != session || (target.is_some() && key.1 != target);
+    let keep = |key: &(String, Option<ThreadId>)| {
+        key.0 != session || (target.is_some() && key.1 != target)
+    };
     world.startup.retain(|key, _| keep(key));
     shell
         .borrow()

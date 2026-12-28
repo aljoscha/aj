@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::rc::{Rc, Weak};
 
 use aj_app::keybindings::{ACTION_SETTINGS_CLEAR, action_shortcut};
+use aj_session::ThreadId;
 use aj_session::validate_session_env;
 use vaxis::vxfw::{EventContext, to_widget_ref};
 
@@ -27,7 +28,7 @@ const FIELD_HINT: &str = r#"Enter to set  •  Esc to cancel  •  \n \t \\ \" f
 struct EnvUi {
     handles: OverlayHandles,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     values: Rc<RefCell<BTreeMap<String, String>>>,
     list: Weak<RefCell<SettingList>>,
 }
@@ -35,7 +36,7 @@ struct EnvUi {
 /// A confirmed field edit, addressed to the session the window opened on.
 pub(crate) struct EnvEdit {
     pub(crate) session: String,
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
     pub(crate) key: String,
     pub(crate) value: Option<String>,
     ui: EnvUi,
@@ -63,7 +64,7 @@ impl EnvEdit {
 pub(crate) fn open_session_env(
     handles: OverlayHandles,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     values: BTreeMap<String, String>,
 ) {
     let list = Rc::new(RefCell::new(SettingList::new(

@@ -131,9 +131,23 @@ async fn notices_waiting(harness: &Harness, session: &str, agent: AgentId) -> us
 }
 
 impl Harness {
+    /// Compare stored turns in creation order, independently of their generated IDs.
+    fn stored_turns(&self, session: &str) -> Vec<String> {
+        let mut ids = std::collections::HashSet::new();
+        self.persistence
+            .stored_rows(session)
+            .into_iter()
+            .filter_map(|row| {
+                let (id, turn) = row.strip_prefix("thread ")?.split_once(' ').unwrap();
+                assert!(ids.insert(id.parse::<aj_session::ThreadId>().unwrap()));
+                Some(turn.to_owned())
+            })
+            .collect()
+    }
+
     fn main_key(&self, session: &str) -> String {
         let main = self.persistence.user_threads(session).unwrap().unwrap()[0];
-        format!("{session}:thread:{main}")
+        main.to_string()
     }
 
     fn child_key(&self, session: &str, n: usize) -> String {
@@ -1079,7 +1093,11 @@ impl Client {
         Self::attach_target(host, &address.session, Some(address.thread)).await
     }
 
-    async fn attach_target(host: &SessionHost, session: &str, thread: Option<i64>) -> Self {
+    async fn attach_target(
+        host: &SessionHost,
+        session: &str,
+        thread: Option<aj_session::ThreadId>,
+    ) -> Self {
         let stream = host
             .attach(&[AttachRequest {
                 session: session.to_owned(),
@@ -2897,7 +2915,7 @@ async fn two_sessions_on_one_host_stay_independent() {
             .run_config
             .lock()
             .expect("run config mutex poisoned");
-        let key = format!("{session}:thread:{}", handles.journal.id().unwrap());
+        let key = handles.journal.id().unwrap().to_string();
         assert_eq!(cfg.session_id.as_deref(), Some(key.as_str()));
         assert_eq!(cfg.main.stream_options.session_id, cfg.session_id);
         assert_eq!(cfg.oracle.stream_options.session_id, cfg.session_id);

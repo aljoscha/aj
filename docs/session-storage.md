@@ -110,6 +110,12 @@ JSONL session that is not imported yet is not in it.
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
+Schema 012 uses 16-byte UUIDv7 keys for threads. It rewrites parent links,
+entry ownership, the search index, pending work and task owners together.
+The first dated entry supplies the time when available. Threads keep their
+creation order in a separate ordinal. A UUID never selects the original
+thread by sorting first.
+
 Schema 011 records each legacy migration by project and original filename
 stem in the same transaction as the import. The record survives deletion and
 cannot resolve a session. Older stores had no separate record, so the upgrade

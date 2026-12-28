@@ -15,7 +15,7 @@ use aj_models::types::{
 };
 use aj_session::{
     Journal, LogEntryKind, MigrationResult, ProjectSessions, SessionError, SessionLock, SessionLog,
-    fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
+    ThreadId, fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
 };
 
 fn add_as(log: &mut SessionLog, id: &str, text: &str) -> String {
@@ -1694,12 +1694,30 @@ async fn a_message_less_original_main_remains_the_default() {
         .fork_branch(&prompt, vec![], Some(pending))
         .await
         .unwrap();
-    assert!(original < written.id().unwrap() && original < waiting.id().unwrap());
-    let waiting_id = waiting.id().unwrap();
+    let written_id = written.id().unwrap();
+    let minted = waiting.id().unwrap();
     drop(waiting);
     drop(written);
     drop(main);
 
+    // Give the last fork a UUIDv7 from the distant past, as if its clock
+    // had jumped backwards. Its only dependent row is the pending input.
+    let waiting_id = ThreadId::from_u128(0x00000000_0001_7000_8000_000000000000);
+    assert!(waiting_id < original);
+    let mut db = rusqlite::Connection::open(store.sqlite_path()).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+    for sql in [
+        "UPDATE threads SET id=?1 WHERE id=?2",
+        "UPDATE pending SET thread=?1 WHERE thread=?2",
+    ] {
+        assert_eq!(tx.execute(sql, [waiting_id, minted]).unwrap(), 1);
+    }
+    tx.commit().unwrap();
+    assert_eq!(
+        store.user_threads(&id).unwrap().unwrap(),
+        [original, written_id, waiting_id]
+    );
     let before = store.committed_writes();
     let stored = aj_session::ThreadRead::of_stored(&store, &id)
         .unwrap()
@@ -1993,17 +2011,17 @@ fn threads(store: &ProjectSessions, id: &str) -> Threads {
         .prepare(
             "SELECT t.id, t.kind, t.parent, t.forked_at FROM threads t
              JOIN sessions s ON s.id = t.session
-             WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.id",
+             WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal",
         )
         .unwrap();
-    let rows: Vec<(i64, String, Option<i64>, Option<i64>)> = rows
+    let rows: Vec<(ThreadId, String, Option<ThreadId>, Option<i64>)> = rows
         .query_map([store.project_id(), id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let place = |thread: i64| rows.iter().position(|row| row.0 == thread).unwrap();
+    let place = |thread: ThreadId| rows.iter().position(|row| row.0 == thread).unwrap();
     let mut records = raw
         .prepare("SELECT entry_id FROM entries WHERE thread = ?1 ORDER BY seq")
         .unwrap();
@@ -2631,7 +2649,7 @@ fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
 fn stored_turns(store: &ProjectSessions, id: &str) -> Vec<String> {
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     let sql = "SELECT t.turn FROM threads t JOIN sessions s ON s.id = t.session
-               WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.id";
+               WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal";
     let mut rows = raw.prepare(sql).unwrap();
     let rows = rows.query_map([store.project_id(), id], |row| row.get(0));
     rows.unwrap().collect::<Result<_, _>>().unwrap()
@@ -2866,13 +2884,13 @@ fn sub_agent_rows(
 ) -> Vec<(String, Vec<String>, Vec<String>, usize)> {
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     let sql = "SELECT t.id, t.turn FROM threads t JOIN sessions s ON s.id = t.session
-               WHERE s.project = ?1 AND s.name = ?2 AND t.kind = 'sub' ORDER BY t.id";
+               WHERE s.project = ?1 AND s.name = ?2 AND t.kind = 'sub' ORDER BY t.ordinal";
     let mut runs = raw.prepare(sql).unwrap();
     let runs = runs.query_map([store.project_id(), id], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
     });
     let runs: Vec<_> = runs.unwrap().collect::<Result<_, _>>().unwrap();
-    let texts = |sql: &str, run: i64| -> Vec<String> {
+    let texts = |sql: &str, run: ThreadId| -> Vec<String> {
         let mut rows = raw.prepare(sql).unwrap();
         let rows = rows.query_map([run], |row| row.get(0)).unwrap();
         rows.collect::<Result<_, _>>().unwrap()
@@ -3408,10 +3426,10 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
         .execute(
             "INSERT INTO tasks (id, thread, call_id, command, pid, process_start,
                             output_path, exit_path, started_at)
-         SELECT 9, min(t.id), 'call', 'omit command', 999999, 1,
+         SELECT 9, t.id, 'call', 'omit command', 999999, 1,
                 'omit output', 'omit exit', '2026-01-01T00:00:00Z'
          FROM sessions s JOIN threads t ON t.session = s.id
-         WHERE s.project = ?1 AND s.name = ?2 GROUP BY s.id",
+         WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal LIMIT 1",
             [source.project_id(), &id],
         )
         .unwrap();

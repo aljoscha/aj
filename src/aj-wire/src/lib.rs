@@ -46,10 +46,12 @@ pub use prompt_history::{HistoryPrompt, PROMPT_HISTORY_LIMIT, PromptHistory};
 // session store shares. An entry is carried as the JSON its host's store
 // holds: this crate does not interpret it, and a gateway forwards it as it
 // came.
-pub use aj_session_format::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
+pub use aj_session_format::{
+    Entries, Page, PlacedEntry, SentEntry, ThreadId, ThreadInfo, ViewStart,
+};
 
 /// The current remote-control protocol version.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Host-rendered full-session HTML, saved by the requesting client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,26 +506,26 @@ pub struct EnvRequest {
     pub value: Option<String>,
 }
 
-/// Resolve an explicit stored thread or the session's original Main.
+/// Resolve an explicit stored thread or the session's first surviving user thread.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenTargetRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread: Option<i64>,
+    pub thread: Option<ThreadId>,
 }
 
 /// A null thread confirms an unsaved original draft. The field is required.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenTargetResponse {
     #[serde(deserialize_with = "required_nullable_thread")]
-    pub thread: Option<i64>,
+    pub thread: Option<ThreadId>,
 }
 
-fn required_nullable_thread<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+fn required_nullable_thread<'de, D>(deserializer: D) -> Result<Option<ThreadId>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<i64>::deserialize(deserializer)
+    Option::<ThreadId>::deserialize(deserializer)
 }
 
 /// Sets or clears a thread's name, including an unsaved draft.
@@ -1634,7 +1636,7 @@ pub enum Frame {
     /// bracket, a notice. Nothing is rebuilt from it.
     Event {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         epoch: String,
         event: DecodedAgentEvent,
     },
@@ -1642,7 +1644,7 @@ pub enum Frame {
     /// block is made of, and one frame per commit afterwards.
     Entries {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         epoch: String,
         /// Present on the first such frame of a block that starts afresh:
         /// what a reader of the window needs and cannot derive from it.
@@ -1651,7 +1653,7 @@ pub enum Frame {
     },
     State {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         epoch: String,
         /// Whether this frame opens an attach block, which is how a client tells
         /// a block's opening from the `state` a host sends whenever what it
@@ -1697,7 +1699,7 @@ pub enum Frame {
     /// pending messages as of the block, because neither is an entry.
     CaughtUp {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         epoch: String,
         /// Position of the session's last entry when the block was read.
         /// The client holds every entry of its thread up to it.
@@ -1719,7 +1721,7 @@ pub enum Frame {
     /// is neither dropped as lossy nor treated as durable.
     Error {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         /// A stable snake_case token a client may branch on. A code this build
         /// does not know renders as its `message`.
         code: String,
@@ -1729,15 +1731,15 @@ pub enum Frame {
     },
     Reset {
         session: String,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
     },
     Heartbeat,
 }
 
 impl Frame {
-    /// The owning Main thread. Absent on host-wide frames and legacy or
+    /// The owning user thread. Absent on host-wide frames and legacy or
     /// initial-draft session frames, never an instruction to change selection.
-    pub fn thread(&self) -> Option<i64> {
+    pub fn thread(&self) -> Option<ThreadId> {
         match self {
             Self::Event { thread, .. }
             | Self::Entries { thread, .. }
@@ -1758,7 +1760,7 @@ impl Frame {
 
     /// Route a frame produced by a thread runtime without changing its
     /// contents or epoch. Host-wide frames have no thread to set.
-    pub fn set_thread(&mut self, id: i64) {
+    pub fn set_thread(&mut self, id: ThreadId) {
         match self {
             Self::Event { thread, .. }
             | Self::Entries { thread, .. }
@@ -1839,14 +1841,14 @@ enum FrameRef<'a> {
     Event {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
         epoch: &'a str,
         event: &'a DecodedAgentEvent,
     },
     Entries {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
         epoch: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         start: Option<&'a ViewStart>,
@@ -1856,7 +1858,7 @@ enum FrameRef<'a> {
     State {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
         epoch: &'a str,
         #[serde(skip_serializing_if = "unset")]
         opens_block: bool,
@@ -1880,7 +1882,7 @@ enum FrameRef<'a> {
     CaughtUp {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
         epoch: &'a str,
         last_seq: u64,
         tasks: &'a [TaskSummary],
@@ -1894,14 +1896,14 @@ enum FrameRef<'a> {
     Error {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
         code: &'a str,
         message: &'a str,
     },
     Reset {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        thread: &'a Option<i64>,
+        thread: &'a Option<ThreadId>,
     },
     Heartbeat,
 }
@@ -2125,7 +2127,7 @@ impl<'de> Deserialize<'de> for Frame {
 #[derive(Deserialize)]
 struct EventFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     epoch: String,
     event: DecodedAgentEvent,
 }
@@ -2133,7 +2135,7 @@ struct EventFrameFields {
 #[derive(Deserialize)]
 struct EntriesFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     epoch: String,
     #[serde(default)]
     start: Option<ViewStart>,
@@ -2145,7 +2147,7 @@ struct EntriesFrameFields {
 #[derive(Deserialize)]
 struct StateFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     epoch: String,
     #[serde(default)]
     opens_block: bool,
@@ -2172,7 +2174,7 @@ struct StateFrameFields {
 #[derive(Deserialize)]
 struct CaughtUpFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     epoch: String,
     last_seq: u64,
     tasks: Vec<TaskSummary>,
@@ -2189,7 +2191,7 @@ struct ListFrameFields {
 #[derive(Deserialize)]
 struct ErrorFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     code: String,
     message: String,
 }
@@ -2197,7 +2199,7 @@ struct ErrorFrameFields {
 #[derive(Deserialize)]
 struct ResetFrameFields {
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
 }
 
 /// A known protocol frame or an unknown frame retained for forwarding.
@@ -2209,7 +2211,7 @@ pub enum DecodedFrame {
 
 impl DecodedFrame {
     /// Read the top-level thread while preserving unknown frame payloads.
-    pub fn thread(&self) -> Result<Option<i64>, serde_json::Error> {
+    pub fn thread(&self) -> Result<Option<ThreadId>, serde_json::Error> {
         let raw = match self {
             Self::Known(frame) => match frame.raw_json() {
                 Some(raw) => raw,
@@ -2219,7 +2221,7 @@ impl DecodedFrame {
         };
         #[derive(Deserialize)]
         struct Target {
-            thread: Option<i64>,
+            thread: Option<ThreadId>,
         }
         Ok(serde_json::from_str::<Target>(raw.get())?.thread)
     }

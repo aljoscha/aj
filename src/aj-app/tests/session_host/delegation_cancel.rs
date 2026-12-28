@@ -133,12 +133,6 @@ pub(super) fn last_of(entries: &[LogEntry], child: usize) -> usize {
     last.expect("the sub-agent stored entries")
 }
 
-/// The stored turn of every thread of `session`.
-pub(super) fn threads(harness: &Harness, session: &str) -> Vec<String> {
-    let rows = harness.persistence.stored_rows(session).into_iter();
-    rows.filter(|row| row.starts_with("thread")).collect()
-}
-
 /// A session whose main agent's turn was cancelled while the foreground
 /// sub-agent it waited for ran a command. Returns the command's pid.
 async fn cancelled_mid_tool() -> (Harness, UnboundedReceiver<Inference>, String, u32) {
@@ -193,8 +187,8 @@ async fn a_cancel_ends_a_foreground_sub_agent_that_runs_a_tool() {
          {child_result_at} {end_at} {parent_result_at}"
     );
     assert_eq!(
-        threads(&harness, &session),
-        ["thread 1 main - stopped", "thread 2 sub 1 stopped"]
+        harness.stored_turns(&session),
+        ["main - stopped", "sub 1 stopped"]
     );
     assert!(!process_running(pid), "the command still runs");
     assert!(requests.try_recv().is_err(), "the model was asked again");
@@ -263,12 +257,8 @@ async fn a_cancel_ends_every_foreground_sub_agent_of_a_batch() {
     result_of(&stored, "call-run");
     assert_eq!(open_calls(&stored, AgentId::Main), Vec::<String>::new());
     assert_eq!(
-        threads(&harness, &session),
-        [
-            "thread 1 main - stopped",
-            "thread 2 sub 1 stopped",
-            "thread 3 sub 2 stopped"
-        ]
+        harness.stored_turns(&session),
+        ["main - stopped", "sub 1 stopped", "sub 2 stopped"]
     );
     assert_no_dangling(&client.chat);
     assert!(requests.try_recv().is_err(), "the model was asked again");
@@ -396,11 +386,8 @@ async fn a_run_its_parents_turn_dropped_is_closed_when_the_turn_is_joined() {
                 }),
                 "{answer}"
             );
-            let threads = threads(harness, &session);
-            assert_eq!(
-                threads[1..],
-                ["thread 2 sub 1 stopped", "thread 3 sub 2 stopped"]
-            );
+            let threads = harness.stored_turns(&session);
+            assert_eq!(threads[1..], ["sub 1 stopped", "sub 2 stopped"]);
             let of_subs = |entry: &LogEntry| matches!(entry.agent(), Some(AgentId::Sub(_)));
             stored.into_iter().filter(of_subs).collect::<Vec<_>>()
         };

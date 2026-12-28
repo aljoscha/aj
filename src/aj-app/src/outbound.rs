@@ -277,9 +277,9 @@ impl<T> Queue<T> {
 /// key, so newer peers' one-shot frames cannot be silently lost.
 #[derive(PartialEq, Eq)]
 enum LossyKey {
-    Message(String, Option<i64>, AgentId),
-    Tool(String, Option<i64>, String),
-    State(String, Option<i64>),
+    Message(String, Option<aj_session::ThreadId>, AgentId),
+    Tool(String, Option<aj_session::ThreadId>, String),
+    State(String, Option<aj_session::ThreadId>),
     List,
 }
 

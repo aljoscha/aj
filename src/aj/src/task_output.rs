@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use aj_agent::tool::{TaskId, TaskStatus};
 use aj_app::keybindings::{ACTION_TASK_KILL, action_shortcut, format_keybinding};
+use aj_session::ThreadId;
 use aj_wire::TaskOutput;
 use futures::{FutureExt, future::LocalBoxFuture};
 use std::task::{Context, Poll};
@@ -46,7 +47,7 @@ pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 struct OutputReader {
     control: Control,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     read: LocalBoxFuture<'static, Result<TaskOutput, ControlError>>,
     retry_delay: Duration,
 }
@@ -186,7 +187,12 @@ impl TaskOutputView {
         }
     }
 
-    pub(crate) fn read_from(&mut self, control: Control, session: String, thread: Option<i64>) {
+    pub(crate) fn read_from(
+        &mut self,
+        control: Control,
+        session: String,
+        thread: Option<ThreadId>,
+    ) {
         let mut reader = OutputReader {
             control,
             session,
@@ -755,7 +761,7 @@ mod tests {
                 crate::remote::RemoteClient::new("http://127.0.0.1:9").expect("client"),
             ),
             session: "session".to_string(),
-            thread: Some(1),
+            thread: Some(ThreadId::from_u128(1)),
             read: futures::future::ready(result).boxed_local(),
             retry_delay: POLL_INTERVAL,
         });

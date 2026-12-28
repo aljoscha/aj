@@ -46,6 +46,7 @@ use std::time::Duration;
 use aj_app::client::HOST_UNREACHABLE_CODE;
 use aj_app::host::{AttachRequest, ListFrames};
 use aj_app::outbound::{self, Offered, Sender};
+use aj_session::ThreadId;
 use aj_wire::{DecodedFrame, Frame, MergedDirectory};
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -353,7 +354,7 @@ async fn carry(
     // The sessions whose attach block is still being written. Their frames are
     // paced rather than measured against the client's bound, see
     // [`Sender::send_paced`].
-    let mut requested: HashSet<(String, Option<i64>)> = requests
+    let mut requested: HashSet<(String, Option<ThreadId>)> = requests
         .iter()
         .map(|request| (request.session.clone(), request.thread))
         .collect();
@@ -376,8 +377,8 @@ async fn carry(
 async fn forward(
     host_id: &str,
     mut frame: DecodedFrame,
-    requested: &mut HashSet<(String, Option<i64>)>,
-    attaching: &mut HashSet<(String, Option<i64>)>,
+    requested: &mut HashSet<(String, Option<ThreadId>)>,
+    attaching: &mut HashSet<(String, Option<ThreadId>)>,
     queue: &Sender<DecodedFrame>,
 ) -> bool {
     let session = match frame.session() {
@@ -475,7 +476,7 @@ fn ends_a_block(frame: &DecodedFrame) -> bool {
 }
 
 /// A `reset` for one namespaced session.
-fn reset(session: &str, thread: Option<i64>) -> DecodedFrame {
+fn reset(session: &str, thread: Option<ThreadId>) -> DecodedFrame {
     DecodedFrame::from(Frame::Reset {
         thread,
         session: session.to_string(),
@@ -607,7 +608,12 @@ mod tests {
     async fn sibling_attach_blocks_and_upstream_validation_are_independent() {
         let cancel = CancellationToken::new();
         let (sender, mut receiver) = outbound::channel(NonZeroUsize::new(4).unwrap(), cancel);
-        let mut requested = HashSet::from([("s".to_owned(), Some(1)), ("s".to_owned(), Some(2))]);
+        let first = ThreadId::from_u128(1);
+        let sibling = ThreadId::from_u128(2);
+        let mut requested = HashSet::from([
+            ("s".to_owned(), Some(first)),
+            ("s".to_owned(), Some(sibling)),
+        ]);
         let mut attaching = requested.clone();
         let frame = |thread| {
             DecodedFrame::from(Frame::Error {
@@ -617,26 +623,45 @@ mod tests {
                 message: "held".into(),
             })
         };
-        assert!(forward("host", frame(3), &mut requested, &mut attaching, &sender).await);
+        assert!(
+            forward(
+                "host",
+                frame(ThreadId::from_u128(3)),
+                &mut requested,
+                &mut attaching,
+                &sender
+            )
+            .await
+        );
         assert!(
             receiver.try_recv().is_none(),
             "an unrequested sibling must not reach this client"
         );
-        assert!(forward("host", frame(1), &mut requested, &mut attaching, &sender).await);
-        assert!(!attaching.contains(&("s".into(), Some(1))));
         assert!(
-            attaching.contains(&("s".into(), Some(2))),
+            forward(
+                "host",
+                frame(first),
+                &mut requested,
+                &mut attaching,
+                &sender
+            )
+            .await
+        );
+        assert!(!attaching.contains(&("s".into(), Some(first))));
+        assert!(
+            attaching.contains(&("s".into(), Some(sibling))),
             "A's refusal cannot end B's paced block"
         );
         let forwarded = receiver.try_recv().unwrap();
         assert_eq!(forwarded.session().unwrap().as_deref(), Some("host:s"));
-        assert_eq!(forwarded.thread().unwrap(), Some(1));
+        assert_eq!(forwarded.thread().unwrap(), Some(first));
     }
 
     #[tokio::test]
     async fn default_attachment_resolves_once_and_rejects_later_siblings() {
         let (sender, mut receiver) =
             outbound::channel(NonZeroUsize::new(4).unwrap(), CancellationToken::new());
+        let first = ThreadId::from_u128(1);
         let mut requested = HashSet::from([("s".to_owned(), None)]);
         let mut attaching = requested.clone();
         let frame = |thread| {
@@ -649,10 +674,28 @@ mod tests {
                 queues: Default::default(),
             })
         };
-        assert!(forward("host", frame(1), &mut requested, &mut attaching, &sender).await);
-        assert_eq!(receiver.try_recv().unwrap().thread().unwrap(), Some(1));
+        assert!(
+            forward(
+                "host",
+                frame(first),
+                &mut requested,
+                &mut attaching,
+                &sender
+            )
+            .await
+        );
+        assert_eq!(receiver.try_recv().unwrap().thread().unwrap(), Some(first));
         assert!(attaching.is_empty());
-        assert!(forward("host", frame(2), &mut requested, &mut attaching, &sender).await);
+        assert!(
+            forward(
+                "host",
+                frame(ThreadId::from_u128(2)),
+                &mut requested,
+                &mut attaching,
+                &sender
+            )
+            .await
+        );
         assert!(
             receiver.try_recv().is_none(),
             "a sibling cannot take over a resolved default attachment"

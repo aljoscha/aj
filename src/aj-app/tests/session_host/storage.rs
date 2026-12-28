@@ -706,7 +706,9 @@ async fn navigation_refuses_legacy_files_until_explicit_migration() {
     let cold = h.revive(Vec::new());
     assert!(!cold.persistence.in_database(&session).unwrap());
     assert!(matches!(
-        cold.host.open_target(&session, Some(99)).await,
+        cold.host
+            .open_target(&session, Some(aj_session::ThreadId::from_u128(99)))
+            .await,
         Err(HostError::UnknownSession(_))
     ));
     assert!(matches!(

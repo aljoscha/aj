@@ -313,18 +313,22 @@ async fn a_shutdown_mid_turn_leaves_what_a_dead_host_leaves() {
             let stop = record["message"]["stop_reason"].as_str().unwrap_or("-");
             format!("{} {role} {call} {error} {stop}", record["type"])
         });
+        // UUIDs differ between runs. Identify owners by the order of their
+        // thread rows, so moving a task to another owner still fails this test.
+        let mut owners = std::collections::HashMap::new();
         let rows = state.1.iter().map(|row| {
             let mut words = row.split(' ');
-            match words.next() {
-                // The thread, its kind, its agent and its turn.
-                Some("thread") => row.clone(),
-                // The thread and the kind of what waits in it.
-                Some("pending") => {
-                    let (thread, _id, kind) = (words.next(), words.next(), words.next());
-                    format!("pending {thread:?} {kind:?}")
-                }
-                // The thread, the task id and its call.
-                _ => format!("task {:?}", words.take(3).collect::<Vec<_>>()),
+            let kind = words.next().unwrap();
+            let id = words.next().unwrap();
+            if kind == "thread" {
+                owners.insert(id, owners.len());
+            }
+            let owner = owners[id];
+            match kind {
+                "thread" => format!("thread {owner} {:?}", words.collect::<Vec<_>>()),
+                "pending" => format!("pending {owner} {:?}", words.nth(1)),
+                "task" => format!("task {owner} {:?}", words.take(2).collect::<Vec<_>>()),
+                _ => panic!("unknown row: {row}"),
             }
         });
         (records.collect(), rows.collect())

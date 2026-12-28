@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak};
 use aj_agent::goal::{Goal, GoalAction, GoalRequest, GoalStatus};
 use aj_app::chat::ChatState;
 use aj_app::host::{Command, CommandOutcome};
+use aj_session::ThreadId;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use vaxis::key::{Key, Modifiers};
 use vaxis::vxfw::{
@@ -26,7 +27,7 @@ use crate::toasts::{ToastStack, show_toast};
 pub(crate) fn open_goal(
     handles: OverlayHandles,
     control: Control,
-    target: (String, Option<i64>),
+    target: (String, Option<ThreadId>),
     draft: Option<crate::branch::ThreadDraft>,
     chat: Rc<RefCell<ChatState>>,
     redraw: UnboundedSender<()>,

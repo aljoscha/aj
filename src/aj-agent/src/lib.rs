@@ -78,11 +78,6 @@ fn scoped_id(id: String) -> String {
     }
 }
 
-/// Derive a user thread's correlation identity, including the original thread.
-pub fn thread_session_id(session: &str, thread: i64) -> String {
-    scoped_id(format!("{session}:thread:{thread}"))
-}
-
 /// Derive a child's correlation identity. Fresh children also use this as
 /// their cache-routing key. Inherited forks can route caches with their parent
 /// while retaining this identity for task ownership and request correlation.
@@ -3333,15 +3328,11 @@ mod session_state_tests {
 
 #[cfg(test)]
 mod sub_agent_session_id_tests {
-    use super::{sub_agent_session_id, thread_session_id};
+    use super::sub_agent_session_id;
 
     #[test]
     fn long_identities_remain_distinct_within_the_responses_limit() {
-        let session = "s".repeat(128);
-        let first = thread_session_id(&session, 1);
-        assert!(first.len() <= 64);
-        assert_eq!(first, thread_session_id(&session, 1));
-        assert_ne!(first, thread_session_id(&session, 2));
+        let first = "s".repeat(128);
         let child = sub_agent_session_id(&first, 1);
         assert!(child.len() <= 64);
         assert_ne!(child, first);

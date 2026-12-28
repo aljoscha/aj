@@ -26,7 +26,7 @@ impl ProjectSessions {
     pub fn delete(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         confirm: Option<&Deletion>,
     ) -> Result<Deletion, SessionError> {
         self.sqlite_writer()?
@@ -108,7 +108,7 @@ impl super::SqliteStore {
         )?
         .hash(&mut revision);
         let mut annotations =
-            tx.prepare("SELECT label, archived FROM threads WHERE session = ?1 ORDER BY id")?;
+            tx.prepare("SELECT label, archived FROM threads WHERE session = ?1 ORDER BY ordinal")?;
         for annotation in annotations.query_map([session], |r| {
             Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
         })? {
@@ -166,12 +166,6 @@ impl super::SqliteStore {
             ));
         }
 
-        if let Some(last) = rows.last() {
-            tx.execute(
-                "UPDATE retired_ids SET highest = MAX(highest, ?1)",
-                [last.id],
-            )?;
-        }
         // Children first: never rely on a recursive cascade down an
         // arbitrarily deep fork tree. Cascades remove entries and inputs.
         for row in rows.iter().rev() {

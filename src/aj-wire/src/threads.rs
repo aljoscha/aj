@@ -1,17 +1,17 @@
-//! Branch identity and creation. A thread names a Main thread, not a moving
+//! User thread identity and creation. A thread ID names a conversation, not a moving
 //! transcript head. Selecting an address is a client operation.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{PromptInput, ThreadChanges};
+use crate::{PromptInput, ThreadChanges, ThreadId};
 
-/// A Main thread within its session. Labels are never addresses.
+/// A user thread within its session. Labels are never addresses.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadAddress {
     pub session: String,
-    pub thread: i64,
+    pub thread: ThreadId,
 }
 
 /// A committed thread. Startup failure does not undo its first accepted
@@ -34,8 +34,8 @@ pub struct FinishedTurn {
 /// A thread's directory row. Activity belongs to this thread, not siblings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
-    pub id: i64,
-    pub parent: Option<(i64, u64)>,
+    pub id: ThreadId,
+    pub parent: Option<(ThreadId, u64)>,
     pub tag: Option<String>,
     #[serde(default)]
     pub archived: bool,
@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn thread_interruption_defaults_for_older_hosts_and_round_trips() {
         let value = serde_json::json!({
-            "id": 3, "parent": null, "tag": null,
+            "id": ThreadId::from_u128(3), "parent": null, "tag": null,
             "last_seq": null, "last_activity": "2026-01-01T00:00:00Z"
         });
         let mut thread: ThreadSummary = serde_json::from_value(value).unwrap();

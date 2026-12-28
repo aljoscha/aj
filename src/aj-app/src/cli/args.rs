@@ -510,7 +510,7 @@ impl Args {
     }
 
     /// Exact thread requested at startup. Absence preserves host selection.
-    pub fn launch_thread(&self) -> Option<i64> {
+    pub fn launch_thread(&self) -> Option<aj_session::ThreadId> {
         match &self.command {
             Some(Command::Continue { thread, .. } | Command::Connect { thread, .. }) => *thread,
             _ => None,
@@ -641,9 +641,9 @@ pub enum Command {
     DeleteThread {
         /// Session ID from `aj list-sessions`.
         session_id: String,
-        /// Numeric thread ID shown on exit.
-        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-        thread: i64,
+        /// Thread UUID shown on exit.
+        #[arg(long)]
+        thread: aj_session::ThreadId,
         /// Delete permanently using the revision printed by the preview.
         #[arg(long, value_name = "REVISION")]
         confirm: Option<String>,
@@ -738,8 +738,8 @@ pub enum Command {
         /// sessions, so its first row can differ from the one picked here.
         session_id: Option<String>,
         /// Open this exact thread. Requires an explicit session ID.
-        #[arg(long, requires = "session_id", value_parser = clap::value_parser!(i64).range(1..))]
-        thread: Option<i64>,
+        #[arg(long, requires = "session_id")]
+        thread: Option<aj_session::ThreadId>,
         /// Message to send on start. `@path` arguments attach files or
         /// images.
         prompt: Vec<String>,
@@ -778,8 +778,8 @@ pub enum Command {
         // creates its session has no id to name.
         session_id: Option<String>,
         /// Open this exact thread. Requires an explicit session ID.
-        #[arg(long, requires = "session_id", conflicts_with = "new", value_parser = clap::value_parser!(i64).range(1..))]
-        thread: Option<i64>,
+        #[arg(long, requires = "session_id", conflicts_with = "new")]
+        thread: Option<aj_session::ThreadId>,
         /// Create a new session instead of attaching an existing one.
         #[arg(long)]
         new: bool,
@@ -824,9 +824,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_thread_requires_named_session_and_positive_id() {
+    fn exact_thread_requires_named_session_and_uuid() {
         for prefix in [vec!["aj", "continue"], vec!["aj", "connect", "http://host"]] {
-            for id in ["1", "9223372036854775807"] {
+            let id = "019fd7b5-3ec8-7b11-9e19-3ebae553af42";
+            {
                 let mut argv = prefix.clone();
                 argv.extend(["session", "--thread", id, "startup prompt"]);
                 let args = Args::try_parse_from(argv).unwrap();
@@ -834,7 +835,8 @@ mod tests {
                 assert_eq!(args.launch_positionals(), ["startup prompt"]);
             }
             for tail in [
-                vec!["--thread", "1"],
+                vec!["--thread", id],
+                vec!["session", "--thread", "1"],
                 vec!["session", "--thread", "0"],
                 vec!["session", "--thread=-1"],
                 vec!["session", "--thread", "not-an-id"],
@@ -851,7 +853,7 @@ mod tests {
                 "http://host",
                 "session",
                 "--thread",
-                "1",
+                "019fd7b5-3ec8-7b11-9e19-3ebae553af42",
                 "--new"
             ])
             .is_err()

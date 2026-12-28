@@ -3,9 +3,9 @@
 use chrono::{DateTime, Utc};
 
 /// The stored identity of a thread.
-pub type ThreadId = i64;
+pub use aj_session_format::ThreadId;
 
-/// One durable Main thread, including a branch saved before its first message.
+/// One durable user thread, including a fork saved before its first message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadSummary {
     pub id: ThreadId,
@@ -17,11 +17,11 @@ pub struct ThreadSummary {
     pub head: Option<String>,
     pub tag: Option<String>,
     pub archived: bool,
-    /// This Main thread or an owned child has a stored working turn.
+    /// This user thread or an owned child has a stored working turn.
     /// It is interrupted only when no live host runtime owns that turn.
     /// This read neither opens runtimes nor changes recovery state.
     pub has_open_turn: bool,
-    /// Latest position on this Main thread or a child it owns, zero for an empty root.
+    /// Latest position on this user thread or a child it owns, zero for an empty root.
     pub last_seq: u64,
     /// Latest owned activity timestamp, falling back to the session's first entry.
     /// An empty root uses its session creation time. Legacy history with no

@@ -92,7 +92,7 @@ pub enum SessionExit {
     /// Confirmed removal may require replacing the current view.
     Delete {
         session: String,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         confirm: aj_wire::Deletion,
     },
     /// New session: rebuild onto a freshly minted session, on `host` when the
@@ -465,11 +465,10 @@ impl SessionCore {
         );
         if journal.id().is_none() {
             let journal = journal.clone();
-            let session_id = session_id.clone();
             let run_config = Arc::clone(&run_config);
             agent.defer_session_id(move || {
                 let thread = journal.id().expect("input commits before inference");
-                let key = aj_agent::thread_session_id(&session_id, thread);
+                let key = thread.to_string();
                 run_config
                     .lock()
                     .expect("run config mutex poisoned")
@@ -569,7 +568,7 @@ impl SessionCore {
         run_config
             .lock()
             .expect("run config mutex poisoned")
-            .set_thread_identity(Some(aj_agent::thread_session_id(&session_id, thread)));
+            .set_thread_identity(Some(thread.to_string()));
         let AgentParts {
             tools,
             env,

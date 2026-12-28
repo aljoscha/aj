@@ -24,7 +24,7 @@ use aj_app::host::{
 use aj_app::session_setup::thinking_display_from_name;
 use aj_conf::ConfigVerbosity;
 use aj_models::{speed_from_name, thinking_config_from_name};
-use aj_session::normalize_tag;
+use aj_session::{ThreadId, normalize_tag};
 use aj_wire::{
     AccountRequest, ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest,
     EmptyRequest, EnvRequest, ErrorResponse, Frame, KillAgentRequest, PromptRequest,
@@ -531,7 +531,7 @@ async fn history(
 
 #[derive(serde::Deserialize)]
 struct ExportQuery {
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
 }
 
 async fn export_html(
@@ -648,7 +648,7 @@ async fn account(
 /// must never fall back to a session command.
 struct CommandTarget {
     id: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for CommandTarget {
@@ -674,9 +674,9 @@ impl<S: Send + Sync> FromRequestParts<S> for CommandTarget {
             let thread = params
                 .get("thread")
                 .ok_or_else(invalid)?
-                .parse::<i64>()
+                .parse::<ThreadId>()
                 .map_err(|_| invalid())?;
-            if thread <= 0 {
+            if thread.is_nil() {
                 return Err(invalid());
             }
             Some(thread)

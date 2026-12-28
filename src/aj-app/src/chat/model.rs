@@ -498,7 +498,7 @@ pub struct AgentEntry {
 pub struct ChatState {
     /// Permanent thread identity assigned by the client. Unlike reconstructible
     /// history, it survives detachment so a retained view can keep its editor.
-    pub(crate) bound_thread: Option<i64>,
+    pub(crate) bound_thread: Option<aj_session::ThreadId>,
     /// Authoritative thread-local Main goal from the host state snapshot.
     pub goal: Option<Goal>,
     /// Presentation-only origin for extrapolating an active Main goal between
@@ -1129,7 +1129,7 @@ impl ChatState {
     }
 
     /// The permanent thread assigned to this view, retained across history resets.
-    pub fn bound_thread(&self) -> Option<i64> {
+    pub fn bound_thread(&self) -> Option<aj_session::ThreadId> {
         self.bound_thread
     }
 

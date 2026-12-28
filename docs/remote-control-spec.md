@@ -104,8 +104,8 @@ interface and the same commands.
   announces nothing beside it. A change that stored no entry, one made on
   a draft or one the session does not record, is confirmed in the
   command's answer to the client that issued it (section 5.6).
-- **Threads.** A thread is addressed by its session and stored Main-thread
-  ID. Each running thread has its own agent, settings, goal, task registry and
+- **Threads.** A user thread is addressed by its session and thread
+  UUID. Each running thread has its own agent, settings, goal, task registry and
   evaluator, permanently bound to that thread. Threads share the session's
   writer and ordered commit stream, not a mutable selected head. Several
   threads may work concurrently under the same session lock.
@@ -227,9 +227,11 @@ A gateway adds its enrollment codes (section 6.1).
 
 ### 5.2 Sessions and addressing
 
-A stored thread has an explicit `{session, thread}` address. `thread` is the
-Main thread's integer ID and remains stable as entries are appended. A session groups related threads. Thread names label their rows and are not
-addresses.
+A stored user thread has an explicit `{session, thread}` address. The thread
+ID is a stable UUIDv7. Use the full lowercase, hyphenated UUID string in
+JSON, paths and queries, including for sub-agent threads in history.
+Thread names and abbreviated IDs are not wire addresses. Neither creation
+order nor entry order is inferred from UUIDs.
 Thread-scoped frames carry `thread` beside `session`, and their epoch belongs
 to that thread runtime. A reset or error without a thread is session-wide. Initial
 session drafts have no stored thread ID yet. Their first durable commit
@@ -524,10 +526,11 @@ Positions belong to the session. Runtime epochs belong to branches:
 
 Attaching is done through the stream itself. There is no separate snapshot
 request. `GET /v1/events` accepts repeatable `attach` parameters, each containing
-URL-encoded JSON: `{"session":"id","thread":42,"cursor":"epoch:seq"}`. The cursor
-is optional. Explicit attachments are closed objects: `session` and a positive
-integer `thread` are required. The old `branch` field, unknown fields, missing
-selectors, and invalid numeric selectors are rejected. Each thread has its own
+URL-encoded JSON:
+`{"session":"id","thread":"019fd7b5-3ec8-7b11-9e19-3ebae553af42","cursor":"epoch:seq"}`.
+The cursor is optional. Explicit attachments are closed objects: `session`
+and a UUID `thread` are required. Unknown fields (including `branch`),
+missing selectors and numeric thread IDs are rejected. Each thread has its own
 backfill boundary, even when several share a session and connection.
 
 The `session=<id>[@<epoch>:<seq>]` parameter attaches a confirmed original
@@ -1086,19 +1089,17 @@ for a host setting.
 
 ### Target resolution
 
-`POST /v1/sessions/{id}/open` accepts `{thread?: integer}` and returns
-`{thread: integer|null}`. The response field is required. A missing field is
+`POST /v1/sessions/{id}/open` accepts `{thread?: UUID}` and returns
+`{thread: UUID|null}`. The response field is required. A missing field is
 a protocol error, not confirmation of a draft. With no selector, the host
-resolves the first surviving Main. With a selector, it validates that exact stored
-thread. A positive unknown thread is 404 `unknown_thread`, a nonpositive
+resolves the first surviving user thread. With a selector, it validates that
+exact stored thread. An unknown UUID is 404 `unknown_thread`, a malformed
 selector is 400 `invalid_request`, and an unknown session is 404
-`unknown_session`. Explicit invalid targets never fall back and are refused
-before runtime startup or work. The same positive-ID rule applies to all
-thread paths and attachments.
+`unknown_session`. Invalid targets never fall back and are refused before
+runtime startup or work.
 
-A null response confirms an unsaved original draft. Resolution may import a
-nonempty legacy session to obtain its stored identity. An empty legacy session
-remains nondurable. Resolution starts no runtime or inference.
+A null response confirms an unsaved original draft. Resolution starts no
+runtime or inference.
 
 Clients resolve session-only navigation and startup before constructing their
 directory client, including after create because a create with a prompt may
@@ -1193,10 +1194,10 @@ thread ID, so the client retains its requested namespaced session ID.
   start, so a late or repeated answer is harmless. A page changes no
   cursor, usage total, task table or lifecycle state. A session the host
   does not run has no epoch, and its page carries an empty one.
-- `GET /v1/sessions/{id}/export[?thread=N]`: `SessionExport` in `aj-wire`, `{html}`.
+- `GET /v1/sessions/{id}/export[?thread=UUID]`: `SessionExport` in `aj-wire`, `{html}`.
   The host renders the whole session, including archived threads and
-  shared history, with environment values redacted. The optional Main
-  thread id selects the initial view only. An absent or unknown id opens
+  shared history, with environment values redacted. The optional user
+  thread UUID selects the initial view only. An absent or unknown id opens
   the first surviving Main. The choice is not stored. The endpoint
   writes no file on the host. Clients save the returned document to
   `~/.aj/exports/aj-session-<id>.html` on the client, using the requested session
@@ -1424,9 +1425,8 @@ never be silently dropped for a connected client.
 
 Both ends of every connection are aj, but versions skew. Rules:
 
-- `GET /v1/hello` carries `protocol`, and the current protocol is 7. Version 7
-  removes the session tag endpoint and requires target resolution before
-  stored-client attachment.
+- `GET /v1/hello` carries `protocol`, and the current protocol is 8. Version 8
+  replaces integer thread IDs with UUID strings on every route and frame.
   Peers check it for exact equality: a client sends no create or command
   after a mismatched hello, and a gateway opens no link to a host whose
   checked hello failed. Mixed generations are unavailable rather than

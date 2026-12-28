@@ -40,8 +40,8 @@ use aj_agent::message::AgentMessage;
 use aj_agent::queue::{PendingInput, PendingKind, Waiting};
 use aj_models::types::UserContent;
 
-use crate::SessionError;
 use crate::sqlite::{PendingRow, SqliteError};
+use crate::{SessionError, ThreadId};
 
 /// What starts the body of a saved input that is stored as content blocks
 /// (see the module docs). A line feed, which no trimmed text starts with.
@@ -135,7 +135,7 @@ impl crate::log::StoreHandle {
 
     pub(crate) fn save_pending_for(
         &self,
-        owner: (AgentId, i64),
+        owner: (AgentId, ThreadId),
         item: Waiting,
     ) -> Result<(), SessionError> {
         let row = row(&item)?;
@@ -149,11 +149,7 @@ impl crate::log::StoreHandle {
 
     /// Drop the saved work with this id, as when the user withdraws a
     /// pending input. A session that is not stored has none.
-    pub(crate) fn forget_pending(
-        &self,
-        thread: crate::sqlite::ThreadId,
-        id: &str,
-    ) -> Result<(), SessionError> {
+    pub(crate) fn forget_pending(&self, thread: ThreadId, id: &str) -> Result<(), SessionError> {
         if !self.stored {
             return Ok(());
         }

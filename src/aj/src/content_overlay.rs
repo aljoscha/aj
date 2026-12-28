@@ -35,6 +35,7 @@ use aj_app::keybindings::{
 };
 use aj_app::theme::{Theme, ThemeColor};
 use aj_app::usage::{ProviderUsageStatus, UsageOutcome, format_window_status, now_unix_ms};
+use aj_session::ThreadId;
 use aj_wire::CredentialStatus;
 use aj_wire::SessionInfo;
 use unicode_segmentation::UnicodeSegmentation;
@@ -769,7 +770,7 @@ pub(crate) fn usage_rows(
 pub(crate) fn session_info_rows(
     stats: &SessionInfo,
     tag: Option<&str>,
-    thread: Option<(i64, Option<&str>)>,
+    thread: Option<(ThreadId, Option<&str>)>,
 ) -> Vec<Row> {
     let tag = tag.map(one_line);
     let thread_tag = thread.and_then(|(_, tag)| tag).map(one_line);
@@ -1758,10 +1759,10 @@ mod tests {
         let rows = session_info_rows(
             &sample_stats(),
             Some("group"),
-            Some((19, Some("retry\rhandling"))),
+            Some((ThreadId::from_u128(19), Some("retry\rhandling"))),
         );
         let text = rows_text(&rows);
-        assert!(text.contains("#19"));
+        assert!(text.contains(&format!("#{}", ThreadId::from_u128(19))));
         assert!(text.contains("retryhandling"), "{text}");
         assert!(!text.contains('\r'));
         let mut overlay = ContentOverlay::new(rows);
@@ -1772,7 +1773,8 @@ mod tests {
             "{painted}"
         );
         assert!(
-            painted.contains("#19") && painted.contains("retryhandling"),
+            painted.contains(&format!("#{}", ThreadId::from_u128(19)))
+                && painted.contains("retryhandling"),
             "{painted}"
         );
     }

@@ -69,7 +69,7 @@ impl Timeline {
             return Ok(());
         }
         let mut stmt = db.prepare_cached(
-            "SELECT id,kind,parent,clock FROM threads WHERE session=?1 ORDER BY id",
+            "SELECT id,kind,parent,clock FROM threads WHERE session=?1 ORDER BY ordinal",
         )?;
         let mut rows = stmt.query([session])?;
         let mut layout = self.0.write().unwrap();
@@ -78,8 +78,8 @@ impl Timeline {
         }
         let mut cursor = 0;
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let parent: Option<i64> = row.get(2)?;
+            let id: ThreadId = row.get(0)?;
+            let parent: Option<ThreadId> = row.get(2)?;
             let main = row.get_ref(1)?.as_str().ok() == Some("main") || parent.is_none();
             let owner = if main {
                 id

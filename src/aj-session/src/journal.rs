@@ -66,6 +66,7 @@ use aj_agent::store::{RunEnd, SessionStore, StoreFuture, SubAgentStart, TurnEnd}
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 
+use crate::ThreadId;
 use crate::log::{Entries, EntryRef, LogEntryKind, SessionError, SessionLog};
 use crate::tasks::TaskRecord;
 use crate::turn::TurnState;
@@ -81,7 +82,7 @@ pub enum Committed {
     /// entry shows, a client shows from the entry.
     Event { event: AgentEvent },
     /// An announcement from a permanently bound branch runtime.
-    ThreadEvent { branch: i64, event: AgentEvent },
+    ThreadEvent { branch: ThreadId, event: AgentEvent },
 }
 
 /// A permanently bound runtime store over the session's one writer.
@@ -95,7 +96,7 @@ pub struct Journal {
 struct Binding {
     /// Empty only until an initial draft's first durable action creates its
     /// thread. It is set once, never changed by navigation or a sibling write.
-    id: Arc<std::sync::OnceLock<i64>>,
+    id: Arc<std::sync::OnceLock<ThreadId>>,
     forwarding: StdMutex<Option<SubscriptionHandle>>,
 }
 
@@ -108,7 +109,7 @@ struct JournalInner {
 }
 
 struct Subscription {
-    branch: Arc<std::sync::OnceLock<i64>>,
+    branch: Arc<std::sync::OnceLock<ThreadId>>,
     sink: UnboundedSender<Committed>,
 }
 
@@ -157,11 +158,11 @@ impl Journal {
     }
 
     /// The owning Main thread, absent only before an initial draft is saved.
-    pub fn id(&self) -> Option<i64> {
+    pub fn id(&self) -> Option<ThreadId> {
         self.binding.id.get().copied()
     }
 
-    pub async fn branch(&self, id: i64) -> Result<Self, SessionError> {
+    pub async fn branch(&self, id: ThreadId) -> Result<Self, SessionError> {
         self.inner.log.lock().await.bind_branch(id)?;
         Ok(Self {
             inner: Arc::clone(&self.inner),
@@ -316,7 +317,7 @@ impl Journal {
             .filter(|&agent| held.bound_turn(id, agent) == TurnState::Interrupted)
             .collect()
     }
-    fn owner(&self, agent: AgentId) -> Result<(AgentId, i64), SessionError> {
+    fn owner(&self, agent: AgentId) -> Result<(AgentId, ThreadId), SessionError> {
         let id = self.id().ok_or_else(|| {
             crate::sqlite::SqliteError::NoThread("an unsaved initial draft".into())
         })?;
@@ -473,7 +474,7 @@ impl JournalGuard<'_> {
     pub fn visible_entries(&self, entries: &Entries) -> Entries {
         self.view().visible_entries(entries)
     }
-    pub fn id(&self) -> Option<i64> {
+    pub fn id(&self) -> Option<ThreadId> {
         self.journal.id()
     }
     pub fn head(&self) -> Option<&crate::EntryId> {
@@ -1139,7 +1140,14 @@ mod tests {
         let shown = serde_json::to_string(&read.entries_in_order()).unwrap();
         assert!(shown.contains("shared"));
         assert!(!shown.contains("source only"));
-        assert!(crate::ThreadRead::of_stored_branch(&persistence, &session, i64::MAX).is_err());
+        assert!(
+            crate::ThreadRead::of_stored_branch(
+                &persistence,
+                &session,
+                crate::ThreadId::from_u128(u128::MAX)
+            )
+            .is_err()
+        );
         assert_eq!(
             persistence.committed_writes(),
             before,

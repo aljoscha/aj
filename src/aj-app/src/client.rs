@@ -105,7 +105,7 @@ struct Block {
 /// remote frontend needs and cannot derive from the transcript.
 pub struct SessionClient {
     session: String,
-    thread: Option<i64>,
+    thread: Option<aj_session::ThreadId>,
     lifecycle: AgentLifecycle,
     /// The entries the client was given under its epoch, and how far it
     /// has shown them. `None` until a block
@@ -217,7 +217,7 @@ impl SessionClient {
         client
     }
 
-    pub fn thread(&self) -> Option<i64> {
+    pub fn thread(&self) -> Option<aj_session::ThreadId> {
         self.thread
     }
 
@@ -1145,27 +1145,27 @@ mod tests {
         let (mut client, mut chat) = attached();
         let _ = client.apply(&mut chat, state(EPOCH, true));
         let mut stale = state("another-runtime", false);
-        stale.set_thread(99);
+        stale.set_thread(aj_session::ThreadId::from_u128(99));
         let _ = client.apply(&mut chat, stale);
         assert_eq!(client.thread(), None);
         assert!(client.working());
 
         let mut bound = state(EPOCH, true);
-        bound.set_thread(7);
+        bound.set_thread(aj_session::ThreadId::from_u128(7));
         let _ = client.apply(&mut chat, bound);
-        assert_eq!(client.thread(), Some(7));
+        assert_eq!(client.thread(), Some(aj_session::ThreadId::from_u128(7)));
         assert!(!client.needs_reattach());
         let mut finished = state(EPOCH, false);
-        finished.set_thread(7);
+        finished.set_thread(aj_session::ThreadId::from_u128(7));
         if let Frame::State { turn_outcome, .. } = &mut finished {
             *turn_outcome = Some(aj_wire::TurnOutcome::Completed);
         }
         let _ = client.apply(&mut chat, finished);
         assert_eq!(client.turn_outcome(), Some(aj_wire::TurnOutcome::Completed));
         let mut sibling = state(EPOCH, true);
-        sibling.set_thread(8);
+        sibling.set_thread(aj_session::ThreadId::from_u128(8));
         let _ = client.apply(&mut chat, sibling);
-        assert_eq!(client.thread(), Some(7));
+        assert_eq!(client.thread(), Some(aj_session::ThreadId::from_u128(7)));
         assert!(
             !client.working(),
             "another thread cannot steal the initial binding"
@@ -2044,7 +2044,7 @@ mod tests {
     /// that no frame announced.
     fn of_an_unknown_thread(frame: Frame) -> Frame {
         let mut frame = serde_json::to_value(&frame).expect("a frame");
-        frame["entries"][0]["thread"] = serde_json::json!(99);
+        frame["entries"][0]["thread"] = serde_json::json!(aj_session::ThreadId::from_u128(99));
         serde_json::from_value(frame).expect("the envelope still reads")
     }
 
@@ -2509,14 +2509,14 @@ mod tests {
             },
         };
         let main = aj_session::ThreadInfo {
-            id: 1,
+            id: aj_session::ThreadId::from_u128(1),
             sub_agent: None,
             parent: None,
         };
         let run = aj_session::ThreadInfo {
-            id: 2,
+            id: aj_session::ThreadId::from_u128(2),
             sub_agent: Some(1),
-            parent: Some((1, seq - 1)),
+            parent: Some((aj_session::ThreadId::from_u128(1), seq - 1)),
         };
         Frame::Entries {
             thread: None,
@@ -2527,7 +2527,7 @@ mod tests {
                 threads: vec![main, run],
                 entries: vec![aj_session::PlacedEntry {
                     seq,
-                    thread: 2,
+                    thread: aj_session::ThreadId::from_u128(2),
                     entry: std::sync::Arc::new(entry),
                 }],
             }

@@ -864,16 +864,12 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
             .unwrap(),
         Some(fork.thread)
     );
-    for thread in [0, -1, i64::MAX] {
+    for thread in [aj_session::ThreadId::nil(), aj_session::ThreadId::max()] {
         let invalid = ThreadAddress {
             session: session.clone(),
             thread,
         };
-        let expected = if thread <= 0 {
-            "invalid_request"
-        } else {
-            "unknown_thread"
-        };
+        let expected = "unknown_thread";
         assert_eq!(
             cold.host
                 .open_target(&session, Some(thread))

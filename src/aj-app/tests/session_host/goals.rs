@@ -1603,12 +1603,8 @@ async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
     command(&h, &session, cancel).await;
     client.pump_until_idle().await;
     wait_goal(&h, &session, GoalStatus::Paused).await;
-    let threads = || {
-        let rows = h.persistence.stored_rows(&session).into_iter();
-        rows.filter(|row| row.starts_with("thread"))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(threads(), ["thread 1 main - stopped"]);
+    let threads = || h.stored_turns(&session);
+    assert_eq!(threads(), ["main - stopped"]);
     assert!(requests.try_recv().is_err(), "nothing goes on by itself");
 
     action(&h.host, &session, GoalAction::Resume).await;
@@ -1618,7 +1614,7 @@ async fn resuming_a_goal_sets_a_stopped_agent_going_again() {
     let reporting = next(&mut requests).await;
     reporting.answer(finalized_text_message("finished"));
     wait_goal(&h, &session, GoalStatus::Complete).await;
-    assert_eq!(threads(), ["thread 1 main - idle"]);
+    assert_eq!(threads(), ["main - idle"]);
     h.host.shutdown().await;
 }
 

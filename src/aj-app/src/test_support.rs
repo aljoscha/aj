@@ -1408,7 +1408,7 @@ pub fn message_entry(
         entry: aj_session::LogEntryKind::Message { message },
     };
     let thread = aj_session::ThreadInfo {
-        id: 1,
+        id: aj_session::ThreadId::from_u128(1),
         sub_agent: None,
         parent: None,
     };
@@ -1421,7 +1421,7 @@ pub fn message_entry(
             threads: vec![thread],
             entries: vec![aj_session::PlacedEntry {
                 seq,
-                thread: 1,
+                thread: aj_session::ThreadId::from_u128(1),
                 entry: Arc::new(entry),
             }],
         }

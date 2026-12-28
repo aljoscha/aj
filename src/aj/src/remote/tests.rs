@@ -50,7 +50,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Context, Message, SimpleStreamOptions, StopReason,
     StreamOptions, ToolCall,
 };
-use aj_session::ProjectSessions;
+use aj_session::{ProjectSessions, ThreadId};
 use aj_wire::{
     ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest, Cursor, DecodedFrame,
     ErrorResponse, Frame, ModelSelection, PROTOCOL_VERSION, PromptInput, PromptRequest,
@@ -1285,7 +1285,12 @@ enum Transport {
 }
 
 impl Transport {
-    async fn attach(&self, session: &str, thread: Option<i64>, cursor: Option<Cursor>) -> Source {
+    async fn attach(
+        &self,
+        session: &str,
+        thread: Option<ThreadId>,
+        cursor: Option<Cursor>,
+    ) -> Source {
         let requests = vec![AttachRequest {
             thread,
             session: session.to_string(),
@@ -1363,7 +1368,7 @@ impl Attached {
         Self::attach_branch(transport, session, None).await
     }
 
-    async fn attach_branch(transport: Transport, session: &str, thread: Option<i64>) -> Self {
+    async fn attach_branch(transport: Transport, session: &str, thread: Option<ThreadId>) -> Self {
         let thread = match &transport {
             Transport::Local(host) => host.open_target(session, thread).await.unwrap(),
             Transport::Remote(client) => client.open_target(session, thread).await.unwrap(),
@@ -6704,7 +6709,12 @@ async fn malformed_thread_targets_never_dispatch_to_the_session_default() {
         ),
     ];
     for (suffix, body) in commands {
-        for selector in ["not-a-number", "1.5", "9223372036854775808"] {
+        for selector in [
+            "not-a-uuid",
+            "1",
+            "1.5",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
             let response = http
                 .post(format!(
                     "{}/v1/sessions/{session}/threads/{selector}/{suffix}",

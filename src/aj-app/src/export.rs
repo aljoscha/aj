@@ -62,7 +62,7 @@ struct ExportData<'a> {
     entries: Vec<ExportEntry<'a>>,
 }
 
-/// SQLite IDs travel as strings: not every i64 is an exact JS number.
+/// Thread UUIDs travel as canonical strings.
 #[derive(Serialize)]
 struct ExportThread<'a> {
     id: String,
@@ -157,7 +157,7 @@ impl Serialize for ExportEntry<'_> {
     }
 }
 
-fn export_data(log: &LogSnapshot, focus: Option<i64>) -> ExportData<'_> {
+fn export_data(log: &LogSnapshot, focus: Option<aj_session::ThreadId>) -> ExportData<'_> {
     let branches = log.branches();
     let selected = focus
         .and_then(|id| branches.iter().find(|branch| branch.id == id))
@@ -214,7 +214,7 @@ pub fn render_session_html(log: &LogSnapshot) -> String {
 
 /// As [`render_session_html`], initially showing the requested Main thread
 /// if it still exists. Focus affects presentation, not what is exported.
-pub fn render_session_html_at(log: &LogSnapshot, focus: Option<i64>) -> String {
+pub fn render_session_html_at(log: &LogSnapshot, focus: Option<aj_session::ThreadId>) -> String {
     let title = derive_title(log)
         .map(|t| truncate_title(&t))
         .unwrap_or_else(|| "aj session".to_string());
@@ -539,7 +539,7 @@ mod tests {
         );
         assert_eq!(data["entries"].as_array().unwrap().len(), 2);
         assert_eq!(
-            export_data(&snapshot, Some(-1)).selected_thread,
+            export_data(&snapshot, Some(aj_session::ThreadId::nil())).selected_thread,
             main.to_string()
         );
     }

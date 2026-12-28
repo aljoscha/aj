@@ -99,7 +99,7 @@ fn kv(key: &str, value: &str) -> InfoRow {
 pub fn digest(
     stats: &SessionInfo,
     tag: Option<&str>,
-    thread: Option<(i64, Option<&str>)>,
+    thread: Option<(aj_session::ThreadId, Option<&str>)>,
 ) -> Vec<InfoRow> {
     let total_messages = stats.user_messages + stats.assistant_messages + stats.tool_results;
 
@@ -456,15 +456,22 @@ mod tests {
         let rows = view(&digest(
             &stats,
             Some("session label"),
-            Some((19, Some("retry"))),
+            Some((aj_session::ThreadId::from_u128(19), Some("retry"))),
         ));
         assert!(rows.contains(&RowView::Header("Thread".into())));
-        assert!(rows.contains(&RowView::Kv("id".into(), "#19".into())));
+        assert!(rows.contains(&RowView::Kv(
+            "id".into(),
+            format!("#{}", aj_session::ThreadId::from_u128(19))
+        )));
         assert!(rows.contains(&RowView::Kv("tag".into(), "retry".into())));
         assert!(rows.contains(&RowView::Header("Thread settings".into())));
         assert!(rows.contains(&RowView::Header("Session messages".into())));
         assert!(rows.contains(&RowView::Header("Session usage".into())));
-        let main = view(&digest(&stats, Some("session label"), Some((12, None))));
+        let main = view(&digest(
+            &stats,
+            Some("session label"),
+            Some((aj_session::ThreadId::from_u128(12), None)),
+        ));
         assert_eq!(
             main.iter()
                 .filter(|row| matches!(row, RowView::Kv(key, _) if key == "tag"))

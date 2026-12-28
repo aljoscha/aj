@@ -838,10 +838,7 @@ pub fn prepare_log(
     // selected thread afterwards. A draft has no identity until first input.
     {
         let mut cfg = run_config.lock().expect("run config mutex poisoned");
-        cfg.set_thread_identity(
-            log.current_branch_id()
-                .map(|id| aj_agent::thread_session_id(log.session_id(), id)),
-        );
+        cfg.set_thread_identity(log.current_branch_id().map(|id| id.to_string()));
         cfg.tasks_dir = Some(persistence.tasks_dir());
     }
 

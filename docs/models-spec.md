@@ -135,7 +135,7 @@ Codex adapter also uses it in the backend's `session_id` affinity header, while
 keeping `x-client-request-id` agent-specific. Other providers retain their
 existing cache behavior. A key never substitutes for matching prompt content.
 
-Every user thread, including the first, gets `<session>:thread:<thread-id>`
+Every user thread, including the first, uses its UUID as the correlation key
 when its first action commits. Resuming the same thread reconstructs the same
 key. A fork gets its own. A child appends `:sub:<agent-id>`. Identities longer
 than 64 bytes use their SHA-256 hex digest to fit the Responses limit.

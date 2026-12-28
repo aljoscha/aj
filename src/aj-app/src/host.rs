@@ -140,7 +140,7 @@ pub enum HostError {
     #[error("unknown session {0}")]
     UnknownSession(String),
     #[error("unknown thread {0}")]
-    UnknownThread(i64),
+    UnknownThread(aj_session::ThreadId),
     #[error("unknown background task {0}")]
     UnknownTask(TaskId),
     #[error("unknown log entry {0}")]
@@ -468,7 +468,7 @@ pub enum CommandOutcome {
 pub struct AttachRequest {
     pub session: String,
     /// Explicit Main-thread identity. None is the legacy initial-session open.
-    pub thread: Option<i64>,
+    pub thread: Option<aj_session::ThreadId>,
     /// The position of the last entry the client was given. A cursor from
     /// another epoch, or beyond the session's last position, gets a block
     /// that starts afresh.
@@ -600,7 +600,7 @@ impl Reservation {
         self.update(|entry| entry.as_ref().map(|e| Arc::clone(&e.resources)))
     }
 
-    fn runtime(&self, id: Option<i64>) -> Option<Arc<ThreadRuntime>> {
+    fn runtime(&self, id: Option<aj_session::ThreadId>) -> Option<Arc<ThreadRuntime>> {
         self.update(|entry| entry.as_ref()?.runtime(id))
     }
 }
@@ -699,13 +699,13 @@ impl LiveEntry {
         self.threads.iter()
     }
 
-    fn runtime(&self, id: Option<i64>) -> Option<Arc<ThreadRuntime>> {
+    fn runtime(&self, id: Option<aj_session::ThreadId>) -> Option<Arc<ThreadRuntime>> {
         self.runtimes()
             .find(|entry| entry.session.thread() == id)
             .map(|entry| Arc::clone(&entry.session))
     }
 
-    fn thread(&self, id: i64) -> Option<Arc<ThreadRuntime>> {
+    fn thread(&self, id: aj_session::ThreadId) -> Option<Arc<ThreadRuntime>> {
         self.runtime(Some(id))
     }
 
@@ -1387,7 +1387,7 @@ impl SessionHost {
     pub async fn delete(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         confirm: Option<&aj_wire::Deletion>,
     ) -> Result<aj_wire::Deletion, HostError> {
         validate_session_id(session)?;
@@ -1489,7 +1489,7 @@ impl SessionHost {
     async fn metadata(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         command: Command,
     ) -> Result<CommandOutcome, HostError> {
         self.alive()?;
@@ -1973,7 +1973,7 @@ impl SessionHost {
     pub async fn task_output(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, HostError> {
@@ -2266,7 +2266,7 @@ impl SessionHost {
     pub async fn export_html_at(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
     ) -> Result<aj_wire::SessionExport, HostError> {
         let render = move |read: ThreadRead| {
             let html = crate::export::render_session_html_at(&read.whole().read()?, thread);
@@ -2604,8 +2604,8 @@ impl SessionHost {
     pub async fn open_target(
         &self,
         session: &str,
-        thread: Option<i64>,
-    ) -> Result<Option<i64>, HostError> {
+        thread: Option<aj_session::ThreadId>,
+    ) -> Result<Option<aj_session::ThreadId>, HostError> {
         validate_session_id(session)?;
         let permit = self.reserve(session).await?;
         let live = permit.update(|entry| entry.is_some());
@@ -2615,14 +2615,11 @@ impl SessionHost {
     fn validate_target(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         live: bool,
         require_single: bool,
-    ) -> Result<Option<i64>, HostError> {
+    ) -> Result<Option<aj_session::ThreadId>, HostError> {
         validate_session_id(session)?;
-        if thread.is_some_and(|id| id <= 0) {
-            return Err(HostError::Invalid("thread must be positive".into()));
-        }
         if !live && !self.on_disk(session)? {
             return Err(HostError::UnknownSession(session.into()));
         }
@@ -2674,7 +2671,7 @@ impl SessionHost {
     async fn open_locked(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<aj_session::ThreadId>,
         require_single: bool,
     ) -> Result<(Reservation, Arc<ThreadRuntime>), HostError> {
         validate_session_id(session)?;
@@ -2971,7 +2968,7 @@ impl SessionHost {
     async fn materialize(
         &self,
         permit: Option<&Reservation>,
-        requested_branch: Option<i64>,
+        requested_branch: Option<aj_session::ThreadId>,
         (create_settings, create_session_env, create_tag): (
             Option<SessionSettings>,
             Option<BTreeMap<String, String>>,
@@ -3672,7 +3669,7 @@ impl SessionHost {
         &self,
         subscription: fanout::Subscription,
         session: &Arc<ThreadRuntime>,
-        requested_thread: Option<i64>,
+        requested_thread: Option<aj_session::ThreadId>,
         block: &Sender<Frame>,
         stopped: &CancellationToken,
         error: aj_agent::error::BoxError,
@@ -3934,24 +3931,24 @@ fn summarize(
     let interrupted = !session.core.journal.interrupted().is_empty();
     let status = session.status();
     if let Some(id) = session.thread() {
+        // The store lists threads by creation order, not UUID order.
         let index = threads
-            .binary_search_by_key(&id, |thread| thread.id)
-            .unwrap_or_else(|index| {
-                threads.insert(
-                    index,
-                    aj_wire::ThreadSummary {
-                        id,
-                        parent: None,
-                        tag: status.tag.clone(),
-                        archived: false,
-                        live: false,
-                        working: false,
-                        last_turn: None,
-                        interrupted: false,
-                        last_seq: None,
-                        last_activity: status.last_activity,
-                    },
-                );
+            .iter()
+            .position(|thread| thread.id == id)
+            .unwrap_or_else(|| {
+                let index = threads.len();
+                threads.push(aj_wire::ThreadSummary {
+                    id,
+                    parent: None,
+                    tag: status.tag.clone(),
+                    archived: false,
+                    live: false,
+                    working: false,
+                    last_turn: None,
+                    interrupted: false,
+                    last_seq: None,
+                    last_activity: status.last_activity,
+                });
                 index
             });
         let thread = &mut threads[index];
@@ -4220,11 +4217,14 @@ mod tests {
         let original = host.live(&id).await.unwrap();
         let mut log = original.core.journal.lock().await;
         let permit = host.reserve(&id).await.unwrap();
-        // The isolated empty store's first thread is 1. Hold the writer so
-        // materialization observes the draft before its binding is installed.
+        assert!(original.thread().is_none());
+        log.record(|log| log.append(AgentId::Main, message("first durable action")))
+            .unwrap();
+        // The commit has made its UUID visible, but materialization must
+        // still wait for the writer before rechecking the draft's binding.
         let address = aj_wire::ThreadAddress {
             session: id.clone(),
-            thread: 1,
+            thread: log.id().unwrap(),
         };
         let mut opening = Box::pin(host.materialize_branch(&permit, &address, None));
         let polled = std::future::poll_fn(|cx| {
@@ -4232,21 +4232,6 @@ mod tests {
         })
         .await;
         assert!(polled.is_pending());
-        log.record(|log| {
-            log.append(
-                AgentId::Main,
-                aj_session::LogEntryKind::Message {
-                    message: aj_agent::message::AgentMessage::wire(
-                        aj_models::types::Message::User(aj_models::types::UserMessage {
-                            content: vec![UserContent::text("first durable action")],
-                            timestamp: 0,
-                        }),
-                    ),
-                },
-            )
-        })
-        .unwrap();
-        assert_eq!(log.id(), Some(address.thread), "fixture thread identity");
         drop(log);
         let opened = opening.await.unwrap();
         assert!(

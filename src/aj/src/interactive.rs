@@ -49,6 +49,7 @@ use aj_models::oauth::OAuthError;
 use aj_models::registry::ModelInfo;
 use aj_models::types::UserContent;
 use aj_models::{ThinkingConfig, thinking_config_from_name};
+use aj_session::ThreadId;
 use aj_session::{ProjectSessions, PromptEntry};
 use aj_wire::SessionPreview;
 use aj_wire::{
@@ -196,7 +197,7 @@ struct World {
     /// Local startup rows owed by the first Caught after a cross-session focus.
     /// Separate from action feedback so a failed action followed by passive
     /// recovery still receives its session's context and restore notices.
-    startup: HashMap<(String, Option<i64>), PendingStartup>,
+    startup: HashMap<(String, Option<ThreadId>), PendingStartup>,
     /// Handle to the selected session's model, also held by its directory entry
     /// and widget tree. Selection changes this handle, never the cell's session.
     /// Only the loop mutates models. Never borrowed across an await.
@@ -646,7 +647,7 @@ impl World {
         self.directory.focused()
     }
 
-    fn view_key(&self) -> (String, Option<i64>) {
+    fn view_key(&self) -> (String, Option<ThreadId>) {
         (self.session().to_owned(), self.client().thread())
     }
 
@@ -1006,7 +1007,7 @@ fn directory_tag(world: &World, session: &str) -> Option<String> {
         .clone()
 }
 
-fn selection_tag(world: &World, session: &str, thread: Option<i64>) -> Option<String> {
+fn selection_tag(world: &World, session: &str, thread: Option<ThreadId>) -> Option<String> {
     let Some(id) = thread.filter(|id| first_thread_id(world, session) != Some(*id)) else {
         return directory_tag(world, session).map(|tag| crate::text::one_line(&tag));
     };
@@ -1019,7 +1020,10 @@ fn selection_tag(world: &World, session: &str, thread: Option<i64>) -> Option<St
         .and_then(|thread| thread.tag.as_deref())
         .map(|tag| format!(" ({})", crate::text::one_line(tag)))
         .unwrap_or_default();
-    Some(format!("thread #{id}{tag}"))
+    Some(format!(
+        "thread #{}{tag}",
+        crate::sidebar::ThreadLabels::new(world.directory.rows()).label(id)
+    ))
 }
 
 /// How a message names the session it is about: the label the user gave it
@@ -1083,7 +1087,7 @@ fn selected_session_failure(
     tag: Option<&str>,
     reason: &str,
     reconnect_url: Option<&str>,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
 ) -> String {
     let mut message = format!(
         "Couldn't open {}: {reason}. It remains selected.",
@@ -1407,7 +1411,7 @@ async fn focus_target(
     shell: &Rc<RefCell<Shell>>,
     world: &mut World,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     transition: PendingTransition,
 ) {
     shell.borrow().adopt_parked_branches();
@@ -3773,7 +3777,7 @@ enum ActionEffect {
     OpenedOverlay,
 }
 
-fn first_thread_id(world: &World, session: &str) -> Option<i64> {
+fn first_thread_id(world: &World, session: &str) -> Option<ThreadId> {
     world
         .directory
         .rows()
@@ -4559,7 +4563,7 @@ fn viewed_model(world: &World, target: AgentId) -> (String, String) {
 pub(crate) struct SettingsOwner {
     control: Control,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     models: Arc<Vec<ModelInfo>>,
     fork: Option<Rc<RefCell<Option<crate::branch::ThreadDraft>>>>,
     // A rearmed anchor must not redirect a queued choice to another thread.
@@ -5719,7 +5723,7 @@ async fn fill_host_skills(fetch: SkillsFetch) {
 
 /// A history fetch's answer, with the session it was asked for.
 type HistoryFetched = (
-    (String, Option<i64>),
+    (String, Option<ThreadId>),
     Result<aj_wire::HistoryPage, ControlError>,
 );
 
@@ -5830,7 +5834,7 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
 fn spawn_session_export(
     control: &Control,
     session: &str,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     tx: &UnboundedSender<String>,
 ) {
     let tx = tx.clone();
@@ -6089,7 +6093,7 @@ impl Widget for ChatSlot {
 /// session, even while the directory drops and rebuilds its attachment.
 struct SessionView {
     id: String,
-    thread: Cell<Option<i64>>,
+    thread: Cell<Option<ThreadId>>,
     header: Rc<RefCell<Text>>,
     chat: Rc<RefCell<ChatState>>,
     status: Rc<RefCell<StatusState>>,
@@ -6228,7 +6232,7 @@ impl SessionView {
 /// A stable layout slot selecting a whole session tree, not its contents.
 struct SessionViews {
     active: Rc<SessionView>,
-    parked: HashMap<(String, Option<i64>), Rc<SessionView>>,
+    parked: HashMap<(String, Option<ThreadId>), Rc<SessionView>>,
 }
 
 impl Widget for SessionViews {
@@ -9155,7 +9159,10 @@ fn thread_suffix(world: &World) -> String {
             let tag = focused_tag(world)
                 .map(|tag| format!(" ({})", crate::text::one_line(&tag)))
                 .unwrap_or_default();
-            format!(" - thread #{id}{tag}")
+            format!(
+                " - thread #{}{tag}",
+                crate::sidebar::ThreadLabels::new(world.directory.rows()).label(id)
+            )
         }
         _ => String::new(),
     }
@@ -9202,7 +9209,7 @@ impl ExitBanner {
 
 /// Quote the endpoint and opaque session id for a shell, without exposing
 /// credentials in URL userinfo, query parameters, or fragments.
-fn format_remote_resume_hint(url: &str, session: &str, thread: Option<i64>) -> String {
+fn format_remote_resume_hint(url: &str, session: &str, thread: Option<ThreadId>) -> String {
     fn quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -9452,9 +9459,12 @@ mod tests {
                 Some("thread #19"),
                 "unavailable",
                 Some("http://gateway.example"),
-                Some(19),
+                Some(ThreadId::from_u128(19)),
             )
-            .contains("select thread #19 in session gateway-host:remote-session")
+            .contains(&format!(
+                "select thread #{} in session gateway-host:remote-session",
+                ThreadId::from_u128(19)
+            ))
         );
     }
 
@@ -19076,7 +19086,7 @@ mod tests {
         other.id = "another-session".into();
         other.working = true;
         other.threads = vec![aj_wire::ThreadSummary {
-            id: 42,
+            id: ThreadId::from_u128(42),
             parent: None,
             tag: Some("review".into()),
             live: true,
@@ -19112,7 +19122,7 @@ mod tests {
             .program_status
             .acknowledge(Some(aj_wire::ThreadAddress {
                 session: "another-session".into(),
-                thread: 42,
+                thread: ThreadId::from_u128(42),
             }));
         update(&rows, &mut world);
         // A whole turn can fit between lists, even with the same outcome.
@@ -19130,7 +19140,7 @@ mod tests {
             .unwrap()
             .strip_suffix(":title=cmV2aWV3")
             .unwrap();
-        assert!(id.starts_with("aj/") && id.ends_with("/42"));
+        assert!(id.starts_with("aj/") && id.ends_with(&format!("/{}", ThreadId::from_u128(42))));
         let error = format!("state=error:app=aj:id={id}:title=cmV2aWV3");
         assert_eq!(
             reports,
@@ -25258,7 +25268,7 @@ mod tests {
                 &url,
                 &session,
                 "--thread",
-                "9223372036854775807",
+                "ffffffff-ffff-7fff-bfff-ffffffffffff",
             ]);
             let connected = dial_at(&url, &client_config(), &nothing_stated(), &[&session])
                 .await
@@ -25274,7 +25284,12 @@ mod tests {
             .await
             .err()
             .expect("unknown thread must fail startup");
-            assert!(error.to_string().contains("9223372036854775807"), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("ffffffff-ffff-7fff-bfff-ffffffffffff"),
+                "{error}"
+            );
         }
         gateway.shutdown().await;
         remote.shutdown().await;
@@ -25285,7 +25300,7 @@ mod tests {
             "continue",
             &source.session,
             "--thread",
-            "9223372036854775807",
+            "ffffffff-ffff-7fff-bfff-ffffffffffff",
         ]);
         assert!(
             build_world(
@@ -25350,7 +25365,10 @@ mod tests {
         refresh_browser_directory(&mut world).await;
         shell.borrow_mut().select_session(&world);
         shell.borrow().sidebar.borrow_mut().visible = false;
-        let identity = format!("thread #{} (investigate)", fork.thread);
+        let identity = format!(
+            "thread #{} (investigate)",
+            &fork.thread.simple().to_string()[24..]
+        );
         let title = shell.borrow().window_title.clone();
         let header = painted_rows(&shell, 150, 40)[0].clone();
         println!("{title}\n{header}");
@@ -25403,7 +25421,8 @@ mod tests {
     fn remote_exit_hint_quotes_shell_arguments_and_hides_sensitive_urls() {
         let url = "https://example.org/a'b/$(echo injected)";
         let session = "host:session";
-        let hint = format_remote_resume_hint(url, session, Some(7));
+        let thread = ThreadId::from_u128(7);
+        let hint = format_remote_resume_hint(url, session, Some(thread));
         let command = hint
             .split_once(" (resume with: ")
             .unwrap()
@@ -25418,7 +25437,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             output.stdout,
-            format!("connect\0{url}\0{session}\0--thread\07\0").into_bytes()
+            format!("connect\0{url}\0{session}\0--thread\0{thread}\0").into_bytes()
         );
 
         for url in [
@@ -25428,8 +25447,10 @@ mod tests {
             "https://example.org/\x1bsecret",
         ] {
             assert_eq!(
-                format_remote_resume_hint(url, session, Some(7)),
-                "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:session' --thread 7)\nSet AJ_CONNECT_URL to the same connection URL."
+                format_remote_resume_hint(url, session, Some(thread)),
+                format!(
+                    "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:session' --thread {thread})\nSet AJ_CONNECT_URL to the same connection URL."
+                )
             );
         }
     }
@@ -29836,6 +29857,7 @@ mod tests {
     fn sidebar_row(id: &str, host: Option<&str>, focused: bool) -> SidebarRow {
         SidebarRow {
             thread: None,
+            thread_digits: 8,
             fork: false,
             id: id.to_string(),
             tag: None,

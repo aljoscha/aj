@@ -7,7 +7,7 @@
 //! stored entries, on the stored turn of each thread and on the command's
 //! process.
 
-use super::delegation_cancel::{entries, open_calls, result_of, run_end, running, threads};
+use super::delegation_cancel::{entries, open_calls, result_of, run_end, running};
 use super::interruptions::{Inference, command, held_in_code_mode, next};
 use super::sub_agents::said;
 use super::tasks::{eventually, gated};
@@ -196,8 +196,8 @@ impl Delegated {
         assert_eq!(conclusion, SubAgentConclusion::Failed);
         assert_eq!(open_calls(&stored, AgentId::Sub(1)), Vec::<String>::new());
         result_of(&stored, "call-run");
-        let rows = threads(&self.harness, &self.session);
-        assert_eq!(rows[1], "thread 2 sub 1 stopped", "{rows:?}");
+        let rows = self.harness.stored_turns(&self.session);
+        assert_eq!(rows[1], "sub 1 stopped", "{rows:?}");
 
         // Nothing is stored for the sub-agent after its run's end.
         tasks::quiet(&self.harness, &self.session).await;
@@ -238,8 +238,8 @@ async fn a_run_a_yielded_cell_owns_outlives_the_turn_that_opened_the_cell() {
     assert_eq!(open_calls(&stored, AgentId::Sub(1)), Vec::<String>::new());
     let (_, ran) = result_of(&stored, "call-run");
     assert!(ran.contains("ran"), "{ran}");
-    let rows = threads(&delegated.harness, &delegated.session);
-    assert_eq!(rows[1], "thread 2 sub 1 idle", "{rows:?}");
+    let rows = delegated.harness.stored_turns(&delegated.session);
+    assert_eq!(rows[1], "sub 1 idle", "{rows:?}");
 
     // The main agent collects the cell, which holds the report.
     let (_, opened) = result_of(&stored, "call-exec");
@@ -299,8 +299,8 @@ async fn a_cancel_ends_the_run_of_a_cell_inside_its_exec_call() {
     let stored = delegated.stored();
     assert_eq!(open_calls(&stored, AgentId::Main), Vec::<String>::new());
     result_of(&stored, "call-exec");
-    let rows = threads(&delegated.harness, &delegated.session);
-    assert_eq!(rows[0], "thread 1 main - stopped", "{rows:?}");
+    let rows = delegated.harness.stored_turns(&delegated.session);
+    assert_eq!(rows[0], "main - stopped", "{rows:?}");
     delegated.harness.host.shutdown().await;
 }
 

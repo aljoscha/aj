@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aj_app::host::AttachRequest;
+use aj_session::ThreadId;
 use aj_wire::{
     DirectoryHost, Hello, HostList, HostSource, HostSummary, MergedDirectory, RawObject,
     normalize_host_name,
@@ -439,7 +440,7 @@ pub(crate) struct AttachGroup {
 impl AttachGroup {
     /// The namespaced ids of this group's sessions, as a client of this gateway
     /// addresses them.
-    pub(crate) fn namespaced(&self) -> Vec<(String, Option<i64>)> {
+    pub(crate) fn namespaced(&self) -> Vec<(String, Option<ThreadId>)> {
         self.attach
             .iter()
             .map(|request| {
@@ -465,7 +466,7 @@ pub(crate) struct AttachPlan {
 /// A session a client named that resolves to no enrolled host. It is refused
 /// with its own `error` frame while the rest of the stream is served.
 pub(crate) struct Unresolvable {
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
     /// The id as the client wrote it, which is the vocabulary its refusal has
     /// to name: it is what that client asked about, and it may be no id this
     /// gateway could ever have minted.

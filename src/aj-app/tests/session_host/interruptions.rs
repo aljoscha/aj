@@ -849,11 +849,8 @@ async fn parent_cancel_ends_the_foreground_run_its_call_waited_for() {
         let aborted = stored[..end_at].iter().rfind(|entry| of_child(entry));
         let aborted = aborted.expect("the sub-agent's last entry before the end");
         assert_eq!(aborted["message"]["stop_reason"], "Aborted", "{aborted:#}");
-        let rows = h.persistence.stored_rows(&session);
-        assert_eq!(
-            rows[..2],
-            ["thread 1 main - stopped", "thread 2 sub 1 stopped"]
-        );
+        let rows = h.stored_turns(&session);
+        assert_eq!(rows[..2], ["main - stopped", "sub 1 stopped"]);
         let result_at = stored
             .iter()
             .position(|entry| entry.to_string().contains("agent: cancelled by user"))

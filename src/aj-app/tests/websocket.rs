@@ -174,7 +174,7 @@ async fn exercise() {
         session: session.clone(),
         thread: handles.journal.id().unwrap(),
     };
-    assert_eq!(a_id, format!("{session}:thread:{}", source.thread));
+    assert_eq!(a_id, source.thread.to_string());
     assert_eq!(first["prompt_cache_key"], a_id);
 
     // Fork before A answers. Neither waiting for A nor stealing its connection works.
@@ -196,7 +196,7 @@ async fn exercise() {
         .unwrap()
         .address;
     let (mut b, b_id, branch) = accept(&listener).await;
-    assert_eq!(b_id, format!("{session}:thread:{}", fork.thread));
+    assert_eq!(b_id, fork.thread.to_string());
     assert_ne!(b_id, a_id);
     assert_eq!(branch["prompt_cache_key"], b_id);
     assert!(branch["input"].to_string().contains("shared-investigation"));

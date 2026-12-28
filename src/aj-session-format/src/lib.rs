@@ -49,3 +49,6 @@ pub use entry::{
 };
 pub use envelope::{Entries, Page, PlacedEntry, SentEntry, ThreadInfo, ViewStart};
 pub use goal::{GoalRecord, GoalUsage, WorkClock, tokens_spent};
+
+/// A conversation's stable UUID. Creation and history order are independent of it.
+pub type ThreadId = uuid::Uuid;

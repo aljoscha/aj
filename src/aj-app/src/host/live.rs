@@ -158,7 +158,7 @@ impl ThreadStatus {
     }
 
     /// The `state` frame this status describes.
-    fn frame(&self, session: &str, thread: Option<i64>) -> Frame {
+    fn frame(&self, session: &str, thread: Option<aj_session::ThreadId>) -> Frame {
         Frame::State {
             thread,
             session: session.to_string(),
@@ -211,7 +211,7 @@ impl ThreadRuntime {
         }
     }
 
-    pub(crate) fn thread(&self) -> Option<i64> {
+    pub(crate) fn thread(&self) -> Option<aj_session::ThreadId> {
         self.core.journal.id()
     }
 

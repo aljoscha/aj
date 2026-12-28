@@ -14,13 +14,13 @@ use aj_models::types::Usage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use crate::LogEntry;
+use crate::{LogEntry, ThreadId};
 
 /// One thread of a session, as a reader files entries by it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     /// The id the host's store keeps the thread under.
-    pub id: i64,
+    pub id: ThreadId,
     /// The sub-agent whose run it is, absent for a thread of the main
     /// agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,14 +28,14 @@ pub struct ThreadInfo {
     /// The entry it continues from, by thread and position. Absent for
     /// the session's first thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<(i64, u64)>,
+    pub parent: Option<(ThreadId, u64)>,
 }
 
 /// One committed entry with its position and thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlacedEntry<E = Arc<LogEntry>> {
     pub seq: u64,
-    pub thread: i64,
+    pub thread: ThreadId,
     pub entry: E,
 }
 
@@ -266,13 +266,13 @@ mod tests {
         };
         Entries {
             threads: vec![ThreadInfo {
-                id: 3,
+                id: ThreadId::from_u128(3),
                 sub_agent: None,
-                parent: Some((1, 6)),
+                parent: Some((ThreadId::from_u128(1), 6)),
             }],
             entries: vec![PlacedEntry {
                 seq: 7,
-                thread: 3,
+                thread: ThreadId::from_u128(3),
                 entry: Arc::new(entry),
             }],
         }
@@ -302,9 +302,9 @@ mod tests {
         assert!(json["entries"][0]["entry"]["message"].get("id").is_none());
 
         let read = over_a_wire(&sent).read().unwrap();
-        assert_eq!(read.threads[0].parent, Some((1, 6)));
+        assert_eq!(read.threads[0].parent, Some((ThreadId::from_u128(1), 6)));
         let placed = &read.entries[0];
-        assert_eq!((placed.seq, placed.thread), (7, 3));
+        assert_eq!((placed.seq, placed.thread), (7, ThreadId::from_u128(3)));
         assert_eq!(placed.entry.id, "entry-7");
         let LogEntryKind::Message { message } = &placed.entry.entry else {
             panic!("a message entry");

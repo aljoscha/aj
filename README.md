@@ -73,20 +73,19 @@ aj continue            # resume the most recent session that is not archived
 aj continue <id>       # resume a specific session, archived or not
 ```
 
-To reopen an exact thread, supply its session and numeric thread ID:
+To reopen an exact thread, supply its session and thread UUID:
 
 ```bash
-aj continue SESSION_ID --thread 19
-aj connect http://host:6161 SESSION_ID --thread 19
+aj continue SESSION_ID --thread THREAD_UUID
+aj connect http://host:6161 SESSION_ID --thread THREAD_UUID
 ```
 
-Thread IDs belong to a host's store, not a global namespace. Importing a
-session can assign new numeric IDs. Exit hints include the selected thread.
+Threads have UUIDv7 identities. Exit hints include the selected thread.
 
 Preview a permanent deletion in the current project:
 
 ```bash
-aj delete-thread SESSION_ID --thread 19
+aj delete-thread SESSION_ID --thread THREAD_UUID
 aj delete-session SESSION_ID
 ```
 

@@ -21,7 +21,7 @@ The workspace is split into focused crates under `src/`:
 - `aj-session` owns the SQLite store, JSONL import and
   export, the session log and journal, and the cache a client keeps of the
   entries it is given (`LogSnapshot`). A `SessionLog` holds threads, not
-  entries, and a branch is a thread plus the ones it continues from.
+  entries. Thread history includes inherited entries through each fork point.
   `docs/principles.md` defines the words.
 - `aj-tools` owns builtin tool implementations.
 - `aj-app` owns frontend-independent application behavior, session composition,

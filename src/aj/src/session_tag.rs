@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use aj_session::ThreadId;
 use aj_session::normalize_tag;
 use vaxis::vxfw::to_widget_ref;
 
@@ -27,7 +28,7 @@ use crate::toasts::show_toast;
 pub(crate) struct TagEdit {
     pub(crate) session: String,
     /// `None` addresses the captured session draft, not the current selection.
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
     pub(crate) tag: Option<String>,
 }
 
@@ -36,7 +37,7 @@ pub(crate) struct TagEdit {
 pub(crate) fn open_thread_tag(
     handles: &OverlayHandles,
     session: String,
-    thread: Option<i64>,
+    thread: Option<ThreadId>,
     current: Option<&str>,
 ) {
     let overlay = Rc::new(RefCell::new(TextEditOverlay::new(current.unwrap_or(""))));

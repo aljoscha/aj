@@ -26,6 +26,7 @@ use aj_app::keybindings::{fixed_keys, format_keybinding};
 use aj_app::theme::{Theme, ThemeColor};
 use aj_models::auth::{normalize_account_label, validate_account_label_edit};
 use aj_models::oauth::{OAuthAuthInfo, OAuthCallbacks, OAuthError};
+use aj_session::ThreadId;
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -864,7 +865,7 @@ pub(crate) enum AccountAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthPickerTarget {
     pub(crate) session: String,
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
     pub(crate) host: String,
 }
 

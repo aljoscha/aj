@@ -29,7 +29,7 @@
 
 use aj_agent::events::{AgentId, SubAgentConclusion};
 
-use crate::SessionError;
+use crate::{SessionError, ThreadId};
 
 /// The state of an agent's turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,7 +148,11 @@ impl crate::log::StoreHandle {
         }
     }
 
-    pub(crate) fn set_turn_for(&self, thread: i64, turn: TurnState) -> Result<(), SessionError> {
+    pub(crate) fn set_turn_for(
+        &self,
+        thread: ThreadId,
+        turn: TurnState,
+    ) -> Result<(), SessionError> {
         self.ensure_writable()?;
         let known = self.held().turns.get(&thread).copied();
         if known.is_none_or(|known| known.stored() != turn.stored()) {

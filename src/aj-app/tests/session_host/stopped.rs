@@ -166,8 +166,8 @@ async fn a_task_that_ends_after_a_cancel_waits_for_the_users_next_prompt() {
         };
         command(&first, &session, cancel).await;
         client.pump_until_idle().await;
-        let threads = rows(&first, &session, "thread");
-        assert_eq!(threads, ["thread 1 main - stopped"], "the cancel is stored");
+        let threads = first.stored_turns(&session);
+        assert_eq!(threads, ["main - stopped"], "the cancel is stored");
 
         // The first host's store outlives it, with the command it runs.
         let (harness, mut requests, _store) = if reopen {
@@ -194,7 +194,7 @@ async fn a_task_that_ends_after_a_cancel_waits_for_the_users_next_prompt() {
         inference.answer(finalized_text_message("it finished"));
         client.pump_until_idle().await;
         assert_eq!(rows(&harness, &session, "pending"), Vec::<String>::new());
-        assert_eq!(rows(&harness, &session, "thread"), ["thread 1 main - idle"]);
+        assert_eq!(harness.stored_turns(&session), ["main - idle"]);
         assert_eq!(delivered(&harness, &session).await.len(), 1);
         drop(handles);
         harness.host.shutdown().await;
@@ -413,8 +413,8 @@ async fn a_stopped_sub_agent_is_not_woken_by_its_task_and_runs_on_a_message() {
             handles.journal.turn(sub) == aj_session::TurnState::Stopped
         })
         .await;
-        let threads = rows(&harness, &session, "thread");
-        assert_eq!(threads[1], "thread 2 sub 1 stopped", "{threads:?}");
+        let threads = harness.stored_turns(&session);
+        assert_eq!(threads[1], "sub 1 stopped", "{threads:?}");
 
         ends_without_a_turn(&harness, &session, &mut client, &mut requests, &gate, sub).await;
         assert_eq!(handles.journal.turn(sub), aj_session::TurnState::Stopped);

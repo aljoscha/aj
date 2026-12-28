@@ -26,6 +26,7 @@ use aj_app::host::{
 use aj_app::session_setup::thinking_display_name;
 use aj_models::types::UserContent;
 use aj_models::{speed_name, thinking_config_name, verbosity_name};
+use aj_session::ThreadId;
 use aj_wire::{
     AccountList, AccountRequest, ArchiveRequest, CancelRequest, CompactRequest,
     CreateSessionRequest, EnvRequest, Frame, KillAgentRequest, ModelSelection, PromptInput,
@@ -205,8 +206,8 @@ impl Control {
     pub(crate) async fn open_target(
         &self,
         session: &str,
-        thread: Option<i64>,
-    ) -> Result<Option<i64>, ControlError> {
+        thread: Option<ThreadId>,
+    ) -> Result<Option<ThreadId>, ControlError> {
         match self {
             Self::Local(local) => Ok(local.host.open_target(session, thread).await?),
             Self::Remote(remote) => Ok(remote.client.open_target(session, thread).await?),
@@ -230,7 +231,7 @@ impl Control {
     pub(crate) async fn account_overview(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         additional_providers: &[String],
     ) -> Result<(aj_wire::CredentialOverview, Vec<AccountList>), ControlError> {
         let overview = self.credential_overview(session).await?;
@@ -334,7 +335,7 @@ impl Control {
     pub(crate) async fn command_at(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         command: Command,
     ) -> Result<CommandOutcome, ControlError> {
         match thread {
@@ -386,7 +387,7 @@ impl Control {
     pub(crate) async fn delete(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         confirm: Option<&aj_wire::Deletion>,
     ) -> Result<aj_wire::Deletion, ControlError> {
         match self {
@@ -446,7 +447,7 @@ impl Control {
     pub(crate) async fn export_html(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
     ) -> Result<aj_wire::SessionExport, ControlError> {
         match self {
             Self::Local(local) => Ok(local.host.export_html_at(session, thread).await?),
@@ -498,7 +499,7 @@ impl Control {
     pub(crate) async fn session_info_at(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
     ) -> Result<aj_wire::SessionInfo, ControlError> {
         let Some(thread) = thread else {
             return self.session_info(session).await;
@@ -612,7 +613,7 @@ impl Control {
     pub(crate) async fn task_output(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, ControlError> {
@@ -631,7 +632,7 @@ impl Control {
     pub(crate) async fn environment_at(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
     ) -> Result<BTreeMap<String, String>, ControlError> {
         let Some(thread) = thread else {
             return self.environment(session).await;
@@ -649,7 +650,7 @@ impl Control {
     pub(crate) async fn accounts_at(
         &self,
         session: &str,
-        thread: Option<i64>,
+        thread: Option<ThreadId>,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, ControlError> {
         let Some(thread) = thread else {

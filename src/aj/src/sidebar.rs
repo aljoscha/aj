@@ -65,6 +65,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use aj_session::ThreadId;
 use aj_wire::{DirectoryHost, SessionSummary, ThreadAddress};
 use chrono::{DateTime, Utc};
 use vaxis::cell::{Color, Style};
@@ -205,10 +206,53 @@ pub(crate) enum Presence {
     Listed,
 }
 
+/// Labels identify user threads within the peer's directory. Keep the
+/// whole address for navigation and the suffix just for display.
+pub(crate) struct ThreadLabels(std::collections::HashMap<ThreadId, usize>);
+
+impl ThreadLabels {
+    pub(crate) fn new(rows: &[SessionSummary]) -> Self {
+        // Group equal suffixes together without changing display order.
+        // Each ID's longest shared suffix is with one of its two neighbors.
+        let mut ids: Vec<_> = rows
+            .iter()
+            .flat_map(|row| row.threads.iter().map(|t| t.id))
+            .collect();
+        ids.sort_unstable_by_key(|id| id.as_u128().reverse_bits());
+        ids.dedup();
+        let mut extended = std::collections::HashMap::new();
+        for pair in ids.windows(2) {
+            let shared =
+                usize::try_from((pair[0].as_u128() ^ pair[1].as_u128()).trailing_zeros() / 4)
+                    .expect("a UUID has 32 hexadecimal digits");
+            if shared >= 8 {
+                for &id in pair {
+                    let digits = extended.entry(id).or_insert(8);
+                    *digits = (*digits).max(shared + 1);
+                }
+            }
+        }
+        Self(extended)
+    }
+
+    fn digits(&self, id: ThreadId) -> usize {
+        self.0.get(&id).copied().unwrap_or(8)
+    }
+
+    pub(crate) fn label(&self, id: ThreadId) -> String {
+        thread_label(id, self.digits(id))
+    }
+}
+
+fn thread_label(id: ThreadId, digits: usize) -> String {
+    id.simple().to_string()[32 - digits..].to_owned()
+}
+
 /// One row of the sidebar.
 pub(crate) struct SidebarRow {
     pub(crate) id: String,
-    pub(crate) thread: Option<i64>,
+    pub(crate) thread: Option<ThreadId>,
+    pub(crate) thread_digits: usize,
     /// An additional thread, indented beneath its session's original Main row.
     pub(crate) fork: bool,
     /// The name the user gave the session, shown in place of the id-derived
@@ -308,7 +352,9 @@ impl SidebarRow {
         if self.fork
             && let Some(thread) = self.thread
         {
-            let id = format!("  ↳ #{thread}");
+            let suffix = thread_label(thread, self.thread_digits);
+            // Never trim away the distinguishing end of a suffix.
+            let id = format!("  ↳ #{}", tail_within_cols(&suffix, cols.saturating_sub(5)));
             let label = match &self.tag {
                 Some(tag) => format!("{id} {}", one_line(tag)),
                 None => id,
@@ -434,7 +480,7 @@ struct Anchor {
     /// Index into the display order the window starts at.
     at: usize,
     /// The session focused when the wheel set it.
-    focused: Option<(String, Option<i64>)>,
+    focused: Option<(String, Option<ThreadId>)>,
 }
 
 impl SidebarState {
@@ -540,7 +586,7 @@ impl SidebarState {
 }
 
 /// The session the rows say is on screen, if any.
-fn focused_id(rows: &[SidebarRow]) -> Option<(&str, Option<i64>)> {
+fn focused_id(rows: &[SidebarRow]) -> Option<(&str, Option<ThreadId>)> {
     rows.iter()
         .find(|row| row.focused)
         .map(|row| (row.id.as_str(), row.thread))
@@ -589,6 +635,7 @@ pub(crate) fn rows_for_display(
             host: row.host.clone(),
             id: row.id.clone(),
             thread: None,
+            thread_digits: 8,
             fork: false,
             last_activity: row.last_activity,
         })
@@ -604,6 +651,7 @@ pub(crate) fn rows_for_threads(
 ) -> Vec<SidebarRow> {
     let mut sessions: Vec<_> = directory.rows().iter().collect();
     sessions.sort_by(newest_first);
+    let labels = ThreadLabels::new(directory.rows());
     let focused = directory.focused_address();
     let mut rows = Vec::new();
     for session in sessions {
@@ -626,6 +674,7 @@ pub(crate) fn rows_for_threads(
             let row = SidebarRow {
                 id: session.id.clone(),
                 thread: Some(thread.id),
+                thread_digits: labels.digits(thread.id),
                 fork: index != 0,
                 tag: if index == 0 {
                     session.tag.clone()
@@ -2061,6 +2110,7 @@ mod tests {
         Build {
             row: SidebarRow {
                 thread: None,
+                thread_digits: 8,
                 fork: false,
                 id: id.to_string(),
                 tag: None,
@@ -2075,7 +2125,7 @@ mod tests {
     }
 
     impl Build {
-        fn thread(mut self, thread: i64) -> Self {
+        fn thread(mut self, thread: ThreadId) -> Self {
             self.row.thread = Some(thread);
             self
         }
@@ -2150,7 +2200,7 @@ mod tests {
             visible: true,
             rows: (0..len)
                 .map(|i| {
-                    let built = row(&format!("session-{i}")).thread(7);
+                    let built = row(&format!("session-{i}")).thread(ThreadId::from_u128(7));
                     if i == focused_at {
                         built.focused()
                     } else {
@@ -2173,14 +2223,14 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session-2".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             }))
         );
         assert_eq!(
             step_target(&state, false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session-0".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             }))
         );
     }
@@ -2192,7 +2242,7 @@ mod tests {
             step_target(&state_of(2, 3), true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session-0".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "forward off the bottom wraps to the top",
         );
@@ -2200,7 +2250,7 @@ mod tests {
             step_target(&state_of(0, 3), false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session-2".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "backward off the top wraps to the bottom",
         );
@@ -2215,8 +2265,8 @@ mod tests {
         let unfocused = SidebarState {
             visible: true,
             rows: vec![
-                row("session-0").thread(7).build(),
-                row("session-1").thread(7).build(),
+                row("session-0").thread(ThreadId::from_u128(7)).build(),
+                row("session-1").thread(ThreadId::from_u128(7)).build(),
             ],
             ..SidebarState::default()
         };
@@ -2241,7 +2291,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, minutes)| {
-            let built = row(id).thread(7).active(minutes);
+            let built = row(id).thread(ThreadId::from_u128(7)).active(minutes);
             if id == focused {
                 built.focused()
             } else {
@@ -2272,7 +2322,7 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-5".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "forward past the two folded rows",
         );
@@ -2280,7 +2330,7 @@ mod tests {
             step_target(&state, false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-1".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "and backward off the top wraps to the last drawn row",
         );
@@ -2290,7 +2340,7 @@ mod tests {
             step_target(&state, false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-8".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "backward past them too",
         );
@@ -2298,7 +2348,7 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-4".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             }))
         );
     }
@@ -2313,7 +2363,7 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-7".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             }))
         );
         state.toggle_fold(None);
@@ -2321,7 +2371,7 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-5".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "and folding it again takes them back out",
         );
@@ -2335,9 +2385,19 @@ mod tests {
         let state = SidebarState {
             visible: true,
             rows: vec![
-                row("s-3").thread(7).host("laptop").focused().build(),
-                row("s-2").thread(7).host("builder-1").build(),
-                row("s-1").thread(7).host("laptop").build(),
+                row("s-3")
+                    .thread(ThreadId::from_u128(7))
+                    .host("laptop")
+                    .focused()
+                    .build(),
+                row("s-2")
+                    .thread(ThreadId::from_u128(7))
+                    .host("builder-1")
+                    .build(),
+                row("s-1")
+                    .thread(ThreadId::from_u128(7))
+                    .host("laptop")
+                    .build(),
             ],
             ..SidebarState::default()
         };
@@ -2350,7 +2410,7 @@ mod tests {
             step_target(&state, true),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-1".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "forward is the row below the focused one on screen",
         );
@@ -2358,7 +2418,7 @@ mod tests {
             step_target(&state, false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "s-2".into(),
-                thread: 7
+                thread: ThreadId::from_u128(7)
             })),
             "and backward the row above it",
         );
@@ -3977,6 +4037,38 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_suffixes_extend_across_session_boundaries() {
+        let mut first = summary(false, false);
+        let mut second = summary(false, false);
+        second.id = "second".into();
+        let mut thread = aj_wire::ThreadSummary {
+            id: ThreadId::from_u128(0xa_1234_5678),
+            parent: None,
+            tag: None,
+            archived: false,
+            live: false,
+            working: false,
+            last_turn: None,
+            interrupted: false,
+            last_seq: None,
+            last_activity: DateTime::UNIX_EPOCH,
+        };
+        first.threads = vec![thread.clone()];
+        thread.id = ThreadId::from_u128(0x1a_1234_5678);
+        thread.archived = true;
+        second.threads = vec![thread];
+        let labels = ThreadLabels::new(&[first, second]);
+        assert_eq!(
+            labels.label(ThreadId::from_u128(0xa_1234_5678)),
+            "0a12345678"
+        );
+        assert_eq!(
+            labels.label(ThreadId::from_u128(0x1a_1234_5678)),
+            "1a12345678"
+        );
+    }
+
+    #[test]
     fn thread_rows_show_only_their_own_interruption_and_work() {
         use aj_agent::events::AgentSettings;
         use aj_app::{chat::ChatState, directory::SessionDirectory};
@@ -3984,7 +4076,7 @@ mod tests {
 
         let address = ThreadAddress {
             session: "session-1".into(),
-            thread: 9,
+            thread: ThreadId::from_u128(9),
         };
         let chat = Rc::new(RefCell::new(ChatState::new(AgentSettings {
             context_window: 0,
@@ -4011,10 +4103,10 @@ mod tests {
         let mut session = summary(true, false);
         session.tag = Some("topic".into());
         session.threads = vec![
-            thread(30, true, false, false),
-            thread(9, true, false, true),
-            thread(12, false, true, false),
-            thread(15, true, false, true),
+            thread(ThreadId::from_u128(30), true, false, false),
+            thread(ThreadId::from_u128(9), true, false, true),
+            thread(ThreadId::from_u128(12), false, true, false),
+            thread(ThreadId::from_u128(15), true, false, true),
         ];
         let _ = directory.apply(Frame::List {
             sessions: vec![session.clone()],
@@ -4023,7 +4115,7 @@ mod tests {
         let rows = rows_for_threads(&directory, false);
         assert_eq!(
             rows.iter().map(|row| row.thread).collect::<Vec<_>>(),
-            [Some(30), Some(9), Some(12)]
+            [30, 9, 12].map(|n| Some(ThreadId::from_u128(n)))
         );
         assert_eq!(rows[0].status, RowStatus::Interrupted);
         assert_eq!(rows[1].status, RowStatus::Interrupted);
@@ -4041,11 +4133,11 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[1].starts_with("▌•") && lines[1].contains("↳ #9"),
+            lines[1].starts_with("▌•") && lines[1].contains("↳ #00000009"),
             "{lines:?}"
         );
         assert!(
-            lines[2].starts_with(" *") && lines[2].contains("↳ #12"),
+            lines[2].starts_with(" *") && lines[2].contains("↳ #0000000c"),
             "{lines:?}"
         );
 
@@ -4060,7 +4152,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[2].starts_with(" *") && lines[2].contains("↳ #12"),
+            lines[2].starts_with(" *") && lines[2].contains("↳ #0000000c"),
             "{lines:?}"
         );
 
@@ -4079,11 +4171,11 @@ mod tests {
     #[test]
     fn sibling_rows_render_the_group_and_keep_distinct_pointer_targets() {
         let mut a = row("session").tag("topic").build();
-        a.thread = Some(11);
+        a.thread = Some(ThreadId::from_u128(11));
         a.focused = true;
         a.status = RowStatus::Working;
         let mut b = row("session").tag("two").build();
-        b.thread = Some(12);
+        b.thread = Some(ThreadId::from_u128(12));
         b.fork = true;
         b.status = RowStatus::Unseen;
         let lines = painted(vec![a, b], Vec::new(), 4);
@@ -4092,29 +4184,29 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[1].contains("  ↳ #12 two") && !lines[1].contains("topic"),
+            lines[1].contains("  ↳ #0000000c two") && !lines[1].contains("topic"),
             "{lines:?}"
         );
         assert!(lines[0].starts_with("▌*"), "{lines:?}");
         assert!(lines[1].contains('•'), "{lines:?}");
         let mut a = row("session").tag("one").build();
-        a.thread = Some(11);
+        a.thread = Some(ThreadId::from_u128(11));
         let mut b = row("session").tag("two").build();
-        b.thread = Some(12);
+        b.thread = Some(ThreadId::from_u128(12));
         b.fork = true;
         let strip = strip(vec![a, b], Vec::new(), 4);
         assert_eq!(
             strip.gesture_at(0),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session".into(),
-                thread: 11
+                thread: ThreadId::from_u128(11)
             }))
         );
         assert_eq!(
             strip.gesture_at(1),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session".into(),
-                thread: 12
+                thread: ThreadId::from_u128(12)
             }))
         );
     }
@@ -4122,9 +4214,9 @@ mod tests {
     #[test]
     fn visible_forks_keep_their_main_row_through_the_host_cap() {
         let mut main = row("session").active(99).build();
-        main.thread = Some(11);
+        main.thread = Some(ThreadId::from_u128(11));
         let mut fork = row("session").status(RowStatus::Working).focused().build();
-        fork.thread = Some(19);
+        fork.thread = Some(ThreadId::from_u128(19));
         fork.fork = true;
         let mut rows = vec![main, fork];
         rows.extend((0..GROUP_CAP + 2).map(|i| {
@@ -4142,7 +4234,7 @@ mod tests {
             step_target(&state, false),
             Some(StripGesture::FocusBranch(ThreadAddress {
                 session: "session".into(),
-                thread: 11
+                thread: ThreadId::from_u128(11)
             }))
         );
         assert!(
@@ -4154,28 +4246,28 @@ mod tests {
     #[test]
     fn indented_branch_identifiers_render_without_invented_names() {
         let mut main = row(MINTED).tag("auth fix").build();
-        main.thread = Some(11);
+        main.thread = Some(ThreadId::from_u128(11));
         let mut named = row(MINTED)
             .tag("retry handling")
             .status(RowStatus::Working)
             .build();
-        named.thread = Some(19);
+        named.thread = Some(ThreadId::from_u128(19));
         named.fork = true;
         let mut unnamed = row(MINTED).status(RowStatus::Unseen).focused().build();
-        unnamed.thread = Some(24);
+        unnamed.thread = Some(ThreadId::from_u128(24));
         unnamed.fork = true;
         let narrow = unnamed.label(8);
-        assert_eq!(narrow.trim_end(), "  ↳ #24");
-        assert_eq!(named.label(32).trim_end(), "  ↳ #19 retry handling");
+        assert_eq!(narrow.trim_end(), "  ↳ #018");
+        assert_eq!(named.label(32).trim_end(), "  ↳ #00000013 retry handling");
         let lines = painted(vec![main, named, unnamed], Vec::new(), 4);
         println!("{}", lines.join("\n"));
         assert!(
             lines[0].contains("auth fix") && !lines[0].contains('↳'),
             "{lines:?}"
         );
-        assert!(lines[1].contains("  ↳ #19 retry hand…"), "{lines:?}");
+        assert!(lines[1].contains("  ↳ #00000013 retr…"), "{lines:?}");
         assert!(
-            lines[2].contains("  ↳ #24") && lines[2].starts_with("▌•"),
+            lines[2].contains("  ↳ #00000018") && lines[2].starts_with("▌•"),
             "{lines:?}"
         );
         assert!(!lines.join("\n").contains("thread 2"));
