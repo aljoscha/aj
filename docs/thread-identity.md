@@ -23,3 +23,6 @@ conversation. Users can still group related conversations in a session.
    Generate new UUIDs for legacy imports. If any incoming thread or entry
    UUID already exists in the destination, reject the entire import with a
    clear error. Do not merge histories or silently create a copy.
+6. **CLI addressing.** `aj continue <id>` and `aj connect <url> <id>` accept
+   a user thread ID directly. Keep session IDs as a convenience that opens
+   the first surviving user thread. Remove the separate `--thread` selector.
