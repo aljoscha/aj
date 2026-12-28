@@ -28,6 +28,8 @@ fn legacy_subagent_root_does_not_steal_mains_name() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    records[0]["version"] = 1.into();
+    records[0].as_object_mut().unwrap().remove("session");
     records[0]["annotations"]["tag"] = "visible".into();
     records[0]["threads"] = serde_json::json!([
         {"id": 1, "kind": "sub", "agent": 1, "parent": null, "tag": "child name", "archived": false},

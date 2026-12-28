@@ -377,7 +377,10 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
 #[test]
 fn export_and_import_carry_history_and_labels_between_projects() {
     let root = tempfile::tempdir().unwrap();
-    let (one, two) = (project(root.path(), "one"), project(root.path(), "two"));
+    let (one, two) = (
+        project(root.path(), "one"),
+        project(&root.path().join("destination"), "two"),
+    );
     let mut log = SessionLog::create(&one).unwrap();
     let first = append(&mut log, "root");
     append(&mut log, "abandoned branch");
@@ -408,6 +411,61 @@ fn export_and_import_carry_history_and_labels_between_projects() {
     assert_eq!(one.check_database().unwrap(), Some(Vec::new()));
 }
 
+#[test]
+fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
+    let root = tempfile::tempdir().unwrap();
+    let source = project(root.path(), "one");
+    let sibling = project(root.path(), "two");
+    let target = project(&root.path().join("elsewhere"), "target");
+    let mut log = SessionLog::create(&source).unwrap();
+    let entry = append(&mut log, "original");
+    let id = log.session_id().to_owned();
+    let thread = log.current_branch_id().unwrap();
+    drop(log);
+    let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    let renamed = file.with_file_name("renamed.jsonl");
+    std::fs::rename(file, &renamed).unwrap();
+    let text = std::fs::read_to_string(&renamed).unwrap();
+    let mut lines = text.lines();
+    let mut header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(header["version"], 3);
+    assert_eq!(header["session"], id);
+    assert_eq!(header["threads"][0]["id"], thread.to_string());
+    assert_eq!(record["thread"], thread.to_string());
+    assert_eq!(record["entry"]["id"], entry);
+    assert_eq!(target.import_jsonl(&renamed).unwrap(), id);
+    assert_eq!(target.user_threads(&id).unwrap().unwrap(), [thread]);
+
+    // Remove one collision at a time. Even a late entry conflict leaves
+    // neither the newly named session nor its threads in the destination.
+    for name in ["session", "thread", "entry"] {
+        std::fs::write(&renamed, format!("{header}\n{record}\n")).unwrap();
+        let error = sibling.import_jsonl(&renamed).unwrap_err().to_string();
+        assert!(
+            error.contains(name) && error.contains("already exists"),
+            "{error}"
+        );
+        assert!(sibling.list_sessions().unwrap().is_empty());
+        match name {
+            "session" => header["session"] = ThreadId::now_v7().to_string().into(),
+            "thread" => {
+                let fresh = ThreadId::now_v7().to_string();
+                header["threads"][0]["id"] = fresh.clone().into();
+                record["thread"] = fresh.into();
+            }
+            "entry" => record["entry"]["id"] = ThreadId::now_v7().to_string().into(),
+            _ => unreachable!(),
+        }
+    }
+    std::fs::write(&renamed, format!("{header}\n{record}\n")).unwrap();
+    assert_eq!(
+        sibling.import_jsonl(&renamed).unwrap(),
+        header["session"].as_str().unwrap()
+    );
+    assert_eq!(source.read_entries(&id).unwrap()[0].id, entry);
+}
+
 /// An export names every entry's parent, and an import of the export
 /// files the same threads from those links.
 ///
@@ -417,7 +475,10 @@ fn export_and_import_carry_history_and_labels_between_projects() {
 #[test]
 fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
     let root = tempfile::tempdir().unwrap();
-    let (one, two) = (project(root.path(), "one"), project(root.path(), "two"));
+    let (one, two) = (
+        project(root.path(), "one"),
+        project(&root.path().join("destination"), "two"),
+    );
     let context = || LogEntryKind::Context {
         context: aj_session::SessionContext {
             system_prompt: None,
@@ -2402,7 +2463,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     assert!(restored(&log).is_empty());
     assert_eq!(log.len(), 5);
     let exported = store.export_jsonl(&id, &root.path().join("out")).unwrap();
-    let copy = project(root.path(), "copy");
+    let copy = project(&root.path().join("destination"), "copy");
     assert_eq!(copy.import_jsonl(&exported).unwrap(), id);
     assert_eq!(threads(&copy, &id), threads(&store, &id));
 
@@ -2594,7 +2655,10 @@ fn a_recorded_task_ends_on_its_thread_while_another_branch_is_bound() {
 #[test]
 fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
     let root = tempfile::tempdir().unwrap();
-    let (live, copy) = (project(root.path(), "live"), project(root.path(), "copy"));
+    let (live, copy) = (
+        project(root.path(), "live"),
+        project(&root.path().join("destination"), "copy"),
+    );
     let (mut log, prompt, _) = a_prompted_session(&live);
     tool_turn(&mut log, 0);
     let fork = log
@@ -2869,7 +2933,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     drop(log);
 
     // An import starts no run and no turn.
-    let copy = project(root.path(), "copy");
+    let copy = project(&root.path().join("destination"), "copy");
     let file = store.export_jsonl(&id, &root.path().join("exported"));
     assert_eq!(copy.import_jsonl(&file.unwrap()).unwrap(), id);
     assert_eq!(stored_turns(&copy, &id), ["idle", "idle", "idle"]);
@@ -3382,8 +3446,7 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     use aj_agent::queue::{PendingInput, PendingKind, Waiting};
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
-    let target = project(root.path(), "target");
-    // Both projects share a database, so all source thread IDs already exist.
+    let target = project(&root.path().join("destination"), "target");
     let mut log = SessionLog::create(&source).unwrap();
     let tip = append(&mut log, "root");
     let branch = log
@@ -3447,7 +3510,7 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let before = source.branches(&id).unwrap();
     let after = target.branches(&id).unwrap();
     for (a, b) in before.iter().zip(&after) {
-        assert_ne!(a.id, b.id);
+        assert_eq!(a.id, b.id);
         assert_eq!((&a.tag, a.archived, &a.head), (&b.tag, b.archived, &b.head));
     }
     let raw = rusqlite::Connection::open(target.sqlite_path()).unwrap();
@@ -3469,7 +3532,7 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
 fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
-    let target = project(root.path(), "target");
+    let target = project(&root.path().join("destination"), "target");
     let mut log = SessionLog::create(&source).unwrap();
     follow_up(&mut log, AgentId::Main, "not history yet");
     let id = log.session_id().to_owned();
@@ -3486,7 +3549,7 @@ fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
     assert_eq!(threads(&target, &id), threads(&source, &id));
     let restored = SessionLog::resume(&target, &id).unwrap();
     assert!(waiting(&restored, AgentId::Main).is_empty());
-    let migrated = project(root.path(), "migrated");
+    let migrated = project(&root.path().join("migration"), "migrated");
     std::fs::create_dir_all(migrated.sessions_dir()).unwrap();
     std::fs::copy(&file, migrated.sessions_dir().join(format!("{id}.jsonl"))).unwrap();
     assert!(SessionLog::resume(&migrated, &id).is_err());
@@ -3510,7 +3573,7 @@ fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
 fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
-    let target = project(root.path(), "target");
+    let target = project(&root.path().join("destination"), "target");
     let mut log = SessionLog::create(&source).unwrap();
     let tip = append(&mut log, "root");
     log.fork_branch(&tip, vec![message("fork")], None).unwrap();
@@ -3523,6 +3586,8 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
         .collect();
     for case in [
         "version",
+        "missing_session",
+        "local_id",
         "owner",
         "kind",
         "parent",
@@ -3536,6 +3601,13 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
         let mut bad = records.clone();
         match case {
             "version" => bad[0]["version"] = 2.into(),
+            "missing_session" => {
+                bad[0].as_object_mut().unwrap().remove("session");
+            }
+            "local_id" => {
+                bad[0]["threads"][1]["id"] = 2.into();
+                bad[2]["thread"] = 2.into();
+            }
             "owner" => bad[1]["thread"] = 999.into(),
             "kind" => bad[0]["threads"][1]["kind"] = "sub".into(),
             "parent" => bad[0]["threads"][1]["parent"][1] = 999.into(),

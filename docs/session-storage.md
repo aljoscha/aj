@@ -48,9 +48,9 @@ final line and an ID the project already uses.
 
 Export writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
-with `format: "aj-session"`, `version`, `entry_count`,
+with `format: "aj-session"`, `version: 3`, `session`, `entry_count`,
 `annotations: {archived}` and `threads`. The entry count detects a file
-cut short between complete records. Threads are listed in creation order, each with a file-local `id`,
+cut short between complete records. Threads are listed in creation order, each with its UUID as `id`,
 `kind` (`main` or `sub`), optional `agent`, optional `parent` pair
 `[thread_id, entry_position]`, `tag` and `archived`. Entry positions are
 one-based positions in the file's entry records, even if deletion left gaps
@@ -58,16 +58,16 @@ in the database sequence numbers. Each following line is
 `{"thread": thread_id, "entry": LogEntry}` in causal order. Every record ends
 with a newline. No sidecars are needed.
 
-An export uses version 2 if it contains deleted Main threads whose history
-surviving branches still need. Those threads carry `history_only: true`.
-Import keeps them as ancestors, not selectable branches. Older readers
-refuse the file rather than restore deleted branches. All other exports
-use version 1.
+Version 3 preserves session, thread and entry identities. Renaming a file
+does not create a copy. Import rejects an identity already present in the
+destination store and commits no partial history. Threads with
+`history_only: true` remain ancestors, not selectable conversations.
+Versions 1 and 2 have file-local integer thread IDs. AJ assigns new UUIDs
+to those threads on import.
 
 Import preserves entry IDs, order within each Main and its agents, exact
 thread ownership, ancestry, empty
-threads, labels and archive flags. Numeric thread IDs may be remapped in the
-destination. Invalid or unsupported new-format files fail atomically, without
+threads, labels and archive flags. Invalid or unsupported new-format files fail atomically, without
 falling back to legacy thread reconstruction. Plain entry JSONL files with
 optional `meta/ID.tag` and `meta/ID.archived` sidecars still import. The legacy
 and versioned formats both require a Main thread. Sub-agent-only histories

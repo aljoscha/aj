@@ -17,16 +17,39 @@ use chrono::{DateTime, Utc};
 
 use crate::log::{validate_recorded_session_env, validate_recorded_system_prompt};
 use crate::sqlite::{SessionAnnotations, SqliteStore};
-use crate::{EntryId, LogEntry, LogEntryKind, ProjectSessions, SessionError, ThreadKind};
+use crate::{EntryId, LogEntry, LogEntryKind, ProjectSessions, SessionError, ThreadId, ThreadKind};
 
-/// Thread IDs are file-local names. Array order is creation order.
+/// Version 3 names durable threads. Older files used positive integers
+/// meaningful only within one export. Array order is creation order.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ExportId {
+    Thread(#[serde(deserialize_with = "canonical_thread")] ThreadId),
+    Local(i64),
+}
+
+fn canonical_thread<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ThreadId, D::Error> {
+    use serde::de::Error;
+    let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+    let id = ThreadId::parse_str(&text).map_err(D::Error::custom)?;
+    if id.get_version() != Some(uuid::Version::SortRand)
+        || id.get_variant() != uuid::Variant::RFC4122
+        || id.to_string() != text
+    {
+        return Err(D::Error::custom("expected a canonical UUIDv7 thread ID"));
+    }
+    Ok(id)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportThread {
-    pub id: i64,
+    pub id: ExportId,
     pub kind: String,
     pub agent: Option<usize>,
-    pub parent: Option<(i64, u64)>,
+    pub parent: Option<(ExportId, u64)>,
     pub tag: Option<String>,
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -38,6 +61,7 @@ pub(crate) struct ExportThread {
 pub(crate) struct Header {
     pub format: String,
     pub version: u32,
+    pub session: Option<String>,
     pub entry_count: usize,
     pub annotations: SessionAnnotations,
     pub threads: Vec<ExportThread>,
@@ -46,7 +70,7 @@ pub(crate) struct Header {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnedEntry {
-    pub thread: i64,
+    pub thread: ExportId,
     pub entry: LogEntry,
 }
 
@@ -56,16 +80,6 @@ pub(crate) struct Interchange {
 }
 
 impl Interchange {
-    /// Keep ordinary exports readable by version 1 readers. They must refuse
-    /// an export with retained ancestry rather than restore deleted branches.
-    pub(crate) fn version(threads: &[ExportThread]) -> u32 {
-        if threads.iter().any(|thread| thread.history_only) {
-            2
-        } else {
-            1
-        }
-    }
-
     /// Older exports carried a separate session tag. Its visible name takes
     /// precedence over a hidden original-thread tag, as in the database upgrade.
     fn normalize_tags(&mut self) {
@@ -82,10 +96,17 @@ impl Interchange {
 
     pub(crate) fn validate(&self) -> Result<(), SessionError> {
         let bad = |message: &str| SessionError::Corrupt(message.into());
-        if self.header.format != "aj-session"
-            || self.header.version != Self::version(&self.header.threads)
-        {
-            return Err(bad("unsupported session interchange format/version"));
+        let retained = self.header.threads.iter().any(|t| t.history_only);
+        let valid_version = match (self.header.version, &self.header.session) {
+            (1, None) => !retained,
+            (2, None) => retained,
+            (3, Some(id)) => crate::is_valid_session_id(id),
+            _ => false,
+        };
+        if self.header.format != "aj-session" || !valid_version {
+            return Err(bad(
+                "unsupported session interchange format/version or invalid session ID",
+            ));
         }
         if self.entries.len() != self.header.entry_count {
             return Err(bad("incomplete session interchange history"));
@@ -94,7 +115,11 @@ impl Interchange {
         let mut threads = HashMap::new();
         for (index, thread) in self.header.threads.iter().enumerate() {
             crate::sqlite::validate_tag(thread.tag.as_deref())?;
-            if thread.id <= 0
+            let valid_id = match thread.id {
+                ExportId::Thread(_) => self.header.version == 3,
+                ExportId::Local(id) => self.header.version < 3 && id > 0,
+            };
+            if !valid_id
                 || threads.contains_key(&thread.id)
                 || (thread.history_only && thread.kind != "main")
                 || !matches!(
@@ -239,7 +264,7 @@ fn read_interchange(path: &Path) -> Result<Option<Interchange>, SessionError> {
             if key.as_deref().is_some_and(|key| {
                 matches!(
                     key,
-                    "format" | "version" | "entry_count" | "annotations" | "threads"
+                    "format" | "version" | "session" | "entry_count" | "annotations" | "threads"
                 )
             }) {
                 return Err(error.into());
@@ -377,6 +402,14 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// A v3 file keeps its identity even when moved or renamed.
+    fn session_id<'a>(&'a self, stem: &'a str) -> &'a str {
+        self.interchange
+            .as_ref()
+            .and_then(|data| data.header.session.as_deref())
+            .unwrap_or(stem)
+    }
+
     /// A legacy empty file is a draft. An explicit thread structure is stored
     /// history even when pending omission left it with no entries.
     pub(crate) fn is_empty_draft(&self) -> bool {
@@ -390,7 +423,7 @@ impl Source {
         legacy_source: Option<&str>,
     ) -> Result<(), SessionError> {
         if let Some(data) = &self.interchange {
-            store.import_interchange(id, data, self.modified, legacy_source)?;
+            store.import_interchange(self.session_id(id), data, self.modified, legacy_source)?;
         } else {
             let entries: Vec<_> = self.entries.iter().collect();
             store.import_session(
@@ -471,10 +504,9 @@ impl ProjectSessions {
         Ok(path)
     }
 
-    /// Import a versioned history file or legacy JSONL with `meta/` sidecars into
-    /// this project's SQLite store under the file's session ID. The file is
-    /// left untouched. An ID this project already uses is refused. Rename the
-    /// file to import a copy.
+    /// Import a versioned history file or legacy JSONL with `meta/` sidecars.
+    /// The file is left untouched. A v3 export names its own session,
+    /// threads and entries. It cannot be copied by renaming the file.
     pub fn import_jsonl(&self, file: &Path) -> Result<String, SessionError> {
         let id = file
             .file_stem()
@@ -483,6 +515,7 @@ impl ProjectSessions {
             .ok_or_else(|| SessionError::InvalidSessionId(file.display().to_string()))?;
         let directory = file.parent().unwrap_or_else(|| Path::new("."));
         let source = Directory(directory).source(id, false)?.nonempty()?;
+        let id = source.session_id(id);
         if self.in_database(id)? {
             return Err(SessionError::MigrationConflict(format!(
                 "this project already has a session {id}"
@@ -721,7 +754,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = |name: &str| {
             ProjectSessions::for_project(
-                root.path().join("sessions.sqlite3"),
+                root.path().join(name).join("sessions.sqlite3"),
                 root.path().join(name),
                 name.to_owned(),
             )
@@ -749,9 +782,12 @@ mod tests {
 
         let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
         let mut data = read_interchange(&file).unwrap().unwrap();
-        assert_eq!(data.header.version, 2);
+        assert_eq!(data.header.version, 3);
         assert!(data.header.threads[0].history_only);
-        assert_eq!(data.header.threads[2].parent, Some((2, 2)));
+        assert_eq!(
+            data.header.threads[2].parent,
+            Some((data.header.threads[1].id, 2))
+        );
         assert_eq!(&data.entries[1].entry.id, at);
         assert!(!data.entries.iter().any(|e| e.entry.id == deleted));
         target.import_jsonl(&file).unwrap();
@@ -759,11 +795,59 @@ mod tests {
         let again = target
             .export_jsonl(&id, &root.path().join("again"))
             .unwrap();
-        assert_eq!(fs::read(again).unwrap(), fs::read(file).unwrap());
+        assert_eq!(fs::read(again).unwrap(), fs::read(&file).unwrap());
+
+        // Versions 1 and 2 used local names, including retained ancestors.
+        let mut legacy: serde_json::Value = serde_json::from_slice(
+            fs::read(&file)
+                .unwrap()
+                .split(|b| *b == b'\n')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        legacy.as_object_mut().unwrap().remove("session");
+        legacy["version"] = 2.into();
+        let rename = |id: ExportId| {
+            let at = data.header.threads.iter().position(|t| t.id == id).unwrap();
+            serde_json::Value::from(at + 1)
+        };
+        for (old, thread) in legacy["threads"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&data.header.threads)
+        {
+            old["id"] = rename(thread.id);
+            if let Some((parent, _)) = thread.parent {
+                old["parent"][0] = rename(parent);
+            }
+        }
+        let mut bytes = format!("{legacy}\n");
+        for entry in &data.entries {
+            let mut record = serde_json::to_value(entry).unwrap();
+            record["thread"] = rename(entry.thread);
+            bytes.push_str(&format!("{record}\n"));
+        }
+        fs::write(&file, bytes).unwrap();
+        let old = project("v2");
+        old.import_jsonl(&file).unwrap();
+        assert_eq!(old.branches(&id).unwrap().len(), 2);
+        assert!(
+            old.user_threads(&id)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|thread| !data
+                    .header
+                    .threads
+                    .iter()
+                    .any(|t| t.id == ExportId::Thread(*thread)))
+        );
 
         data.header.version = 1;
         assert!(data.validate().is_err());
-        data.header.version = 2;
+        data.header.version = 3;
         data.header.threads[2].history_only = true;
         assert!(data.validate().is_err(), "orphaned retained thread");
     }

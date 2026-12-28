@@ -45,7 +45,7 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     let root = tempfile::tempdir().unwrap();
     let project = |name: &str| {
         ProjectSessions::for_project(
-            root.path().join("sessions.sqlite3"),
+            root.path().join(name).join("sessions.sqlite3"),
             root.path().join(name),
             name.to_owned(),
         )

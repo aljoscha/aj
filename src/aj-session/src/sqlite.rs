@@ -709,7 +709,7 @@ impl SqliteStore {
         &self,
         id: &str,
     ) -> Result<crate::jsonl::Interchange, SqliteError> {
-        use crate::jsonl::{ExportThread, Header, Interchange, OwnedEntry};
+        use crate::jsonl::{ExportId, ExportThread, Header, Interchange, OwnedEntry};
         let _snapshot = self.connection.unchecked_transaction()?;
         let session = self
             .session(id)?
@@ -726,23 +726,15 @@ impl SqliteStore {
         )?;
         let mut threads = Vec::new();
         let rows = self.threads(id)?;
-        let local: std::collections::HashMap<_, _> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                (
-                    row.id,
-                    i64::try_from(index).expect("thread count fits SQLite") + 1,
-                )
-            })
-            .collect();
         for row in rows {
             let (kind, agent) = thread_kind(row.owner);
             threads.push(ExportThread {
-                id: local[&row.id],
+                id: ExportId::Thread(row.id),
                 kind: kind.into(),
                 agent,
-                parent: row.parent.map(|(parent, at)| (local[&parent], at)),
+                parent: row
+                    .parent
+                    .map(|(parent, at)| (ExportId::Thread(parent), at)),
                 tag: row.tag,
                 archived: row.archived,
                 history_only: row.history_only,
@@ -759,7 +751,7 @@ impl SqliteStore {
         self.timeline.order_for_export(&mut ordered)?;
         for (cursor, thread, entry) in ordered {
             entries.push(OwnedEntry {
-                thread: local[&thread],
+                thread: ExportId::Thread(thread),
                 entry,
             });
             if let Some(position) = positions.get_mut(&cursor) {
@@ -775,7 +767,8 @@ impl SqliteStore {
         Ok(Interchange {
             header: Header {
                 format: "aj-session".into(),
-                version: Interchange::version(&threads),
+                version: 3,
+                session: Some(id.to_owned()),
                 entry_count: entries.len(),
                 annotations,
                 threads,
@@ -859,6 +852,18 @@ impl SqliteStore {
             legacy_source,
         )?;
         let session = tx.last_insert_rowid();
+        // A v3 export may not duplicate history anywhere in this store.
+        // Check under the same write lock as insertion. The newly inserted
+        // session row is not a collision, but a matching sibling project is.
+        if data.header.version == 3
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE name=?1 AND id<>?2)",
+                params![id, session],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(SqliteError::SessionExists(id.into()));
+        }
         let mut remap = std::collections::HashMap::new();
         // Allocate threads in header order, including empty ones. Their
         // parent links are needed for agent clocks. Replace file offsets
@@ -866,7 +871,19 @@ impl SqliteStore {
         for thread in &data.header.threads {
             let parent = thread.parent.map(|(parent, _)| remap[&parent]);
             let at = thread.parent.map(|(_, at)| integer(at)).transpose()?;
-            let new_id = ThreadId::now_v7();
+            let new_id = match thread.id {
+                crate::jsonl::ExportId::Local(_) => ThreadId::now_v7(),
+                crate::jsonl::ExportId::Thread(id) => {
+                    if tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err(SqliteError::Invalid(format!("thread {id} already exists")));
+                    }
+                    id
+                }
+            };
             tx.execute(
                 "INSERT INTO threads (id, ordinal, session, kind, agent, parent, forked_at, last_seq, label, archived, history_only)
                  VALUES (?9, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?1), ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
@@ -880,9 +897,19 @@ impl SqliteStore {
             updated_at,
         };
         {
+            let mut existing =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE entry_id=?1)")?;
             let mut statement = tx.prepare_cached(INSERT_ENTRY)?;
             for (position, owned) in (1_u64..).zip(&data.entries) {
                 let entry = &owned.entry;
+                if data.header.version == 3
+                    && existing.query_row([&entry.id], |r| r.get::<_, bool>(0))?
+                {
+                    return Err(SqliteError::Invalid(format!(
+                        "entry {} already exists",
+                        entry.id
+                    )));
+                }
                 let thread = remap[&owned.thread];
                 let seq = advance(&tx, thread, updated_at)?;
                 let text = serde_json::to_string(entry)?;
