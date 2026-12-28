@@ -1110,7 +1110,9 @@ fn merge(hosts: &BTreeMap<HostAddress, Enrollment>) -> MergedDirectory {
             rows.push((host_id, row, enrollment.connected));
         }
     }
-    rows.sort_by(|left, right| right.1.id.cmp(&left.1.id).then_with(|| left.0.cmp(right.0)));
+    rows.sort_by(|left, right| {
+        aj_session::newest_session_first(&left.1.id, &right.1.id).then_with(|| left.0.cmp(right.0))
+    });
     enrolled.sort_by(|left, right| {
         left.id
             .cmp(&right.id)

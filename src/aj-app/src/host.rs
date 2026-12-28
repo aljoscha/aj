@@ -1899,10 +1899,8 @@ impl SessionHost {
             }
             summaries.insert(id.to_owned(), summary);
         }
-        // Latest first: session ids are minted as timestamps, so their
-        // descending order is chronological.
         let mut sessions: Vec<SessionSummary> = summaries.into_values().collect();
-        sessions.sort_by(|left, right| right.id.cmp(&left.id));
+        sessions.sort_by(|left, right| aj_session::newest_session_first(&left.id, &right.id));
         // No hosts: a plain host serves one working directory, and the field
         // is a gateway's.
         SessionList {

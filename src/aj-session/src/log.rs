@@ -2787,11 +2787,7 @@ impl SessionLog {
             fs::create_dir_all(sessions_dir)?;
         }
 
-        // Session id: millisecond-resolution timestamp. If a collision
-        // somehow occurs within the same millisecond we retry with `_N`
-        // suffixes.
-        let base = Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f").to_string();
-        let session_id = Self::mint_session_id(sessions_dir, &base)?;
+        let session_id = Self::mint_session_id(sessions_dir, uuid::Uuid::now_v7())?;
         let writer = StoreHandle {
             session_id: session_id.clone(),
             store: None,
@@ -2832,43 +2828,22 @@ impl SessionLog {
         }
     }
 
-    fn mint_session_id(sessions_dir: &std::path::Path, base: &str) -> Result<String, SessionError> {
-        // The reservation has to be an atomic filesystem operation. A
-        // plain existence check cannot see a competing `create`, because
-        // `create` writes nothing: the session appears only on the first
-        // entry that starts the session, so two processes minting in the same
-        // millisecond would both find the id free and then share one
-        // session. Claiming the id by `create_new` on its lock-file path
-        // is atomic, and it composes with the later lock:
-        // [`SessionLock::try_acquire`] opens that path with `create(true)`,
-        // so the claim file it finds is the one this minted. An abandoned
-        // claim leaves an empty lock file and nothing else. A session file
-        // under the id that was never imported is a session too.
-        let take = |stem: &str| -> Result<Option<String>, SessionError> {
-            if crate::legacy::takes_id(sessions_dir, stem) {
-                return Ok(None);
+    fn mint_session_id(
+        sessions_dir: &std::path::Path,
+        mut candidate: uuid::Uuid,
+    ) -> Result<String, SessionError> {
+        // Reserve even a draft atomically. The writer will acquire this same lock file.
+        loop {
+            let id = candidate.to_string();
+            if !crate::legacy::takes_id(sessions_dir, &id) {
+                match crate::lock::claim_session_id(sessions_dir, &id) {
+                    Ok(()) => return Ok(id),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(SessionError::Io(err)),
+                }
             }
-            match crate::lock::claim_session_id(sessions_dir, stem) {
-                Ok(()) => Ok(Some(stem.to_string())),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-                Err(err) => Err(SessionError::Io(err)),
-            }
-        };
-        if let Some(minted) = take(base)? {
-            return Ok(minted);
+            candidate = uuid::Uuid::now_v7();
         }
-        for n in 1..1000 {
-            if let Some(minted) = take(&format!("{base}_{n}"))? {
-                return Ok(minted);
-            }
-        }
-        // 1000 collisions in one millisecond is effectively impossible in
-        // a single-writer setup; surface as an IO-shaped error via the
-        // existing `Io` variant rather than a bespoke one.
-        Err(SessionError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("could not mint a unique session filename near {base}"),
-        )))
     }
 
     /// Open an existing session for append. The caller holds the session's
@@ -4124,19 +4099,9 @@ impl SessionLog {
         self.writer().ensure_writable()
     }
 
-    /// Mint a fresh entry id: a random 128-bit value as 32 hex digits.
-    ///
-    /// Ids are random rather than a per-process counter, so a later host
-    /// of the session practically can't mint an id an earlier one used. A
-    /// collision is possible at ~1/2^128 per mint, and the store refuses
-    /// an id the session holds.
-    ///
-    /// The 32-hex format matches the ids `AgentMessage` mints for itself,
-    /// so all ids written by current code are uniform. An imported
-    /// session may hold older 8-hex ids, which are kept as they are.
     fn mint_id(&self) -> EntryId {
         loop {
-            let id = format!("{:032x}", rand::random::<u128>());
+            let id = uuid::Uuid::now_v7().to_string();
             if self.drafted(&id).is_none() {
                 return id;
             }
@@ -6198,11 +6163,6 @@ mod tests {
         );
     }
 
-    /// `create` has to reserve its id with an atomic filesystem
-    /// operation. A session is not stored until its first substantive
-    /// entry, so an existence check cannot see a competing create, and
-    /// two sessions minted in the same millisecond would otherwise share
-    /// one id.
     #[test]
     fn create_mints_distinct_ids_and_claims_them_on_disk() {
         let dir = fresh_sessions_dir();
@@ -6241,10 +6201,10 @@ mod tests {
         let first = SessionLog::create(&persistence).expect("create log");
 
         let claimed = first.session_id().to_string();
-        let minted = SessionLog::mint_session_id(dir.path(), &claimed)
+        let minted = SessionLog::mint_session_id(dir.path(), claimed.parse().unwrap())
             .expect("minting near a claimed base succeeds");
         assert_ne!(minted, claimed, "the claimed id is refused");
-        assert_eq!(minted, format!("{claimed}_1"), "and the next one is taken");
+        assert_eq!(uuid::Uuid::parse_str(&minted).unwrap().get_version_num(), 7);
     }
 
     #[test]

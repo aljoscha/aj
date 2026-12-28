@@ -546,10 +546,16 @@ fn focused_id(rows: &[SidebarRow]) -> Option<(&str, Option<i64>)> {
         .map(|row| (row.id.as_str(), row.thread))
 }
 
+fn newest_first(left: &&SessionSummary, right: &&SessionSummary) -> std::cmp::Ordering {
+    aj_session::newest_session_first(
+        session_label_source(&left.id, left.host.as_deref()),
+        session_label_source(&right.id, right.host.as_deref()),
+    )
+}
+
 /// Build the display rows from the peer's directory.
 ///
-/// Ordered by id descending, which is a stable key and, on the ids the app
-/// mints, puts the newest session at the top of its group. Nothing here reads
+/// Ordered by creation time, newest first within each group. Nothing here reads
 /// activity: a row that moved out from under the pointer between the look and
 /// the click is a row the user cannot hit, so the strip holds still and lets
 /// the glyphs carry what changed (see the module doc). The
@@ -571,7 +577,7 @@ pub(crate) fn rows_for_display(
     reveal_archived: bool,
 ) -> Vec<SidebarRow> {
     let mut ordered: Vec<&SessionSummary> = rows.iter().collect();
-    ordered.sort_by(|l, r| r.id.cmp(&l.id));
+    ordered.sort_by(newest_first);
     ordered
         .into_iter()
         .map(|row| SidebarRow {
@@ -597,7 +603,7 @@ pub(crate) fn rows_for_threads(
     reveal_archived: bool,
 ) -> Vec<SidebarRow> {
     let mut sessions: Vec<_> = directory.rows().iter().collect();
-    sessions.sort_by(|left, right| right.id.cmp(&left.id));
+    sessions.sort_by(newest_first);
     let focused = directory.focused_address();
     let mut rows = Vec::new();
     for session in sessions {
@@ -1234,10 +1240,9 @@ pub(crate) fn session_label_source<'a>(id: &'a str, host: Option<&str>) -> &'a s
 
 /// The visible part of a session id: its time of day.
 ///
-/// Minted ids are `YYYY-MM-DD-HH-MM-SS-mmm`, and the date is the same for
-/// every session the user is likely to be juggling, so the leading date earns
-/// none of the width it costs. An id in any other shape (a hand-renamed file)
-/// is shown from its tail, where what distinguishes such a name usually is.
+/// Show the UTC creation time for both UUIDv7 and legacy timestamp ids.
+/// An id without a time (a hand-renamed file) is shown from its tail,
+/// where what distinguishes such a name usually is.
 ///
 /// `cols` is a budget in display columns, not characters, so a label of wide
 /// graphemes cannot overflow its column and wrap. Wrapping would break the
@@ -1249,25 +1254,9 @@ pub(crate) fn session_label_source<'a>(id: &'a str, host: Option<&str>) -> &'a s
 /// for orientation, not identification, and the header carries the focused
 /// session's id in full.
 pub(crate) fn session_label(id: &str, cols: usize) -> String {
-    let label = minted_time(id).map_or_else(|| one_line(id), |time| time.join("-"));
+    let label = aj_session::session_created_at(id)
+        .map_or_else(|| one_line(id), |time| time.format("%H-%M-%S").to_string());
     tail_within_cols(&label, cols).to_string()
-}
-
-/// The hour, minute and second a minted `YYYY-MM-DD-HH-MM-SS-mmm` id carries.
-///
-/// `None` for an id in any other shape, which has no time in it to read. The
-/// shape is checked component by component rather than by counting dashes: a
-/// hand-named session can have as many, and slicing its middle out would show
-/// a fragment of a word.
-fn minted_time(id: &str) -> Option<[String; 3]> {
-    let cleaned = one_line(id);
-    let parts: Vec<&str> = cleaned.split('-').collect();
-    let minted = parts.len() == 7
-        && parts[0].len() == 4
-        && parts[..6]
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    minted.then(|| std::array::from_fn(|at| parts[3 + at].to_string()))
 }
 
 /// Display columns `text` occupies.
@@ -3618,6 +3607,18 @@ mod tests {
     /// mints (32 hexadecimal characters), so the assertions below are about a
     /// qualifier that really does swamp the field rather than a short stand-in.
     const HOST: &str = "c6b6667d8f73e75d168afe4f882b0b8b";
+
+    #[test]
+    fn uuidv7_keeps_the_time_and_tag_on_direct_and_gateway_rows() {
+        let id = "019fd7b5-3ec8-7b11-9e19-3ebae553af42";
+        let qualified = format!("{HOST}:{id}");
+        for session in [row(id), row(&qualified).host(HOST)] {
+            assert_eq!(
+                session.tag("storage-audit").build().label(22),
+                "15-33-27 storage-audit"
+            );
+        }
+    }
 
     /// A gateway addresses a session as `<host>:<session>`, and the label is
     /// about the session, so the qualifier is not part of what a row shows.

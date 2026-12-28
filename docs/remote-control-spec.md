@@ -253,9 +253,10 @@ The first list on connection is a baseline, not a completion event. The list
 reports only the latest result, not a stream of every completion.
 
 A session is addressed by an opaque string id. On a host this is the
-store's session id (the timestamp filename stem). A gateway namespaces
+store's session id (UUIDv7 for new sessions). A gateway namespaces
 ids as `<host_id>:<session_id>` and treats them as opaque in its own
-API. Clients never parse session ids.
+API. Clients may show the creation time encoded in a UUIDv7 or legacy
+timestamp ID but use the full address for requests.
 
 Opaque to clients does not mean unvalidated at the server. A host turns
 session ids into store filenames and a gateway turns them into upstream

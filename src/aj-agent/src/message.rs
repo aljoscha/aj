@@ -57,15 +57,10 @@ pub struct AgentMessage {
 }
 
 impl AgentMessage {
-    /// Wrap a wire [`Message`] as an [`AgentMessage`], minting a fresh id.
-    ///
-    /// This is the single choke point where message ids are minted: every
-    /// other constructor routes through here. The id is a 128-bit random
-    /// hex token, wide enough that collisions are negligible without a
-    /// central registry to check against.
+    /// Wrap a wire [`Message`] as an [`AgentMessage`], minting a fresh UUIDv7.
     pub fn wire(message: Message) -> Self {
         Self {
-            id: format!("{:032x}", rand::random::<u128>()),
+            id: uuid::Uuid::now_v7().to_string(),
             kind: AgentMessageKind::Wire(message),
         }
     }
@@ -90,7 +85,7 @@ impl AgentMessage {
     /// fresh id like [`AgentMessage::wire`].
     pub fn task_notification(notification: TaskNotification) -> Self {
         Self {
-            id: format!("{:032x}", rand::random::<u128>()),
+            id: uuid::Uuid::now_v7().to_string(),
             kind: AgentMessageKind::TaskNotification(notification),
         }
     }
@@ -99,7 +94,7 @@ impl AgentMessage {
     /// `message` is an assistant message with one tool call, or its tool result.
     pub fn tool_activity(cell_id: String, message: Message) -> Self {
         Self {
-            id: format!("{:032x}", rand::random::<u128>()),
+            id: uuid::Uuid::now_v7().to_string(),
             kind: AgentMessageKind::ToolActivity(ToolActivity {
                 tag: ToolActivityTag::ToolActivity,
                 cell_id,
@@ -116,7 +111,7 @@ impl AgentMessage {
     /// Host context with an optional transcript notice, separate from model input.
     pub fn internal_context_with_notice(text: String, notice: Option<String>) -> Self {
         Self {
-            id: format!("{:032x}", rand::random::<u128>()),
+            id: uuid::Uuid::now_v7().to_string(),
             kind: AgentMessageKind::InternalContext(InternalContext {
                 tag: ContextTag::InternalContext,
                 text,
@@ -441,8 +436,7 @@ mod tests {
         };
         let a = make();
         let b = make();
-        assert_eq!(a.id().len(), 32, "id is a 32-hex token");
-        assert!(!a.id().is_empty());
+        assert_eq!(uuid::Uuid::parse_str(a.id()).unwrap().get_version_num(), 7);
         assert_ne!(a.id(), b.id(), "each construction mints a fresh id");
     }
 

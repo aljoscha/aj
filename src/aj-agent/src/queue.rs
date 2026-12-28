@@ -56,7 +56,7 @@ impl PendingInput {
     /// A new input under a fresh id.
     pub fn new(content: Vec<UserContent>) -> Self {
         Self {
-            id: format!("{:032x}", rand::random::<u128>()),
+            id: uuid::Uuid::now_v7().to_string(),
             content,
         }
     }

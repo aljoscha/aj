@@ -253,7 +253,9 @@ fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
     if sessions.is_empty() {
         return Ok(vec!["No sessions found for this project.".to_string()]);
     }
-    sessions.sort_by(|left, right| right.metadata.session_id.cmp(&left.metadata.session_id));
+    sessions.sort_by(|left, right| {
+        aj_session::newest_session_first(&left.metadata.session_id, &right.metadata.session_id)
+    });
     Ok(sessions
         .iter()
         .map(|session| session_line(&session.metadata, session.archived))

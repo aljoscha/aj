@@ -18,16 +18,14 @@
 
 /// Longest session id the store accepts.
 ///
-/// Minted ids are 23 characters (`%Y-%m-%d-%H-%M-%S-%3f`) plus at most a
-/// `_999` collision suffix. The bound is generous next to that and still
-/// leaves room for a file extension under every filesystem's name limit.
+/// Leave room for legacy names and file extensions.
 const MAX_LEN: usize = 128;
 
 /// Whether `id` is a well-formed session id.
 ///
 /// The grammar is non-empty, at most [`MAX_LEN`] bytes, ASCII alphanumerics
 /// plus `-` and `_`. That admits every id [`SessionLog::create`] mints
-/// (a millisecond timestamp with an optional `_N` collision suffix) and rules
+/// (a canonical UUIDv7) and rules
 /// out path traversal categorically rather than by enumerating the sequences
 /// that would be dangerous: with no `.`, no `/` and no `\` in the alphabet,
 /// there is no `..`, no separator, and no second extension to smuggle.

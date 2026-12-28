@@ -471,8 +471,7 @@ impl ProjectSessions {
     pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
         let (mut sessions, stored) = self.files_and_stored()?;
         sessions.extend(stored.into_iter().map(|session| session.metadata));
-        // Ids are timestamps, so reverse-lexicographic is latest first.
-        sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
+        sessions.sort_by(|left, right| newest_session_first(&left.session_id, &right.session_id));
         Ok(sessions)
     }
 
@@ -878,19 +877,24 @@ impl PreviewAccumulator {
     }
 }
 
-/// Parse a session id minted by [`crate::log::SessionLog::create`]
-/// back into the UTC instant it represents.
-///
-/// The mint format is `%Y-%m-%d-%H-%M-%S-%3f` with an optional
-/// `_<N>` collision suffix appended when two `create`s land in the
-/// same millisecond. This parser strips the suffix and reads the
-/// stem against the same `chrono` format string the minter uses, so
-/// the round-trip is exact.
-///
-/// Returns `None` for any stem that doesn't conform, such as
-/// hand-renamed files or future format changes. The caller
-/// falls back to file mtime in that case so the row still renders.
-pub(crate) fn parse_session_id_created_at(session_id: &str) -> Option<DateTime<Utc>> {
+/// Order mixed UUIDv7 and legacy directories by creation time, newest first.
+/// Untimed names follow dated sessions. IDs break ties without reading activity.
+pub fn newest_session_first(left: &str, right: &str) -> std::cmp::Ordering {
+    parse_session_id_created_at(right)
+        .cmp(&parse_session_id_created_at(left))
+        .then_with(|| right.cmp(left))
+}
+
+/// UTC creation time encoded by a UUIDv7 or a legacy timestamp session ID.
+/// Hand-named imports may carry no time at all.
+pub fn parse_session_id_created_at(session_id: &str) -> Option<DateTime<Utc>> {
+    if let Ok(id) = uuid::Uuid::parse_str(session_id) {
+        if id.get_version_num() != 7 {
+            return None;
+        }
+        let (seconds, nanos) = id.get_timestamp()?.to_unix();
+        return DateTime::from_timestamp(seconds.try_into().ok()?, nanos);
+    }
     // Strip a trailing `_<digits>` collision suffix. The mint side
     // never embeds an underscore in the timestamp portion so an
     // underscore unambiguously marks the suffix boundary; we still
@@ -1929,6 +1933,16 @@ mod tests {
         let p = preview_of(&persistence, log.session_id());
         assert!(p.first_user_message.is_none());
         assert_eq!(p.message_count, 1);
+    }
+
+    #[test]
+    fn uuid_and_legacy_sessions_share_one_creation_order() {
+        let older = "2026-01-01-00-00-00-000";
+        let newer = "019fd7b5-3ec8-7b11-9e19-3ebae553af42";
+        let newest = "2027-01-01-00-00-00-000";
+        let mut ids = [older, newer, newest];
+        ids.sort_by(|a, b| super::newest_session_first(a, b));
+        assert_eq!(ids, [newest, newer, older]);
     }
 
     #[test]

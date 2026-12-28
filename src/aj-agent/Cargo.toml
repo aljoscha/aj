@@ -16,6 +16,7 @@ codex-code-mode-runtime = { path = "../../vendor/codex-code-mode/code-mode-runti
 chrono = { workspace = true, features = ["serde"] }
 futures = { workspace = true }
 rand = { workspace = true }
+uuid = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

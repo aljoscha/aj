@@ -6,6 +6,11 @@ are stored and what an operator needs to know.
 Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`, scoped by
 project. Listings, previews and resume see the current project only.
 
+New sessions and entries use canonical UUIDv7 strings. A pending input or
+message carries the ID of the entry it becomes. Provider response IDs are
+separate. UUID timestamps give new sessions their UTC sidebar time. Neither
+timestamps nor UUID order determine conversation history.
+
 ## JSONL import and export
 
 JSONL is the import and export format. A JSONL session under
