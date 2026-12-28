@@ -318,6 +318,14 @@ impl SessionDirectory {
         &self.rows
     }
 
+    /// Sessions in each host's startup project plus any the client has
+    /// explicitly attached. Keep the complete directory for ID resolution.
+    pub fn project_rows(&self) -> impl Iterator<Item = &SessionSummary> {
+        self.rows
+            .iter()
+            .filter(|row| !row.other_project || self.is_attached(&row.id))
+    }
+
     /// The hosts from the last `list` frame, empty against a plain host.
     ///
     /// A gateway names every host it has enrolled, the ones it holds no rows
@@ -327,20 +335,20 @@ impl SessionDirectory {
         &self.hosts
     }
 
-    /// The focused session's host working directory, when the peer publishes
-    /// one.
-    ///
-    /// A plain host publishes no host rows and a gateway groups each session by
-    /// [`SessionSummary::host`]. Joining those two fields here keeps callers
-    /// from parsing opaque session ids or maintaining another host map. `None`
-    /// also covers an older gateway whose host row has no directory field.
+    /// A runtime's execution directory takes priority over its gateway
+    /// host's default. No directory is inferred from a session ID.
     pub fn focused_working_directory(&self) -> Option<&std::path::Path> {
-        let host = self
-            .rows
-            .iter()
-            .find(|row| row.id == self.focused())?
-            .host
-            .as_deref()?;
+        let row = self.rows.iter().find(|row| row.id == self.focused())?;
+        if let Some(address) = self.focused_address()
+            && let Some(path) = row
+                .threads
+                .iter()
+                .find(|t| t.id == address.thread)
+                .and_then(|t| t.working_directory.as_deref())
+        {
+            return Some(path);
+        }
+        let host = row.host.as_deref()?;
         self.hosts
             .iter()
             .find(|candidate| candidate.id.as_deref() == Some(host))?
@@ -1030,6 +1038,7 @@ mod tests {
     /// is derived from positions, so no test here may turn on the stamp.
     fn row(id: &str, working: bool, last_seq: u64) -> SessionSummary {
         SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: id.to_string(),
             live: true,
@@ -1151,6 +1160,7 @@ mod tests {
             thread: aj_session::ThreadId::from_u128(11),
         };
         let thread = ThreadSummary {
+            working_directory: None,
             id: address.thread,
             parent: None,
             tag: None,
@@ -1299,6 +1309,7 @@ mod tests {
             .sent(),
         };
         let summary = |id| ThreadSummary {
+            working_directory: None,
             id,
             parent: None,
             tag: None,
@@ -1381,6 +1392,7 @@ mod tests {
     fn sibling_activity_does_not_mark_the_other_branch_unseen() {
         let (mut directory, a, b) = two_branches();
         let thread = |id, last_seq| ThreadSummary {
+            working_directory: None,
             id,
             parent: None,
             tag: None,

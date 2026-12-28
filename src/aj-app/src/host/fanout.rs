@@ -883,6 +883,7 @@ mod tests {
             .unwrap();
         let log = Arc::new(tokio::sync::Mutex::new(log));
         let owner = SessionResources {
+            owner: store.clone(),
             journal: Journal::new(Arc::clone(&log)),
             log,
             sub_agent_ids: aj_agent::SubAgentIds::new(0),
@@ -1206,6 +1207,7 @@ mod tests {
     /// One directory row, enough to tell two payloads apart.
     fn directory(last_seq: u64) -> Vec<SessionSummary> {
         vec![SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: SESSION.to_string(),
             live: true,

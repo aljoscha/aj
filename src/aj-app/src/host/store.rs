@@ -40,6 +40,7 @@ use chrono::{DateTime, Utc};
 /// a position seen in a list is never a cursor.
 #[derive(Clone)]
 pub(crate) struct ColdSession {
+    pub(crate) other_project: bool,
     pub(crate) threads: Vec<aj_wire::ThreadSummary>,
     pub(crate) id: String,
     pub(crate) last_activity: DateTime<Utc>,
@@ -62,6 +63,7 @@ pub(crate) struct ColdSessions {
 
 /// What the host holds of one session.
 struct Row {
+    other_project: bool,
     threads: Vec<aj_wire::ThreadSummary>,
     last_activity: DateTime<Utc>,
     tag: Option<String>,
@@ -87,6 +89,7 @@ impl ColdSessions {
         let rows = self.cache();
         rows.iter()
             .map(|(id, row)| ColdSession {
+                other_project: row.other_project,
                 threads: row.threads.clone(),
                 id: id.clone(),
                 last_activity: row.last_activity,
@@ -123,38 +126,37 @@ impl ColdSessions {
     pub(crate) fn enumerate(&self) -> Result<(), SessionError> {
         let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
         self.listings.fetch_add(1, Ordering::Relaxed);
-        let mut directory: std::collections::HashMap<String, Vec<aj_wire::ThreadSummary>> =
-            std::collections::HashMap::new();
-        for (session, thread) in self.store.branch_directory()? {
-            directory
-                .entry(session)
-                .or_default()
-                .push(aj_wire::ThreadSummary {
-                    id: thread.id,
-                    parent: thread.parent,
-                    tag: thread.tag,
-                    archived: thread.archived,
-                    live: false,
-                    working: false,
-                    last_turn: None,
-                    interrupted: thread.has_open_turn,
-                    last_seq: None,
-                    last_activity: thread.last_activity,
-                });
-        }
-        let rows = self.store.listing()?.into_iter().map(|session| {
-            let threads = directory
-                .remove(&session.metadata.session_id)
-                .unwrap_or_default();
-            let row = Row {
-                threads,
-                last_activity: session.metadata.modified_at,
-                tag: session.tag,
-                archived: session.archived,
-            };
-            Ok::<_, SessionError>((session.metadata.session_id, row))
-        });
-        *self.cache() = rows.collect::<Result<_, _>>()?;
+        let rows = self
+            .store
+            .host_listing()?
+            .into_iter()
+            .map(|(project, session, threads)| {
+                let threads = threads
+                    .into_iter()
+                    .map(|thread| aj_wire::ThreadSummary {
+                        working_directory: None,
+                        id: thread.id,
+                        parent: thread.parent,
+                        tag: thread.tag,
+                        archived: thread.archived,
+                        live: false,
+                        working: false,
+                        last_turn: None,
+                        interrupted: thread.has_open_turn,
+                        last_seq: None,
+                        last_activity: thread.last_activity,
+                    })
+                    .collect();
+                let row = Row {
+                    other_project: project != self.store.project_id(),
+                    threads,
+                    last_activity: session.metadata.modified_at,
+                    tag: session.tag,
+                    archived: session.archived,
+                };
+                (session.metadata.session_id, row)
+            });
+        *self.cache() = rows.collect();
         Ok(())
     }
 
@@ -187,7 +189,7 @@ impl ColdSessions {
     /// every session appear to have vanished.
     pub(crate) fn contains(&self, id: &str) -> Result<bool, SessionError> {
         self.membership_lookups.fetch_add(1, Ordering::Relaxed);
-        Ok(self.store.session_metadata(id)?.is_some())
+        Ok(self.store.owning_project(id)?.is_some())
     }
 
     fn cache(&self) -> MutexGuard<'_, HashMap<String, Row>> {

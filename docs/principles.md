@@ -83,7 +83,10 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
    takes the local destination directory. A missing directory stops execution
    rather than sending work to a different project.
 
-9. **One host per session.** Several hosts may share the store.
+9. **One host per session.** Several hosts may share the store. A host
+   serves every project in its store. Its launch directory sets the defaults
+   for creation and browsing, not the scope of an explicit address. Settings
+   and tools follow the addressed thread's directory.
 
 ## Cost
 

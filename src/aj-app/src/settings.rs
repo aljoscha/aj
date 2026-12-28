@@ -270,6 +270,16 @@ pub fn edit_config(
     }
 }
 
+/// All project overlays in a host serialize writes through one lock. A
+/// user edit must update every live overlay before the next edit starts.
+#[derive(Default)]
+pub struct ConfigWrites {
+    views: Vec<(
+        std::sync::Weak<Mutex<ConfigLayers>>,
+        std::sync::Weak<Mutex<Config>>,
+    )>,
+}
+
 /// The two config-file layers a frontend can edit.
 ///
 /// The effective [`Config`] a running session reads is held separately
@@ -285,10 +295,43 @@ pub struct ConfigLayers {
     /// not inside a git repository (project editing is unavailable).
     pub project_path: Option<PathBuf>,
     /// Serializes complete edits without holding the snapshot lock during I/O.
-    pub writes: Arc<Mutex<()>>,
+    pub writes: Arc<Mutex<ConfigWrites>>,
 }
 
 impl ConfigLayers {
+    /// Register the launch view and each additional project under the same
+    /// write lock. Holding only weak views avoids a cycle through the layers.
+    pub(crate) fn for_project(
+        base: &Arc<Mutex<Self>>,
+        effective: &Arc<Mutex<Config>>,
+        project: ConfigLayer,
+        project_path: Option<PathBuf>,
+    ) -> (Arc<Mutex<Self>>, Arc<Mutex<Config>>) {
+        let writes = Arc::clone(&base.lock().expect("config layers mutex poisoned").writes);
+        let mut registry = writes.lock().expect("config write mutex poisoned");
+        if registry.views.is_empty() {
+            registry
+                .views
+                .push((Arc::downgrade(base), Arc::downgrade(effective)));
+        }
+        let layers = Self {
+            user: base
+                .lock()
+                .expect("config layers mutex poisoned")
+                .user
+                .clone(),
+            project,
+            project_path,
+            writes: Arc::clone(&writes),
+        };
+        let config = Arc::new(Mutex::new(layers.effective()));
+        let layers = Arc::new(Mutex::new(layers));
+        registry
+            .views
+            .push((Arc::downgrade(&layers), Arc::downgrade(&config)));
+        (layers, config)
+    }
+
     /// The effective config: the project layer overlaid on the user
     /// layer. A frontend sets its live config to this value.
     pub fn effective(&self) -> Config {
@@ -363,7 +406,7 @@ fn update_user(
     write: impl FnOnce(&Config) -> Result<Config, aj_conf::ConfigError>,
 ) -> Option<String> {
     let writes = Arc::clone(&layers.lock().expect("config layers mutex poisoned").writes);
-    let _write = writes.lock().expect("config write mutex poisoned");
+    let registry = writes.lock().expect("config write mutex poisoned");
     let baseline = layers
         .lock()
         .expect("config layers mutex poisoned")
@@ -373,9 +416,20 @@ fn update_user(
         Ok(updated) => updated,
         Err(err) => return Some(format!("(couldn't save to config.toml: {err})")),
     };
-    let mut layers = layers.lock().expect("config layers mutex poisoned");
-    layers.user = updated;
-    *effective.lock().expect("config mutex poisoned") = layers.effective();
+    let publish = |layers: &Mutex<ConfigLayers>, effective: &Mutex<Config>| {
+        let mut layers = layers.lock().expect("config layers mutex poisoned");
+        layers.user = updated.clone();
+        *effective.lock().expect("config mutex poisoned") = layers.effective();
+    };
+    if registry.views.is_empty() {
+        publish(layers, effective);
+    } else {
+        for (layers, effective) in &registry.views {
+            if let (Some(layers), Some(effective)) = (layers.upgrade(), effective.upgrade()) {
+                publish(&layers, &effective);
+            }
+        }
+    }
     None
 }
 

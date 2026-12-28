@@ -171,13 +171,12 @@ async fn resolve_session(
                 .context("could not read the host's session list")?;
             // Most recently modified, with the id as the tie-break: ids are
             // minted as timestamps, so the higher one is the younger session.
-            // An archived session is one its user is done with, and this is
-            // the one thread that picks a session nobody named, so those rows
-            // are passed over.
+            // Only an explicit address can select an archived session
+            // or one outside its host's startup project.
             let latest = list
                 .sessions
                 .iter()
-                .filter(|summary| !summary.archived)
+                .filter(|summary| !summary.other_project && !summary.archived)
                 .max_by_key(|summary| (summary.last_activity, summary.id.clone()))
                 .map(|summary| summary.id.clone());
             latest.map(|session| (session, None, false)).ok_or_else(|| {
@@ -881,6 +880,50 @@ mod tests {
             "connect did not record exactly one initial environment map"
         );
         drop(log);
+        peer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bare_connect_skips_other_projects_but_an_explicit_suffix_reaches_them() {
+        use aj_agent::{events::AgentId, message::AgentMessage};
+        use aj_models::types::{Message, UserMessage};
+        use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+
+        let peer = Peer::start().await;
+        let root = peer._dir.path();
+        let other = ProjectSessions::for_project(
+            root.join("sessions/sessions.sqlite3"),
+            root.join("other"),
+            "other".into(),
+        )
+        .with_working_directory(root.to_owned());
+        let mut log = SessionLog::create(&other).unwrap();
+        log.append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text("outside"))),
+            },
+        )
+        .unwrap();
+        let session = log.session_id().to_owned();
+        let thread = log.current_branch_id().unwrap();
+        drop(log);
+
+        assert!(peer.row(&session).await.other_project);
+        let refused = peer
+            .try_dial(&[])
+            .await
+            .err()
+            .expect("nothing local to resume");
+        assert!(
+            refused.to_string().contains("no sessions to resume"),
+            "{refused:#}"
+        );
+        let explicit = peer.dial(&[&thread.simple().to_string()[24..]]).await;
+        assert_eq!(explicit.session, session);
+        assert_eq!(explicit.thread, Some(thread));
+        let local = peer.create().await;
+        assert_eq!(peer.dial(&[]).await.session, local);
         peer.shutdown().await;
     }
 

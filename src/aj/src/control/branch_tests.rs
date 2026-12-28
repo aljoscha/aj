@@ -17,7 +17,8 @@ fn cli_thread_targets_refuse_ambiguous_suffixes_and_host_copies() {
         }))
         .unwrap()
     };
-    let rows = [row("east", a), row("west", b)];
+    let mut rows = [row("east", a), row("west", b)];
+    rows[1].other_project = true;
     assert_eq!(
         resolve_target(&rows, "east:session").unwrap(),
         ("east:session".into(), None)

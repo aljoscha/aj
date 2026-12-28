@@ -909,7 +909,10 @@ impl SqliteStore {
         updated_at: DateTime<Utc>,
         legacy_source: Option<&str>,
     ) -> Result<(), SqliteError> {
-        let directory = self.import_directory()?;
+        let directory = legacy_source
+            .is_none()
+            .then(|| self.import_directory())
+            .transpose()?;
         let tx = self.begin_import(
             id,
             data.header.annotations.archived,
@@ -995,10 +998,12 @@ impl SqliteStore {
             }
         }
 
-        tx.execute(
-            "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
-            params![directory.as_os_str().as_bytes(), session],
-        )?;
+        if let Some(path) = directory {
+            tx.execute(
+                "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
+                params![path.as_os_str().as_bytes(), session],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1021,7 +1026,10 @@ impl SqliteStore {
     ) -> Result<(), SqliteError> {
         validate_tag(annotations.tag.as_deref())?;
         let stored = serialize(entries)?;
-        let directory = self.import_directory()?;
+        let directory = legacy_source
+            .is_none()
+            .then(|| self.import_directory())
+            .transpose()?;
         let tx = self.begin_import(session_id, annotations.archived, updated_at, legacy_source)?;
         let session = key(session_id)?;
         import_entries(&tx, session, session_id, entries, &stored, updated_at)?;
@@ -1046,10 +1054,12 @@ impl SqliteStore {
             "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 AND kind = 'main' ORDER BY ordinal LIMIT 1)",
             params![session, annotations.tag],
         )?;
-        tx.execute(
-            "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
-            params![directory.as_os_str().as_bytes(), session],
-        )?;
+        if let Some(path) = directory {
+            tx.execute(
+                "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
+                params![path.as_os_str().as_bytes(), session],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1161,6 +1171,41 @@ impl SqliteStore {
             let (metadata, annotations) = row?;
             validate_tag(annotations.tag.as_deref())?;
             sessions.push((metadata, annotations));
+        }
+        Ok(sessions)
+    }
+
+    pub(crate) fn session_project(&self, session: Uuid) -> Result<Option<String>, SqliteError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT project FROM sessions WHERE id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn host_listing(&self) -> Result<Vec<crate::HostListingRow>, SqliteError> {
+        let _snapshot = self.snapshot()?;
+        let mut directory = std::collections::HashMap::<String, Vec<crate::ThreadSummary>>::new();
+        for (session, thread) in self.directory(None, None)? {
+            directory.entry(session).or_default().push(thread);
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id,last_seq,updated_at,project,archived FROM session_activity",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (_, m) = metadata_row(row)?;
+            let threads = directory.remove(&m.id).unwrap_or_default();
+            let listing = crate::SessionListing {
+                tag: threads.first().and_then(|thread| thread.tag.clone()),
+                metadata: crate::SessionMetadata::new(m.id, m.updated_at, m.last_seq),
+                archived: row.get(4)?,
+            };
+            sessions.push((row.get(3)?, listing, threads));
         }
         Ok(sessions)
     }
@@ -1277,15 +1322,36 @@ impl SqliteStore {
         &self,
         session_id: Option<&str>,
     ) -> Result<Vec<(String, crate::ThreadSummary)>, SqliteError> {
-        let mut stmt = self.connection.prepare_cached(
+        self.directory(Some(&self.project_id), session_id)
+    }
+
+    fn directory(
+        &self,
+        project: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<(String, crate::ThreadSummary)>, SqliteError> {
+        // A nullable OR predicate would turn one workspace or session into a
+        // full directory scan. Keep the two filtered forms indexable.
+        let scope = match (project, session_id) {
+            (Some(_), Some(_)) => "s.project = ?1 AND s.id = ?2 AND",
+            (Some(_), None) => "s.project = ?1 AND",
+            (None, _) => "",
+        };
+        // A LEFT JOIN on the activity entry makes SQLite read its JSON
+        // despite the expression index. Scalar subqueries use the indexed
+        // timestamps for both the tip and the root fallback.
+        let mut stmt = self.connection.prepare_cached(&format!(
             "WITH child_activity AS (
                  SELECT parent, id AS child_id, MAX(last_seq) AS tip, SUM(turn = 'working') > 0 AS working FROM threads
-                 WHERE kind = 'sub' AND session IN (SELECT id FROM sessions WHERE project = ?1 AND (?2 IS NULL OR id = ?2)) GROUP BY parent
+                 WHERE kind = 'sub' AND session IN (SELECT s.id FROM sessions s WHERE {scope} TRUE) GROUP BY parent
              )
              SELECT th.id, th.parent, th.forked_at, head.entry_id,
                     th.label, th.archived, MAX(th.last_seq, COALESCE(child.tip, 0)),
-                    COALESCE(CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END,
-                        (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first
+                    COALESCE((SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
+                               FROM entries e INDEXED BY entries_directory
+                               WHERE e.thread = CASE WHEN child.tip > th.last_seq THEN child.child_id WHEN th.last_seq = 0 THEN th.parent ELSE th.id END
+                                 AND e.seq = CASE WHEN child.tip > th.last_seq THEN child.tip WHEN th.last_seq=0 THEN th.forked_at ELSE th.last_seq END),
+                        (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first INDEXED BY entries_directory
                          WHERE first.thread = (SELECT id FROM threads WHERE session=th.session ORDER BY ordinal LIMIT 1) AND first.seq=1),
                         CASE WHEN s.last_seq = 0 THEN s.updated_at
                              ELSE '1970-01-01T00:00:00Z' END),
@@ -1295,11 +1361,13 @@ impl SqliteStore {
              JOIN session_activity s ON s.id = th.session
              LEFT JOIN child_activity child ON child.parent = th.id
              LEFT JOIN entries head INDEXED BY entries_directory ON head.thread = CASE WHEN th.last_seq = 0 THEN th.parent ELSE th.id END AND head.seq = CASE WHEN th.last_seq = 0 THEN th.forked_at ELSE th.last_seq END
-             LEFT JOIN entries e INDEXED BY entries_directory ON e.thread = CASE WHEN child.tip > th.last_seq THEN child.child_id WHEN th.last_seq = 0 THEN th.parent ELSE th.id END
-                 AND e.seq = CASE WHEN child.tip > th.last_seq THEN child.tip WHEN th.last_seq=0 THEN th.forked_at ELSE th.last_seq END
-             WHERE s.project = ?1 AND (?2 IS NULL OR s.id = ?2) AND th.kind = 'main' AND NOT th.history_only ORDER BY s.id, th.ordinal",
-        )?;
-        let mut rows = stmt.query(params![self.project_id, session_id.map(key).transpose()?])?;
+             WHERE {scope} th.kind = 'main' AND NOT th.history_only ORDER BY s.id, th.ordinal",
+        ))?;
+        let mut rows = match (project, session_id) {
+            (Some(project), Some(session)) => stmt.query(params![project, key(session)?])?,
+            (Some(project), None) => stmt.query([project])?,
+            (None, _) => stmt.query([])?,
+        };
         let mut branches = Vec::new();
         while let Some(row) = rows.next()? {
             let parent = row

@@ -180,7 +180,7 @@ struct World {
     /// True exactly when the remote hello omitted its endpoint directory, which
     /// is the protocol's gateway discriminator. Direct and local hosts serve one
     /// directory themselves, so their value stays fixed across session focus.
-    working_directory_follows_focus: bool,
+    remote_default_directory: Option<PathBuf>,
     /// The direct peer names itself at handshake. A gateway names hosts in its directory.
     direct_host_label: Option<String>,
     /// Where this client stands with its host. Mirrored into the status chrome
@@ -327,12 +327,8 @@ async fn build_world(
 
     let startup = startup_session(args.command.as_ref(), persistence)?;
 
-    let ComposedHost {
-        host,
-        config,
-        layers: config_layers,
-        catalog,
-    } = compose_host(args, layers, auth, persistence, idle_grace)?;
+    let ComposedHost { host, catalog, .. } =
+        compose_host(args, layers, auth, persistence, idle_grace)?;
 
     // A resume attaches, which materializes the session on the way in. A
     // create mints one and holds it live.
@@ -375,6 +371,8 @@ async fn build_world(
         None => host.local_handles(&session).await?,
     };
     let env = handles.env.clone();
+    let config = Arc::clone(&handles.config);
+    let config_layers = Arc::clone(&handles.config_layers);
     let settings = {
         let cfg = handles
             .run_config
@@ -390,7 +388,7 @@ async fn build_world(
         stream: Some(stream),
         local: Some(handles),
         working_directory: env.working_directory.clone(),
-        working_directory_follows_focus: false,
+        remote_default_directory: None,
         direct_host_label: None,
         connection: Connection::CatchingUp,
         resume: None,
@@ -547,7 +545,7 @@ async fn build_connect_world(
         host_label,
         created,
     } = connected;
-    let working_directory_follows_focus = working_directory.is_none();
+    let remote_default_directory = working_directory.clone();
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
     let mut directory = startup_directory(thread, &control, &session, Rc::clone(&chat)).await?;
     // No run config to seed from: the block's opening `state` frame carries
@@ -562,7 +560,7 @@ async fn build_connect_world(
         // The host's directory, not ours: the session runs there, and its
         // `@file` completions and tool output all name paths on that machine.
         working_directory: working_directory.unwrap_or_default(),
-        working_directory_follows_focus,
+        remote_default_directory,
         direct_host_label: host_label,
         connection: Connection::CatchingUp,
         resume: None,
@@ -695,19 +693,16 @@ impl World {
         self.directory.client_mut()
     }
 
-    /// Follow the focused gateway session to the working directory its host row
-    /// publishes.
-    ///
-    /// An old gateway or a row whose host is unknown resolves to the empty path.
-    /// The footer's generic empty-part rule decides how that absence renders.
-    /// Direct and local hosts keep the endpoint-level value they started with.
+    /// Local handles carry the runtime directory. Remote clients take it
+    /// from the focused thread, falling back to the host default for drafts.
     fn sync_working_directory(&mut self) -> bool {
-        if !self.working_directory_follows_focus {
+        if self.local.is_some() {
             return false;
         }
         let working_directory = self
             .directory
             .focused_working_directory()
+            .or(self.remote_default_directory.as_deref())
             .map(std::path::Path::to_path_buf)
             .unwrap_or_default();
         if self.working_directory == working_directory {
@@ -1874,6 +1869,8 @@ async fn refresh_local_handles(world: &mut World) -> Result<(), ControlError> {
         None => host.local_handles(world.session()).await?,
     };
     world.working_directory = handles.env.working_directory.clone();
+    world.config = Arc::clone(&handles.config);
+    world.config_layers = Arc::clone(&handles.config_layers);
     world.local = Some(handles);
     Ok(())
 }
@@ -4155,13 +4152,7 @@ async fn apply_command_action(
         // The session selector is read-only and remains available while work runs.
         CommandAction::OpenThreadSelector => {
             let handles = shell.borrow().overlay_handles();
-            open_session_selector(
-                &handles,
-                world.session().to_string(),
-                world.client().thread(),
-                world.directory.rows(),
-                world.directory.hosts(),
-            );
+            open_session_selector(&handles, &world.directory);
             ActionEffect::OpenedOverlay
         }
 
@@ -10749,9 +10740,12 @@ mod tests {
             (start + (end - start) / 2, agent)
         };
         std::fs::write(&log_path, &bytes[..keep]).expect("truncate persisted log");
-        persistence
-            .migrate_jsonl(&session_id)
-            .expect("migrate torn legacy log");
+        let (_, Some(session_id)) = persistence
+            .migrate_jsonl_with_id(&session_id)
+            .expect("migrate torn legacy log")
+        else {
+            panic!("expected a fresh import")
+        };
 
         let mut resumed = resumed_world(&dir, "parallel-agents", &session_id).await;
 
@@ -19092,6 +19086,7 @@ mod tests {
         other.id = "another-session".into();
         other.working = true;
         other.threads = vec![aj_wire::ThreadSummary {
+            working_directory: None,
             id: ThreadId::from_u128(42),
             parent: None,
             tag: Some("review".into()),
@@ -33057,6 +33052,7 @@ mod tests {
     /// A `list` row for `session`, as a peer publishes it.
     fn listed_row(session: &str) -> aj_wire::SessionSummary {
         aj_wire::SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: session.to_string(),
             live: true,

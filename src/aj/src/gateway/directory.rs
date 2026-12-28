@@ -1215,6 +1215,7 @@ mod tests {
     /// travels.
     fn row(id: &str) -> RawObject {
         let mut raw = RawObject::encode(&SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: id.to_string(),
             live: true,
@@ -1266,6 +1267,23 @@ mod tests {
         directory.connected(&address);
         directory.set_rows(&address, rows.iter().map(|id| row(id)).collect());
         address
+    }
+
+    #[test]
+    fn gateway_preserves_upstream_project_scope() {
+        let directory = Directory::new();
+        let host = connected(&directory, "127.0.0.1:1", "left", &[]);
+        let mut foreign = row("s-2");
+        foreign.set("other_project", &true).unwrap();
+        directory.set_rows(&host, vec![row("s-1"), foreign]);
+        let sessions = merged(&directory);
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|(row, _)| (row.id.as_str(), row.other_project))
+                .collect::<Vec<_>>(),
+            [("left:s-2", true), ("left:s-1", false)]
+        );
     }
 
     #[test]

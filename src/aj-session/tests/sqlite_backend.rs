@@ -430,6 +430,13 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
     assert!(one.in_database(&good_one).unwrap());
     let other_id = two.list_sessions().unwrap().remove(0).session_id;
     assert_ne!(uuid7(&other_id), uuid7(&good_one), "database-wide identity");
+    let thread = two.user_threads(&other_id).unwrap().unwrap()[0];
+    assert!(two.thread_directory(&other_id, thread).unwrap().is_none());
+    let foreign = one.owning_project(&other_id).unwrap().unwrap();
+    assert!(
+        SessionLog::resume(&foreign, &other_id).is_err(),
+        "bulk migration must not assign the invoking directory"
+    );
     assert_eq!(prompts(&one), ["one prompt"]);
     assert_eq!(prompts(&two), ["two prompt"]);
 
@@ -4008,4 +4015,126 @@ fn legacy_directory_is_adopted_on_resume_not_on_read() {
         store.thread_directory(&id, thread).unwrap().as_deref(),
         Some(root.path())
     );
+}
+
+#[test]
+fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = project(dir.path(), "a");
+    let other = project(dir.path(), "b").with_working_directory(dir.path().to_owned());
+    assert!(local.host_listing().unwrap().is_empty());
+    assert!(!local.sqlite_path().exists());
+
+    let mut log = SessionLog::create(&other).unwrap();
+    let at = append(&mut log, "hello");
+    let session = log.session_id().to_owned();
+    let main = log.current_branch_id().unwrap();
+    let fork = log
+        .fork_branch(&at, vec![message("sibling")], None)
+        .unwrap();
+    drop(log);
+    other.write_tag(&session, Some("name")).unwrap();
+    other.write_branch_archived(&session, fork, true).unwrap();
+
+    let mut here = SessionLog::create(&local).unwrap();
+    append(&mut here, "local");
+    let own = here.session_id().to_string();
+    drop(here);
+    assert_eq!(
+        local.get_latest_session_id().unwrap().as_deref(),
+        Some(own.as_str())
+    );
+    assert_eq!(local.listing().unwrap().len(), 1);
+    assert_eq!(local.branch_directory().unwrap().len(), 1);
+    assert!(!local.in_database(&session).unwrap());
+    assert!(local.user_threads(&session).unwrap().is_none());
+    let rows = local.host_listing().unwrap();
+    assert_eq!(rows.len(), 2);
+    let (project_id, row, threads) = rows
+        .iter()
+        .find(|(_, row, _)| row.metadata.session_id == session)
+        .unwrap();
+    assert_eq!(project_id, "b");
+    assert_eq!(row.tag.as_deref(), Some("name"));
+    assert_eq!(*threads, other.branches(&session).unwrap());
+    assert_eq!(threads[0].id, main);
+    assert_eq!(threads[1].id, fork);
+    assert!(threads[1].archived);
+
+    assert!(local.owning_project(&session[28..]).unwrap().is_none());
+    assert!(
+        local
+            .owning_project(&ThreadId::now_v7().to_string())
+            .unwrap()
+            .is_none()
+    );
+    let same = local.owning_project(&own).unwrap().unwrap();
+    assert_eq!(same.sessions_dir(), local.sessions_dir());
+    let owner = local.owning_project(&session).unwrap().unwrap();
+    assert_eq!(owner.project_id(), "b");
+    assert_eq!(owner.sessions_dir(), other.sessions_dir());
+    let _lock = SessionLock::try_acquire(&owner, &session, "host")
+        .unwrap()
+        .unwrap();
+    assert!(
+        SessionLock::try_acquire(&other, &session, "rival")
+            .unwrap()
+            .is_none()
+    );
+    assert!(!SessionLock::is_held(&local, &session).unwrap());
+    let log = SessionLog::resume_branch(&owner, &session, fork).unwrap();
+    assert_eq!(log.working_directory(), dir.path());
+}
+
+#[test]
+fn sibling_resolution_refuses_an_escaping_lock_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = project(dir.path(), "a");
+    let mut log = SessionLog::create(&local).unwrap();
+    append(&mut log, "hello");
+    let session = log.session_id().to_string();
+    drop(log);
+    let db = rusqlite::Connection::open(local.sqlite_path()).unwrap();
+    for invalid in ["..", "../outside", "b/c", "/tmp/outside", ".", "b\0bad"] {
+        db.execute("UPDATE sessions SET project=?1", [invalid])
+            .unwrap();
+        assert!(local.owning_project(&session).is_err(), "{invalid:?}");
+        assert!(local.projects().is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn only_the_owning_project_can_adopt_a_legacy_threads_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = project(dir.path(), "local");
+    let other = project(dir.path(), "other").with_working_directory(dir.path().to_owned());
+    let mut log = SessionLog::create(&other).unwrap();
+    let session = log.session_id().to_string();
+    let at = append(&mut log, "root");
+    let root = log.current_branch_id().unwrap();
+    let sibling = log.fork_branch(&at, vec![message("fork")], None).unwrap();
+    let sibling_at = log.bind_branch(sibling).unwrap().head().unwrap().clone();
+    drop(log);
+    rusqlite::Connection::open(other.sqlite_path())
+        .unwrap()
+        .execute(
+            "UPDATE threads SET working_directory=NULL WHERE id=?1",
+            [sibling],
+        )
+        .unwrap();
+    let foreign = local.owning_project(&session).unwrap().unwrap();
+    assert!(SessionLog::resume_branch(&foreign, &session, sibling).is_err());
+    let mut log = SessionLog::resume_branch(&foreign, &session, root).unwrap();
+    assert!(log.thread_working_directory(sibling).is_err());
+    assert!(log.bind_branch(sibling).is_err());
+    assert!(
+        log.fork_branch(&sibling_at, vec![message("must not persist")], None)
+            .is_err()
+    );
+    assert_eq!(other.user_threads(&session).unwrap().unwrap().len(), 2);
+    assert_eq!(other.thread_directory(&session, sibling).unwrap(), None);
+    drop(log);
+    drop(SessionLog::resume_branch(&other, &session, sibling).unwrap());
+    let resumed = SessionLog::resume_branch(&foreign, &session, sibling).unwrap();
+    assert_eq!(resumed.working_directory(), dir.path());
 }

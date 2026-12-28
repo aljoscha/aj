@@ -7,7 +7,7 @@ change. Implementation detail belongs to module documentation.
 
 ## 1. Overview
 
-A **session host** serves the live sessions of one working directory
+A **session host** serves all projects in one AJ store
 over a control port. A **gateway** aggregates many hosts behind one
 address and serves the same session-facing API. A **client** is the aj
 TUI attached over the network instead of in-process, with a sidebar over
@@ -42,9 +42,9 @@ itself.
 - **Session host**: `aj serve` (headless) or `aj --listen[=<addr>]`
   (interactive TUI plus embedded server). The address comes from
   `--listen` or `AJ_LISTEN` and defaults to `127.0.0.1:6161`. A host
-  serves the sessions of exactly one working directory, the one it was
-  started in, and persists a stable random `host_id` in that store (a
-  `host-id` file in `~/.aj/sessions/<project>/`). The id names the
+  serves all projects in its store. Its startup directory is the default
+  for new sessions. It persists a random `host_id` in `host-id` beside
+  the session database. The id names the
   store, not the process, which is what makes `<host_id>:<session_id>`
   globally unique (section 5.2).
 - **Gateway**: `aj gateway [--config <file>]`, listening on the same
@@ -60,9 +60,10 @@ gateway fronting another gateway.
 ## 4. The session host
 
 The host opens and writes sessions in one SQLite database. Only explicit
-migration or import adds a JSONL file to the store. Session discovery
-and lookups are scoped to the host's project. Explicit all-project
-prompt-history queries read across projects. See
+migration or import adds a JSONL file to the store. A connected client
+can read and control sessions in every project in the store. The project
+filter is not an access boundary. A user thread runs in its recorded
+directory. A legacy thread without one must first open in its own project. See
 [session storage](session-storage.md) for import rules, commit strength
 and what an open settles.
 
@@ -88,7 +89,7 @@ interface and the same commands.
   lifetime. Shutdown drains commands already queued on every thread, then
   closes the shared writer before stopping their running work.
 - **Single-writer safety.** Opening a session takes an advisory lock (a
-  file in the `locks/` directory beside the host's `host-id` file) before
+  file in the owning project’s `locks/` directory) before
   anything reads or settles it, so a refused open has not touched the
   session. A second process that hits the lock refuses to open that
   session: HTTP 409 `locked`, or the `error` frame of section 5.5 on an
@@ -1051,7 +1052,9 @@ Two things can hold a setting: the running session, which the settings
 command changes, and the host's config files, which seed every new session.
 `GET` and `POST /v1/sessions/{id}/config` read and edit the second, plus
 `persist` on the settings command for the common "apply and save" gesture. The session id routes to the owning host
-and must name a session in its store. Reading does not open it.
+and must name a session in its store. The session’s default thread selects
+the project overlay. User edits apply across overlays, project edits only to
+the selected project. Reading does not open a runtime.
 
 A read returns `HostConfig`: the `user` layer and the `effective` merge as
 schema-keyed string maps in the editor's vocabulary (`<unset>` for absent
@@ -1084,7 +1087,7 @@ after a failed save writes again.
 `GET /v1/sessions/{id}/skills` returns discovered `{name, description,
 path, enabled, disable_model_invocation}` metadata, and `POST
 /v1/sessions/{id}/skills` takes `{name, disable}`.
-Discovery uses the host's working directory and user skill roots. A toggle
+Discovery uses the session’s default thread directory and user skill roots. A toggle
 needs a discovered name and edits `disabled_skills` in the host's user config
 for new sessions. Running sessions keep their prompt's skill listing.
 
@@ -1123,7 +1126,7 @@ thread ID, so the client retains its requested namespaced session ID.
 ### 5.7 Reads
 
 - `GET /v1/sessions`: the same payload as a `list` frame, `{sessions,
-  hosts?}`. Includes every session of the host's working directory,
+  hosts?}`. Includes every session in the store,
   stored as well as live, with a liveness flag. Attaching to or
   commanding a session that is not live opens it (lock permitting). A
   read never does. This is the discovery surface.
@@ -1341,9 +1344,14 @@ None of this changes whether a host accepted a prompt.
 Per-session row fields in `list` frames and `GET /v1/sessions`:
 
 - `id`: the session id (section 5.2).
+- `other_project`: true for a session outside the host’s startup project.
+  Absent means false. Bare connect skips these rows. The sidebar and picker
+  include them once attached. Explicit lookup checks every row, including
+  hidden ones, for ambiguous abbreviations.
 - `threads`: user threads in creation order, including archived ones. The
   first is the default for navigation and supplies the session display name.
-  An unsaved draft has no stored threads.
+  An unsaved draft has no stored threads. A live thread can report its
+  actual `working_directory`, taking precedence over the host default.
 - `live`: open in the host, as opposed to stored only.
 - `working`: any agent turn, compaction, or background task is running in
   the session. A main agent yielding while its background work continues
@@ -1432,8 +1440,9 @@ never be silently dropped for a connected client.
 
 Both ends of every connection are aj, but versions skew. Rules:
 
-- `GET /v1/hello` carries `protocol`, and the current protocol is 8. Version 8
-  replaces integer thread IDs with UUID strings on every route and frame.
+- `GET /v1/hello` carries `protocol`, and the current protocol is 9. Version 9
+  adds store-wide discovery and the project filter. Older clients could
+  silently select another project on bare connect.
   Peers check it for exact equality: a client sends no create or command
   after a mismatched hello, and a gateway opens no link to a host whose
   checked hello failed. Mixed generations are unavailable rather than

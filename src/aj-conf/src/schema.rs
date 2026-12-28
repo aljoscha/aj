@@ -1380,19 +1380,24 @@ impl Config {
     /// [`ConfigLayer::overlay_onto`]. Diagnostics follow the same
     /// leniency as [`Self::load`].
     pub fn load_project() -> (ConfigLayer, Vec<ConfigDiagnostic>) {
-        let Some(path) = Self::project_config_file_path() else {
-            return (ConfigLayer::default(), Vec::new());
+        std::env::current_dir()
+            .map(|cwd| Self::load_project_in(&cwd))
+            .unwrap_or_default()
+    }
+
+    /// Load the project overlay for a thread without changing the process directory.
+    pub fn load_project_in(working_directory: &Path) -> (ConfigLayer, Vec<ConfigDiagnostic>) {
+        let Some(path) = Self::project_config_file_path_in(working_directory) else {
+            return Default::default();
         };
-        if !path.exists() {
-            return (ConfigLayer::default(), Vec::new());
-        }
         match fs::read_to_string(&path) {
             Ok(content) => parse_layer(&content, &path),
-            Err(e) => (
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => (
                 ConfigLayer::default(),
                 vec![ConfigDiagnostic::Unreadable {
                     path,
-                    error: e.to_string(),
+                    error: error.to_string(),
                 }],
             ),
         }

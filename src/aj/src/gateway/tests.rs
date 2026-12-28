@@ -7092,6 +7092,7 @@ fn fake_settings() -> AgentSettings {
 /// One directory row, as a fake host writes it about its own session.
 fn fake_row(id: &str) -> SessionSummary {
     SessionSummary {
+        other_project: false,
         threads: Vec::new(),
         id: id.to_string(),
         live: true,

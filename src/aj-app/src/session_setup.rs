@@ -9,7 +9,7 @@
 //! subscriptions and event pump around them.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aj_agent::events::{AgentId, AgentSettings};
@@ -142,9 +142,8 @@ impl RunConfigSnapshot {
 /// Resolves the process defaults for each session the host materializes.
 ///
 /// Config-backed axes are read from the live effective config. Launch CLI and
-/// environment values remain fixed above them, while `model_url` is frozen in
-/// all cases because its settings contract is restart-only. The resulting run
-/// config is still a fresh snapshot owned by one session.
+/// environment values remain fixed above them. Endpoint overrides belong to
+/// the project that supplied them, not every session the host serves.
 pub struct RunConfigDefaults {
     startup: RunConfigSnapshot,
     source: DefaultSource,
@@ -155,8 +154,9 @@ enum DefaultSource {
     Layered {
         launch_model_api: Option<String>,
         launch_model_name: Option<String>,
-        fixed_model_url: Option<String>,
-        fixed_oracle_model_url: Option<String>,
+        launch_model_url: Option<String>,
+        startup_model_url: Option<String>,
+        startup_oracle_model_url: Option<String>,
         launch_thinking: Option<ConfigThinkingLevel>,
         launch_speed: Option<Speed>,
         startup_model_api: Option<String>,
@@ -193,8 +193,9 @@ impl RunConfigDefaults {
             source: DefaultSource::Layered {
                 launch_model_api: args.model_api.clone(),
                 launch_model_name: args.model_name.clone(),
-                fixed_model_url: args.model_url.clone().or_else(|| config.model_url.clone()),
-                fixed_oracle_model_url: config.oracle_model_url.clone(),
+                launch_model_url: args.model_url.clone(),
+                startup_model_url: config.model_url.clone(),
+                startup_oracle_model_url: config.oracle_model_url.clone(),
                 launch_thinking: args.thinking,
                 launch_speed: args.speed.is_some().then_some(speed).flatten(),
                 startup_model_api: args.model_api.clone().or_else(|| config.model_api.clone()),
@@ -220,11 +221,31 @@ impl RunConfigDefaults {
         config: &Config,
         session_auth: &AuthStorage,
     ) -> Result<RunConfigSnapshot> {
+        self.resolve_defaults(config, session_auth, true)
+    }
+
+    /// Resolve another project's defaults. Use its endpoints even when the
+    /// model names match the launch project, retaining explicit CLI/env values.
+    pub fn resolve_in_project(
+        &self,
+        config: &Config,
+        session_auth: &AuthStorage,
+    ) -> Result<RunConfigSnapshot> {
+        self.resolve_defaults(config, session_auth, false)
+    }
+
+    fn resolve_defaults(
+        &self,
+        config: &Config,
+        session_auth: &AuthStorage,
+        startup_project: bool,
+    ) -> Result<RunConfigSnapshot> {
         let DefaultSource::Layered {
             launch_model_api,
             launch_model_name,
-            fixed_model_url,
-            fixed_oracle_model_url,
+            launch_model_url,
+            startup_model_url,
+            startup_oracle_model_url,
             launch_thinking,
             launch_speed,
             startup_model_api,
@@ -253,10 +274,20 @@ impl RunConfigDefaults {
             name: launch_model_name
                 .clone()
                 .or_else(|| config.model_name.clone()),
-            url: fixed_model_url.clone(),
+            url: launch_model_url.clone().or_else(|| {
+                if startup_project {
+                    startup_model_url.clone()
+                } else {
+                    config.model_url.clone()
+                }
+            }),
         };
         let mut oracle_defaults = crate::oracle::defaults(config);
-        oracle_defaults.model_url = fixed_oracle_model_url.clone();
+        if startup_project {
+            oracle_defaults
+                .model_url
+                .clone_from(startup_oracle_model_url);
+        }
         let oracle = resolve_model_defaults(&oracle_defaults, registry, auth)
             .context("failed to resolve Oracle model from registry")?;
         let model_unchanged =
@@ -652,8 +683,8 @@ pub(crate) fn builtin_tool_options(
 /// Returns at once: the sweep runs on a thread of its own, so an open does
 /// not wait for a large directory. Nothing depends on the outcome. A
 /// failure is logged, and the next open tries again.
-pub(crate) fn sweep_task_files(config: &Config, persistence: &ProjectSessions) {
-    let options = builtin_tool_options(config, Some(&persistence.tasks_dir()));
+pub(crate) fn sweep_task_files_in(config: &Config, persistence: &ProjectSessions, cwd: &Path) {
+    let options = builtin_tool_options_in(config, Some(&persistence.tasks_dir()), cwd);
     let Some(dir) = options.task_dir.or(options.spill_dir) else {
         return;
     };
@@ -717,9 +748,19 @@ pub(crate) fn agent_parts_in(
     parts_with_env(config, run, env)
 }
 
+fn builtin_tool_options_in(
+    config: &Config,
+    tasks_dir: Option<&Path>,
+    cwd: &Path,
+) -> BuiltinToolOptions {
+    let mut options = builtin_tool_options(config, tasks_dir);
+    options.spill_dir = options.spill_dir.map(|dir| cwd.join(dir));
+    options
+}
+
 fn parts_with_env(config: &Config, run: &RunConfigSnapshot, env: AgentEnv) -> AgentParts {
     let mut tools = builtin_tools_for_model(
-        &builtin_tool_options(config, run.tasks_dir.as_deref()),
+        &builtin_tool_options_in(config, run.tasks_dir.as_deref(), &env.working_directory),
         &config.disabled_tools,
         &run.main.model_info,
     );
@@ -1006,6 +1047,19 @@ mod tests {
             builtin_tool_options(&config, None).spill_dir,
             Some(PathBuf::from("/var/tmp/aj-spill")),
         );
+    }
+
+    #[test]
+    fn relative_spills_use_the_thread_directory_not_the_process_or_store() {
+        let config = Config {
+            spill_dir: Some("logs".into()),
+            ..Config::default()
+        };
+        for dir in [Path::new("/one"), Path::new("/two/subdir")] {
+            let options = builtin_tool_options_in(&config, Some(Path::new("/tasks")), dir);
+            assert_eq!(options.spill_dir, Some(dir.join("logs")));
+            assert!(options.task_dir.is_none());
+        }
     }
 
     /// Background tasks write where the session's store says, or into a
@@ -1368,6 +1422,62 @@ mod tests {
     }
 
     #[test]
+    fn restored_threads_use_their_own_project_endpoints() {
+        let dir = TempDir::new().unwrap();
+        let auth = empty_auth(&dir);
+        let registry = Arc::new(ModelRegistry::load(None));
+        let args = Args::parse_from(["aj"]);
+        let launch = Config {
+            model_url: Some("https://launch.example/main".into()),
+            oracle_model_url: Some("https://launch.example/oracle".into()),
+            ..Config::default()
+        };
+        let (startup, restore) =
+            build_initial_run_config(&args, &launch, &auth, None, None, Arc::clone(&registry))
+                .unwrap();
+        let defaults = RunConfigDefaults::layered(&args, &launch, startup, None, &auth, registry);
+        let root = dir.path().join("project");
+        let nested = root.join("subdir");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join(".aj")).unwrap();
+        let path = root.join(".aj/config.toml");
+        assert_eq!(
+            Config::project_config_file_path_in(&nested).as_ref(),
+            Some(&path)
+        );
+        std::fs::write(
+            &path,
+            "model_url = 'https://other.example/main'\noracle_model_url = 'https://other.example/oracle'\n",
+        )
+        .unwrap();
+        let (project, diagnostics) = Config::load_project_in(&nested);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let config = project.overlay_onto(&Config::default());
+        let run = defaults.resolve_in_project(&config, &auth).unwrap();
+        let recorded = aj_session::SessionSettings {
+            model: Some(run.main.model_key.clone()),
+            oracle_model: Some(run.oracle.model_key.clone()),
+            speed: Some("fast".into()),
+            ..Default::default()
+        };
+        let snapshot = Arc::new(StdMutex::new(run));
+        restore_session_settings(&snapshot, &recorded, restore.as_ref().unwrap());
+        let run = snapshot.lock().unwrap();
+        assert_eq!(run.main.model_info.base_url, "https://other.example/main");
+        assert_eq!(
+            run.oracle.model_info.base_url,
+            "https://other.example/oracle"
+        );
+
+        let plain = defaults
+            .resolve_in_project(&Config::default(), &auth)
+            .unwrap();
+        assert!(!plain.main.model_info.base_url.contains("launch.example"));
+        assert!(!plain.oracle.model_info.base_url.contains("launch.example"));
+    }
+
+    #[test]
     fn launch_values_stay_above_later_config_defaults() {
         let registry = Arc::new(ModelRegistry::load(None));
         let dir = TempDir::new().expect("tempdir");
@@ -1415,6 +1525,11 @@ mod tests {
         assert_eq!(run.main.model_info.base_url, "https://launch.example/v1");
         assert_eq!(run.main.thinking, Some(ThinkingConfig::Low));
         assert_eq!(run.main.speed, Some(Speed::Standard));
+        let secondary = defaults.resolve_in_project(&config, &auth).unwrap();
+        assert_eq!(
+            secondary.main.model_info.base_url,
+            "https://launch.example/v1"
+        );
     }
 
     #[test]

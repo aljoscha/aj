@@ -189,6 +189,8 @@ pub(crate) fn settings_of(
 
 /// One thread runtime, including an original-session draft before its first commit.
 pub(crate) struct ThreadRuntime {
+    pub(super) shared: std::sync::Arc<super::HostShared>,
+    pub(super) other_project: bool,
     pub(crate) core: SessionCore,
     status: StdMutex<ThreadStatus>,
     requests: UnboundedSender<Request>,
@@ -202,8 +204,12 @@ impl ThreadRuntime {
         core: SessionCore,
         status: ThreadStatus,
         requests: UnboundedSender<Request>,
+        shared: std::sync::Arc<super::HostShared>,
+        other_project: bool,
     ) -> Self {
         Self {
+            shared,
+            other_project,
             core,
             status: StdMutex::new(status),
             requests,

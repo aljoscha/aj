@@ -111,6 +111,7 @@ impl SessionScan {
 /// changes. The directory owns membership, order, tags, and archive state.
 #[derive(Clone)]
 struct SelectorRows {
+    labels: crate::sidebar::ThreadLabels,
     rows: Vec<SessionSummary>,
     hosts: Vec<DirectoryHost>,
     previews: Rc<RefCell<Vec<SessionPreview>>>,
@@ -125,15 +126,7 @@ impl SelectorRows {
         reveal: bool,
         now: DateTime<Utc>,
     ) -> Vec<SelectItem> {
-        build_items(
-            ids,
-            &self.rows,
-            &self.hosts,
-            &self.previews.borrow(),
-            (current, current_thread),
-            reveal,
-            now,
-        )
+        build_items(ids, self, (current, current_thread), reveal, now)
     }
 }
 
@@ -149,16 +142,30 @@ impl SelectorRows {
 /// attached and keeps folding, so its turn finishes unwatched.
 pub(crate) fn open_session_selector(
     handles: &OverlayHandles,
-    current: String,
-    current_thread: Option<ThreadId>,
-    rows: &[SessionSummary],
-    hosts: &[DirectoryHost],
+    directory: &aj_app::directory::SessionDirectory,
 ) {
+    // Preserve store-wide label lengths while requesting previews only
+    // for sessions this client can select in the current project view.
     let rows = SelectorRows {
-        rows: rows.to_vec(),
-        hosts: hosts.to_vec(),
+        labels: crate::sidebar::ThreadLabels::new(directory.rows()),
+        rows: directory.project_rows().cloned().collect(),
+        hosts: directory.hosts().to_vec(),
         previews: Rc::new(RefCell::new(Vec::new())),
     };
+    open_selector(
+        handles,
+        directory.focused().to_owned(),
+        directory.focused_address().map(|a| a.thread),
+        rows,
+    );
+}
+
+fn open_selector(
+    handles: &OverlayHandles,
+    current: String,
+    current_thread: Option<ThreadId>,
+    rows: SelectorRows,
+) {
     let ids: Rc<RefCell<HashMap<String, SelectorTarget>>> = Rc::new(RefCell::new(HashMap::new()));
     let reveal = Rc::new(Cell::new(false));
     let initial = rows.items(&ids, &current, current_thread, reveal.get(), Utc::now());
@@ -370,18 +377,19 @@ pub(crate) fn extend_session_scan(
 /// the label and the search corpus without changing the routing identity.
 fn build_items(
     ids: &Rc<RefCell<HashMap<String, SelectorTarget>>>,
-    rows: &[SessionSummary],
-    hosts: &[DirectoryHost],
-    previews: &[SessionPreview],
+    source: &SelectorRows,
     current: (&str, Option<ThreadId>),
     reveal: bool,
     now: DateTime<Utc>,
 ) -> Vec<SelectItem> {
+    let rows = &source.rows;
+    let labels = &source.labels;
+    let hosts = &source.hosts;
+    let previews = source.previews.borrow();
     let previews: HashMap<_, _> = previews
         .iter()
         .map(|p| (p.session_id.as_str(), p))
         .collect();
-    let labels = crate::sidebar::ThreadLabels::new(rows);
     let mut ids = ids.borrow_mut();
     ids.clear();
     let mut items = Vec::new();
@@ -708,8 +716,37 @@ mod tests {
 
     use super::*;
 
+    fn snapshot_rows(
+        rows: &[SessionSummary],
+        hosts: &[DirectoryHost],
+        previews: &[SessionPreview],
+    ) -> SelectorRows {
+        SelectorRows {
+            labels: crate::sidebar::ThreadLabels::new(rows),
+            rows: rows.to_vec(),
+            hosts: hosts.to_vec(),
+            previews: Rc::new(RefCell::new(previews.to_vec())),
+        }
+    }
+
+    fn open_snapshot(
+        handles: &OverlayHandles,
+        current: String,
+        current_thread: Option<ThreadId>,
+        rows: &[SessionSummary],
+        hosts: &[DirectoryHost],
+    ) {
+        open_selector(
+            handles,
+            current,
+            current_thread,
+            snapshot_rows(rows, hosts, &[]),
+        );
+    }
+
     fn thread(id: ThreadId, tag: Option<&str>, archived: bool) -> aj_wire::ThreadSummary {
         aj_wire::ThreadSummary {
+            working_directory: None,
             id,
             parent: None,
             tag: tag.map(str::to_string),
@@ -743,11 +780,74 @@ mod tests {
     }
 
     #[test]
+    fn project_views_keep_attached_sessions_and_disambiguate_against_hidden_rows() {
+        use aj_app::{chat::ChatState, directory::SessionDirectory};
+        let chat = || {
+            Rc::new(RefCell::new(ChatState::new(
+                aj_agent::events::AgentSettings {
+                    context_window: 0,
+                    provider: "scripted".into(),
+                    model_id: "scripted".into(),
+                    thinking: "off".into(),
+                    thinking_display: "default".into(),
+                    speed: "standard".into(),
+                    verbosity: "default".into(),
+                },
+            )))
+        };
+        let mut local = family("local");
+        let visible = ThreadId::from_u128(0xa_1234_5678);
+        local.threads[1].id = visible;
+        let mut hidden = directory_row("hidden", Some("foreign"), None, Duration::zero());
+        hidden.other_project = true;
+        hidden.threads = vec![thread(ThreadId::from_u128(0xb_1234_5678), None, false)];
+        let mut held = directory_row("held", Some("explicit"), None, Duration::zero());
+        held.other_project = true;
+        let mut directory = SessionDirectory::new("held".into(), chat());
+        let _ = directory.apply(aj_wire::Frame::List {
+            sessions: vec![held, local, hidden],
+            hosts: vec![],
+        });
+        directory.focus_thread(
+            &ThreadAddress {
+                session: "local".into(),
+                thread: visible,
+            },
+            chat,
+        );
+        let sidebar = crate::sidebar::rows_for_threads(&directory, true);
+        assert!(sidebar.iter().any(|row| row.id == "held"));
+        assert!(!sidebar.iter().any(|row| row.id == "hidden"));
+        assert_eq!(
+            sidebar
+                .iter()
+                .find(|row| row.thread == Some(visible))
+                .unwrap()
+                .thread_digits,
+            9
+        );
+
+        let handles = OverlayHandles::for_tests();
+        open_session_selector(&handles, &directory);
+        let scan = handles.session_scan.borrow_mut().take().unwrap();
+        assert_eq!(scan.session_ids(), ["held", "local"]);
+        assert_eq!(selected_target(&scan).thread, Some(visible));
+        let rendered = drawn_rows(&handles).join("\n");
+        println!("{rendered}");
+        assert!(
+            rendered.contains("#a12345678")
+                && rendered.contains("explicit")
+                && !rendered.contains("foreign"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn deletion_chords_only_preview_the_highlighted_target() {
         use vaxis::key::{Key, Modifiers};
 
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "first".into(),
             Some(ThreadId::from_u128(9)),
@@ -783,7 +883,7 @@ mod tests {
         for session in ["first", "second"] {
             for id in [3, 9, 12].map(ThreadId::from_u128) {
                 let handles = OverlayHandles::for_tests();
-                open_session_selector(
+                open_snapshot(
                     &handles,
                     session.into(),
                     Some(id),
@@ -830,7 +930,7 @@ mod tests {
         // Directory order, not the smallest id, determines the default.
         current.threads[0].id = ThreadId::from_u128(30);
         current.archived = true;
-        open_session_selector(
+        open_snapshot(
             &handles,
             "current".into(),
             None,
@@ -864,9 +964,7 @@ mod tests {
         let targets = |row: &SessionSummary, current, reveal| {
             build_items(
                 &ids,
-                std::slice::from_ref(row),
-                &[],
-                &[],
+                &snapshot_rows(std::slice::from_ref(row), &[], &[]),
                 current,
                 reveal,
                 Utc::now(),
@@ -925,7 +1023,7 @@ mod tests {
         let handles = OverlayHandles::for_tests();
         let mut row = family("session");
         row.archived = true;
-        open_session_selector(
+        open_snapshot(
             &handles,
             "session".into(),
             Some(ThreadId::from_u128(12)),
@@ -976,7 +1074,7 @@ mod tests {
     fn grouped_preview_enrichment_preserves_thread_and_scroll() {
         let handles = OverlayHandles::for_tests();
         let rows: Vec<_> = (0..20).map(|i| family(&format!("s{i:02}"))).collect();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "s15".into(),
             Some(ThreadId::from_u128(12)),
@@ -1041,7 +1139,7 @@ mod tests {
             "authentication",
         ] {
             let handles = OverlayHandles::for_tests();
-            open_session_selector(
+            open_snapshot(
                 &handles,
                 "session".into(),
                 Some(ThreadId::from_u128(12)),
@@ -1112,7 +1210,7 @@ mod tests {
             thread.live = thread.id == ThreadId::from_u128(9);
         }
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "session".into(),
             Some(ThreadId::from_u128(9)),
@@ -1170,9 +1268,7 @@ mod tests {
         let ids = Rc::new(RefCell::new(HashMap::new()));
         let hidden = build_items(
             &ids,
-            &[session.clone()],
-            &[],
-            &[],
+            &snapshot_rows(&[session.clone()], &[], &[]),
             ("session", Some(ThreadId::from_u128(3))),
             false,
             Utc::now(),
@@ -1181,9 +1277,7 @@ mod tests {
         session.unreachable = true;
         let items = build_items(
             &ids,
-            &[session],
-            &[],
-            &[],
+            &snapshot_rows(&[session], &[], &[]),
             ("session", Some(ThreadId::from_u128(9))),
             true,
             Utc::now(),
@@ -1199,7 +1293,7 @@ mod tests {
     #[test]
     fn grouped_threads_render_hierarchy_and_branch_local_state() {
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "session".into(),
             Some(ThreadId::from_u128(12)),
@@ -1299,6 +1393,7 @@ mod tests {
         age: Duration,
     ) -> SessionSummary {
         SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: id.to_string(),
             live: false,
@@ -1350,7 +1445,7 @@ mod tests {
 
     fn scan_over(previews: Vec<SessionPreview>, current: &str) -> (SessionScan, OverlayHandles) {
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             current.to_string(),
             None,
@@ -1500,11 +1595,7 @@ mod tests {
         other.archived = true;
         other.last_activity = now - Duration::minutes(2);
         let ids = Rc::new(RefCell::new(HashMap::new()));
-        let rows = SelectorRows {
-            rows: vec![current, other],
-            hosts: Vec::new(),
-            previews: Rc::new(RefCell::new(Vec::new())),
-        };
+        let rows = snapshot_rows(&[current, other], &[], &[]);
 
         let hidden = rows.items(&ids, "current", None, false, now);
         assert_eq!(hidden.len(), 1);
@@ -1528,7 +1619,7 @@ mod tests {
     #[test]
     fn a_snapshot_preselects_before_previews_arrive() {
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "current".to_string(),
             None,
@@ -1610,7 +1701,7 @@ mod tests {
         let rows: Vec<_> = (0..40)
             .map(|i| directory_row(&format!("s{i:02}"), None, None, Duration::minutes(i)))
             .collect();
-        open_session_selector(&handles, "s00".to_string(), None, &rows, &[]);
+        open_snapshot(&handles, "s00".to_string(), None, &rows, &[]);
         let scan = handles
             .session_scan
             .borrow_mut()
@@ -1690,7 +1781,7 @@ mod tests {
                 ..directory_row("pending", None, None, Duration::hours(2))
             },
         ];
-        open_session_selector(&handles, "current".to_string(), None, &rows, &[]);
+        open_snapshot(&handles, "current".to_string(), None, &rows, &[]);
         let scan = handles.session_scan.borrow_mut().take().expect("scan");
         let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
         let toggle = || {
@@ -1858,7 +1949,7 @@ mod tests {
     ) {
         let handles = OverlayHandles::for_tests();
 
-        open_session_selector(
+        open_snapshot(
             &handles,
             "current".to_string(),
             None,
@@ -1991,7 +2082,7 @@ mod tests {
             );
             let mut handles = OverlayHandles::for_tests();
             handles.chrome = crate::overlay::OverlayChrome::from_theme(&theme);
-            open_session_selector(
+            open_snapshot(
                 &handles,
                 "current".to_string(),
                 None,
@@ -2041,7 +2132,7 @@ mod tests {
                 directory_row("other", Some("b"), host, Duration::hours(1)),
                 directory_row("pending", None, host, Duration::minutes(1)),
             ];
-            open_session_selector(&handles, "current".to_string(), None, &rows, &[]);
+            open_snapshot(&handles, "current".to_string(), None, &rows, &[]);
             let scan = handles.session_scan.borrow_mut().take().expect("scan");
             extend_session_scan(&scan, &previews, Utc::now());
             assert!(
@@ -2166,7 +2257,7 @@ mod tests {
                 },
                 directory_row("other", None, host.map(|_| "host-b"), Duration::hours(1)),
             ];
-            open_session_selector(&handles, "current".to_string(), None, &rows, &hosts);
+            open_snapshot(&handles, "current".to_string(), None, &rows, &hosts);
             let scan = handles.session_scan.borrow_mut().take().expect("scan");
             extend_session_scan(&scan, &previews, Utc::now());
             let window = Rc::clone(&handles.stack.borrow().top().expect("open").widget);
@@ -2337,7 +2428,7 @@ mod tests {
         use vaxis::vxfw::{Event, EventContext, Phase};
 
         let handles = OverlayHandles::for_tests();
-        open_session_selector(
+        open_snapshot(
             &handles,
             "current".to_string(),
             None,
@@ -2588,9 +2679,7 @@ mod tests {
         let ids = Rc::new(RefCell::new(HashMap::new()));
         build_items(
             &ids,
-            &snapshot(previews),
-            &[],
-            previews,
+            &snapshot_rows(&snapshot(previews), &[], previews),
             (current, None),
             reveal,
             Utc::now(),
@@ -2670,7 +2759,7 @@ mod tests {
                 // Preview reads may race archive changes. The directory's
                 // bit remains authoritative for every browser.
                 preview.archived = !archived;
-                open_session_selector(&handles, "session".to_string(), None, &[row], &[]);
+                open_snapshot(&handles, "session".to_string(), None, &[row], &[]);
                 let scan = handles.session_scan.borrow_mut().take().expect("scan");
                 extend_session_scan(&scan, &[preview], now);
                 let window = Rc::clone(&handles.stack.borrow().top().expect("open").widget);

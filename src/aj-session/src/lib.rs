@@ -73,7 +73,9 @@ pub use log::{
     SessionError, SessionLog, SessionSettings, ThreadHistory, ThreadInfo, ThreadKind, ThreadRead,
     UnknownThread, ViewStart, WorkClock, tokens_spent, validate_session_env,
 };
-pub use persistence::{ProjectSessions, SessionListing, SessionMetadata, SessionPreview};
+pub use persistence::{
+    HostListingRow, ProjectSessions, SessionListing, SessionMetadata, SessionPreview,
+};
 pub use persistence::{newest_session_first, parse_session_id_created_at as session_created_at};
 pub use prompt_history::PromptEntry;
 pub use repair::{turn_unanswered, unanswered_spawns, unanswered_tool_calls};

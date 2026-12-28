@@ -712,7 +712,7 @@ impl Spawned {
         executed: &str,
         working_dir: &Path,
     ) -> Result<Result<Self, ToolOutcome>, aj_agent::BoxError> {
-        let (log, output_path) = tool.create_task_log()?;
+        let (log, output_path) = tool.create_task_log(working_dir)?;
         let exit_path = output_path.with_extension("exit");
         let discard = || {
             let _ = std::fs::remove_file(&output_path);

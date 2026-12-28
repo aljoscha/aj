@@ -181,8 +181,12 @@ impl Config {
     /// directory nor the file. The writer creates the directory on the
     /// first persist (the config lock's parent-dir bootstrap).
     pub fn project_config_file_path() -> Option<PathBuf> {
-        let working_directory = env::current_dir().ok()?;
-        let git_root = find_git_root(&working_directory)?;
+        Self::project_config_file_path_in(&env::current_dir().ok()?)
+    }
+
+    /// Path to the project overlay for a thread's working directory.
+    pub fn project_config_file_path_in(working_directory: &Path) -> Option<PathBuf> {
+        let git_root = find_git_root(working_directory)?;
         Some(git_root.join(".aj").join("config.toml"))
     }
 

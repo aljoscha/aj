@@ -51,8 +51,8 @@ const FRAME_KINDS: &[&str] = &[
 ];
 
 #[test]
-fn the_current_hello_is_protocol_generation_eight() {
-    assert_eq!(PROTOCOL_VERSION, 8);
+fn the_current_hello_is_protocol_generation_nine() {
+    assert_eq!(PROTOCOL_VERSION, 9);
 }
 
 /// Frames in the shapes that make the session reader's and the rewrite's rules
@@ -2633,6 +2633,7 @@ fn a_rows_tag_and_host_are_absent_rather_than_empty() {
     assert_eq!((plain.tag.as_deref(), plain.host.as_deref()), (None, None));
 
     let row = SessionSummary {
+        other_project: false,
         threads: Vec::new(),
         id: "session-2".to_string(),
         live: false,
@@ -2666,6 +2667,28 @@ fn a_rows_tag_and_host_are_absent_rather_than_empty() {
     assert_eq!(
         serde_json::from_value::<SessionSummary>(encoded).expect("it decodes again"),
         labelled,
+    );
+}
+
+#[test]
+fn project_scope_is_optional_on_directory_rows() {
+    let local = pinned_row();
+    assert!(!local.other_project);
+    assert!(
+        serde_json::to_value(&local)
+            .unwrap()
+            .get("other_project")
+            .is_none()
+    );
+    let foreign = SessionSummary {
+        other_project: true,
+        ..local
+    };
+    let encoded = serde_json::to_value(&foreign).unwrap();
+    assert_eq!(encoded["other_project"], json!(true));
+    assert_eq!(
+        serde_json::from_value::<SessionSummary>(encoded).unwrap(),
+        foreign
     );
 }
 

@@ -208,6 +208,7 @@ pub(crate) enum Presence {
 
 /// Labels identify user threads within the peer's directory. Keep the
 /// whole address for navigation and the suffix just for display.
+#[derive(Clone)]
 pub(crate) struct ThreadLabels(std::collections::HashMap<ThreadId, usize>);
 
 impl ThreadLabels {
@@ -649,7 +650,7 @@ pub(crate) fn rows_for_threads(
     directory: &aj_app::directory::SessionDirectory,
     reveal_archived: bool,
 ) -> Vec<SidebarRow> {
-    let mut sessions: Vec<_> = directory.rows().iter().collect();
+    let mut sessions: Vec<_> = directory.project_rows().collect();
     sessions.sort_by(newest_first);
     let labels = ThreadLabels::new(directory.rows());
     let focused = directory.focused_address();
@@ -1854,6 +1855,7 @@ mod tests {
 
     fn summary(working: bool, unreachable: bool) -> SessionSummary {
         SessionSummary {
+            other_project: false,
             threads: Vec::new(),
             id: "session-1".to_string(),
             live: true,
@@ -4042,6 +4044,7 @@ mod tests {
         let mut second = summary(false, false);
         second.id = "second".into();
         let mut thread = aj_wire::ThreadSummary {
+            working_directory: None,
             id: ThreadId::from_u128(0xa_1234_5678),
             parent: None,
             tag: None,
@@ -4089,6 +4092,7 @@ mod tests {
         })));
         let mut directory = SessionDirectory::for_thread(address.clone(), chat);
         let thread = |id, interrupted, working, archived| ThreadSummary {
+            working_directory: None,
             id,
             parent: None,
             tag: None,

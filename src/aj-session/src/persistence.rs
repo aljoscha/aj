@@ -26,6 +26,7 @@ pub struct ProjectSessions {
     database_path: PathBuf,
     project_id: String,
     working_directory: Option<PathBuf>,
+    pub(crate) foreign: bool,
 }
 
 impl ProjectSessions {
@@ -48,6 +49,7 @@ impl ProjectSessions {
             database_path,
             project_id,
             working_directory: None,
+            foreign: false,
         }
     }
 
@@ -81,26 +83,59 @@ impl ProjectSessions {
         &self.project_id
     }
 
+    /// Reconstruct locks from trusted store paths and a single directory name.
+    /// A sibling handle can restore known directories but must never adopt the
+    /// launching project's directory on behalf of an older thread.
+    fn scoped_to(&self, project: String) -> Result<Self, SessionError> {
+        if project == self.project_id {
+            return Ok(self.clone());
+        }
+        if Path::new(&project)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(project.as_str())
+            || project.contains('\0')
+        {
+            return Err(SessionError::Corrupt(
+                "project identity is not a directory name".into(),
+            ));
+        }
+        let root = self.sessions_dir.parent().unwrap_or(&self.sessions_dir);
+        let mut owner = Self::for_project(self.database_path.clone(), root.join(&project), project);
+        owner.foreign = true;
+        Ok(owner)
+    }
+
+    /// Look up an exact session UUID across the store. The returned handle
+    /// reads, writes and locks only in that session's project.
+    pub fn owning_project(&self, session: &str) -> Result<Option<Self>, SessionError> {
+        let Some(id) = crate::sqlite::canonical_uuid(session) else {
+            return Ok(None);
+        };
+        let Some(store) = self.sqlite_reader()? else {
+            return Ok(None);
+        };
+        store
+            .session_project(id)?
+            .map(|project| self.scoped_to(project))
+            .transpose()
+    }
+
+    /// All sessions, each with its project, metadata and user threads in
+    /// creation order, from one database snapshot. No transcript is opened.
+    pub fn host_listing(&self) -> Result<Vec<HostListingRow>, SessionError> {
+        let Some(store) = self.sqlite_reader()? else {
+            return Ok(Vec::new());
+        };
+        Ok(store.host_listing()?)
+    }
+
     /// Projects in this database, including the current project.
     pub fn projects(&self) -> Result<Vec<Self>, SessionError> {
-        let root = self.sessions_dir.parent().unwrap_or(&self.sessions_dir);
         let mut projects = BTreeMap::from([(self.project_id.clone(), self.clone())]);
         if let Some(store) = self.sqlite_reader()? {
             for project in store.project_ids()? {
-                // Catalog identities become legacy paths here, not at SQL query
-                // sites. Refuse names that could escape the legacy store root.
-                if Path::new(&project)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    != Some(project.as_str())
-                {
-                    return Err(SessionError::Corrupt(
-                        "project identity is not a directory name".into(),
-                    ));
-                }
-                projects.entry(project.clone()).or_insert_with(|| {
-                    Self::for_project(self.database_path.clone(), root.join(&project), project)
-                });
+                projects.insert(project.clone(), self.scoped_to(project)?);
             }
         }
         Ok(projects.into_values().collect())
@@ -514,6 +549,9 @@ impl ProjectSessions {
         Ok(Some(preview))
     }
 }
+
+/// Project, session and user threads from the host's directory.
+pub type HostListingRow = (String, SessionListing, Vec<crate::ThreadSummary>);
 
 /// One session as a listing shows it: its row, its label and whether the
 /// user put it away.

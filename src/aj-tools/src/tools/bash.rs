@@ -183,13 +183,14 @@ impl BashTool {
     /// Create the output file of a command. Dropping the handle does not
     /// remove it: whoever reports the command's end decides whether the
     /// file stays as its full output.
-    fn create_task_log(&self) -> std::io::Result<(std::fs::File, PathBuf)> {
+    fn create_task_log(&self, working_dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
         let dir = self.task_dir.as_deref().or(self.spill_dir.as_deref());
         let mut builder = tempfile::Builder::new();
         builder.prefix(TASK_FILE_PREFIX).suffix(".log");
         let file = match dir {
             Some(dir) => {
-                std::fs::create_dir_all(dir)?;
+                let dir = working_dir.join(dir);
+                std::fs::create_dir_all(&dir)?;
                 builder.tempfile_in(dir)?
             }
             None => builder.tempfile()?,
@@ -1146,6 +1147,14 @@ esac
             }
             other => panic!("expected Bash details, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn relative_task_logs_use_the_command_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(false, Some("spill".into()));
+        let (_file, path) = tool.create_task_log(root.path()).unwrap();
+        assert_eq!(path.parent(), Some(root.path().join("spill").as_path()));
     }
 
     /// Output exceeding the per-stream cap is truncated in the

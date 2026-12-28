@@ -205,7 +205,8 @@ impl Harness {
         live_capacity: Option<NonZeroUsize>,
     ) -> Self {
         let dir = TempDir::new().expect("tempdir");
-        let persistence = ProjectSessions::new(dir.path().join("sessions"));
+        let persistence = ProjectSessions::new(dir.path().join("sessions"))
+            .with_working_directory(dir.path().to_owned());
         let config = Arc::new(StdMutex::new(harness_config(&dir)));
         let host = SessionHost::new(HostSetup {
             config: Arc::clone(&config),
@@ -1850,9 +1851,13 @@ async fn a_legacy_session_without_a_recorded_prompt_gets_one_on_every_open() {
     harness.demote_to_jsonl(&session);
 
     harness.persistence.migrate_jsonl(&session).unwrap();
-    for _ in 0..2 {
-        let reopened = harness.revive(Vec::new());
+    // The first resume adopts its project directory. Keep that directory
+    // alive after shutting down the first host.
+    let first = harness.revive(Vec::new());
+    let second = harness.revive(Vec::new());
+    for reopened in [&first, &second] {
         let handles = reopened.host.local_handles(&session).await.unwrap();
+        assert_eq!(handles.env.working_directory, first._dir.path());
         let base = &handles.env.system_prompt.content;
         assert!(!base.is_empty());
         assert!(

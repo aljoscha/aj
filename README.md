@@ -64,8 +64,7 @@ A handful of keys worth knowing:
 
 ## Sessions
 
-Sessions are saved and can be resumed, scoped to the project directory
-you run `aj` in:
+Listings and unnamed continuation default to the project you start AJ in:
 
 ```bash
 aj list-sessions       # list this project's sessions
@@ -82,9 +81,15 @@ aj continue f340ab12
 aj connect http://host:6161 f340ab12
 ```
 
-Exit hints include the full thread ID.
+Explicit IDs work across projects in the same store. AJ runs a resumed
+thread in its recorded directory. If that directory is missing, AJ refuses
+to run the thread elsewhere. Exit hints include the full thread ID.
 
-Preview a permanent deletion in the current project:
+**A remote connection gives access to all projects in the host’s AJ store.**
+The default project filter controls what you see, not what you can access.
+Use separate `AJ_HOME` directories for separate stores.
+
+Preview a permanent deletion:
 
 ```bash
 aj delete-thread THREAD_UUID

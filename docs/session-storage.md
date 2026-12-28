@@ -3,8 +3,10 @@
 [Principles](principles.md) states the rules. This page says where sessions
 are stored and what an operator needs to know.
 
-Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`, scoped by
-project. Listings, previews and resume see the current project only.
+Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`. Project
+listings and implicit resume stay local to the startup project. A host
+resolves explicit IDs across the store and takes the owning project’s
+writer lock before recovery or mutation.
 
 Sessions, threads and entries use canonical UUIDv7 strings outside SQLite. A pending input or
 message carries the ID of the entry it becomes. Provider response IDs are
@@ -117,7 +119,8 @@ records its directory with its first durable action. Forks inherit the
 directory of the user thread they continue. Sub-agents run in the directory
 of their owning user thread. Resuming a thread whose directory is missing
 fails before starting an agent. Older threads adopt the local directory on
-first resume in their project. A read does not set it.
+first resume in their project. Legacy migration does not assign the
+invoking directory to migrated threads. A read does not set it.
 
 The directory is local execution state. Export omits it and import sets the
 destination directory for every user thread. Absolute paths in historical
@@ -347,9 +350,9 @@ open would land on. That takes no lock, so it works for a session another
 host runs, and it writes nothing, so what an open settles stays unsettled.
 An attach, a prompt and every other command open the session.
 
-A host keeps the list of its project's sessions in memory. It reads the list
+A host caches the store’s session directory in memory. It reads the list
 from the store when it starts, when a client asks for it, and when a client
-opens a stream that carries it. That is one query for the stored sessions,
+opens a stream that carries it. That is one snapshot of all stored sessions,
 with their labels and archive markers. A change another process made shows
 at the next of those reads.
 

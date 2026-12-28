@@ -2034,6 +2034,7 @@ pub struct SessionLog {
     /// The shared session database.
     path: PathBuf,
     working_directory: PathBuf,
+    foreign: bool,
     project_id: String,
     /// The session's write connection.
     store: SharedStore,
@@ -2818,6 +2819,7 @@ impl SessionLog {
             path: persistence.sqlite_path(),
             project_id: persistence.project_id().to_owned(),
             working_directory,
+            foreign: persistence.foreign,
             draft,
             #[cfg(any(test, feature = "test-support"))]
             sqlite_commit_fault: false,
@@ -2835,16 +2837,23 @@ impl SessionLog {
         store: &crate::sqlite::SqliteStore,
         session: &str,
         thread: ThreadId,
-        default: &std::path::Path,
+        default: Option<&std::path::Path>,
     ) -> Result<PathBuf, SessionError> {
         if let Some(path) = store.thread_directory(session, thread)? {
             crate::sqlite::check_directory(&path)?;
             Ok(path)
         } else {
+            let default = default.ok_or_else(|| Self::missing_directory(thread))?;
             crate::sqlite::check_directory(default)?;
             store.adopt_directory(session, thread, default)?;
             Ok(default.to_path_buf())
         }
+    }
+
+    fn missing_directory(thread: ThreadId) -> SessionError {
+        SessionError::InvalidHead(format!(
+            "Thread {thread} has no recorded working directory. Resume it in its original project first."
+        ))
     }
 
     /// Materialize a sibling for execution. Never use this for a cold read.
@@ -2855,7 +2864,7 @@ impl SessionLog {
             writer.writable()?,
             &self.session_id,
             thread,
-            &self.working_directory,
+            (!self.foreign).then_some(self.working_directory.as_path()),
         )
     }
 
@@ -2929,11 +2938,13 @@ impl SessionLog {
             }
         };
         let main = selected.and_then(|thread| threads.get(thread)?.id);
+        let default = (!persistence.foreign)
+            .then(|| persistence.default_directory())
+            .transpose()?;
         let directory = match main {
-            Some(id) => {
-                Self::restore_directory(&store, session_id, id, &persistence.default_directory()?)?
-            }
-            None => persistence.default_directory()?,
+            Some(id) => Self::restore_directory(&store, session_id, id, default.as_deref())?,
+            None => default
+                .ok_or_else(|| SessionError::Corrupt("stored session has no user thread".into()))?,
         };
         let turn = match main {
             Some(thread_id) => store.turn(session_id, thread_id)?,
@@ -4753,6 +4764,14 @@ impl SessionLog {
         self.branch_index(id)?;
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         if !writer.held().owned_runs.contains_key(&id) {
+            if self.foreign
+                && writer
+                    .writable()?
+                    .thread_directory(&self.session_id, id)?
+                    .is_none()
+            {
+                return Err(Self::missing_directory(id));
+            }
             let read = self.read_bound(id, AgentId::Main)?;
             let stored = writer.writable()?.turn(&self.session_id, id)?;
             let turn = if writer.held().main == Some(id) {
@@ -4866,6 +4885,14 @@ impl SessionLog {
         #[cfg(any(test, feature = "test-support"))]
         if self.sqlite_commit_fault {
             writer.writable()?.refuse_entry_writes();
+        }
+        if self.foreign
+            && writer
+                .writable()?
+                .thread_directory(&self.session_id, parent_id)?
+                .is_none()
+        {
+            return Err(Self::missing_directory(parent_id));
         }
         let mut write = writer.writable()?.begin(&self.session_id, Utc::now())?;
         let id = write.fork(parent_id, seq)?;
