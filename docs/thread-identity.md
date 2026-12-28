@@ -35,3 +35,7 @@ conversation. Users can still group related conversations in a session.
    project. If the directory is missing, report the error rather than running
    elsewhere. A legacy thread without a recorded directory must first resume
    in its project. Record its working directory then.
+9. **Working directories on import.** Omit the working directory from export
+   metadata. Assign the destination working directory to every imported user
+   thread. Paths in conversation history remain part of the history and do
+   not determine where a thread runs.
