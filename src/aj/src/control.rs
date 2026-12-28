@@ -38,6 +38,47 @@ use reqwest::StatusCode;
 
 use crate::remote::{RemoteClient, RemoteCommand, RemoteError, RemoteEvents};
 
+/// A session is an exact address. Only thread IDs can be abbreviated.
+/// If the same thread was imported on two hosts, even a full UUID needs
+/// a host qualifier.
+fn resolve_target(
+    rows: &[aj_wire::SessionSummary],
+    id: &str,
+) -> anyhow::Result<(String, Option<ThreadId>)> {
+    let (host, key) = id
+        .rsplit_once(':')
+        .map_or((None, id), |(host, key)| (Some(host), key));
+    let full = key.parse::<ThreadId>().ok();
+    let suffix = (8..32).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_hexdigit());
+    let mut found = None;
+    for row in rows {
+        if row.id == id {
+            anyhow::ensure!(found.is_none(), "ambiguous target {id:?}");
+            found = Some((row.id.clone(), None));
+        }
+        if host.is_some() && row.id.rsplit_once(':').map(|(h, _)| h) != host {
+            continue;
+        }
+        for thread in &row.threads {
+            let matches = Some(thread.id) == full
+                || (suffix
+                    && thread.id.simple().to_string()[32 - key.len()..].eq_ignore_ascii_case(key));
+            if matches {
+                anyhow::ensure!(
+                    found.is_none(),
+                    "ambiguous target {id:?}. Supply a longer thread ID or qualify it with HOST:ID."
+                );
+                found = Some((row.id.clone(), Some(thread.id)));
+            }
+        }
+    }
+    found.ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown session {id:?} or thread. Use a full ID or at least eight thread ID digits."
+        )
+    })
+}
+
 /// Why a control operation did not do what was asked.
 ///
 /// Its transparent arms preserve the source diagnostic. Presentation callers
@@ -664,6 +705,16 @@ impl Control {
             Self::Local(local) => Ok(local.host.thread_accounts(&address, provider).await?),
             Self::Remote(remote) => Ok(remote.client.thread_accounts(&address, provider).await?),
         }
+    }
+
+    /// Resolve within a single directory snapshot. Keep the host-qualified
+    /// session address for wire requests, even for an unqualified thread ID.
+    pub(crate) async fn resolve_target(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(String, Option<ThreadId>)> {
+        let list = self.sessions().await?;
+        resolve_target(&list.sessions, id)
     }
 
     pub(crate) async fn sessions(&self) -> Result<SessionList, ControlError> {

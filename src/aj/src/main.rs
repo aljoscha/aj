@@ -7,7 +7,6 @@
 
 use aj_app::cli::args::{Args, Command};
 use aj_conf::Config;
-use aj_session::ThreadId;
 use anyhow::{Result, anyhow};
 use tracing_subscriber::EnvFilter;
 
@@ -177,14 +176,13 @@ async fn async_main() -> Result<()> {
         Some(Command::UpdateModels) => aj_app::handle_update_models_command().await,
         Some(Command::ListSessions) => aj_app::handle_list_sessions(),
         Some(Command::DeleteThread {
-            ref session_id,
-            thread,
+            ref thread,
             ref confirm,
-        }) => delete(&args, session_id, Some(thread), confirm.as_deref()).await,
+        }) => delete(&args, DeleteTarget::Thread(thread), confirm.as_deref()).await,
         Some(Command::DeleteSession {
             ref session_id,
             ref confirm,
-        }) => delete(&args, session_id, None, confirm.as_deref()).await,
+        }) => delete(&args, DeleteTarget::Session(session_id), confirm.as_deref()).await,
         Some(Command::CompactSessions { write, directory }) => {
             aj_app::compact_sessions::handle_compact_sessions(directory, write)
         }
@@ -214,16 +212,27 @@ async fn async_main() -> Result<()> {
     }
 }
 
-async fn delete(
-    args: &Args,
-    session: &str,
-    thread: Option<ThreadId>,
-    confirm: Option<&str>,
-) -> Result<()> {
+enum DeleteTarget<'a> {
+    Thread(&'a str),
+    Session(&'a str),
+}
+
+async fn delete(args: &Args, target: DeleteTarget<'_>, confirm: Option<&str>) -> Result<()> {
     let host = serve::local_host(args)?;
     let control = control::Control::local(host.clone());
     let result = async {
-        let plan = control.delete(session, thread, None).await?;
+        let (session, thread) = match target {
+            DeleteTarget::Session(id) => (id.to_owned(), None),
+            DeleteTarget::Thread(id) => {
+                let (session, thread) = control.resolve_target(id).await?;
+                anyhow::ensure!(
+                    thread.is_some(),
+                    "delete-thread requires a thread ID, not a session ID"
+                );
+                (session, thread)
+            }
+        };
+        let plan = control.delete(&session, thread, None).await?;
         let target = match thread {
             None => format!("session {session}"),
             Some(id) if plan.session_deleted => format!("last thread {id} and session {session}"),
@@ -234,7 +243,7 @@ async fn delete(
                 revision == plan.revision,
                 "Deletion confirmation does not match. Preview again without --confirm."
             );
-            control.delete(session, thread, Some(&plan)).await?;
+            control.delete(&session, thread, Some(&plan)).await?;
             println!("Deleted {target}.");
         } else {
             println!(

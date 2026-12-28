@@ -29,6 +29,7 @@ use crate::remote::RemoteClient;
 pub(crate) struct Connected {
     pub(crate) control: Control,
     pub(crate) session: String,
+    pub(crate) thread: Option<aj_session::ThreadId>,
     /// The endpoint's working directory. Present for a direct host and absent
     /// for a gateway, whose selected host's directory arrives in its directory
     /// rows instead.
@@ -74,11 +75,12 @@ pub(crate) async fn connect(
         Some(named) => resolve_named_host(&control, &hello, named).await?,
         None => None,
     };
-    let (session, created) =
+    let (session, thread, created) =
         resolve_session(&control, launch.session(), host, settings, tag, session_env).await?;
     Ok(Connected {
         control,
         session,
+        thread,
         host_label: working_directory.as_ref().and_then(|_| {
             crate::sidebar::host_label(&DirectoryHost {
                 id: Some(hello.host_id),
@@ -151,21 +153,15 @@ async fn resolve_session(
     settings: Option<SessionSettings>,
     tag: Option<String>,
     session_env: Option<std::collections::BTreeMap<String, String>>,
-) -> Result<(String, bool)> {
+) -> Result<(String, Option<aj_session::ThreadId>, bool)> {
     match session {
         ConnectSession::Named(id) => {
-            let list = control
-                .sessions()
-                .await
-                .context("could not read the host's session list")?;
-            if list.sessions.iter().any(|summary| summary.id == id) {
-                Ok((id.to_string(), false))
-            } else {
-                Err(anyhow!("unknown session {id:?}"))
-            }
+            let (session, thread) = control.resolve_target(id).await?;
+            Ok((session, thread, false))
         }
         ConnectSession::Fresh => Ok((
             create(control, host, settings, tag, session_env).await?,
+            None,
             true,
         )),
         ConnectSession::Latest => {
@@ -184,7 +180,7 @@ async fn resolve_session(
                 .filter(|summary| !summary.archived)
                 .max_by_key(|summary| (summary.last_activity, summary.id.clone()))
                 .map(|summary| summary.id.clone());
-            latest.map(|session| (session, false)).ok_or_else(|| {
+            latest.map(|session| (session, None, false)).ok_or_else(|| {
                 anyhow!(
                     "no sessions to resume; use `aj connect <url> --new` to start a new session"
                 )

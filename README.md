@@ -73,19 +73,21 @@ aj continue            # resume the most recent session that is not archived
 aj continue <id>       # resume a specific session, archived or not
 ```
 
-To reopen an exact thread, supply its session and thread UUID:
+To reopen an exact user thread, use its UUID or a unique suffix of at
+least eight hexadecimal digits. Sessions still open their first surviving
+user thread. AJ refuses ambiguous matches rather than guessing.
 
 ```bash
-aj continue SESSION_ID --thread THREAD_UUID
-aj connect http://host:6161 SESSION_ID --thread THREAD_UUID
+aj continue f340ab12
+aj connect http://host:6161 f340ab12
 ```
 
-Threads have UUIDv7 identities. Exit hints include the selected thread.
+Exit hints include the full thread ID.
 
 Preview a permanent deletion in the current project:
 
 ```bash
-aj delete-thread SESSION_ID --thread THREAD_UUID
+aj delete-thread THREAD_UUID
 aj delete-session SESSION_ID
 ```
 
@@ -104,7 +106,7 @@ work. **Thread continue** resumes an interrupted turn.
 
 The thread picker and prompt-history search (`Ctrl+R`) match every term you
 type, in any order and ignoring case. Quote a phrase to match it exactly.
-The picker also searches thread tags and numeric identifiers. A leading `#`
+The picker also searches thread tags and UUIDs. A leading `#`
 narrows the search to tags.
 
 Press `Tab` to focus the transcript and move through earlier user messages.

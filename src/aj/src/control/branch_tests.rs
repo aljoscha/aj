@@ -5,6 +5,46 @@ use aj_app::test_support::finalized_text_message;
 use aj_wire::{ForkPoint, ForkRequest, ThreadAddress};
 use std::time::Duration;
 
+#[test]
+fn cli_thread_targets_refuse_ambiguous_suffixes_and_host_copies() {
+    let a = ThreadId::from_u128(0x1_dead_beef);
+    let b = ThreadId::from_u128(0x2_dead_beef);
+    let row = |host: &str, id: ThreadId| -> aj_wire::SessionSummary {
+        serde_json::from_value(serde_json::json!({
+            "id":format!("{host}:session"), "host":host, "live":false,"working":false,
+            "last_activity":"2026-01-02T03:04:05Z",
+            "threads":[{"id":id,"last_activity":"2026-01-02T03:04:05Z"}]
+        }))
+        .unwrap()
+    };
+    let rows = [row("east", a), row("west", b)];
+    assert_eq!(
+        resolve_target(&rows, "east:session").unwrap(),
+        ("east:session".into(), None)
+    );
+    assert!(
+        resolve_target(&rows, "deadbeeF")
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    assert_eq!(
+        resolve_target(&rows, "2DEADBEEF").unwrap(),
+        ("west:session".into(), Some(b))
+    );
+    assert!(resolve_target(&rows, "east:eadbeef").is_err());
+    let copies = [row("east", a), row("west", a)];
+    assert!(resolve_target(&copies, &a.to_string()).is_err());
+    assert_eq!(
+        resolve_target(&copies, "east:deadbeef").unwrap(),
+        ("east:session".into(), Some(a))
+    );
+    assert_eq!(
+        resolve_target(&copies, &format!("west:{a}")).unwrap(),
+        ("west:session".into(), Some(a))
+    );
+}
+
 async fn settled(control: &Control, address: &ThreadAddress) -> String {
     let mut stream = control
         .attach_all(&[AttachRequest {

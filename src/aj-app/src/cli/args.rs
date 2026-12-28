@@ -509,14 +509,6 @@ impl Args {
         })
     }
 
-    /// Exact thread requested at startup. Absence preserves host selection.
-    pub fn launch_thread(&self) -> Option<aj_session::ThreadId> {
-        match &self.command {
-            Some(Command::Continue { thread, .. } | Command::Connect { thread, .. }) => *thread,
-            _ => None,
-        }
-    }
-
     /// The launch turn's positionals, in argv order, from whichever slot clap
     /// filled: top-level `aj <args...>`, `aj continue ID <args...>`, or
     /// `aj connect URL [ID] <args...>`.
@@ -639,11 +631,8 @@ pub enum Command {
     /// Other threads keep their history. Deleting the last thread deletes
     /// the session. Legacy JSONL files are left untouched.
     DeleteThread {
-        /// Session ID from `aj list-sessions`.
-        session_id: String,
-        /// Thread UUID shown on exit.
-        #[arg(long)]
-        thread: aj_session::ThreadId,
+        /// Full user thread UUID or unique suffix of at least eight hex digits.
+        thread: String,
         /// Delete permanently using the revision printed by the preview.
         #[arg(long, value_name = "REVISION")]
         confirm: Option<String>,
@@ -723,23 +712,14 @@ pub enum Command {
     /// session, and whether each process is still alive. Exits with an error
     /// when the store has a problem. Changes nothing and repairs nothing.
     Doctor,
-    /// Continue a session, the latest unarchived one if no id is given.
+    /// Continue a user thread, or the latest unarchived session without an ID.
     ///
-    /// Fails if there is no session to continue. Arguments after the session
-    /// id are sent as the next message: `aj continue ID <args...>`. To send
-    /// a prompt, name the session id first. `aj list-sessions` shows the ids.
-    //
-    // A prompt without a session id is ambiguous with an id, because clap
-    // fills the id slot first.
+    /// Arguments after the ID are sent as the next message.
     Continue {
-        /// Session ID to continue. Without one, the latest session of this
-        /// project that is not archived is continued. A named session is
-        /// continued archived or not. `aj list-sessions` also shows archived
-        /// sessions, so its first row can differ from the one picked here.
+        /// Thread UUID, unique suffix of at least eight hex digits, or session
+        /// ID for its first surviving user thread. Also accepts archived sessions.
+        #[arg(value_name = "ID")]
         session_id: Option<String>,
-        /// Open this exact thread. Requires an explicit session ID.
-        #[arg(long, requires = "session_id")]
-        thread: Option<aj_session::ThreadId>,
         /// Message to send on start. `@path` arguments attach files or
         /// images.
         prompt: Vec<String>,
@@ -754,7 +734,7 @@ pub enum Command {
     /// `127.0.0.1:6161`, so a plain `aj serve` is reachable by `aj connect`
     /// on the same machine.
     Serve,
-    /// Open a session on a remote aj host in the interactive UI.
+    /// Open a user thread on a remote aj host in the interactive UI.
     ///
     /// With no session id, the host's most recently modified unarchived
     /// session is attached. Fails if none exists. Use `--new` to create a
@@ -768,18 +748,13 @@ pub enum Command {
         /// Base URL of the host's control port (e.g.
         /// `http://100.64.0.2:6161`).
         url: String,
-        /// Session to attach. Without one, the host's latest session that is
-        /// not archived is attached. A named session is attached archived or
-        /// not.
+        /// Thread UUID, unique suffix of at least eight hex digits, or session
+        /// ID for its first surviving user thread. At a gateway use HOST:ID
+        /// to disambiguate copies on different hosts.
         ///
         /// With `--new` this is the first word of the prompt, not an id.
-        //
-        // Clap fills this slot before the prompt slot, and a run that
-        // creates its session has no id to name.
+        #[arg(value_name = "ID")]
         session_id: Option<String>,
-        /// Open this exact thread. Requires an explicit session ID.
-        #[arg(long, requires = "session_id", conflicts_with = "new")]
-        thread: Option<aj_session::ThreadId>,
         /// Create a new session instead of attaching an existing one.
         #[arg(long)]
         new: bool,
@@ -824,40 +799,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_thread_requires_named_session_and_uuid() {
+    fn thread_address_is_the_first_positional_not_a_flag() {
         for prefix in [vec!["aj", "continue"], vec!["aj", "connect", "http://host"]] {
-            let id = "019fd7b5-3ec8-7b11-9e19-3ebae553af42";
-            {
+            for id in ["019fd7b5-3ec8-7b11-9e19-3ebae553af42", "e553af42"] {
                 let mut argv = prefix.clone();
-                argv.extend(["session", "--thread", id, "startup prompt"]);
+                argv.extend([id, "startup prompt"]);
                 let args = Args::try_parse_from(argv).unwrap();
-                assert_eq!(args.launch_thread(), Some(id.parse().unwrap()));
                 assert_eq!(args.launch_positionals(), ["startup prompt"]);
-            }
-            for tail in [
-                vec!["--thread", id],
-                vec!["session", "--thread", "1"],
-                vec!["session", "--thread", "0"],
-                vec!["session", "--thread=-1"],
-                vec!["session", "--thread", "not-an-id"],
-            ] {
-                let mut argv = prefix.clone();
-                argv.extend(tail);
-                assert!(Args::try_parse_from(argv).is_err());
+                let mut old = prefix.clone();
+                old.extend(["session", "--thread", id]);
+                assert!(Args::try_parse_from(old).is_err());
             }
         }
-        assert!(
-            Args::try_parse_from([
-                "aj",
-                "connect",
-                "http://host",
-                "session",
-                "--thread",
-                "019fd7b5-3ec8-7b11-9e19-3ebae553af42",
-                "--new"
-            ])
-            .is_err()
-        );
     }
 
     #[test]

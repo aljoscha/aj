@@ -285,12 +285,12 @@ fn startup_session(
 
 /// Validate explicit addresses before terminal setup or launch submission.
 async fn startup_directory(
-    args: &Args,
+    requested: Option<ThreadId>,
     control: &Control,
     session: &str,
     chat: Rc<RefCell<ChatState>>,
 ) -> Result<SessionDirectory> {
-    match control.open_target(session, args.launch_thread()).await? {
+    match control.open_target(session, requested).await? {
         Some(thread) => Ok(SessionDirectory::for_thread(
             aj_wire::ThreadAddress {
                 session: session.to_string(),
@@ -346,22 +346,24 @@ async fn build_world(
     // stick would strand the user with a session they cannot see, and the
     // remedy is to retag rather than to create another one.
     let mut partial_create = None;
-    let session = match startup {
-        StartupSession::Create => match host.create_with(None, None, tag, launch_env.clone()).await
-        {
-            Ok(session) => session,
-            Err(CreateError::Incomplete(partial)) => {
-                let session = partial.session.clone();
-                partial_create = Some(partial.to_string());
-                session
-            }
-            Err(err) => return Err(err.into()),
-        },
-        StartupSession::Resume(id) => id,
+    let control = Control::local(host.clone());
+    let (session, thread) = match startup {
+        StartupSession::Create => (
+            match host.create_with(None, None, tag, launch_env.clone()).await {
+                Ok(session) => session,
+                Err(CreateError::Incomplete(partial)) => {
+                    let session = partial.session.clone();
+                    partial_create = Some(partial.to_string());
+                    session
+                }
+                Err(err) => return Err(err.into()),
+            },
+            None,
+        ),
+        StartupSession::Resume(id) => control.resolve_target(&id).await?,
     };
-    let control = Control::local(host);
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
-    let mut directory = startup_directory(args, &control, &session, Rc::clone(&chat)).await?;
+    let mut directory = startup_directory(thread, &control, &session, Rc::clone(&chat)).await?;
     // The stream before the handles: its attachment is what stops the host from
     // releasing the session in between (attachment is the retention signal an
     // idle session is released without), which would leave the
@@ -443,7 +445,7 @@ async fn build_world(
             .control
             .command_at(
                 &session,
-                args.launch_thread(),
+                thread,
                 Command::Account {
                     provider,
                     account: selection.name,
@@ -540,13 +542,14 @@ async fn build_connect_world(
     let Connected {
         control,
         session,
+        thread,
         working_directory,
         host_label,
         created,
     } = connected;
     let working_directory_follows_focus = working_directory.is_none();
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
-    let mut directory = startup_directory(args, &control, &session, Rc::clone(&chat)).await?;
+    let mut directory = startup_directory(thread, &control, &session, Rc::clone(&chat)).await?;
     // No run config to seed from: the block's opening `state` frame carries
     // the host's own settings and lands before the first paint.
     let stream = open_stream(&control, &mut directory).await?;
@@ -9226,12 +9229,14 @@ fn format_remote_resume_hint(url: &str, session: &str, thread: Option<ThreadId>)
     } else {
         "\"$AJ_CONNECT_URL\"".to_string()
     };
-    let target = thread
-        .map(|id| format!(" --thread {id}"))
-        .unwrap_or_default();
+    let target = match (thread, session.rsplit_once(':')) {
+        (Some(thread), Some((host, _))) => format!("{host}:{thread}"),
+        (Some(thread), None) => thread.to_string(),
+        (None, _) => session.to_owned(),
+    };
     let mut hint = format!(
-        "Session: {session} (resume with: aj connect {endpoint} {}{target})",
-        quote(session)
+        "Session: {session} (resume with: aj connect {endpoint} {})",
+        quote(&target)
     );
     if !printable {
         hint.push_str("\nSet AJ_CONNECT_URL to the same connection URL.");
@@ -18503,6 +18508,7 @@ mod tests {
         let connected = Connected {
             control: Control::local(host),
             session,
+            thread: None,
             working_directory: Some(dir.path().to_path_buf()),
             host_label: None,
             created: true,
@@ -22908,7 +22914,7 @@ mod tests {
         assert_eq!(
             ExitBanner::collect(&world).await.resume_hint,
             Some(format!(
-                "Session: {beta} (resume with: aj continue '{beta}' --thread {})",
+                "Session: {beta} (resume with: aj continue '{}')",
                 world.client().thread().unwrap()
             )),
         );
@@ -25036,9 +25042,8 @@ mod tests {
             .fork_branch(&anchor, vec![entry("latest")], None)
             .unwrap();
         drop(log);
-        let args = Args::parse_from(["aj", "continue", &session]);
         let directory = startup_directory(
-            &args,
+            None,
             &world.control,
             &session,
             Rc::new(RefCell::new(ChatState::new(unknown_settings()))),
@@ -25055,7 +25060,7 @@ mod tests {
         assert_ne!(main, fork);
         assert_eq!(directory.attach_requests()[0].thread, Some(main));
         let draft = startup_directory(
-            &Args::parse_from(["aj"]),
+            None,
             &world.control,
             world.session(),
             Rc::new(RefCell::new(ChatState::new(unknown_settings()))),
@@ -25143,9 +25148,7 @@ mod tests {
             "--scripted",
             "streaming-text",
             "continue",
-            &source.session,
-            "--thread",
-            &thread,
+            &thread[28..].to_uppercase(),
             "local exact startup",
         ]);
         let mut local = build_world(
@@ -25182,8 +25185,8 @@ mod tests {
         assert_eq!(
             ExitBanner::collect(&local).await.resume_hint,
             Some(format!(
-                "Session: {} (resume with: aj continue '{}' --thread {})",
-                source.session, source.session, thread
+                "Session: {} (resume with: aj continue '{}')",
+                source.session, thread
             ))
         );
 
@@ -25206,17 +25209,15 @@ mod tests {
             };
             let client_dir = TempDir::new().unwrap();
             let prompt = format!("remote exact startup {index}");
-            let args = Args::parse_from([
-                "aj", "connect", &url, &session, "--thread", &thread, &prompt,
-            ]);
-            let connected = dial_at(
-                &url,
-                &client_config(),
-                &nothing_stated(),
-                &[&session, "--thread", &thread],
-            )
-            .await
-            .unwrap();
+            let target = if index == 0 {
+                thread.clone()
+            } else {
+                format!("{}:{thread}", remote.host.hello().host_id)
+            };
+            let args = Args::parse_from(["aj", "connect", &url, &target, &prompt]);
+            let connected = dial_at(&url, &client_config(), &nothing_stated(), &[&target])
+                .await
+                .unwrap();
             let mut world =
                 build_connect_world(&args, connected, default_layers(), &[], &auth, &persistence)
                     .await
@@ -25258,28 +25259,15 @@ mod tests {
             assert_eq!(
                 ExitBanner::collect(&world).await.resume_hint,
                 Some(format!(
-                    "Session: {session} (resume with: aj connect '{url}' '{session}' --thread {thread})"
+                    "Session: {session} (resume with: aj connect '{url}' '{target}')"
                 ))
             );
 
-            let bad_args = Args::parse_from([
-                "aj",
-                "connect",
+            let error = dial_at(
                 &url,
-                &session,
-                "--thread",
-                "ffffffff-ffff-7fff-bfff-ffffffffffff",
-            ]);
-            let connected = dial_at(&url, &client_config(), &nothing_stated(), &[&session])
-                .await
-                .unwrap();
-            let error = build_connect_world(
-                &bad_args,
-                connected,
-                default_layers(),
-                &[],
-                &auth,
-                &persistence,
+                &client_config(),
+                &nothing_stated(),
+                &["ffffffff-ffff-7fff-bfff-ffffffffffff"],
             )
             .await
             .err()
@@ -25298,8 +25286,6 @@ mod tests {
             "--scripted",
             "streaming-text",
             "continue",
-            &source.session,
-            "--thread",
             "ffffffff-ffff-7fff-bfff-ffffffffffff",
         ]);
         assert!(
@@ -25437,7 +25423,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             output.stdout,
-            format!("connect\0{url}\0{session}\0--thread\0{thread}\0").into_bytes()
+            format!("connect\0{url}\0host:{thread}\0").into_bytes()
         );
 
         for url in [
@@ -25449,7 +25435,7 @@ mod tests {
             assert_eq!(
                 format_remote_resume_hint(url, session, Some(thread)),
                 format!(
-                    "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:session' --thread {thread})\nSet AJ_CONNECT_URL to the same connection URL."
+                    "Session: host:session (resume with: aj connect \"$AJ_CONNECT_URL\" 'host:{thread}')\nSet AJ_CONNECT_URL to the same connection URL."
                 )
             );
         }
@@ -25482,12 +25468,7 @@ mod tests {
             assert_eq!(
                 ExitBanner::collect(&world).await.resume_hint,
                 Some(format!(
-                    "Session: {session} (resume with: aj connect '{url}' '{session}'{})",
-                    world
-                        .client()
-                        .thread()
-                        .map(|id| format!(" --thread {id}"))
-                        .unwrap_or_default()
+                    "Session: {session} (resume with: aj connect '{url}' '{session}')"
                 )),
             );
             // Named connects resolve through the directory. Creation can be

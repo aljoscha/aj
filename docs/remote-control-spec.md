@@ -232,6 +232,13 @@ ID is a stable UUIDv7. Use the full lowercase, hyphenated UUID string in
 JSON, paths and queries, including for sub-agent threads in history.
 Thread names and abbreviated IDs are not wire addresses. Neither creation
 order nor entry order is inferred from UUIDs.
+
+The CLI resolves a full UUID or a unique suffix of at least eight hex
+digits against the session directory before opening a thread. A gateway
+can expose copies of the same thread on different hosts. In that case
+qualify the address with `host_id:`. An exact session ID still opens its
+first surviving user thread.
+
 Thread-scoped frames carry `thread` beside `session`, and their epoch belongs
 to that thread runtime. A reset or error without a thread is session-wide. Initial
 session drafts have no stored thread ID yet. Their first durable commit
