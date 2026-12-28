@@ -22,6 +22,8 @@ conversation. Users can still group related conversations in a session.
    creation times where available. Rewrite internal references, including
    ancestry, pending work and tasks. Do not retain aliases for any legacy
    IDs. External references to old session, thread and entry IDs will break.
+   Only one AJ process may use the store during the identity upgrade. Normal
+   writer locks still apply after migration.
 5. **Interchange.** Export and import preserve session, thread and entry UUIDs.
    Generate new UUIDs for legacy imports. If any incoming thread or entry
    UUID or the session UUID already exists, reject the entire import with a

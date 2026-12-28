@@ -110,6 +110,12 @@ JSONL session that is not imported yet is not in it.
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
+Run only one AJ process during the identity upgrade. Stop other hosts first.
+Schema 013 replaces old session names with UUIDv7s. It keeps existing unique
+UUIDv7s and the creation time encoded in old timestamp names. Thread ownership
+and migration records stay intact. The upgrade does not hand off locks or
+check for old processes. Afterward the usual writer lock uses the new ID.
+
 Schema 012 uses 16-byte UUIDv7 keys for threads. It rewrites parent links,
 entry ownership, the search index, pending work and task owners together.
 The first dated entry supplies the time when available. Threads keep their

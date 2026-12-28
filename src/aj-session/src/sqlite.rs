@@ -151,6 +151,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("010-local-sequences", include_str!("sqlite/010.sql")),
     ("011-legacy-imports", include_str!("sqlite/011.sql")),
     ("012-thread-uuid", include_str!("sqlite/012.sql")),
+    ("013-session-uuid", include_str!("sqlite/013.sql")),
 ];
 
 // Only running commands still have records. Seed every existing Main
@@ -2457,6 +2458,18 @@ fn fingerprint(migrations: &[(&str, &str)]) -> i64 {
     i64::from(hash >> 1 | 1)
 }
 
+fn migration_uuid(created: Option<DateTime<Utc>>) -> uuid::Uuid {
+    match created.filter(|dt| dt.timestamp() >= 0) {
+        Some(dt) => uuid::Uuid::new_v7(uuid::Timestamp::from_unix_time(
+            dt.timestamp().try_into().expect("nonnegative timestamp"),
+            dt.timestamp_subsec_nanos(),
+            0,
+            0,
+        )),
+        None => uuid::Uuid::now_v7(),
+    }
+}
+
 /// Capture each old address once so every foreign key gets the same UUID.
 /// A thread without entries has no recorded creation time.
 fn map_thread_ids(db: &Connection) -> Result<(), SqliteError> {
@@ -2467,21 +2480,45 @@ fn map_thread_ids(db: &Connection) -> Result<(), SqliteError> {
     let mut insert = db.prepare("INSERT INTO thread_ids VALUES (?1,?2)")?;
     let mut rows = threads.query([])?;
     while let Some(row) = rows.next()? {
-        let id = row
-            .get_ref(1)?
-            .as_str()
-            .ok()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .and_then(|dt| {
-                Some(uuid::Timestamp::from_unix_time(
-                    dt.timestamp().try_into().ok()?,
-                    dt.timestamp_subsec_nanos(),
-                    0,
-                    0,
-                ))
-            })
-            .map_or_else(ThreadId::now_v7, ThreadId::new_v7);
+        let id = migration_uuid(
+            row.get_ref(1)?
+                .as_str()
+                .ok()
+                .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+        );
         insert.execute(params![row.get::<_, i64>(0)?, id])?;
+    }
+    Ok(())
+}
+
+/// The upgrade runs before any host takes a session lock. Existing foreign
+/// keys point at the stable row, not the name used in the lock path.
+fn map_session_ids(db: &Connection) -> Result<(), SqliteError> {
+    db.execute_batch("CREATE TEMP TABLE new_session_ids(session INTEGER PRIMARY KEY,uuid TEXT UNIQUE NOT NULL) STRICT;")?;
+    let mut sessions =
+        db.prepare("SELECT id,name,created_at,COUNT(*) OVER (PARTITION BY name) FROM sessions")?;
+    let mut insert = db.prepare("INSERT INTO new_session_ids VALUES (?1,?2)")?;
+    let mut rows = sessions.query([])?;
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        if row.get::<_, i64>(3)? == 1
+            && uuid::Uuid::try_parse(name).is_ok_and(|id| {
+                id.get_version() == Some(uuid::Version::SortRand) && id.to_string() == name
+            })
+        {
+            continue;
+        }
+        // Before schema 009, created_at held the last update, not creation.
+        let created = crate::session_created_at(name).or_else(|| {
+            row.get_ref(2)
+                .ok()?
+                .as_str()
+                .ok()?
+                .parse::<DateTime<Utc>>()
+                .ok()
+        });
+        let uuid = migration_uuid(created);
+        insert.execute(params![row.get::<_, i64>(0)?, uuid.to_string()])?;
     }
     Ok(())
 }
@@ -2498,8 +2535,10 @@ fn migrate(connection: &mut Connection) -> Result<(), SqliteError> {
             return Ok(());
         };
         let applied = MIGRATIONS.len() - pending.len() + 1;
-        if applied == 12 {
-            map_thread_ids(&tx)?;
+        match applied {
+            12 => map_thread_ids(&tx)?,
+            13 => map_session_ids(&tx)?,
+            _ => {}
         }
         tx.execute_batch(sql)?;
         tx.pragma_update(
@@ -3422,6 +3461,92 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_session_ids_preserves_time_ownership_and_migration_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let store = open(dir.path(), "p");
+        let original = "2026-03-05-15-33-27-012_2";
+        let stable = uuid::Uuid::now_v7().to_string();
+        for id in [original, &stable] {
+            store.connection.execute(
+                "INSERT INTO sessions(id,project,name,archived,created_at) VALUES ((SELECT id FROM next_session),'p',?1,1,?2)",
+                params![id,timestamp(time())],
+            ).unwrap();
+        }
+        let other = SqliteStore::open_project(&path, "q").unwrap();
+        other.connection.execute("INSERT INTO sessions(id,project,name,created_at) VALUES ((SELECT id FROM next_session),'q',?1,?2)",params![original,timestamp(time())]).unwrap();
+        drop(other);
+        let mut write = store.begin(original, time()).unwrap();
+        let root = write.root().unwrap();
+        write.append(root, &[&plain("entry", None)]).unwrap();
+        write.commit().unwrap();
+        let before = &MIGRATIONS[..12];
+        store
+            .connection
+            .pragma_update(None, "user_version", 12)
+            .unwrap();
+        store
+            .connection
+            .pragma_update(None, "application_id", fingerprint(before))
+            .unwrap();
+        // A failure after the migration receipts are written must not leave
+        // either the new names or the receipts committed on their own.
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_rename BEFORE UPDATE OF name ON sessions
+            BEGIN SELECT RAISE(ABORT, 'rename failed'); END;",
+            )
+            .unwrap();
+        drop(store);
+        assert!(
+            SqliteStore::open_project(&path, "p")
+                .err()
+                .expect("migration must fail")
+                .to_string()
+                .contains("rename failed")
+        );
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            pending_migrations(&db).unwrap().len(),
+            MIGRATIONS.len() - 12
+        );
+        assert!(session_row(&db, "p", original).unwrap().is_some());
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM legacy_imports", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER fail_rename").unwrap();
+        drop(db);
+
+        let store = open(dir.path(), "p");
+        assert!(!store.contains_session(original).unwrap());
+        assert!(store.contains_session(&stable).unwrap());
+        let id = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|(m, _)| m.id)
+            .find(|id| id != &stable)
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 7);
+        assert_eq!(
+            crate::session_created_at(&id),
+            crate::session_created_at(original)
+        );
+        assert_eq!(store.user_threads(&id).unwrap().unwrap(), [root]);
+        assert!(store.annotations(&id).unwrap().archived);
+        assert_eq!(store.full_entries(&id).unwrap()[0].id, "entry");
+        assert!(SqliteStore::migration_seen(&path, "p", original).unwrap());
+        let other = SqliteStore::open_project(&path, "q").unwrap();
+        assert_ne!(other.list_sessions().unwrap()[0].0.id, id);
+        drop(store);
+        assert!(open(dir.path(), "p").contains_session(&id).unwrap());
+    }
+
+    #[test]
     fn migration_translates_a_fork_in_a_fork_and_an_empty_tip() {
         let mut db = Connection::open_in_memory().unwrap();
         let previous = &MIGRATIONS[..9];
@@ -3938,17 +4063,18 @@ mod tests {
             timeline: Timeline::default(),
             read_only: false,
         };
-        let threads = store.user_threads("s").unwrap().unwrap();
+        let name = store.list_sessions().unwrap().remove(0).0.id;
+        let threads = store.user_threads(&name).unwrap().unwrap();
         let (one, two) = (threads[0], threads[1]);
-        assert!(store.tasks("s", one).unwrap().is_empty());
-        let tasks = store.tasks("s", two).unwrap();
+        assert!(store.tasks(&name, one).unwrap().is_empty());
+        let tasks = store.tasks(&name, two).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(
             (tasks[0].id, tasks[0].pid, tasks[0].call_id.as_str()),
             (5, 1234, "call")
         );
-        assert_eq!(store.allocate_task("s", one).unwrap(), 13);
-        assert_eq!(store.allocate_task("s", two).unwrap(), 13);
+        assert_eq!(store.allocate_task(&name, one).unwrap(), 13);
+        assert_eq!(store.allocate_task(&name, two).unwrap(), 13);
     }
 
     #[test]
@@ -3976,10 +4102,11 @@ mod tests {
             timeline: Timeline::default(),
             read_only: false,
         };
-        let threads = store.user_threads("s").unwrap().unwrap();
+        let name = store.list_sessions().unwrap().remove(0).0.id;
+        let threads = store.user_threads(&name).unwrap().unwrap();
         let (one, two) = (threads[0], threads[1]);
-        store.delete_pending("s", two, "z").unwrap();
-        let rows = store.pending("s").unwrap();
+        store.delete_pending(&name, two, "z").unwrap();
+        let rows = store.pending(&name).unwrap();
         let queue: Vec<_> = rows
             .iter()
             .map(|(thread, row)| (*thread, row.body.as_str()))
@@ -4017,16 +4144,17 @@ mod tests {
             .unwrap();
         drop(connection);
         let store = SqliteStore::open_project(&path, "p").unwrap();
-        let branches = store.branches("s").unwrap();
+        let name = store.list_sessions().unwrap().remove(0).0.id;
+        let branches = store.branches(&name).unwrap();
         assert_eq!(branches.len(), 1);
         let main = branches[0].id;
         assert_eq!(main.get_version_num(), 7);
         assert_eq!(branches[0].tag, None);
         assert!(!branches[0].archived);
         assert_eq!(branches[0].head, None);
-        store.set_branch_tag("s", main, Some("migrated")).unwrap();
+        store.set_branch_tag(&name, main, Some("migrated")).unwrap();
         assert_eq!(
-            store.branches("s").unwrap()[0].tag.as_deref(),
+            store.branches(&name).unwrap()[0].tag.as_deref(),
             Some("migrated")
         );
     }
@@ -4795,15 +4923,27 @@ mod tests {
             .unwrap();
         drop(connection);
         let store = SqliteStore::open_project(&old_path, "p").unwrap();
-        assert_eq!(matches(&store, "walrus"), walrus);
-        assert_eq!(matches(&store, "\"migrates in winter\""), [s(3)]);
+        let migrated_name = |entry: &str| -> String {
+            store.connection.query_row(
+                "SELECT s.name FROM sessions s JOIN threads t ON t.session=s.id JOIN entries e ON e.thread=t.id WHERE e.entry_id=?1",
+                [entry], |r|r.get(0)
+            ).unwrap()
+        };
+        let main = migrated_name("u1");
+        let other = migrated_name("s1");
+        let mut expected = vec![(other.clone(), 2), (main.clone(), 2), (main.clone(), 3)];
+        expected.sort();
+        assert_eq!(matches(&store, "walrus"), expected);
+        assert_eq!(
+            matches(&store, "\"migrates in winter\""),
+            [(main.clone(), 3)]
+        );
         assert_eq!(indexed(&store), 4);
-
         store
             .connection
-            .execute("DELETE FROM sessions WHERE name = 's'", [])
+            .execute("DELETE FROM sessions WHERE name = ?1", [main])
             .unwrap();
-        assert_eq!(matches(&store, "walrus"), [("other".to_owned(), 2)]);
+        assert_eq!(matches(&store, "walrus"), [(other, 2)]);
         assert_eq!(indexed(&store), 1);
     }
 
@@ -4837,9 +4977,10 @@ mod tests {
             migrate(&mut connection).unwrap();
             drop(connection);
             let store = SqliteStore::open_project(&path, "p").unwrap();
-            assert_eq!(store.annotations("s").unwrap().tag.as_deref(), expected);
-            assert!(store.annotations("s").unwrap().archived);
-            assert_eq!(store.branches("s").unwrap()[0].tag.as_deref(), expected);
+            let name = store.list_sessions().unwrap().remove(0).0.id;
+            assert_eq!(store.annotations(&name).unwrap().tag.as_deref(), expected);
+            assert!(store.annotations(&name).unwrap().archived);
+            assert_eq!(store.branches(&name).unwrap()[0].tag.as_deref(), expected);
             let columns: i64 = store
                 .connection
                 .query_row(
@@ -4977,6 +5118,7 @@ mod tests {
             ("010-local-sequences", 958889023),
             ("011-legacy-imports", 165168719),
             ("012-thread-uuid", 1941798511),
+            ("013-session-uuid", 648966443),
         ];
         let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
             .map(|applied| {
