@@ -31,9 +31,9 @@ AJ talks to Anthropic and OpenAI models, and you can authenticate either way.
   plan, open the command palette (`Ctrl+O`) and choose **login**. Credentials
   are stored in `~/.aj/auth.json`. You can also provide a token directly via
   `ANTHROPIC_OAUTH_TOKEN` or `OPENAI_CODEX_OAUTH_TOKEN`.
-- **API key.** Put an `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in a `.env` file,
-  either in the working directory or a global one at `~/.aj/.env`. You can also
-  export it in your environment.
+- **API key.** Export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your shell
+  or set it in `~/.aj/.env` (`$AJ_HOME/.env` if set). AJ does not load
+  project-local `.env` files.
 
 ## Quickstart
 

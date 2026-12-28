@@ -86,8 +86,9 @@ A change that breaks one of its rules changes that page first.
 ## Runtime contracts
 
 Persistent state lives under `~/.aj/`, or under `$AJ_HOME` when that is set.
-Every user-level `.aj` path derives from `aj_conf::aj_home`. Secrets come from `.env` and are never
-committed. The project `.aj/config.toml` overlays the user
+Every user-level `.aj` path derives from `aj_conf::aj_home`. AJ loads only
+the user-level `.env` and preserves inherited values. Never commit secrets.
+The project `.aj/config.toml` overlays the user
 `~/.aj/config.toml`, which overlays builtin defaults. For model selection,
 explicit CLI values override their `MODEL_*` environment bindings. Both
 override the effective config. Skills are discovered from user and project

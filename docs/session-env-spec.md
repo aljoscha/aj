@@ -41,8 +41,9 @@ restores its map, not the `--env` values of the launching process.
 
 In a tool process, later layers win:
 
-1. The environment the host process inherited, including loaded `.env`
-   files.
+1. The environment the host process inherited. At startup AJ fills unset
+   variables from `$AJ_HOME/.env` (default `~/.aj/.env`). It never searches
+   the working directory or its parents for `.env` files.
 2. The thread's map.
 3. The tool's fixed overrides, such as `TERM=dumb`, `NO_COLOR=1` and
    `AGENT=aj`.

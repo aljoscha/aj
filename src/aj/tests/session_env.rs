@@ -75,6 +75,30 @@ fn output_before_deadline(mut child: Child, timeout: Duration) -> Output {
 }
 
 #[test]
+fn startup_loads_only_the_user_dotenv() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new_in(home.path()).unwrap();
+    let nested = TempDir::new_in(project.path()).unwrap();
+    // An invalid typed setting makes loading the file observable before dispatch.
+    let setting = "AJ_THINKING=invalid-dotenv-level\n";
+    std::fs::write(project.path().join(".env"), setting).unwrap();
+    for cwd in [&project, &nested] {
+        let output = run_aj(&home, cwd, &["list-sessions"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    std::fs::create_dir_all(home.path().join(".aj")).unwrap();
+    std::fs::write(home.path().join(".aj/.env"), setting).unwrap();
+    let output = run_aj(&home, &nested, &["list-sessions"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid-dotenv-level"));
+}
+
+#[test]
 fn deadline_helper_drains_output_while_the_child_runs() {
     let child = Command::new("/bin/sh")
         .args(["-c", "printf '%131072s' ''"])

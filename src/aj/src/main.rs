@@ -118,13 +118,11 @@ fn run_to_exit(program: impl std::future::Future<Output = Result<()>>) -> Result
 }
 
 async fn async_main() -> Result<()> {
-    // `~/.aj/.env` first (highest priority for env-driven config), then a
-    // project-local `.env` if present. `dotenv` preserves values already set,
-    // so loading in this order implements the documented precedence.
+    // The host environment is shared across threads. Never load a project's
+    // credentials into it. The user file fills only unset variables.
     if let Ok(dotenv_path) = Config::get_dotenv_file_path() {
         dotenv::from_path(dotenv_path).ok();
     }
-    dotenv::dotenv().ok();
 
     // Logs never share the terminal with the interactive TUI: an interactive
     // run writes them to `AJ_LOG_FILE`, or to `~/.aj/logs/aj.log`. The
