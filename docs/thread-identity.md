@@ -14,14 +14,17 @@ conversation. Users can still group related conversations in a session.
    in JSON, on the wire and in exports. SQLite row IDs stay internal. The CLI
    and UI show the last eight hex digits of thread IDs, extending them when
    needed. Accept full IDs and unambiguous suffixes. Never guess.
-3. **Sessions.** Keep existing timestamp-based session IDs.
+3. **Sessions.** Sessions also use UUIDv7 so one host can address sessions
+   across projects. Keep the sidebar's UTC creation time and tag, for example
+   `15-33-27 storage-audit`. Preserve the time encoded in legacy session IDs
+   during migration. The label is not an address.
 4. **Migration.** Assign UUIDv7 IDs to existing threads and entries, using
    creation times where available. Rewrite internal references, including
    ancestry, pending work and tasks. Do not retain aliases for old thread or
    entry IDs. External references to those IDs will stop working.
-5. **Interchange.** Export and import preserve thread and entry UUIDs.
+5. **Interchange.** Export and import preserve session, thread and entry UUIDs.
    Generate new UUIDs for legacy imports. If any incoming thread or entry
-   UUID already exists in the destination, reject the entire import with a
+   UUID or the session UUID already exists, reject the entire import with a
    clear error. Do not merge histories or silently create a copy.
 6. **CLI addressing.** `aj continue <id>` and `aj connect <url> <id>` accept
    a user thread ID directly. Keep session IDs as a convenience that opens
