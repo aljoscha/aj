@@ -334,7 +334,8 @@ impl Driver {
 
     fn goal_tools_available(&self) -> bool {
         !self
-            .shared
+            .session
+            .project
             .config
             .lock()
             .expect("config mutex poisoned")

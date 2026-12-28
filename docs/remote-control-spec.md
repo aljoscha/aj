@@ -1048,13 +1048,17 @@ code.
 
 #### Host config and skills
 
-Two things can hold a setting: the running session, which the settings
-command changes, and the host's config files, which seed every new session.
-`GET` and `POST /v1/sessions/{id}/config` read and edit the second, plus
-`persist` on the settings command for the common "apply and save" gesture. The session id routes to the owning host
-and must name a session in its store. The session’s default thread selects
-the project overlay. User edits apply across overlays, project edits only to
-the selected project. Reading does not open a runtime.
+Settings commands change a running thread. The host's config files seed
+new conversations. `GET` and `POST /v1/sessions/{id}/config?thread={uuid}`
+read and edit those files. A settings command can also use `persist` to
+apply and save a change.
+
+For both config and skills the session ID routes to the host. The thread
+selects the working directory and project overlay. Only a draft session or
+one with a single user thread may omit `thread`. A malformed, unknown or
+unrelated explicit thread ID never falls back to another thread. Reading
+does not open a runtime. User edits apply across overlays, project edits
+only to the addressed project.
 
 A read returns `HostConfig`: the `user` layer and the `effective` merge as
 schema-keyed string maps in the editor's vocabulary (`<unset>` for absent
@@ -1079,23 +1083,24 @@ repository. The inference axes (`model` as `provider/id`, `thinking`,
 `thinking_display`, `speed`, `verbosity`) are accepted in the editor's
 vocabulary and land exactly as a persisted settings command would land them,
 without touching any session. That is how an editor saves an axis while a
-branch draft is open: the config is written at once and the session effect
-waits for the branch. A save succeeds or fails as a whole and the host's
-effective config only ever reflects what reached disk, so a same-value retry
-after a failed save writes again.
+fork draft is open: it writes the source thread's config at once and
+stages the runtime change for the new thread. The host updates the effective
+config only after a successful save, so retrying the same value after a
+failure writes again.
 
-`GET /v1/sessions/{id}/skills` returns discovered `{name, description,
+`GET /v1/sessions/{id}/skills?thread={uuid}` returns discovered `{name, description,
 path, enabled, disable_model_invocation}` metadata, and `POST
-/v1/sessions/{id}/skills` takes `{name, disable}`.
-Discovery uses the session’s default thread directory and user skill roots. A toggle
+/v1/sessions/{id}/skills?thread={uuid}` takes `{name, disable}`.
+Discovery uses the addressed thread's directory and user skill roots. A toggle
 needs a discovered name and edits `disabled_skills` in the host's user config
 for new sessions. Running sessions keep their prompt's skill listing.
 
 Theme, transcript rendering, image rendering, frame statistics, sidebar width
 and keybindings belong to the client. The client reads and writes them in its
-own config, also when the host cannot be reached. An unsupported endpoint
-shows a notice and never falls back to reading or writing the client's config
-for a host setting.
+own config, also when the host cannot be reached. The editor captures the
+thread and client project when it opens. Switching focus cannot redirect
+a queued write. An unsupported endpoint shows a notice and never falls
+back to reading or writing the client's config for a host setting.
 
 ### Target resolution
 
@@ -1440,9 +1445,9 @@ never be silently dropped for a connected client.
 
 Both ends of every connection are aj, but versions skew. Rules:
 
-- `GET /v1/hello` carries `protocol`, and the current protocol is 9. Version 9
-  adds store-wide discovery and the project filter. Older clients could
-  silently select another project on bare connect.
+- `GET /v1/hello` carries `protocol`, and the current protocol is 10.
+  Version 10 requires hosts to honor thread selectors for settings and
+  skills. An older host could silently apply an edit to the wrong project.
   Peers check it for exact equality: a client sends no create or command
   after a mismatched hello, and a gateway opens no link to a host whose
   checked hello failed. Mixed generations are unavailable rather than

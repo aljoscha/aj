@@ -432,7 +432,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
                 )
                 .unwrap();
             }
-            let initial = harness.host.config(&session).await.unwrap();
+            let initial = harness.host.config(&session, None).await.unwrap();
             assert_eq!(initial.skills.len(), names.len());
             let path = Config::config_file_path().unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -448,6 +448,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
                 writes.spawn(async move {
                     host.toggle_skill(
                         &session,
+                        None,
                         aj_wire::SkillToggle {
                             name,
                             disable: true,
@@ -461,6 +462,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
             writes.spawn(async move {
                 host.edit_config(
                     &edit_session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: "auto_compact".into(),
                         value: Some("false".into()),
@@ -477,7 +479,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
                 tokio::time::timeout(Duration::from_millis(250), writes.join_next()).await;
             let snapshot = bounded(
                 "config readers during persistence",
-                harness.host.config(&session),
+                harness.host.config(&session, None),
             )
             .await;
             let responsive = start.elapsed() < Duration::from_secs(2);
@@ -510,7 +512,7 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
             let mut disabled = disk.disabled_skills.clone();
             disabled.sort();
             assert_eq!(disabled, names, "a concurrent skill disable was lost");
-            let snapshot = harness.host.config(&session).await.unwrap();
+            let snapshot = harness.host.config(&session, None).await.unwrap();
             let disk_values = aj_app::settings::host_values(&disk);
             assert_eq!(snapshot.user, disk_values);
             assert_eq!(snapshot.effective, disk_values);
@@ -527,11 +529,14 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
                 disable: false,
             };
             assert!(matches!(
-                harness.host.toggle_skill(&session, enable.clone()).await,
+                harness
+                    .host
+                    .toggle_skill(&session, None, enable.clone())
+                    .await,
                 Err(HostError::Internal(_))
             ));
             assert_eq!(
-                serde_json::to_value(harness.host.config(&session).await.unwrap()).unwrap(),
+                serde_json::to_value(harness.host.config(&session, None).await.unwrap()).unwrap(),
                 serde_json::to_value(snapshot).unwrap()
             );
             assert_eq!(
@@ -540,13 +545,17 @@ fn concurrent_config_edits_preserve_disables_and_keep_readers_available() {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "[invalid TOML");
             std::fs::write(&path, saved).unwrap();
-            harness.host.toggle_skill(&session, enable).await.unwrap();
+            harness
+                .host
+                .toggle_skill(&session, None, enable)
+                .await
+                .unwrap();
             let (disk, diagnostics) = Config::load();
             assert!(diagnostics.is_empty());
             disabled = disk.disabled_skills.clone();
             disabled.sort();
             assert_eq!(disabled, names[1..]);
-            let snapshot = harness.host.config(&session).await.unwrap();
+            let snapshot = harness.host.config(&session, None).await.unwrap();
             assert_eq!(snapshot.user, aj_app::settings::host_values(&disk));
             assert_eq!(snapshot.effective, snapshot.user);
             assert_eq!(
@@ -639,7 +648,7 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                 // The in-memory pair already equals the built-in selection.
                 // Each disk fixture must still acquire both explicit keys.
                 for partial in [String::new(), api_line.clone(), name_line.clone()] {
-                    let before = harness.host.config(&session).await.unwrap();
+                    let before = harness.host.config(&session, None).await.unwrap();
                     assert_eq!(before.user[api_key], "anthropic");
                     assert_eq!(before.user[name_key], name);
                     assert_eq!(before.effective[api_key], "anthropic");
@@ -647,7 +656,7 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                     std::fs::write(&path, format!("{UNRELATED}{partial}\n")).unwrap();
                     harness
                         .host
-                        .edit_config(&session, edit.clone())
+                        .edit_config(&session, None, edit.clone())
                         .await
                         .unwrap();
                     assert_saved();
@@ -657,6 +666,7 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                     .host
                     .edit_config(
                         &session,
+                        None,
                         aj_wire::ConfigEdit {
                             value: Some(alternate_value),
                             ..edit.clone()
@@ -664,7 +674,7 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                     )
                     .await
                     .unwrap();
-                let before = harness.host.config(&session).await.unwrap();
+                let before = harness.host.config(&session, None).await.unwrap();
                 assert_ne!(before.user[api_key], "anthropic");
                 assert_ne!(before.user[name_key], name);
                 let effective_before =
@@ -672,11 +682,12 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                 let saved = std::fs::read_to_string(&path).unwrap();
                 std::fs::write(&path, "[invalid TOML").unwrap();
                 assert!(matches!(
-                    harness.host.edit_config(&session, edit.clone()).await,
+                    harness.host.edit_config(&session, None, edit.clone()).await,
                     Err(HostError::Internal(_))
                 ));
                 assert_eq!(
-                    serde_json::to_value(harness.host.config(&session).await.unwrap()).unwrap(),
+                    serde_json::to_value(harness.host.config(&session, None).await.unwrap())
+                        .unwrap(),
                     serde_json::to_value(before).unwrap(),
                     "{key}: a failed save must not publish a config snapshot"
                 );
@@ -687,9 +698,13 @@ fn user_model_saves_pin_both_keys_and_publish_only_after_success() {
                 );
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "[invalid TOML");
                 std::fs::write(&path, saved).unwrap();
-                harness.host.edit_config(&session, edit).await.unwrap();
+                harness
+                    .host
+                    .edit_config(&session, None, edit)
+                    .await
+                    .unwrap();
                 assert_saved();
-                let after = harness.host.config(&session).await.unwrap();
+                let after = harness.host.config(&session, None).await.unwrap();
                 assert_eq!(after.user[api_key], "anthropic");
                 assert_eq!(after.user[name_key], name);
                 assert_eq!(after.effective, after.user);

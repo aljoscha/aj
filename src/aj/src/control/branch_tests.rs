@@ -404,14 +404,48 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
                 .is_err()
         );
         let missing = ThreadId::now_v7();
-        let unknown = control.open_target(&id, Some(missing)).await.unwrap_err();
-        match unknown {
-            ControlError::Host(HostError::UnknownThread(id)) => assert_eq!(id, missing),
-            ControlError::Remote(error) => {
-                assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
-                assert_eq!(error.code(), Some("unknown_thread"));
+        // The editor can inspect a cold fork, but a stale or omitted
+        // selector must never read or write the original thread instead.
+        control.config(&id, Some(fork)).await.unwrap();
+        control.skills(&id, Some(fork)).await.unwrap();
+        assert!(control.config(&id, None).await.is_err());
+        assert!(control.skills(&id, None).await.is_err());
+        for unknown in [
+            control.open_target(&id, Some(missing)).await.unwrap_err(),
+            control.config(&id, Some(missing)).await.unwrap_err(),
+            control.skills(&id, Some(missing)).await.unwrap_err(),
+            control
+                .edit_config(
+                    &id,
+                    Some(missing),
+                    aj_wire::ConfigEdit {
+                        key: "auto_compact".into(),
+                        value: Some("false".into()),
+                        persist: aj_app::settings::PersistAction::User,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            control
+                .toggle_skill(
+                    &id,
+                    Some(missing),
+                    aj_wire::SkillToggle {
+                        name: "missing-skill".into(),
+                        disable: true,
+                    },
+                )
+                .await
+                .unwrap_err(),
+        ] {
+            match unknown {
+                ControlError::Host(HostError::UnknownThread(id)) => assert_eq!(id, missing),
+                ControlError::Remote(error) => {
+                    assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+                    assert_eq!(error.code(), Some("unknown_thread"));
+                }
+                other => panic!("wrong refusal: {other}"),
             }
-            other => panic!("wrong refusal: {other}"),
         }
         let unknown = control
             .open_target(&format!("{prefix}missing"), None)

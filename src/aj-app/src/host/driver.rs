@@ -622,7 +622,7 @@ impl Driver {
         self.prepare_goal_turn(owner, false);
         self.turns.spawn(
             &self.session.core,
-            &self.shared.config,
+            &self.session.project.config,
             owner,
             TurnStart::Wake,
         );
@@ -983,7 +983,12 @@ impl Driver {
             return Ok(());
         }
         let config = {
-            let config = self.shared.config.lock().expect("config mutex poisoned");
+            let config = self
+                .session
+                .project
+                .config
+                .lock()
+                .expect("config mutex poisoned");
             config.clone()
         };
         // The run is read from the store off the async threads, with the
@@ -1282,10 +1287,12 @@ impl Driver {
 
     fn spawn(&mut self, agent: AgentId, start: TurnStart) -> Result<CommandOutcome, HostError> {
         self.prepare_goal_turn(agent, matches!(&start, TurnStart::Goal(_)));
-        if !self
-            .turns
-            .spawn(&self.session.core, &self.shared.config, agent, start)
-        {
+        if !self.turns.spawn(
+            &self.session.core,
+            &self.session.project.config,
+            agent,
+            start,
+        ) {
             // A command picks its agent up before it starts a turn on it.
             return Err(HostError::Internal(
                 format!("{} has no live agent", agent_label(agent)).into(),
@@ -1306,7 +1313,8 @@ impl Driver {
             change.persist,
             PersistAction::ProjectSet | PersistAction::ProjectClear
         ) && self
-            .shared
+            .session
+            .project
             .layers
             .lock()
             .expect("config layers mutex poisoned")
@@ -1337,7 +1345,7 @@ impl Driver {
         } = change;
         self.pick_up(agent).await?;
         let core = &self.session.core;
-        let shared = &self.shared;
+        let project = &self.session.project;
         let target = axis.model_target();
         if target == crate::settings::ModelTarget::Oracle && agent != AgentId::Main {
             return Err(HostError::Invalid(
@@ -1354,8 +1362,8 @@ impl Driver {
                     level,
                     persist,
                     &core.run_config,
-                    &shared.config,
-                    &shared.layers,
+                    &project.config,
+                    &project.layers,
                     core,
                 )
                 .await
@@ -1376,8 +1384,8 @@ impl Driver {
                     display,
                     persist,
                     &core.run_config,
-                    &shared.config,
-                    &shared.layers,
+                    &project.config,
+                    &project.layers,
                 )
             }
             (SettingsAxis::Model(info) | SettingsAxis::OracleModel(info), AgentId::Main) => {
@@ -1385,10 +1393,10 @@ impl Driver {
                     target,
                     info,
                     persist,
-                    &shared.auth,
+                    &self.shared.auth,
                     &core.run_config,
-                    &shared.config,
-                    &shared.layers,
+                    &project.config,
+                    &project.layers,
                     core,
                 )
                 .await
@@ -1401,15 +1409,16 @@ impl Driver {
                     .as_deref()
                     .and_then(aj_models::speed_from_name)
                     .flatten();
-                crate::settings::confirm_model_for_sub(&info, n, &shared.auth, speed, core).await
+                crate::settings::confirm_model_for_sub(&info, n, &self.shared.auth, speed, core)
+                    .await
             }
             (SettingsAxis::Speed(speed), AgentId::Main) => {
                 crate::settings::confirm_speed(
                     speed,
                     persist,
                     &core.run_config,
-                    &shared.config,
-                    &shared.layers,
+                    &project.config,
+                    &project.layers,
                     core,
                 )
                 .await
@@ -1434,8 +1443,8 @@ impl Driver {
                     verbosity,
                     persist,
                     &core.run_config,
-                    &shared.config,
-                    &shared.layers,
+                    &project.config,
+                    &project.layers,
                     core,
                 )
                 .await

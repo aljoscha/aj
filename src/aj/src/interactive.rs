@@ -3251,7 +3251,11 @@ async fn stage_branch_setting(
     };
     let (saved, note) = match save {
         None => (false, None),
-        Some(edit) => match owner.control.edit_config(&owner.session, edit).await {
+        Some(edit) => match owner
+            .control
+            .edit_config(&owner.session, owner.thread, edit)
+            .await
+        {
             Ok(()) => {
                 owner.finish_save(true);
                 (true, None)
@@ -4127,8 +4131,7 @@ async fn apply_command_action(
                 &handles.settings_ui,
                 target,
             );
-            let client_has_project =
-                fill_client_settings(&handles, &world.config_layers, &list, owner.clone(), target);
+            let client_has_project = fill_client_settings(&handles, &list, owner.clone(), target);
             if world.control.is_remote() {
                 list.borrow().host_hint(format!(
                     "* applies on {}. Others apply on this machine.",
@@ -4551,10 +4554,12 @@ fn viewed_model(world: &World, target: AgentId) -> (String, String) {
         .unwrap_or_default()
 }
 
-/// An editor's opening host, session, catalog and optional thread draft.
-/// Focus changes cannot turn a queued edit into a command for another session.
+/// A queued edit belongs to the opening thread and client project even if
+/// focus moves before the widget's callback runs.
 #[derive(Clone)]
 pub(crate) struct SettingsOwner {
+    client_layers: Arc<StdMutex<ConfigLayers>>,
+    client_config: Arc<StdMutex<Config>>,
     control: Control,
     session: String,
     thread: Option<ThreadId>,
@@ -4567,11 +4572,37 @@ pub(crate) struct SettingsOwner {
 }
 
 impl SettingsOwner {
+    #[cfg(test)]
     pub(crate) fn new(control: Control, session: String, models: Arc<Vec<ModelInfo>>) -> Self {
+        Self::with_config(
+            control,
+            session,
+            None,
+            models,
+            Arc::new(StdMutex::new(ConfigLayers {
+                writes: Default::default(),
+                user: Config::default(),
+                project: Default::default(),
+                project_path: None,
+            })),
+            Arc::default(),
+        )
+    }
+
+    fn with_config(
+        control: Control,
+        session: String,
+        thread: Option<ThreadId>,
+        models: Arc<Vec<ModelInfo>>,
+        client_layers: Arc<StdMutex<ConfigLayers>>,
+        client_config: Arc<StdMutex<Config>>,
+    ) -> Self {
         Self {
             control,
             session,
-            thread: None,
+            thread,
+            client_layers,
+            client_config,
             models,
             fork: None,
             branch_target: None,
@@ -4580,8 +4611,14 @@ impl SettingsOwner {
     }
 
     fn capture(world: &World, shell: &Rc<RefCell<Shell>>, models: Arc<Vec<ModelInfo>>) -> Self {
-        let mut owner = Self::new(world.control.clone(), world.session().to_string(), models);
-        owner.thread = world.client().thread();
+        let mut owner = Self::with_config(
+            world.control.clone(),
+            world.session().to_string(),
+            world.client().thread(),
+            models,
+            Arc::clone(&world.config_layers),
+            Arc::clone(&world.config),
+        );
         let thread = Rc::clone(&shell.borrow().view().branch_anchor);
         if thread.borrow().is_some() {
             owner.branch_target = thread.borrow().as_ref().map(|draft| draft.target.clone());
@@ -4770,7 +4807,6 @@ async fn dispatch_selector_activity(
                 value,
             } => {
                 start_setting_change(
-                    world,
                     shell,
                     theme_watch,
                     owner,
@@ -4785,7 +4821,6 @@ async fn dispatch_selector_activity(
                 inherited,
             } => {
                 start_setting_change(
-                    world,
                     shell,
                     theme_watch,
                     owner,
@@ -4923,6 +4958,7 @@ async fn apply_skill_toggle(owner: &SettingsOwner, name: &str, disable: bool) ->
         .control
         .toggle_skill(
             &owner.session,
+            owner.thread,
             aj_wire::SkillToggle {
                 name: name.to_string(),
                 disable,
@@ -4965,7 +5001,7 @@ async fn apply_setting_change(
     value: &str,
 ) -> Option<String> {
     let owner = SettingsOwner::capture(world, shell, Arc::clone(&world.catalog));
-    apply_owned_setting_change(world, shell, theme_watch, &owner, persist, id, value).await
+    apply_owned_setting_change(shell, theme_watch, &owner, persist, id, value).await
 }
 
 /// Save on the captured host. Definite refusals restore the editable row.
@@ -5026,6 +5062,7 @@ async fn apply_host_setting_change(
             .control
             .edit_config(
                 &owner.session,
+                owner.thread,
                 aj_wire::ConfigEdit {
                     key: id.to_string(),
                     value: (persist != PersistAction::ProjectClear).then(|| value.to_string()),
@@ -5061,7 +5098,6 @@ async fn finish_presentation_saves(shell: &Rc<RefCell<Shell>>) {
 /// loop. Local hosts share these layers, so even a presentation save can wait
 /// behind another client's config write.
 fn presentation_save(
-    world: &World,
     shell: &Rc<RefCell<Shell>>,
     theme_watch: &mut ThemeWatch,
     owner: SettingsOwner,
@@ -5076,8 +5112,8 @@ fn presentation_save(
     if matches!(
         persist,
         PersistAction::ProjectSet | PersistAction::ProjectClear
-    ) && world
-        .config_layers
+    ) && owner
+        .client_layers
         .lock()
         .expect("config layers mutex poisoned")
         .project_path
@@ -5140,8 +5176,8 @@ fn presentation_save(
         }
         _ => format!("{id} set to {value}."),
     };
-    let layers = Arc::clone(&world.config_layers);
-    let config = Arc::clone(&world.config);
+    let layers = Arc::clone(&owner.client_layers);
+    let config = Arc::clone(&owner.client_config);
     // Chain writes in input order, independent of blocking-pool scheduling.
     // The shell retains the shared tail so shutdown can finish accepted writes
     // even after the drive loop stops polling overlay notifications.
@@ -5172,7 +5208,6 @@ fn presentation_save(
 }
 
 fn start_setting_change(
-    world: &World,
     shell: &Rc<RefCell<Shell>>,
     theme_watch: &mut ThemeWatch,
     owner: SettingsOwner,
@@ -5184,7 +5219,7 @@ fn start_setting_change(
         return;
     }
     let save = if aj_app::settings::is_presentation(&id) {
-        match presentation_save(world, shell, theme_watch, owner.clone(), persist, id, value) {
+        match presentation_save(shell, theme_watch, owner.clone(), persist, id, value) {
             Ok(save) => save,
             Err(notice) => {
                 owner.reject_save();
@@ -5200,7 +5235,6 @@ fn start_setting_change(
 
 #[cfg(test)]
 async fn apply_owned_setting_change(
-    world: &World,
     shell: &Rc<RefCell<Shell>>,
     theme_watch: &mut ThemeWatch,
     owner: &SettingsOwner,
@@ -5210,7 +5244,6 @@ async fn apply_owned_setting_change(
 ) -> Option<String> {
     if aj_app::settings::is_presentation(id) {
         return match presentation_save(
-            world,
             shell,
             theme_watch,
             owner.clone(),
@@ -5572,13 +5605,15 @@ async fn fill_host_selector(fetch: SelectorFetch) {
 /// rows stay intact when the host answers, including an in-flight local edit.
 fn fill_client_settings(
     handles: &OverlayHandles,
-    layers: &Arc<std::sync::Mutex<ConfigLayers>>,
     list: &SkillsFill,
     owner: SettingsOwner,
     target: ConfigTarget,
 ) -> bool {
     let (user, effective, keys, has_project) = {
-        let layers = layers.lock().expect("config layers mutex poisoned");
+        let layers = owner
+            .client_layers
+            .lock()
+            .expect("config layers mutex poisoned");
         let presentation = |config: &Config| {
             let mut values = aj_app::settings::schema_values(config);
             values.retain(|key, _| aj_app::settings::is_presentation(key));
@@ -5630,7 +5665,7 @@ async fn fill_host_settings(
     target: ConfigTarget,
     client_has_project: bool,
 ) {
-    let result = owner.control.config(&owner.session).await;
+    let result = owner.control.config(&owner.session, owner.thread).await;
     if !handles
         .settings_ui
         .borrow()
@@ -5690,7 +5725,12 @@ async fn fill_host_settings(
 /// Each fetch owns its opening host and list, so completion order and focus
 /// cannot deliver another host's skills into this window.
 async fn fill_host_skills(fetch: SkillsFetch) {
-    match fetch.owner.control.skills(&fetch.owner.session).await {
+    match fetch
+        .owner
+        .control
+        .skills(&fetch.owner.session, fetch.owner.thread)
+        .await
+    {
         Ok(skills) => fill_skills_window(
             &fetch.list,
             skills
@@ -8560,7 +8600,6 @@ async fn drive(
                             if action == AjAction::ThinkingToggle {
                                 let value = shell.borrow().display.borrow().show_thinking_block.to_string();
                                 start_setting_change(
-                                    world,
                                     shell,
                                     theme_watch,
                                     SettingsOwner::capture(world, shell, Arc::clone(&world.catalog)),
@@ -19411,7 +19450,12 @@ mod tests {
     /// from `thinking_world_shell_app` offer exactly one, on a credentialed
     /// provider, so the choice does not depend on ambient provider keys.
     async fn select_host_thinking_model(world: &mut World, shell: &Rc<RefCell<Shell>>) {
-        let models = world.control.config(world.session()).await.unwrap().models;
+        let models = world
+            .control
+            .config(world.session(), world.client().thread())
+            .await
+            .unwrap()
+            .models;
         let info = models
             .into_iter()
             .find(|info| {
@@ -19858,7 +19902,7 @@ mod tests {
                 .unwrap();
             let expected = aj_models::thinking_config_name(Some(&saved_level));
             for reader in [&local, &world.control] {
-                let saved = reader.config(&session).await.unwrap();
+                let saved = reader.config(&session, None).await.unwrap();
                 assert_eq!(saved.user["oracle_thinking"], expected);
                 assert_eq!(saved.effective["oracle_thinking"], expected);
             }
@@ -20000,7 +20044,12 @@ mod tests {
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         assert_eq!(world.handles().run_config.lock().unwrap().main.speed, None);
-        let before = world.control.config(world.session()).await.unwrap().user;
+        let before = world
+            .control
+            .config(world.session(), world.client().thread())
+            .await
+            .unwrap()
+            .user;
         let mut watch = inert_theme_watch();
         for (query, expected) in [("standard\r", Some(Speed::Standard)), ("default\r", None)] {
             assert!(matches!(
@@ -20040,7 +20089,12 @@ mod tests {
             );
             drop(log);
             assert_eq!(
-                world.control.config(world.session()).await.unwrap().user,
+                world
+                    .control
+                    .config(world.session(), world.client().thread())
+                    .await
+                    .unwrap()
+                    .user,
                 before
             );
         }
@@ -20054,7 +20108,12 @@ mod tests {
     async fn thinking_selector_updates_footer_and_is_session_scoped() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) = thinking_world_shell_app(&dir).await;
-        let host_user_before = world.control.config(world.session()).await.unwrap().user;
+        let host_user_before = world
+            .control
+            .config(world.session(), world.client().thread())
+            .await
+            .unwrap()
+            .user;
         select_host_thinking_model(&mut world, &shell).await;
 
         assert!(matches!(
@@ -20106,7 +20165,12 @@ mod tests {
             "the persisted default was left untouched"
         );
         assert_eq!(
-            world.control.config(world.session()).await.unwrap().user,
+            world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap()
+                .user,
             host_user_before,
             "the host's user config was left untouched"
         );
@@ -20488,7 +20552,11 @@ mod tests {
             let activity = shell.borrow().take_activity();
             assert_eq!(activity.len(), 1);
             apply_selector_activity(&mut world, &shell, &mut inert_theme_watch(), activity).await;
-            let config = world.control.config(world.session()).await.unwrap();
+            let config = world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap();
             let key = if model_row == "model" {
                 "model_name"
             } else {

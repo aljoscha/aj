@@ -126,7 +126,7 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
                 .apply_str(before, &mut config)
                 .unwrap();
             let host = test_host(dir, config, run.lock().unwrap().clone());
-            host.inner.shared.layers.lock().unwrap().project_path =
+            host.inner.launch.layers.lock().unwrap().project_path =
                 Some(dir.path().join("config.toml"));
             let id = host.create().await.unwrap();
             let session = host.live(&id).await.unwrap();
@@ -162,9 +162,10 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             tool_completed.await.unwrap();
             assert!(session.status().working);
             assert_eq!(requests.lock().unwrap().len(), 2);
-            assert_eq!(host.config(&id).await.unwrap().effective[key], before);
+            assert_eq!(host.config(&id, None).await.unwrap().effective[key], before);
             host.edit_config(
                 &id,
+                None,
                 aj_wire::ConfigEdit {
                     key: key.into(),
                     value: Some(after.into()),
@@ -173,7 +174,7 @@ async fn compaction_settings_edits_apply_at_the_next_tool_batch_boundary() {
             )
             .await
             .unwrap();
-            assert_eq!(host.config(&id).await.unwrap().effective[key], after);
+            assert_eq!(host.config(&id, None).await.unwrap().effective[key], after);
             release.send(()).unwrap();
             idle(&host, &id, &session).await;
 

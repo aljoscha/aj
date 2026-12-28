@@ -50,9 +50,8 @@ pub use aj_session_format::{
     Entries, Page, PlacedEntry, SentEntry, ThreadId, ThreadInfo, ViewStart,
 };
 
-/// Generation 8 clients would treat a foreign row as eligible for
-/// unnamed continuation, potentially sending a prompt to the wrong project.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// Earlier hosts ignore thread selectors on settings and skill requests.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Host-rendered full-session HTML, saved by the requesting client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

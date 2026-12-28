@@ -545,15 +545,19 @@ pub struct LocalHandles {
     pub restore_notices: Vec<String>,
 }
 
+/// Configuration shared by threads that use the same project file.
+struct ProjectContext {
+    // Endpoint changes take effect only after restart, including in secondary projects.
+    endpoints: Option<(Option<String>, Option<String>)>,
+    pub(crate) config: Arc<StdMutex<Config>>,
+    pub(crate) layers: Arc<StdMutex<ConfigLayers>>,
+}
+
 /// Everything a session's driver needs that is not the session itself.
 ///
 /// Deliberately free of a back-reference to the session map: a driver task
 /// holding one would keep the host alive after every handle to it is gone.
 pub(crate) struct HostShared {
-    // Endpoint changes take effect only after restart, including in secondary projects.
-    endpoints: Option<(Option<String>, Option<String>)>,
-    pub(crate) config: Arc<StdMutex<Config>>,
-    pub(crate) layers: Arc<StdMutex<ConfigLayers>>,
     pub(crate) catalog: Arc<Vec<ModelInfo>>,
     pub(crate) auth: AuthStorage,
     pub(crate) restore: Option<RestoreContext>,
@@ -780,7 +784,8 @@ struct ShutdownState {
 struct HostInner {
     usage_sources: crate::usage::UsageSources,
     shared: Arc<HostShared>,
-    projects: StdMutex<HashMap<Option<PathBuf>, Arc<HostShared>>>,
+    launch: Arc<ProjectContext>,
+    projects: StdMutex<HashMap<Option<PathBuf>, Arc<ProjectContext>>>,
     persistence: ProjectSessions,
     run_config_defaults: RunConfigDefaults,
     host_id: String,
@@ -866,10 +871,12 @@ impl SessionHost {
         let inner = Arc::new(HostInner {
             usage_sources,
             projects: Default::default(),
-            shared: Arc::new(HostShared {
+            launch: Arc::new(ProjectContext {
                 endpoints: None,
                 config,
                 layers,
+            }),
+            shared: Arc::new(HostShared {
                 catalog,
                 auth,
                 restore,
@@ -911,7 +918,7 @@ impl SessionHost {
         &self,
         session: &str,
         thread: Option<aj_session::ThreadId>,
-    ) -> Result<(Arc<HostShared>, PathBuf), HostError> {
+    ) -> Result<(Arc<ProjectContext>, PathBuf), HostError> {
         let host = self.clone();
         let session = session.to_string();
         tokio::task::spawn_blocking(move || host.load_context(&session, thread))
@@ -923,7 +930,7 @@ impl SessionHost {
         &self,
         session: &str,
         thread: Option<aj_session::ThreadId>,
-    ) -> Result<(Arc<HostShared>, PathBuf), HostError> {
+    ) -> Result<(Arc<ProjectContext>, PathBuf), HostError> {
         let store = self.store_for(session)?;
         let foreign = store.project_id() != self.inner.persistence.project_id();
         let target = match thread {
@@ -949,7 +956,7 @@ impl SessionHost {
             }
             None => self.inner.working_directory.clone(),
         };
-        let base = &self.inner.shared;
+        let base = &self.inner.launch;
         if !foreign && cwd == self.inner.working_directory {
             return Ok((Arc::clone(base), cwd));
         }
@@ -976,15 +983,15 @@ impl SessionHost {
             .expect("projects mutex poisoned")
             .get(&path)
             .cloned();
-        if let Some(shared) = cached {
-            return Ok((shared, cwd));
+        if let Some(project) = cached {
+            return Ok((project, cwd));
         }
         let (project, diagnostics) = Config::load_project_in(&cwd);
         for diagnostic in diagnostics {
             tracing::warn!(?diagnostic, "project configuration");
         }
         let mut projects = self.inner.projects.lock().expect("projects mutex poisoned");
-        let shared = projects.entry(path.clone()).or_insert_with(|| {
+        let project = projects.entry(path.clone()).or_insert_with(|| {
             let (layers, config) =
                 ConfigLayers::for_project(&base.layers, &base.config, project, path);
             let endpoints = {
@@ -994,30 +1001,40 @@ impl SessionHost {
                     snapshot.oracle_model_url.clone(),
                 ))
             };
-            Arc::new(HostShared {
+            Arc::new(ProjectContext {
                 endpoints,
                 config,
                 layers,
-                catalog: Arc::clone(&base.catalog),
-                auth: base.auth.clone(),
-                restore: base.restore.clone(),
-                fanout: Arc::clone(&base.fanout),
             })
         });
-        Ok((Arc::clone(shared), cwd))
+        Ok((Arc::clone(project), cwd))
     }
 
+    // A settings read must not start a runtime. Resolve a missing ID only
+    // for a draft or an unambiguous session, never by picking a sibling.
     async fn settings_context(
         &self,
         session: &str,
-    ) -> Result<(Arc<HostShared>, PathBuf), HostError> {
-        if let Some(live) = self.live_or_cold(session).await? {
-            return Ok((
-                Arc::clone(&live.shared),
-                live.core.env.working_directory.clone(),
-            ));
-        }
-        self.project_context(session, None).await
+        thread: Option<aj_session::ThreadId>,
+    ) -> Result<(Arc<ProjectContext>, PathBuf), HostError> {
+        self.alive()?;
+        validate_session_id(session)?;
+        let runtimes = self.inner.sessions.runtimes(session);
+        let host = self.clone();
+        let id = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let target =
+                host.validate_target(&id, thread, !runtimes.is_empty(), thread.is_none())?;
+            if let Some(live) = runtimes.iter().find(|r| r.thread() == target) {
+                return Ok((
+                    Arc::clone(&live.project),
+                    live.core.env.working_directory.clone(),
+                ));
+            }
+            host.load_context(&id, target)
+        })
+        .await
+        .map_err(internal)?
     }
 
     /// Model choices with configured host credentials, without validating or
@@ -1060,15 +1077,19 @@ impl SessionHost {
 
     /// Resolve editor settings against the addressed project's layer without
     /// opening a runtime.
-    pub async fn config(&self, session: &str) -> Result<aj_wire::HostConfig, HostError> {
-        let (shared, cwd) = self.settings_context(session).await?;
-        let skills = Self::discover_skills(&shared, cwd)
+    pub async fn config(
+        &self,
+        session: &str,
+        thread: Option<aj_session::ThreadId>,
+    ) -> Result<aj_wire::HostConfig, HostError> {
+        let (project, cwd) = self.settings_context(session, thread).await?;
+        let skills = Self::discover_skills(&project, cwd)
             .await?
             .into_iter()
             .map(|skill| skill.name)
             .collect();
         let models = self.authenticated_models().await?;
-        let layers = shared.layers.lock().expect("config layers mutex poisoned");
+        let layers = project.layers.lock().expect("config layers mutex poisoned");
         Ok(aj_wire::HostConfig {
             user: crate::settings::host_values(&layers.user),
             effective: crate::settings::host_values(&layers.effective()),
@@ -1092,11 +1113,13 @@ impl SessionHost {
     pub async fn edit_config(
         &self,
         session: &str,
+        thread: Option<aj_session::ThreadId>,
         edit: aj_wire::ConfigEdit,
     ) -> Result<(), HostError> {
-        let (shared, _) = self.settings_context(session).await?;
+        let catalog = Arc::clone(&self.inner.shared.catalog);
+        let (project, _) = self.settings_context(session, thread).await?;
         tokio::task::spawn_blocking(move || {
-            crate::settings::edit_config(&shared.layers, &shared.config, &shared.catalog, edit)
+            crate::settings::edit_config(&project.layers, &project.config, &catalog, edit)
         })
         .await
         .map_err(|err| HostError::Internal(err.into()))?
@@ -1104,16 +1127,20 @@ impl SessionHost {
 
     /// Discover in the addressed directory using the user's disabled-skills defaults.
     /// A running session keeps the skill listing frozen in its environment.
-    pub async fn skills(&self, session: &str) -> Result<Vec<aj_wire::SkillInfo>, HostError> {
-        let (shared, cwd) = self.settings_context(session).await?;
-        Self::discover_skills(&shared, cwd).await
+    pub async fn skills(
+        &self,
+        session: &str,
+        thread: Option<aj_session::ThreadId>,
+    ) -> Result<Vec<aj_wire::SkillInfo>, HostError> {
+        let (project, cwd) = self.settings_context(session, thread).await?;
+        Self::discover_skills(&project, cwd).await
     }
 
     async fn discover_skills(
-        shared: &HostShared,
+        project: &ProjectContext,
         cwd: PathBuf,
     ) -> Result<Vec<aj_wire::SkillInfo>, HostError> {
-        let disabled = shared
+        let disabled = project
             .layers
             .lock()
             .expect("config layers mutex poisoned")
@@ -1140,10 +1167,11 @@ impl SessionHost {
     pub async fn toggle_skill(
         &self,
         session: &str,
+        thread: Option<aj_session::ThreadId>,
         toggle: aj_wire::SkillToggle,
     ) -> Result<(), HostError> {
-        if !self
-            .skills(session)
+        let (project, cwd) = self.settings_context(session, thread).await?;
+        if !Self::discover_skills(&project, cwd)
             .await?
             .iter()
             .any(|skill| skill.name == toggle.name)
@@ -1153,9 +1181,8 @@ impl SessionHost {
                 toggle.name
             )));
         }
-        let shared = Arc::clone(&self.inner.shared);
         let note = tokio::task::spawn_blocking(move || {
-            crate::settings::persist_user(&shared.layers, &shared.config, |config| {
+            crate::settings::persist_user(&project.layers, &project.config, |config| {
                 if toggle.disable {
                     if !config.disabled_skills.contains(&toggle.name) {
                         config.disabled_skills.push(toggle.name.clone());
@@ -1734,7 +1761,7 @@ impl SessionHost {
             .lock()
             .expect("run config mutex poisoned")
             .clone();
-        let prepared = head::prepare(run, &settings, &original.shared, &request.changes).await?;
+        let prepared = head::prepare(run, &settings, &self.inner.shared, &request.changes).await?;
         let mut entries = head::entries(&request.changes, &prepared);
         let mut goal_to_resume = None;
         let input = match request.start {
@@ -1917,13 +1944,18 @@ impl SessionHost {
                             .unwrap_or_default())
                     })
                     .await?;
-                let (shared, _) = self
+                let (project, _) = self
                     .project_context(&address.session, Some(address.thread))
                     .await?;
-                let config = shared.config.lock().expect("config mutex poisoned").clone();
-                let defaults = self.resolve_creator_settings(None, &config, &shared)?;
+                let config = project
+                    .config
+                    .lock()
+                    .expect("config mutex poisoned")
+                    .clone();
+                let defaults = self.resolve_creator_settings(None, &config, &project)?;
                 Arc::new(StdMutex::new(
-                    head::prepare(defaults, &settings, &shared, &Default::default()).await?,
+                    head::prepare(defaults, &settings, &self.inner.shared, &Default::default())
+                        .await?,
                 ))
             }
         };
@@ -2482,11 +2514,15 @@ impl SessionHost {
             Ok(thread.map(|thread| thread.settings()))
         };
         let (settings, _) = self.read(session, settings).await?;
-        let (shared, _) = self.project_context(session, None).await?;
-        let config = shared.config.lock().expect("config mutex poisoned").clone();
-        let run = self.resolve_creator_settings(None, &config, &shared)?;
+        let (project, _) = self.project_context(session, None).await?;
+        let config = project
+            .config
+            .lock()
+            .expect("config mutex poisoned")
+            .clone();
+        let run = self.resolve_creator_settings(None, &config, &project)?;
         let run = Arc::new(StdMutex::new(run));
-        match (settings, &shared.restore) {
+        match (settings, &self.inner.shared.restore) {
             (Some(settings), Some(restore)) => {
                 crate::session_setup::restore_session_settings(&run, &settings, restore);
             }
@@ -2516,8 +2552,8 @@ impl SessionHost {
 
     fn handles_of(live: &ThreadRuntime) -> LocalHandles {
         LocalHandles {
-            config: Arc::clone(&live.shared.config),
-            config_layers: Arc::clone(&live.shared.layers),
+            config: Arc::clone(&live.project.config),
+            config_layers: Arc::clone(&live.project.layers),
             session_id: live.id().to_string(),
             task_registry: live.core.task_registry.clone(),
             registry: live.core.registry.clone(),
@@ -2759,7 +2795,7 @@ impl SessionHost {
             .map_err(internal)?;
         if threads.as_ref().is_some_and(Vec::is_empty) {
             return Err(HostError::Internal(
-                "stored session has no Main thread".into(),
+                "stored session has no user thread".into(),
             ));
         }
         let threads = threads.unwrap_or_default();
@@ -2840,7 +2876,7 @@ impl SessionHost {
         let resources = permit
             .resources()
             .ok_or_else(|| HostError::UnknownSession(address.session.clone()))?;
-        let (shared, _) = self
+        let (project, _) = self
             .project_context(&address.session, Some(address.thread))
             .await?;
         let journal = resources.journal.clone();
@@ -2860,7 +2896,11 @@ impl SessionHost {
         if let Some(runtime) = permit.runtime(Some(thread)) {
             return Ok(runtime);
         }
-        let config = shared.config.lock().expect("config mutex poisoned").clone();
+        let config = project
+            .config
+            .lock()
+            .expect("config mutex poisoned")
+            .clone();
         let mut run = match prepared {
             Some(run) => run,
             None => {
@@ -2873,8 +2913,8 @@ impl SessionHost {
                     .agent_branch(AgentId::Main)
                     .map(|thread| thread.settings())
                     .unwrap_or_default();
-                let defaults = self.resolve_creator_settings(None, &config, &shared)?;
-                head::prepare(defaults, &settings, &shared, &Default::default()).await?
+                let defaults = self.resolve_creator_settings(None, &config, &project)?;
+                head::prepare(defaults, &settings, &self.inner.shared, &Default::default()).await?
             }
         };
         run.tasks_dir = Some(self.inner.persistence.tasks_dir());
@@ -2922,7 +2962,7 @@ impl SessionHost {
                         .modified_at,
                 ),
                 resources,
-                shared,
+                project,
                 store.project_id() != self.inner.persistence.project_id(),
             )
             .await;
@@ -3089,16 +3129,16 @@ impl SessionHost {
         &self,
         settings: Option<&SessionSettings>,
         config: &Config,
-        shared: &Arc<HostShared>,
+        project: &ProjectContext,
     ) -> Result<RunConfigSnapshot, HostError> {
         let defaults = &self.inner.run_config_defaults;
-        let run = if let Some((main, oracle)) = &shared.endpoints {
-            let mut project = config.clone();
-            project.model_url.clone_from(main);
-            project.oracle_model_url.clone_from(oracle);
-            defaults.resolve_in_project(&project, &shared.auth)
+        let run = if let Some((main, oracle)) = &project.endpoints {
+            let mut snapshot = config.clone();
+            snapshot.model_url.clone_from(main);
+            snapshot.oracle_model_url.clone_from(oracle);
+            defaults.resolve_in_project(&snapshot, &self.inner.shared.auth)
         } else {
-            defaults.resolve(config, &shared.auth)
+            defaults.resolve(config, &self.inner.shared.auth)
         }
         .map_err(|err| HostError::Unsupported(err.to_string()))?;
         apply_settings(
@@ -3175,16 +3215,20 @@ impl SessionHost {
                 session_env: create_session_env,
             },
         };
-        let (shared, cwd) = match id {
+        let (project, cwd) = match id {
             Some(id) => self.project_context(id, requested_branch).await?,
             None => (
-                Arc::clone(&self.inner.shared),
+                Arc::clone(&self.inner.launch),
                 self.inner.working_directory.clone(),
             ),
         };
-        let config = shared.config.lock().expect("config mutex poisoned").clone();
+        let config = project
+            .config
+            .lock()
+            .expect("config mutex poisoned")
+            .clone();
         let run_config =
-            self.resolve_creator_settings(create_settings.as_ref(), &config, &shared)?;
+            self.resolve_creator_settings(create_settings.as_ref(), &config, &project)?;
         if let Some(selection) = create_settings
             .as_ref()
             .and_then(|settings| settings.account.as_ref())
@@ -3355,7 +3399,7 @@ impl SessionHost {
                 archived,
                 activity,
                 Arc::clone(&resources),
-                shared,
+                project,
                 store.project_id() != self.inner.persistence.project_id(),
             )
             .await;
@@ -3383,7 +3427,7 @@ impl SessionHost {
         archived: bool,
         (last_seq, branch_activity, last_activity): (u64, DateTime<Utc>, DateTime<Utc>),
         resources: Arc<SessionResources>,
-        shared: Arc<HostShared>,
+        project: Arc<ProjectContext>,
         other_project: bool,
     ) -> ThreadEntry {
         let session_id = core.session_id.clone();
@@ -3459,13 +3503,13 @@ impl SessionHost {
             core,
             status,
             requests_tx,
-            Arc::clone(&shared),
+            project,
             other_project,
         ));
         let driver = Driver::new(
             Arc::clone(&session),
             Arc::clone(&resources),
-            shared,
+            Arc::clone(&self.inner.shared),
             events,
             requests,
             persistence_failure,
@@ -3750,7 +3794,7 @@ impl SessionHost {
             .expect("run config mutex poisoned")
             .clone();
         let oracle_enabled = !session
-            .shared
+            .project
             .config
             .lock()
             .expect("config mutex poisoned")
@@ -4409,9 +4453,13 @@ mod tests {
         std::fs::write(b.join(".aj/config.toml"), "compact_keep_recent = 2317\n").unwrap();
         let mut log = SessionLog::create(&store_b).unwrap();
         let id = log.session_id().to_owned();
-        log.append(AgentId::Main, message("remote project"))
+        let point = log
+            .append(AgentId::Main, message("remote project"))
             .unwrap();
         let thread = log.current_branch_id().unwrap();
+        let fork = log
+            .fork_branch(&point.id, vec![message("fork")], None)
+            .unwrap();
         drop(log);
         let host = host_in(&a, store_a.clone());
         let sibling = host_in(&b, store_b.clone());
@@ -4422,8 +4470,12 @@ mod tests {
                 .any(|row| row.id == id && row.other_project && !row.live)
         );
         assert!(store_a.get_latest_session_id().unwrap().is_none());
+        assert!(matches!(
+            host.config(&id, None).await,
+            Err(HostError::Invalid(_))
+        ));
         assert!(
-            host.config(&id)
+            host.config(&id, Some(thread))
                 .await
                 .unwrap()
                 .project_keys
@@ -4431,6 +4483,7 @@ mod tests {
         );
         host.edit_config(
             &id,
+            Some(fork),
             aj_wire::ConfigEdit {
                 key: "compact_keep_recent".into(),
                 value: Some("2399".into()),
@@ -4445,10 +4498,11 @@ mod tests {
                 .contains("2399")
         );
         assert!(!a.join(".aj/config.toml").exists());
+        assert!(!SessionLock::is_held(&store_b, &id).unwrap());
         let runtime = host.live(&id).await.unwrap();
         assert_eq!(runtime.core.env.working_directory, b);
         assert_eq!(
-            runtime.shared.config.lock().unwrap().compact_keep_recent,
+            runtime.project.config.lock().unwrap().compact_keep_recent,
             2399
         );
         assert_eq!(runtime.thread(), Some(thread));

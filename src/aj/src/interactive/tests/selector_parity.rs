@@ -457,8 +457,15 @@ async fn model_choices_follow_host_credentials_when_reopened() {
             assert_eq!(select.borrow().visible_labels(), expected);
             let choices = world.control.models(world.session()).await.unwrap();
             assert_eq!(
-                serde_json::to_value(world.control.config(world.session()).await.unwrap().models)
-                    .unwrap(),
+                serde_json::to_value(
+                    world
+                        .control
+                        .config(world.session(), world.client().thread())
+                        .await
+                        .unwrap()
+                        .models
+                )
+                .unwrap(),
                 serde_json::to_value(choices).unwrap(),
                 "settings and standalone selectors share credential filtering"
             );
@@ -484,7 +491,13 @@ async fn model_selector_does_not_require_the_config_editor_endpoint() {
     );
     let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     world.control = Control::remote(crate::remote::RemoteClient::new(&url).unwrap());
-    assert!(world.control.config(world.session()).await.is_err());
+    assert!(
+        world
+            .control
+            .config(world.session(), world.client().thread())
+            .await
+            .is_err()
+    );
     let fetch = open(&world, &shell, CommandAction::OpenModelSelector);
     let select = fetch.select.upgrade().unwrap();
     fill_host_selector(fetch).await;
@@ -548,7 +561,7 @@ async fn custom_models_are_selectable_through_local_and_remote_controls() {
             ["anonymous", "environment"]
         );
         assert!(models.iter().all(|m| m.custom_auth.is_some()));
-        let config = control.config(&session).await.unwrap();
+        let config = control.config(&session, None).await.unwrap();
         assert_eq!(config.models.len(), 2);
     }
     server.shutdown().await;

@@ -598,10 +598,14 @@ impl Control {
 
     /// The host's config layers and editor catalogs, as the settings editor
     /// shows them.
-    pub(crate) async fn config(&self, session: &str) -> Result<aj_wire::HostConfig, ControlError> {
+    pub(crate) async fn config(
+        &self,
+        session: &str,
+        thread: Option<ThreadId>,
+    ) -> Result<aj_wire::HostConfig, ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.config(session).await?),
-            Self::Remote(remote) => Ok(remote.client.config(session).await?),
+            Self::Local(local) => Ok(local.host.config(session, thread).await?),
+            Self::Remote(remote) => Ok(remote.client.config(session, thread).await?),
         }
     }
 
@@ -609,32 +613,35 @@ impl Control {
     pub(crate) async fn edit_config(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
         edit: aj_wire::ConfigEdit,
     ) -> Result<(), ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.edit_config(session, edit).await?),
-            Self::Remote(remote) => Ok(remote.client.edit_config(session, edit).await?),
+            Self::Local(local) => Ok(local.host.edit_config(session, thread, edit).await?),
+            Self::Remote(remote) => Ok(remote.client.edit_config(session, thread, edit).await?),
         }
     }
 
     pub(crate) async fn skills(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
     ) -> Result<Vec<aj_wire::SkillInfo>, ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.skills(session).await?),
-            Self::Remote(remote) => Ok(remote.client.skills(session).await?),
+            Self::Local(local) => Ok(local.host.skills(session, thread).await?),
+            Self::Remote(remote) => Ok(remote.client.skills(session, thread).await?),
         }
     }
 
     pub(crate) async fn toggle_skill(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
         toggle: aj_wire::SkillToggle,
     ) -> Result<(), ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.toggle_skill(session, toggle).await?),
-            Self::Remote(remote) => Ok(remote.client.toggle_skill(session, toggle).await?),
+            Self::Local(local) => Ok(local.host.toggle_skill(session, thread, toggle).await?),
+            Self::Remote(remote) => Ok(remote.client.toggle_skill(session, thread, toggle).await?),
         }
     }
 

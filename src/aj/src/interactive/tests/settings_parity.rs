@@ -53,7 +53,7 @@ async fn settings_parity_local_and_http_adapters() {
         Control::remote(crate::remote::RemoteClient::new(&server.url()).unwrap()),
     ];
     for control in controls {
-        let values = control.config(&session).await.unwrap();
+        let values = control.config(&session, None).await.unwrap();
         assert_eq!(
             values.user["model_url"],
             "https://user:private@example.org/v1?token=credential"
@@ -66,6 +66,7 @@ async fn settings_parity_local_and_http_adapters() {
             control
                 .edit_config(
                     &session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: "model_url".into(),
                         value: Some(endpoint.into()),
@@ -75,7 +76,7 @@ async fn settings_parity_local_and_http_adapters() {
                 .await
                 .unwrap();
             assert_eq!(
-                control.config(&session).await.unwrap().user["model_url"],
+                control.config(&session, None).await.unwrap().user["model_url"],
                 endpoint
             );
             assert_eq!(Config::load().0.model_url.as_deref(), Some(endpoint));
@@ -84,6 +85,7 @@ async fn settings_parity_local_and_http_adapters() {
             control
                 .edit_config(
                     &session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: "oracle_model_url".into(),
                         value: Some(endpoint.into()),
@@ -99,7 +101,7 @@ async fn settings_parity_local_and_http_adapters() {
                 saved.model_url.as_deref(),
                 Some(values.user["model_url"].as_str())
             );
-            let view = control.config(&session).await.unwrap();
+            let view = control.config(&session, None).await.unwrap();
             assert_eq!(view.user["oracle_model_url"], expected.unwrap_or("<unset>"));
             assert_eq!(
                 view.effective["oracle_model_url"],
@@ -124,6 +126,7 @@ async fn settings_parity_local_and_http_adapters() {
             control
                 .edit_config(
                     &session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: "auto_compact".into(),
                         value: (persist != PersistAction::ProjectClear).then(|| "false".into()),
@@ -132,7 +135,7 @@ async fn settings_parity_local_and_http_adapters() {
                 )
                 .await
                 .unwrap();
-            let view = control.config(&session).await.unwrap();
+            let view = control.config(&session, None).await.unwrap();
             assert_eq!(view.effective["auto_compact"], "false");
             assert_eq!(
                 view.project_keys.contains(&"auto_compact".into()),
@@ -145,7 +148,7 @@ async fn settings_parity_local_and_http_adapters() {
                 .unwrap()
                 .contains("auto_compact")
         );
-        let before = serde_json::to_value(control.config(&session).await.unwrap()).unwrap();
+        let before = serde_json::to_value(control.config(&session, None).await.unwrap()).unwrap();
         for (key, value, persist) in [
             ("unknown_setting", Some("true"), PersistAction::User),
             ("auto_compact", Some("invalid"), PersistAction::User),
@@ -157,6 +160,7 @@ async fn settings_parity_local_and_http_adapters() {
                 control
                     .edit_config(
                         &session,
+                        None,
                         aj_wire::ConfigEdit {
                             key: key.into(),
                             value: value.map(String::from),
@@ -167,7 +171,7 @@ async fn settings_parity_local_and_http_adapters() {
                     .is_err()
             );
             assert_eq!(
-                serde_json::to_value(control.config(&session).await.unwrap()).unwrap(),
+                serde_json::to_value(control.config(&session, None).await.unwrap()).unwrap(),
                 before
             );
         }
@@ -175,6 +179,7 @@ async fn settings_parity_local_and_http_adapters() {
         control
             .toggle_skill(
                 &session,
+                None,
                 aj_wire::SkillToggle {
                     name: "adapter-skill".into(),
                     disable: true,
@@ -184,7 +189,7 @@ async fn settings_parity_local_and_http_adapters() {
             .unwrap();
         assert!(
             !control
-                .skills(&session)
+                .skills(&session, None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -193,7 +198,7 @@ async fn settings_parity_local_and_http_adapters() {
                 .enabled
         );
         assert_eq!(
-            control.config(&session).await.unwrap().user["disabled_skills"],
+            control.config(&session, None).await.unwrap().user["disabled_skills"],
             "adapter-skill"
         );
         assert!(
@@ -221,6 +226,7 @@ async fn settings_parity_local_and_http_adapters() {
         control
             .toggle_skill(
                 &session,
+                None,
                 aj_wire::SkillToggle {
                     name: "adapter-skill".into(),
                     disable: false,
@@ -249,7 +255,7 @@ async fn settings_parity_local_and_http_adapters() {
             assert_eq!(live.run_config.lock().unwrap().main.thinking, Some(level));
             assert_eq!(
                 control
-                    .config(&session)
+                    .config(&session, None)
                     .await
                     .unwrap()
                     .project_keys
@@ -267,6 +273,7 @@ async fn settings_parity_local_and_http_adapters() {
             control
                 .edit_config(
                     &session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: key.into(),
                         value: Some(value.into()),
@@ -277,7 +284,7 @@ async fn settings_parity_local_and_http_adapters() {
                 .unwrap();
             let shown = if key == "model" { "model_api" } else { key };
             assert_eq!(
-                control.config(&session).await.unwrap().user[shown],
+                control.config(&session, None).await.unwrap().user[shown],
                 expected
             );
         }
@@ -295,6 +302,7 @@ async fn settings_parity_local_and_http_adapters() {
             control
                 .edit_config(
                     &session,
+                    None,
                     aj_wire::ConfigEdit {
                         key: "model".into(),
                         value: Some("nowhere/none".into()),
@@ -308,6 +316,14 @@ async fn settings_parity_local_and_http_adapters() {
     let before = std::fs::read(home.join(".aj/config.toml")).unwrap();
     let http = reqwest::Client::new();
     for (route, body) in [
+        (
+            "config?thread=not-a-uuid",
+            serde_json::json!({"key":"auto_compact","value":"true","persist":"user"}),
+        ),
+        (
+            "skills?thread=not-a-uuid",
+            serde_json::json!({"name":"adapter-skill","disable":true}),
+        ),
         (
             "config",
             serde_json::json!({"key":"auto_compact","value":"true","persist":"user","surprise":true}),
@@ -345,7 +361,11 @@ async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replay
         let dir = TempDir::new().unwrap();
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         let local_host = world.host().clone();
-        let defaults = world.control.config(world.session()).await.unwrap();
+        let defaults = world
+            .control
+            .config(world.session(), world.client().thread())
+            .await
+            .unwrap();
         if thread {
             arm_branch(&shell.borrow().view().branch_anchor, "m1".into());
             assert!(branch_settings(&shell).unwrap().thinking.is_none());
@@ -674,7 +694,6 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
     let owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
     let mut watch = inert_theme_watch();
     apply_owned_setting_change(
-        &world,
         &shell,
         &mut watch,
         &owner,
@@ -696,7 +715,6 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
     );
     let branch_owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
     apply_owned_setting_change(
-        &world,
         &shell,
         &mut watch,
         &branch_owner,
@@ -790,7 +808,6 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
         "host writes never touch client disk"
     );
     let notice = apply_owned_setting_change(
-        &world,
         &shell,
         &mut watch,
         &owner,
@@ -802,7 +819,6 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
     .unwrap();
     assert!(notice.contains("on this machine"), "{notice}");
     apply_owned_setting_change(
-        &world,
         &shell,
         &mut watch,
         &owner,
@@ -820,16 +836,8 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
         (PersistAction::ProjectSet, "44"),
         (PersistAction::ProjectClear, "52"),
     ] {
-        apply_owned_setting_change(
-            &world,
-            &shell,
-            &mut watch,
-            &owner,
-            persist,
-            "sidebar_cols",
-            value,
-        )
-        .await;
+        apply_owned_setting_change(&shell, &mut watch, &owner, persist, "sidebar_cols", value)
+            .await;
         assert_eq!(world.config.lock().unwrap().sidebar_cols.to_string(), value);
     }
     assert!(
@@ -907,7 +915,6 @@ async fn settings_parity_unsupported_host_never_falls_back_to_client_disk() {
             .contains("This host is too old for skills.")
     );
     let notice = apply_owned_setting_change(
-        &world,
         &shell,
         &mut inert_theme_watch(),
         &owner,
@@ -950,7 +957,11 @@ async fn settings_parity_unsupported_host_never_falls_back_to_client_disk() {
 async fn settings_parity_stalled_open_keeps_drive_responsive_and_ignores_late_reply() {
     let dir = TempDir::new().unwrap();
     let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
-    let defaults = world.control.config(world.session()).await.unwrap();
+    let defaults = world
+        .control
+        .config(world.session(), world.client().thread())
+        .await
+        .unwrap();
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
     let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1112,7 +1123,11 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
             let list = Rc::clone(&ui.borrow().as_ref().unwrap().list);
             let original = list.borrow().value_of("auto_compact").unwrap();
             let value = if original == "true" { "false" } else { "true" };
-            let before = world.control.config(world.session()).await.unwrap();
+            let before = world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let backup = std::fs::read(path).ok();
             if backup.is_some() {
@@ -1150,7 +1165,11 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
                     .join("\n")
                     .contains("Reopen settings to check")
             );
-            let after = world.control.config(world.session()).await.unwrap();
+            let after = world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap();
             assert_eq!(after.user, before.user);
             assert_eq!(after.effective, before.effective);
             assert_eq!(
@@ -1160,7 +1179,6 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
             let presentation_before = list.borrow().value_of("show_token_usage").unwrap();
             let show = presentation_before != "true";
             let note = apply_owned_setting_change(
-                &world,
                 &shell,
                 &mut watch,
                 &owner,
@@ -1194,10 +1212,8 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
                 "high"
             };
             list.borrow().set_value("thinking", thinking);
-            apply_owned_setting_change(
-                &world, &shell, &mut watch, &owner, target, "thinking", thinking,
-            )
-            .await;
+            apply_owned_setting_change(&shell, &mut watch, &owner, target, "thinking", thinking)
+                .await;
             assert_eq!(list.borrow().value_of("thinking").unwrap(), thinking);
             assert!(
                 top_overlay_rows(&shell)
@@ -1252,7 +1268,6 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
             let model_value = format!("{}/{}", model.provider, model.id);
             list.borrow().set_value(MODEL_SETTING_ID, &model_value);
             apply_owned_setting_change(
-                &world,
                 &shell,
                 &mut watch,
                 &owner,
@@ -1276,7 +1291,11 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
                     .model_key,
                 (model.provider.clone(), model.id.clone())
             );
-            let defaults = world.control.config(world.session()).await.unwrap();
+            let defaults = world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap();
             assert_eq!(defaults.user, before.user);
             assert_eq!(defaults.effective, before.effective);
             assert_eq!(
@@ -1326,22 +1345,11 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
                 reopened.borrow().value_of("auto_compact").unwrap(),
                 original
             );
+            apply_owned_setting_change(&shell, &mut watch, &owner, target, "auto_compact", value)
+                .await;
+            apply_owned_setting_change(&shell, &mut watch, &owner, target, "thinking", thinking)
+                .await;
             apply_owned_setting_change(
-                &world,
-                &shell,
-                &mut watch,
-                &owner,
-                target,
-                "auto_compact",
-                value,
-            )
-            .await;
-            apply_owned_setting_change(
-                &world, &shell, &mut watch, &owner, target, "thinking", thinking,
-            )
-            .await;
-            apply_owned_setting_change(
-                &world,
                 &shell,
                 &mut watch,
                 &owner,
@@ -1367,7 +1375,11 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
                 list.borrow().value_of(MODEL_SETTING_ID).as_deref(),
                 Some(model_value.as_str())
             );
-            let after = world.control.config(world.session()).await.unwrap();
+            let after = world
+                .control
+                .config(world.session(), world.client().thread())
+                .await
+                .unwrap();
             assert_eq!(
                 if target == PersistAction::User {
                     &after.user
@@ -1410,6 +1422,44 @@ async fn settings_parity_failed_saves_leave_defaults_coherent_and_retry_writes_d
 }
 
 #[tokio::test]
+async fn settings_parity_queued_presentation_edit_keeps_the_opening_project() {
+    let a = TempDir::new().unwrap();
+    let b = TempDir::new().unwrap();
+    let (mut world, shell) = world_and_shell(&a, "streaming-text").await;
+    let path_a = a.path().join(".aj/config.toml");
+    let path_b = b.path().join(".aj/config.toml");
+    world.config_layers.lock().unwrap().project_path = Some(path_a.clone());
+    let owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
+
+    // Simulate a focus change before the event loop drains the widget.
+    world.config_layers = Arc::new(Mutex::new(ConfigLayers {
+        project_path: Some(path_b.clone()),
+        ..default_layers()
+    }));
+    world.config = Arc::default();
+    let original = world.config.lock().unwrap().sidebar_cols;
+    let mut watch = inert_theme_watch();
+    apply_owned_setting_change(
+        &shell,
+        &mut watch,
+        &owner,
+        PersistAction::ProjectSet,
+        "sidebar_cols",
+        "53",
+    )
+    .await;
+    assert!(
+        std::fs::read_to_string(path_a)
+            .unwrap()
+            .contains("sidebar_cols = 53")
+    );
+    assert_eq!(owner.client_config.lock().unwrap().sidebar_cols, 53);
+    assert!(!path_b.exists());
+    assert_eq!(world.config.lock().unwrap().sidebar_cols, original);
+    shut_down(&world).await;
+}
+
+#[tokio::test]
 async fn settings_parity_client_project_without_host_project_is_editable() {
     let Some(_home) = isolated_test_home() else {
         return;
@@ -1420,7 +1470,7 @@ async fn settings_parity_client_project_without_host_project_is_editable() {
     assert!(
         !world
             .control
-            .config(world.session())
+            .config(world.session(), world.client().thread())
             .await
             .unwrap()
             .has_project
@@ -1443,16 +1493,8 @@ async fn settings_parity_client_project_without_host_project_is_editable() {
     ] {
         // The widget shows the chosen value before the edit is applied.
         list.borrow().set_value("sidebar_cols", value);
-        apply_owned_setting_change(
-            &world,
-            &shell,
-            &mut watch,
-            &owner,
-            persist,
-            "sidebar_cols",
-            value,
-        )
-        .await;
+        apply_owned_setting_change(&shell, &mut watch, &owner, persist, "sidebar_cols", value)
+            .await;
         assert_eq!(
             list.borrow().value_of("sidebar_cols").as_deref(),
             Some(value)
@@ -1465,7 +1507,6 @@ async fn settings_parity_client_project_without_host_project_is_editable() {
         );
     }
     let note = apply_owned_setting_change(
-        &world,
         &shell,
         &mut watch,
         &owner,
@@ -1527,7 +1568,6 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
         list.borrow().set_value("thinking", level);
         assert!(
             apply_owned_setting_change(
-                &world,
                 &shell,
                 &mut watch,
                 &owner,
@@ -1634,7 +1674,11 @@ async fn settings_parity_client_edits_do_not_wait_for_host_rows() {
     let dir = TempDir::new().unwrap();
     let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
     let before = world.config.lock().unwrap().show_token_usage;
-    let mut defaults = world.control.config(world.session()).await.unwrap();
+    let mut defaults = world
+        .control
+        .config(world.session(), world.client().thread())
+        .await
+        .unwrap();
     defaults.user.insert("auto_compact".into(), "false".into());
     defaults.user.insert("oracle_thinking".into(), "low".into());
     let release = Arc::new(tokio::sync::Notify::new());

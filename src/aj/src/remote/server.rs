@@ -530,16 +530,29 @@ async fn history(
 }
 
 #[derive(serde::Deserialize)]
-struct ExportQuery {
+struct ThreadQuery {
     thread: Option<ThreadId>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ThreadQuery {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let Query(query) = Query::<Self>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::invalid("invalid thread query"))?;
+        Ok(query)
+    }
 }
 
 async fn export_html(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
-    query: Result<Query<ExportQuery>, axum::extract::rejection::QueryRejection>,
+    query: ThreadQuery,
 ) -> Result<Response, ApiError> {
-    let Query(query) = query.map_err(|_| ApiError::invalid("invalid export query"))?;
     Ok(Json(state.host.export_html_at(&session, query.thread).await?).into_response())
 }
 
@@ -897,32 +910,39 @@ async fn models(
 async fn config(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
+    query: ThreadQuery,
 ) -> Result<Response, ApiError> {
-    Ok(Json(state.host.config(&session).await?).into_response())
+    Ok(Json(state.host.config(&session, query.thread).await?).into_response())
 }
 
 async fn edit_config(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
+    query: ThreadQuery,
     Body(edit): Body<aj_wire::ConfigEdit>,
 ) -> Result<Response, ApiError> {
-    state.host.edit_config(&session, edit).await?;
+    state.host.edit_config(&session, query.thread, edit).await?;
     accepted(CommandOutcome::Accepted)
 }
 
 async fn skills(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
+    query: ThreadQuery,
 ) -> Result<Response, ApiError> {
-    Ok(Json(state.host.skills(&session).await?).into_response())
+    Ok(Json(state.host.skills(&session, query.thread).await?).into_response())
 }
 
 async fn toggle_skill(
     State(state): State<Arc<ServerState>>,
     Path(session): Path<String>,
+    query: ThreadQuery,
     Body(toggle): Body<aj_wire::SkillToggle>,
 ) -> Result<Response, ApiError> {
-    state.host.toggle_skill(&session, toggle).await?;
+    state
+        .host
+        .toggle_skill(&session, query.thread, toggle)
+        .await?;
     accepted(CommandOutcome::Accepted)
 }
 

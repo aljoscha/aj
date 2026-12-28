@@ -194,6 +194,11 @@ impl RemoteCommand {
     }
 }
 
+fn thread_route(session: &str, resource: &str, thread: Option<ThreadId>) -> String {
+    let query = thread.map(|id| format!("?thread={id}")).unwrap_or_default();
+    format!("/v1/sessions/{session}/{resource}{query}")
+}
+
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, RemoteError> {
     serde_json::to_vec(value).map_err(RemoteError::Encode)
 }
@@ -372,16 +377,21 @@ impl RemoteClient {
         self.get(&format!("/v1/sessions/{session}/models")).await
     }
 
-    pub(crate) async fn config(&self, session: &str) -> Result<aj_wire::HostConfig, RemoteError> {
-        self.get(&format!("/v1/sessions/{session}/config")).await
+    pub(crate) async fn config(
+        &self,
+        session: &str,
+        thread: Option<ThreadId>,
+    ) -> Result<aj_wire::HostConfig, RemoteError> {
+        self.get(&thread_route(session, "config", thread)).await
     }
 
     pub(crate) async fn edit_config(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
         edit: aj_wire::ConfigEdit,
     ) -> Result<(), RemoteError> {
-        self.post(&format!("/v1/sessions/{session}/config"), encode(&edit)?)
+        self.post(&thread_route(session, "config", thread), encode(&edit)?)
             .await
             .map(|_| ())
     }
@@ -389,16 +399,18 @@ impl RemoteClient {
     pub(crate) async fn skills(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
     ) -> Result<Vec<aj_wire::SkillInfo>, RemoteError> {
-        self.get(&format!("/v1/sessions/{session}/skills")).await
+        self.get(&thread_route(session, "skills", thread)).await
     }
 
     pub(crate) async fn toggle_skill(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
         toggle: aj_wire::SkillToggle,
     ) -> Result<(), RemoteError> {
-        self.post(&format!("/v1/sessions/{session}/skills"), encode(&toggle)?)
+        self.post(&thread_route(session, "skills", thread), encode(&toggle)?)
             .await
             .map(|_| ())
     }
@@ -463,9 +475,7 @@ impl RemoteClient {
         session: &str,
         thread: Option<ThreadId>,
     ) -> Result<aj_wire::SessionExport, RemoteError> {
-        let query = thread.map(|id| format!("?thread={id}")).unwrap_or_default();
-        self.get(&format!("/v1/sessions/{session}/export{query}"))
-            .await
+        self.get(&thread_route(session, "export", thread)).await
     }
 
     /// Publish replacement snapshots until the host explicitly completes the
