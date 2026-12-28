@@ -1,6 +1,6 @@
 # Independently addressable threads
 
-Agreed design, not yet implemented. A thread ID alone should identify a
+Agreed design, implementation in progress. A thread ID alone should identify a
 conversation. Users can still group related conversations in a session.
 
 1. **Terminology.** A user thread is a conversation the user directs. A
@@ -18,10 +18,10 @@ conversation. Users can still group related conversations in a session.
    across projects. Keep the sidebar's UTC creation time and tag, for example
    `15-33-27 storage-audit`. Preserve the time encoded in legacy session IDs
    during migration. The label is not an address.
-4. **Migration.** Assign UUIDv7 IDs to existing threads and entries, using
+4. **Migration.** Assign UUIDv7 IDs to sessions, threads and entries, using
    creation times where available. Rewrite internal references, including
-   ancestry, pending work and tasks. Do not retain aliases for old thread or
-   entry IDs. External references to those IDs will stop working.
+   ancestry, pending work and tasks. Do not retain aliases for any legacy
+   IDs. External references to old session, thread and entry IDs will break.
 5. **Interchange.** Export and import preserve session, thread and entry UUIDs.
    Generate new UUIDs for legacy imports. If any incoming thread or entry
    UUID or the session UUID already exists, reject the entire import with a
