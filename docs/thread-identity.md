@@ -1,0 +1,25 @@
+# Independently addressable threads
+
+Agreed design, not yet implemented. A thread ID alone should identify a
+conversation. Users can still group related conversations in a session.
+
+1. **Terminology.** A user thread is a conversation the user directs. A
+   sub-agent thread belongs to the user thread that spawned it. The original
+   thread is the first user thread of a session. A fork creates another user
+   thread that inherits history, not execution ownership. Use these terms
+   instead of “Main thread” and “branch”.
+2. **Identity.** Threads and entries use UUIDv7. A message shares its entry's
+   ID. Provider IDs remain message data. UUIDs do not define history order.
+   Use standard 16-byte UUIDs directly as SQLite keys and canonical strings
+   in JSON, on the wire and in exports. SQLite row IDs stay internal. The CLI
+   and UI show the last eight hex digits of thread IDs, extending them when
+   needed. Accept full IDs and unambiguous suffixes. Never guess.
+3. **Sessions.** Keep existing timestamp-based session IDs.
+4. **Migration.** Assign UUIDv7 IDs to existing threads and entries, using
+   creation times where available. Rewrite internal references, including
+   ancestry, pending work and tasks. Do not retain aliases for old thread or
+   entry IDs. External references to those IDs will stop working.
+5. **Interchange.** Export and import preserve thread and entry UUIDs.
+   Generate new UUIDs for legacy imports. If any incoming thread or entry
+   UUID already exists in the destination, reject the entire import with a
+   clear error. Do not merge histories or silently create a copy.
