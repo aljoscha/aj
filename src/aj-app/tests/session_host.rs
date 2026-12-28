@@ -9991,8 +9991,12 @@ fn sibling_log(harness: &Harness, id: &str) -> String {
         format!("{entry}\n"),
     )
     .expect("write a sibling's log");
-    harness.persistence.migrate_jsonl(id).unwrap();
-    id.to_string()
+    harness
+        .persistence
+        .migrate_jsonl_with_id(id)
+        .unwrap()
+        .1
+        .expect("fresh sibling import")
 }
 
 /// The directories carried by the `list` frames among `frames`, each checked
@@ -11468,12 +11472,13 @@ async fn the_directory_follows_the_store_it_caches() {
     drop(log);
     assert_eq!(stamp(&session).await, Some(modified()));
 
-    let appeared = sibling_log(&revived, "2000-01-01-00-00-00-000");
+    let source = "2000-01-01-00-00-00-000";
+    let appeared = sibling_log(&revived, source);
     assert!(stamp(&appeared).await.is_some());
     let path = revived
         .persistence
         .sessions_dir()
-        .join(format!("{appeared}.jsonl"));
+        .join(format!("{source}.jsonl"));
     std::fs::remove_file(path).unwrap();
     assert!(
         stamp(&appeared).await.is_some(),

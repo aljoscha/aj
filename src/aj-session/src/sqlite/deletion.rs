@@ -130,7 +130,7 @@ impl super::SqliteStore {
         // advance any thread's tip.
         let mut pending = tx.prepare("SELECT thread, id FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY thread, id")?;
         for id in pending.query_map([session], |r| {
-            Ok((r.get::<_, ThreadId>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, ThreadId>(0)?, r.get::<_, uuid::Uuid>(1)?))
         })? {
             id?.hash(&mut revision);
         }
@@ -199,10 +199,6 @@ impl super::SqliteStore {
             tx.execute("DELETE FROM pending WHERE thread = ?1", [row.id])?;
         }
         if plan.session_deleted {
-            tx.execute(
-                "UPDATE retired_ids SET session = MAX(session, ?1)",
-                [session],
-            )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
         }
         tx.commit()?;

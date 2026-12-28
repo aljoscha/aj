@@ -108,12 +108,13 @@ fn project_persistence(sessions_dir: std::path::PathBuf) -> Result<ProjectSessio
 pub fn handle_migrate_session(session_id: Option<&str>, dry_run: bool) -> Result<()> {
     if let Some(id) = session_id {
         let store = project_persistence(Config::sessions_dir_path()?)?;
-        let result = if dry_run {
-            store.check_jsonl_migration(id)?
+        let (result, imported_id) = if dry_run {
+            (store.check_jsonl_migration(id)?, None)
         } else {
-            store.migrate_jsonl(id)?
+            store.migrate_jsonl_with_id(id)?
         };
-        println!("{id}: {result}. Source files were left unchanged.");
+        let target = imported_id.map_or_else(String::new, |id| format!(" as {id}"));
+        println!("{id}: {result}{target}. Source files were left unchanged.");
         return Ok(());
     }
     let (mut imported, mut already, mut planned, mut failed) = (0, 0, 0, 0);
@@ -133,7 +134,10 @@ pub fn handle_migrate_session(session_id: Option<&str>, dry_run: bool) -> Result
                         aj_session::MigrationResult::AlreadyImported => already += 1,
                         aj_session::MigrationResult::WouldImport => planned += 1,
                     }
-                    println!("{subject}: {result}");
+                    let target = report
+                        .imported_id
+                        .map_or_else(String::new, |id| format!(" as {id}"));
+                    println!("{subject}: {result}{target}");
                 }
                 Err(error) => {
                     failed += 1;
@@ -379,7 +383,9 @@ mod tests {
     #[test]
     fn the_listing_marks_the_sessions_the_store_says_are_archived() {
         let (_dir, persistence, kept, put_away) = store_with_two_sessions();
-        persistence.migrate_jsonl(&put_away).unwrap();
+        let (_, Some(put_away)) = persistence.migrate_jsonl_with_id(&put_away).unwrap() else {
+            panic!("expected fresh migration")
+        };
         let lines = session_listing(&persistence).expect("the listing");
         assert_eq!(lines.len(), 2, "a listing lists every session: {lines:?}");
         assert!(lines[0].starts_with(&kept), "newest session first");
@@ -414,7 +420,9 @@ mod tests {
 
         std::fs::remove_file(&meta).unwrap();
         std::fs::rename(&saved, &meta).unwrap();
-        persistence.migrate_jsonl(&put_away).unwrap();
+        let (_, Some(put_away)) = persistence.migrate_jsonl_with_id(&put_away).unwrap() else {
+            panic!("expected fresh migration")
+        };
         persistence.write_archived(&put_away, false).unwrap();
         std::fs::rename(&meta, &saved).unwrap();
         std::fs::write(&meta, "not a directory").unwrap();

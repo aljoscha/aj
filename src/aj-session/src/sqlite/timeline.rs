@@ -14,10 +14,10 @@ pub(crate) struct Timeline(Arc<RwLock<Layout>>);
 
 #[derive(Default)]
 struct Layout {
-    loaded: HashSet<i64>,
+    loaded: HashSet<uuid::Uuid>,
     owners: HashMap<ThreadId, ThreadId>,
     streams: HashMap<ThreadId, Vec<Run>>,
-    by_cursor: BTreeMap<(i64, u64), ThreadId>,
+    by_cursor: BTreeMap<(uuid::Uuid, u64), ThreadId>,
 }
 
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ struct Run {
 }
 
 impl Layout {
-    fn append(&mut self, session: i64, owner: ThreadId, first: u64, last: u64, cursor: u64) {
+    fn append(&mut self, session: uuid::Uuid, owner: ThreadId, first: u64, last: u64, cursor: u64) {
         let runs = self.streams.entry(owner).or_default();
         let offset = cursor - first;
         if let Some(run) = runs.last_mut()
@@ -64,7 +64,7 @@ pub(super) struct Changes {
 }
 
 impl Timeline {
-    pub(super) fn load(&self, db: &Connection, session: i64) -> Result<(), SqliteError> {
+    pub(super) fn load(&self, db: &Connection, session: uuid::Uuid) -> Result<(), SqliteError> {
         if self.0.read().unwrap().loaded.contains(&session) {
             return Ok(());
         }
@@ -100,7 +100,7 @@ impl Timeline {
         Ok(())
     }
 
-    pub(super) fn end(&self, session: i64) -> u64 {
+    pub(super) fn end(&self, session: uuid::Uuid) -> u64 {
         let layout = self.0.read().unwrap();
         layout
             .by_cursor
@@ -114,7 +114,7 @@ impl Timeline {
         *self.0.write().unwrap() = Layout::default();
     }
 
-    pub(super) fn commit(&self, session: i64, changes: Changes) {
+    pub(super) fn commit(&self, session: uuid::Uuid, changes: Changes) {
         let mut layout = self.0.write().unwrap();
         layout.loaded.insert(session);
         for (id, parent) in changes.threads {
@@ -144,7 +144,7 @@ impl Timeline {
         self.0.read().unwrap().local(thread, cursor)
     }
 
-    pub(super) fn address(&self, session: i64, cursor: u64) -> Option<(ThreadId, u64)> {
+    pub(super) fn address(&self, session: uuid::Uuid, cursor: u64) -> Option<(ThreadId, u64)> {
         let layout = self.0.read().unwrap();
         let (_, &owner) = layout
             .by_cursor

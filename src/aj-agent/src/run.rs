@@ -342,7 +342,7 @@ impl Run {
                         (TaskStatus::Exited(Some(1)), report.as_str())
                     }
                 };
-                Some(task_notice(n, events, kind.clone(), status, text))
+                Some(task_notice(events, kind.clone(), status, text))
             }
             Report::Host { .. } => Some(match outcome {
                 Ok(outcome) => run_report_notice(n, outcome.conclusion, &outcome.text),
@@ -377,17 +377,8 @@ impl Drop for CallGuard {
     }
 }
 
-/// A sub-agent number is used once per session and its run ends once, so
-/// this names one notification.
-fn notice_id(n: usize) -> String {
-    format!("agent-{n}-run-end")
-}
-
-/// What the parent of background sub-agent `n` is told when the task that
-/// ran it ended with `status`. `outcome` is the report as the model reads
-/// it, or what became of a run that has none.
+/// The run-end record, not the notification ID, prevents double delivery.
 fn task_notice(
-    n: usize,
     events: &TaskEventSink,
     kind: TaskKind,
     status: TaskStatus,
@@ -395,7 +386,7 @@ fn task_notice(
 ) -> AgentMessage {
     let task_id = events.task_id();
     let label = events.label();
-    let mut notice = TaskNotice {
+    TaskNotice {
         owner: events.owner(),
         task_id,
         kind,
@@ -403,9 +394,7 @@ fn task_notice(
         status,
         body: format!("Background task #{task_id} finished: {label} — {outcome}"),
     }
-    .to_message();
-    notice.set_id(notice_id(n));
-    notice
+    .to_message()
 }
 
 /// What the parent of sub-agent `n` is told of a run that no task and no
@@ -434,12 +423,10 @@ pub fn interrupted_run_notice(n: usize) -> AgentMessage {
 }
 
 fn host_notice(n: usize, outcome: TaskOutcome, body: String) -> AgentMessage {
-    let mut notice = AgentMessage::task_notification(TaskNotification::new(
+    AgentMessage::task_notification(TaskNotification::new(
         format!("agent {n}"),
         TaskNotificationKind::Agent,
         outcome,
         body,
-    ));
-    notice.set_id(notice_id(n));
-    notice
+    ))
 }

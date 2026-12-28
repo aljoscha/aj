@@ -232,7 +232,7 @@ async fn sibling_task_numbers_never_redirect_reads_or_kills() {
 async fn task_output_adapters_read_bytes_append_completion_and_errors() {
     bounded("task output adapters", async {
         let dir = tempfile::tempdir().unwrap();
-        super::history_tests::write_prompts(
+        let cold_session = super::history_tests::write_prompts(
             &aj_session::ProjectSessions::new(dir.path().join("sessions")),
             "cold",
             &[("stored session", 1)],
@@ -324,7 +324,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
                 assert!(err.to_string().contains(message), "{err}");
             }
             let cold = control
-                .task_output("cold", None, task, 0)
+                .task_output(&cold_session, None, task, 0)
                 .await
                 .unwrap_err();
             assert!(cold.to_string().contains("unknown background task"));
@@ -335,7 +335,7 @@ async fn task_output_adapters_read_bytes_append_completion_and_errors() {
                     .unwrap()
                     .sessions
                     .iter()
-                    .find(|row| row.id == "cold")
+                    .find(|row| row.id == cold_session)
                     .unwrap()
                     .live
             );

@@ -1103,11 +1103,12 @@ pub(crate) mod history_tests {
 
     /// Store a session `name` holding `prompts`, each with its time in
     /// milliseconds, by importing a JSONL file that is left beside it.
+    /// Return the stored UUID, not the legacy file stem.
     pub(crate) fn write_prompts(
         persistence: &aj_session::ProjectSessions,
         name: &str,
         prompts: &[(&str, i64)],
-    ) {
+    ) -> String {
         use std::io::Write;
         let dir = persistence.sessions_dir();
         std::fs::create_dir_all(dir).unwrap();
@@ -1127,7 +1128,11 @@ pub(crate) mod history_tests {
             .unwrap();
         }
         drop(file);
-        persistence.migrate_jsonl(name).unwrap();
+        persistence
+            .migrate_jsonl_with_id(name)
+            .unwrap()
+            .1
+            .expect("fresh import")
     }
 
     #[tokio::test]
@@ -1148,7 +1153,7 @@ pub(crate) mod history_tests {
         // The newest prompt lives in the oldest-named session. Traversal-order
         // truncation or selecting a duplicate's first occurrence loses it.
         let text = format!("{}\nsearch-tail", "full prompt ".repeat(200));
-        write_prompts(&persistence, "a", &[(&text, 9000), (" shared ", 8000)]);
+        let first = write_prompts(&persistence, "a", &[(&text, 9000), (" shared ", 8000)]);
         write_prompts(&persistence, "z", &[("shared", 1), ("workspace-only", 2)]);
         let bulk = (0..2100).map(|i| format!("other-{i}")).collect::<Vec<_>>();
         let mut prompts = bulk.iter().map(|s| (s.as_str(), 3)).collect::<Vec<_>>();
@@ -1178,7 +1183,7 @@ pub(crate) mod history_tests {
         let client = RemoteClient::new(&server.url()).unwrap();
         let local = Control::local(host.clone());
         let remote = Control::remote(client);
-        for session in [Some("a"), None] {
+        for session in [Some(first.as_str()), None] {
             let left = bounded(
                 "local history",
                 local.prompt_history(session, history_updates()),

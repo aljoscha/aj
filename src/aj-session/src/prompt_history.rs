@@ -198,6 +198,7 @@ mod tests {
     use std::path::Path;
 
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -208,9 +209,13 @@ mod tests {
         TempDir::with_prefix(format!("aj-history-scan-{label}-")).expect("create temp dir")
     }
 
-    fn user_line(text: &str, id: &str) -> String {
+    fn session_at(time: &str) -> Uuid {
+        crate::sqlite::migration_uuid(Some(time.parse().unwrap()))
+    }
+
+    fn user_line(text: &str) -> String {
         serde_json::to_string(&serde_json::json!({
-            "id": id,
+            "id": Uuid::now_v7(),
             "thread": "user",
             "type": "message",
             "message": {
@@ -224,9 +229,9 @@ mod tests {
 
     /// A persisted task notification line: `role:"task_notification"`,
     /// the on-disk shape the drain writes.
-    fn notification_line(body: &str, id: &str) -> String {
+    fn notification_line(body: &str) -> String {
         serde_json::to_string(&serde_json::json!({
-            "id": id,
+            "id": Uuid::now_v7(),
             "thread": "user",
             "type": "message",
             "message": {
@@ -248,11 +253,11 @@ mod tests {
         }
     }
 
-    fn write_sqlite(dir: &Path, name: &str, lines: &[String]) {
+    fn write_sqlite(dir: &Path, name: Uuid, lines: &[String]) {
         write_sqlite_to(&ProjectSessions::new(dir.to_path_buf()), name, lines);
     }
 
-    fn write_sqlite_to(persistence: &ProjectSessions, name: &str, lines: &[String]) {
+    fn write_sqlite_to(persistence: &ProjectSessions, name: Uuid, lines: &[String]) {
         let mut entries: Vec<LogEntry> = lines
             .iter()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -262,7 +267,7 @@ mod tests {
         }
         let mut store = persistence.sqlite_writer().unwrap();
         let (now, none) = (chrono::Utc::now(), Default::default());
-        crate::jsonl::import_entries(&mut store, name, &entries, now, &none).unwrap();
+        crate::jsonl::import_entries(&mut store, &name.to_string(), &entries, now, &none).unwrap();
     }
 
     #[test]
@@ -275,40 +280,44 @@ mod tests {
             ProjectSessions::for_project(database.clone(), project.clone(), "project".into());
         let other_store = ProjectSessions::for_project(database, other, "other".into());
         std::fs::create_dir(&project).unwrap();
-        let older = "2024-01-01-00-00-00-000";
-        let newer = "2024-02-01-00-00-00-000";
+        let older = session_at("2024-01-01T00:00:00Z");
+        let newer = session_at("2024-02-01T00:00:00Z");
         let mut latest: serde_json::Value =
-            serde_json::from_str(&user_line("latest recorded", "1")).unwrap();
+            serde_json::from_str(&user_line("latest recorded")).unwrap();
         latest["timestamp"] = serde_json::json!("2025-01-01T00:00:00Z");
         write_sqlite_to(
             &persistence,
             older,
-            &[latest.to_string(), user_line("shared", "2")],
+            &[latest.to_string(), user_line("shared")],
         );
         // A session file that was never imported contributes nothing.
         write_jsonl(
             &project,
             "2023-01-01-00-00-00-000",
-            &[user_line("never imported", "1")],
+            &[user_line("never imported")],
         );
         let mut subagent: serde_json::Value =
-            serde_json::from_str(&user_line("not submitted by user", "3")).unwrap();
+            serde_json::from_str(&user_line("not submitted by user")).unwrap();
         subagent["thread"] = serde_json::json!("subagent");
         subagent["agent_id"] = serde_json::json!(1);
         write_sqlite_to(
             &persistence,
             newer,
             &[
-                user_line(" shared ", "1"),
-                user_line("sqlite", "2"),
+                user_line(" shared "),
+                user_line("sqlite"),
                 subagent.to_string(),
-                notification_line("not a prompt", "4"),
-                user_line("  ", "5"),
+                notification_line("not a prompt"),
+                user_line("  "),
             ],
         );
         // An imported identity can retain a source that differs from SQLite.
-        write_jsonl(&project, newer, &[user_line("stale source", "1")]);
-        write_sqlite_to(&other_store, newer, &[user_line("other project", "1")]);
+        write_jsonl(&project, &newer.to_string(), &[user_line("stale source")]);
+        write_sqlite_to(
+            &other_store,
+            session_at("2024-02-01T00:00:00Z"),
+            &[user_line("other project")],
+        );
         std::fs::write(
             project.join("sessions.sqlite3"),
             b"ignored intermediate store",
@@ -319,33 +328,34 @@ mod tests {
             2,
             "only SQLite sessions are listed"
         );
-        assert!(persistence.in_database(newer).unwrap());
+        assert!(persistence.in_database(&newer.to_string()).unwrap());
         assert!(project.join(format!("{newer}.jsonl")).exists());
 
         // A bad entry discards its session, not healthy sessions elsewhere.
         for (session, damage) in [
-            ("2024-03-01-00-00-00-000", "'invalid JSON'"),
-            ("2024-04-01-00-00-00-000", "CAST(x'ff' AS TEXT)"),
+            (session_at("2024-03-01T00:00:00Z"), "'invalid JSON'"),
+            (session_at("2024-04-01T00:00:00Z"), "CAST(x'ff' AS TEXT)"),
         ] {
             write_sqlite_to(
                 &persistence,
                 session,
                 &[
-                    user_line("before damaged entry", "1"),
-                    user_line("damaged entry", "2"),
-                    user_line("after damaged entry", "3"),
+                    user_line("before damaged entry"),
+                    user_line("damaged entry"),
+                    user_line("after damaged entry"),
                 ],
             );
             let database = rusqlite::Connection::open(persistence.sqlite_path()).unwrap();
-            database
+            let changed = database
                 .execute(
                     &format!(
-                        "UPDATE entries SET entry = {damage} WHERE entry_id = '2' AND thread IN
-                 (SELECT t.id FROM threads t JOIN sessions s ON t.session = s.id WHERE s.project = 'project' AND s.name = ?1)"
+                        "UPDATE entries SET entry = {damage} WHERE seq = 2 AND thread IN
+                     (SELECT id FROM threads WHERE session = ?1)"
                     ),
                     [session],
                 )
                 .unwrap();
+            assert_eq!(changed, 1, "damaged exactly the intended entry");
         }
 
         // Unrelated legacy directories cannot hide SQLite prompts.
@@ -372,7 +382,9 @@ mod tests {
         );
         assert_eq!(
             recent[2].timestamp,
-            crate::persistence::parse_session_id_created_at(newer).unwrap()
+            "2024-02-01T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
         );
 
         recent_history_streaming(&persistence, false, 1, &|| false, &mut |p| recent = p).unwrap();
@@ -386,9 +398,9 @@ mod tests {
         let dir = scratch_dir("sqlite-pages");
         let count = 769;
         let lines: Vec<_> = (0..count)
-            .map(|i| user_line(&format!("prompt {i}"), &i.to_string()))
+            .map(|i| user_line(&format!("prompt {i}")))
             .collect();
-        write_sqlite(dir.path(), "session", &lines);
+        write_sqlite(dir.path(), Uuid::now_v7(), &lines);
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut history = Vec::new();
         recent_history_streaming(&persistence, false, count, &|| false, &mut |p| history = p)
@@ -418,9 +430,8 @@ mod tests {
     #[test]
     fn recent_history_preserves_extraction_and_deterministic_fallback_time() {
         let dir = scratch_dir("recorded");
-        let stem = "2024-01-01-00-00-00-000";
-        let mut blocks: serde_json::Value =
-            serde_json::from_str(&user_line(" first ", "1")).unwrap();
+        let stem = session_at("2024-01-01T00:00:00Z");
+        let mut blocks: serde_json::Value = serde_json::from_str(&user_line(" first ")).unwrap();
         blocks["message"]["content"]
             .as_array_mut()
             .unwrap()
@@ -428,17 +439,17 @@ mod tests {
         let mut sub = blocks.clone();
         sub["thread"] = serde_json::json!("subagent");
         serde_json::from_value::<LogEntry>(sub.clone()).expect("valid subagent fixture");
-        sub["id"] = serde_json::json!("sub");
+        sub["id"] = serde_json::json!(Uuid::now_v7());
         sub["agent_id"] = serde_json::json!(1);
         write_sqlite(
             dir.path(),
             stem,
             &[
                 blocks.to_string(),
-                user_line(" ", "2"),
+                user_line(" "),
                 sub.to_string(),
-                notification_line("not a prompt", "3"),
-                user_line("last", "4"),
+                notification_line("not a prompt"),
+                user_line("last"),
             ],
         );
         let mut first = Vec::new();
@@ -457,7 +468,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["last", "first \nsecond"]
         );
-        let expected = crate::persistence::parse_session_id_created_at(stem).unwrap();
+        let expected = "2024-01-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
         assert!(first.iter().all(|p| p.timestamp == expected));
         let mut second = Vec::new();
         recent_history_streaming(
@@ -478,8 +491,16 @@ mod tests {
     #[test]
     fn recent_history_emits_before_completion_and_cancels_between_files() {
         let dir = scratch_dir("ranked-cancel");
-        write_sqlite(dir.path(), "a", &[user_line("first", "1")]);
-        write_sqlite(dir.path(), "z", &[user_line("second", "2")]);
+        write_sqlite(
+            dir.path(),
+            session_at("2024-01-01T00:00:00Z"),
+            &[user_line("first")],
+        );
+        write_sqlite(
+            dir.path(),
+            session_at("2024-01-02T00:00:00Z"),
+            &[user_line("second")],
+        );
         let cancelled = std::cell::Cell::new(false);
         let mut batches = Vec::new();
         recent_history_streaming(
@@ -505,7 +526,7 @@ mod tests {
         let dir = scratch_dir("ranked-paced");
         for index in 0..FILES {
             let text = format!("prompt {index}");
-            write_sqlite(dir.path(), &format!("{index:03}"), &[user_line(&text, "1")]);
+            write_sqlite(dir.path(), Uuid::now_v7(), &[user_line(&text)]);
         }
         let mut batches: Vec<Vec<RecordedPrompt>> = Vec::new();
         recent_history_streaming(

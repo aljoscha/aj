@@ -114,7 +114,13 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         });
         (store, id)
     };
-    let (here, id) = legacy(cwd.path().file_name().unwrap().to_str().unwrap());
+    let (here, generated) = legacy(cwd.path().file_name().unwrap().to_str().unwrap());
+    let id = "2024-01-02-03-04-05-006".to_owned();
+    std::fs::rename(
+        here.sessions_dir().join(format!("{generated}.jsonl")),
+        here.sessions_dir().join(format!("{id}.jsonl")),
+    )
+    .unwrap();
     let (other, other_id) = legacy("other");
     std::fs::write(other.sessions_dir().join("broken.jsonl"), "not json\n").unwrap();
     let run = |args: &[&str]| {
@@ -142,10 +148,25 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         "{again}"
     );
 
-    assert!(here.in_database(&id).unwrap());
+    assert!(
+        !here.in_database(&id).unwrap(),
+        "the filename is not an alias"
+    );
+    let stored = here.get_latest_session_id().unwrap().unwrap();
+    assert_eq!(
+        aj_session::session_created_at(&stored),
+        aj_session::session_created_at(&id)
+    );
+    assert!(
+        all.contains(&format!("{id}: imported into SQLite as {stored}")),
+        "{all}"
+    );
     assert!(other.in_database(&other_id).unwrap());
     let (ok, listed) = run(&["list-sessions"]);
-    assert!(ok && listed.lines().count() == 1, "{listed}");
+    assert!(
+        ok && listed.lines().count() == 1 && listed.contains(&stored),
+        "{listed}"
+    );
 
     // Exactly one of an ID or --all selects what to migrate.
     for args in [&["migrate-session"][..], &["migrate-session", &id, "--all"]] {

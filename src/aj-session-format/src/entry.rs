@@ -9,14 +9,8 @@ use aj_models::types::Message;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// A unique identifier for a [LogEntry] within a single
-/// `SessionLog`. Parent-child links between entries use this id.
-///
-/// Ids are only unique within one session and are not meaningful outside
-/// of it. They are random 128-bit tokens (minted by
-/// `SessionLog::mint_id`, or adopted from a message's own id), not a
-/// counter. The store refuses an id the session already holds, and a
-/// draft is checked for one before the entry joins it.
+/// A stored entry's canonical UUIDv7. A message and its entry share
+/// the same ID. Parent links name entries, not positions in history.
 pub type EntryId = String;
 
 /// Which thread within a session log an entry belongs to.

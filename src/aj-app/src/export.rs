@@ -364,8 +364,11 @@ mod tests {
         let id = "test-session";
         fs::write(dir.path().join(format!("{id}.jsonl")), lines.join("\n")).expect("write fixture");
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        persistence.migrate_jsonl(id).expect("import fixture");
-        let log = SessionLog::resume(&persistence, id).expect("resume fixture");
+        let (_, imported) = persistence
+            .migrate_jsonl_with_id(id)
+            .expect("import fixture");
+        let id = imported.expect("fresh fixture has a migrated session ID");
+        let log = SessionLog::resume(&persistence, &id).expect("resume fixture");
         (dir, log)
     }
 
@@ -495,10 +498,16 @@ mod tests {
         let data = decoded_island(html.as_str());
         // The session id, the derived leaf, and the entries all ride in
         // the island (the renderer needs them all).
-        assert!(data.contains("\"session_id\":\"test-session\""));
-        assert!(
-            data.contains("\"leaf_id\":\"t0000001\""),
-            "leaf not embedded"
+        let exported: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_ne!(log.session_id(), "test-session");
+        assert_eq!(exported["session_id"], log.session_id());
+        let leaf = log.head().expect("tool result");
+        assert_ne!(leaf, "t0000001");
+        assert_eq!(exported["leaf_id"], *leaf);
+        assert_eq!(exported["entries"][3]["id"], *leaf);
+        assert_eq!(
+            exported["entries"][3]["parent_id"],
+            exported["entries"][2]["id"]
         );
         assert!(
             data.contains("\"kind\":\"text\""),
@@ -620,8 +629,7 @@ mod tests {
         let decoded = decoded_island(&html);
         let data: serde_json::Value =
             serde_json::from_str(&decoded).expect("embedded export data parses");
-        let mut expected_entry: serde_json::Value =
-            serde_json::from_str(env).expect("source env fixture parses");
+        let mut expected_entry = source_entry.clone();
         for value in expected_entry["env"]
             .as_object_mut()
             .expect("source env is an object")
@@ -661,10 +669,11 @@ mod tests {
             "export changed the source log bytes",
         );
 
+        let id = log.session_id().to_owned();
         drop(log);
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let reread = SessionLog::resume(&persistence, "test-session")
-            .expect("re-read source log after export");
+        let reread =
+            SessionLog::resume(&persistence, &id).expect("re-read source log after export");
         let all = reread.all();
         let LogEntryKind::EnvChange { env } = &all.entries_in_order()[1].entry else {
             panic!("source log lost its env entry");

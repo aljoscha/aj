@@ -777,7 +777,7 @@ mod tests {
     /// Store a session under `id`: one message.
     fn stored_session(persistence: &ProjectSessions, id: &str) {
         let record = LogEntry {
-            id: "root".into(),
+            id: uuid::Uuid::now_v7().to_string(),
             parent_id: None,
             timestamp: None,
             thread: ThreadKind::Main,
@@ -797,7 +797,7 @@ mod tests {
     #[test]
     fn a_tag_round_trips_and_clears() {
         let (dir, persistence) = fixture();
-        let id = "2024-01-01-00-00-00";
+        let id = &uuid::Uuid::now_v7().to_string();
 
         assert!(
             persistence.write_tag(id, Some("fix-auth")).is_err(),
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn an_archived_bit_round_trips_and_clears() {
         let (dir, persistence) = fixture();
-        let id = "2024-01-01-00-00-00";
+        let id = &uuid::Uuid::now_v7().to_string();
         stored_session(&persistence, id);
         assert!(!persistence.read_archived(id).expect("read"));
 
@@ -1011,8 +1011,8 @@ mod tests {
     #[test]
     fn the_archived_bit_and_the_label_are_independent() {
         let (_dir, persistence) = fixture();
-        let tagged = "2024-01-01-00-00-00";
-        let archived = "2024-01-02-00-00-00";
+        let tagged = &uuid::Uuid::now_v7().to_string();
+        let archived = &uuid::Uuid::now_v7().to_string();
         stored_session(&persistence, tagged);
         stored_session(&persistence, archived);
         persistence
@@ -1028,7 +1028,7 @@ mod tests {
         );
         assert!(
             !persistence
-                .read_archived("2024-01-03-00-00-00")
+                .read_archived(&uuid::Uuid::now_v7().to_string())
                 .expect("read"),
             "and a session nobody archived is not archived",
         );
@@ -1056,7 +1056,7 @@ mod tests {
                 .filter(|row| row.archived)
                 .map(|row| row.metadata.session_id)
                 .collect::<Vec<_>>()),
-            vec![tagged.to_string(), archived.to_string()],
+            ids(vec![tagged.to_string(), archived.to_string()]),
             "and the listing marks the archived sessions",
         );
     }
@@ -1364,7 +1364,7 @@ mod tests {
 
         assert!(
             persistence
-                .session_metadata("2026-01-01-00-00-00-000")
+                .session_metadata(&uuid::Uuid::now_v7().to_string())
                 .expect("a missing log is not a failure")
                 .is_none(),
         );
@@ -1398,7 +1398,8 @@ mod tests {
         let (older, _) = legacy_session(&persistence, "older", "hi");
 
         persistence.migrate_jsonl(&older).unwrap();
-        let newer = "2999-01-01-00-00-00-000";
+        let newer = &crate::sqlite::migration_uuid(Some(Utc::now() + chrono::Duration::days(1)))
+            .to_string();
         stored_session(&persistence, newer);
         assert_eq!(
             persistence.get_latest_session_id().expect("pick"),

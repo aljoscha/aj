@@ -18,6 +18,13 @@ use aj_session::{
     ThreadId, fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
 };
 
+fn uuid7(id: &str) -> uuid::Uuid {
+    let parsed = uuid::Uuid::parse_str(id).unwrap();
+    assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+    assert_eq!(parsed.to_string(), id);
+    parsed
+}
+
 fn add_as(log: &mut SessionLog, id: &str, text: &str) -> String {
     let mut message = AgentMessage::wire(Message::User(UserMessage::text(text)));
     message.set_id(id.to_owned());
@@ -194,6 +201,67 @@ fn empty_legacy_files_and_sidecars_cannot_create_a_session() {
 }
 
 #[test]
+fn legacy_migration_rekeys_links_without_changing_content_or_restoring_deleted_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "p");
+    let old = "2024-01-02-03-04-05-006_1";
+    let path = store.sessions_dir().join(format!("{old}.jsonl"));
+    std::fs::create_dir_all(store.sessions_dir()).unwrap();
+    let history = concat!(
+        r#"{"type":"message","thread":"user","id":"abc","message":{"role":"user","timestamp":0,"content":[{"type":"text","text":"abc"}]}}"#,
+        "\n",
+        r#"{"type":"message","thread":"user","id":"def","parent_id":"abc","message":{"role":"user","timestamp":0,"content":[{"type":"text","text":"def"}]}}"#,
+        "\n",
+        r#"{"type":"compaction","thread":"user","id":"ghi","parent_id":"def","summary":"abc","first_kept_entry_id":"def","retained_user_entry_ids":["abc"],"tokens_before":9}"#,
+        "\n",
+    );
+    std::fs::write(&path, history).unwrap();
+    let (result, id) = store.migrate_jsonl_with_id(old).unwrap();
+    assert_eq!(result, MigrationResult::Imported);
+    let id = id.unwrap();
+    uuid7(&id);
+    assert_eq!(
+        aj_session::session_created_at(&id),
+        aj_session::session_created_at(old)
+    );
+    let entries = store.read_entries(&id).unwrap();
+    let [first, second, checkpoint] = entries.as_slice() else {
+        panic!("lost history");
+    };
+    for entry in &entries {
+        uuid7(&entry.id);
+        if let LogEntryKind::Message { message } = &entry.entry {
+            assert_eq!(entry.id, message.id());
+        }
+    }
+    assert_eq!(second.parent_id.as_ref(), Some(&first.id));
+    assert_eq!(checkpoint.parent_id.as_ref(), Some(&second.id));
+    let LogEntryKind::Compaction {
+        summary,
+        first_kept_entry_id,
+        retained_user_entry_ids,
+        ..
+    } = &checkpoint.entry
+    else {
+        panic!("lost compaction");
+    };
+    assert_eq!(first_kept_entry_id, &second.id);
+    assert_eq!(retained_user_entry_ids, std::slice::from_ref(&first.id));
+    assert_eq!(summary, "abc");
+    let mut prompt_texts = prompts(&store);
+    prompt_texts.sort();
+    assert_eq!(prompt_texts, ["abc", "def"]);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), history);
+    let preview = store.delete(&id, None, None).unwrap();
+    store.delete(&id, None, Some(&preview)).unwrap();
+    assert_eq!(
+        store.migrate_jsonl_with_id(old).unwrap(),
+        (MigrationResult::AlreadyImported, None)
+    );
+    assert!(store.list_sessions().unwrap().is_empty());
+}
+
+#[test]
 fn migration_preserves_history_and_makes_sqlite_authoritative() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
@@ -360,6 +428,8 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
     assert_eq!(run(false), expect(MigrationResult::Imported));
     assert_eq!(run(false), expect(MigrationResult::AlreadyImported));
     assert!(one.in_database(&good_one).unwrap());
+    let other_id = two.list_sessions().unwrap().remove(0).session_id;
+    assert_ne!(uuid7(&other_id), uuid7(&good_one), "database-wide identity");
     assert_eq!(prompts(&one), ["one prompt"]);
     assert_eq!(prompts(&two), ["two prompt"]);
 
@@ -421,6 +491,8 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
     let entry = append(&mut log, "original");
     let id = log.session_id().to_owned();
     let thread = log.current_branch_id().unwrap();
+    follow_up(&mut log, AgentId::Main, "not yet delivered");
+    let pending = input_id(&log);
     drop(log);
     let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
     let renamed = file.with_file_name("renamed.jsonl");
@@ -429,7 +501,7 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
     let mut lines = text.lines();
     let mut header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let mut record: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    assert_eq!(header["version"], 3);
+    assert_eq!(header["version"], 4);
     assert_eq!(header["session"], id);
     assert_eq!(header["threads"][0]["id"], thread.to_string());
     assert_eq!(record["thread"], thread.to_string());
@@ -439,11 +511,12 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
 
     // Remove one collision at a time. Even a late entry conflict leaves
     // neither the newly named session nor its threads in the destination.
-    for name in ["session", "thread", "entry"] {
+    for name in ["session", "thread", "entry", "pending"] {
         std::fs::write(&renamed, format!("{header}\n{record}\n")).unwrap();
         let error = sibling.import_jsonl(&renamed).unwrap_err().to_string();
+        let owner = if name == "pending" { "entry" } else { name };
         assert!(
-            error.contains(name) && error.contains("already exists"),
+            error.contains(owner) && error.contains("already exists"),
             "{error}"
         );
         assert!(sibling.list_sessions().unwrap().is_empty());
@@ -454,7 +527,8 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
                 header["threads"][0]["id"] = fresh.clone().into();
                 record["thread"] = fresh.into();
             }
-            "entry" => record["entry"]["id"] = ThreadId::now_v7().to_string().into(),
+            "entry" => record["entry"]["id"] = pending.clone().into(),
+            "pending" => record["entry"]["id"] = uuid::Uuid::now_v7().to_string().into(),
             _ => unreachable!(),
         }
     }
@@ -464,6 +538,10 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
         header["session"].as_str().unwrap()
     );
     assert_eq!(source.read_entries(&id).unwrap()[0].id, entry);
+    assert_eq!(
+        input_id(&SessionLog::resume(&source, &id).unwrap()),
+        pending
+    );
 }
 
 /// An export names every entry's parent, and an import of the export
@@ -2072,11 +2150,11 @@ fn threads(store: &ProjectSessions, id: &str) -> Threads {
         .prepare(
             "SELECT t.id, t.kind, t.parent, t.forked_at FROM threads t
              JOIN sessions s ON s.id = t.session
-             WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal",
+             WHERE s.project = ?1 AND s.id = ?2 ORDER BY t.ordinal",
         )
         .unwrap();
     let rows: Vec<(ThreadId, String, Option<ThreadId>, Option<i64>)> = rows
-        .query_map([store.project_id(), id], |row| {
+        .query_map(rusqlite::params![store.project_id(), uuid7(id)], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .unwrap()
@@ -2088,7 +2166,9 @@ fn threads(store: &ProjectSessions, id: &str) -> Threads {
         .unwrap();
     rows.iter()
         .map(|(thread, kind, parent, forked_at)| {
-            let ids = records.query_map([thread], |row| row.get(0)).unwrap();
+            let ids = records
+                .query_map([thread], |row| Ok(row.get::<_, uuid::Uuid>(0)?.to_string()))
+                .unwrap();
             (
                 kind.clone(),
                 parent.map(|parent| (place(parent), u64::try_from(forked_at.unwrap()).unwrap())),
@@ -2221,9 +2301,13 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
 fn selection(store: &ProjectSessions, id: &str) -> (u64, i64) {
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     let sql = "SELECT COUNT(*) FROM threads t JOIN sessions s ON s.id = t.session
-               WHERE s.project = ?1 AND s.name = ?2";
+               WHERE s.project = ?1 AND s.id = ?2";
     let count = raw
-        .query_row(sql, [store.project_id(), id], |row| row.get(0))
+        .query_row(
+            sql,
+            rusqlite::params![store.project_id(), uuid7(id)],
+            |row| row.get(0),
+        )
         .unwrap();
     (store.committed_writes(), count)
 }
@@ -2395,8 +2479,18 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     // The message the input becomes continues the thread and takes
     // the saved copy with it.
     let saved = input_id(&log);
+    let db = rusqlite::Connection::open(store.sqlite_path()).unwrap();
+    let pending_id: uuid::Uuid = db
+        .query_row(
+            "SELECT id FROM pending WHERE thread = ?1",
+            [log.current_branch_id().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_id, uuid7(&saved));
     let hello = add_as(&mut log, &saved, "hello");
     assert!(restored(&log).is_empty());
+    assert_eq!(hello, saved);
     assert_eq!(threads(&store, &id)[0].2.last(), Some(&hello));
     let tip = append(&mut log, "second");
 
@@ -2713,9 +2807,11 @@ fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
 fn stored_turns(store: &ProjectSessions, id: &str) -> Vec<String> {
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     let sql = "SELECT t.turn FROM threads t JOIN sessions s ON s.id = t.session
-               WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal";
+               WHERE s.project = ?1 AND s.id = ?2 ORDER BY t.ordinal";
     let mut rows = raw.prepare(sql).unwrap();
-    let rows = rows.query_map([store.project_id(), id], |row| row.get(0));
+    let rows = rows.query_map(rusqlite::params![store.project_id(), uuid7(id)], |row| {
+        row.get(0)
+    });
     rows.unwrap().collect::<Result<_, _>>().unwrap()
 }
 
@@ -2948,9 +3044,9 @@ fn sub_agent_rows(
 ) -> Vec<(String, Vec<String>, Vec<String>, usize)> {
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     let sql = "SELECT t.id, t.turn FROM threads t JOIN sessions s ON s.id = t.session
-               WHERE s.project = ?1 AND s.name = ?2 AND t.kind = 'sub' ORDER BY t.ordinal";
+               WHERE s.project = ?1 AND s.id = ?2 AND t.kind = 'sub' ORDER BY t.ordinal";
     let mut runs = raw.prepare(sql).unwrap();
-    let runs = runs.query_map([store.project_id(), id], |row| {
+    let runs = runs.query_map(rusqlite::params![store.project_id(), uuid7(id)], |row| {
         Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
     });
     let runs: Vec<_> = runs.unwrap().collect::<Result<_, _>>().unwrap();
@@ -2962,8 +3058,14 @@ fn sub_agent_rows(
     let rows = runs.into_iter().map(|(run, turn)| {
         let pending = "SELECT body FROM pending WHERE thread = ?1 ORDER BY rowid";
         let tasks = "SELECT call_id FROM tasks WHERE thread = ?1 ORDER BY rowid";
-        let entries = "SELECT entry_id FROM entries WHERE thread = ?1";
-        let count = texts(entries, run).len();
+        let count = raw
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE thread = ?1",
+                [run],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let count = usize::try_from(count).unwrap();
         (turn, texts(pending, run), texts(tasks, run), count)
     });
     rows.collect()
@@ -3492,8 +3594,8 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
          SELECT 9, t.id, 'call', 'omit command', 999999, 1,
                 'omit output', 'omit exit', '2026-01-01T00:00:00Z'
          FROM sessions s JOIN threads t ON t.session = s.id
-         WHERE s.project = ?1 AND s.name = ?2 ORDER BY t.ordinal LIMIT 1",
-            [source.project_id(), &id],
+         WHERE s.project = ?1 AND s.id = ?2 ORDER BY t.ordinal LIMIT 1",
+            rusqlite::params![source.project_id(), uuid7(&id)],
         )
         .unwrap();
     assert_eq!(inserted, 1);
@@ -3516,8 +3618,8 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let raw = rusqlite::Connection::open(target.sqlite_path()).unwrap();
     for table in ["pending", "tasks"] {
         let count: i64 = raw.query_row(&format!(
-            "SELECT count(*) FROM {table} p JOIN threads t ON t.id = p.thread JOIN sessions s ON s.id = t.session WHERE s.project = ?1 AND s.name = ?2"
-        ), [target.project_id(), &id], |r| r.get(0)).unwrap();
+            "SELECT count(*) FROM {table} p JOIN threads t ON t.id = p.thread JOIN sessions s ON s.id = t.session WHERE s.project = ?1 AND s.id = ?2"
+        ), rusqlite::params![target.project_id(), uuid7(&id)], |r| r.get(0)).unwrap();
         assert_eq!(count, 0);
     }
     assert_eq!(target.read_tag(&id).unwrap().as_deref(), Some("session"));
@@ -3587,6 +3689,8 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
     for case in [
         "version",
         "missing_session",
+        "legacy_session_id",
+        "legacy_entry_id",
         "local_id",
         "owner",
         "kind",
@@ -3604,6 +3708,8 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
             "missing_session" => {
                 bad[0].as_object_mut().unwrap().remove("session");
             }
+            "legacy_session_id" => bad[0]["session"] = "2024-01-01-00-00-00-000".into(),
+            "legacy_entry_id" => bad[2]["entry"]["id"] = "89abcdef".into(),
             "local_id" => {
                 bad[0]["threads"][1]["id"] = 2.into();
                 bad[2]["thread"] = 2.into();

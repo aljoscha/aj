@@ -14,9 +14,11 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use uuid::Uuid;
 
 use crate::log::{validate_recorded_session_env, validate_recorded_system_prompt};
-use crate::sqlite::{SessionAnnotations, SqliteStore};
+use crate::sqlite::{SessionAnnotations, SqliteStore, migration_uuid};
 use crate::{EntryId, LogEntry, LogEntryKind, ProjectSessions, SessionError, ThreadId, ThreadKind};
 
 /// Version 3 names durable threads. Older files used positive integers
@@ -28,19 +30,14 @@ pub(crate) enum ExportId {
     Local(i64),
 }
 
+use crate::sqlite::canonical_uuid;
+
 fn canonical_thread<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ThreadId, D::Error> {
     use serde::de::Error;
     let text = <String as serde::Deserialize>::deserialize(deserializer)?;
-    let id = ThreadId::parse_str(&text).map_err(D::Error::custom)?;
-    if id.get_version() != Some(uuid::Version::SortRand)
-        || id.get_variant() != uuid::Variant::RFC4122
-        || id.to_string() != text
-    {
-        return Err(D::Error::custom("expected a canonical UUIDv7 thread ID"));
-    }
-    Ok(id)
+    canonical_uuid(&text).ok_or_else(|| D::Error::custom("expected a canonical UUIDv7 thread ID"))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -101,6 +98,7 @@ impl Interchange {
             (1, None) => !retained,
             (2, None) => retained,
             (3, Some(id)) => crate::is_valid_session_id(id),
+            (4, Some(id)) => canonical_uuid(id).is_some(),
             _ => false,
         };
         if self.header.format != "aj-session" || !valid_version {
@@ -116,7 +114,7 @@ impl Interchange {
         for (index, thread) in self.header.threads.iter().enumerate() {
             crate::sqlite::validate_tag(thread.tag.as_deref())?;
             let valid_id = match thread.id {
-                ExportId::Thread(_) => self.header.version == 3,
+                ExportId::Thread(_) => self.header.version >= 3,
                 ExportId::Local(id) => self.header.version < 3 && id > 0,
             };
             if !valid_id
@@ -177,6 +175,23 @@ impl Interchange {
         let mut tips = HashMap::new();
         for (index, owned) in self.entries.iter().enumerate() {
             let entry = &owned.entry;
+            if self.header.version == 4 && canonical_uuid(&entry.id).is_none() {
+                return Err(bad("expected a canonical UUIDv7 entry ID"));
+            }
+            if self.header.version == 4
+                && let LogEntryKind::Compaction {
+                    first_kept_entry_id,
+                    retained_user_entry_ids,
+                    ..
+                } = &entry.entry
+                && ((first_kept_entry_id != &entry.id
+                    && !entries.contains_key(first_kept_entry_id))
+                    || retained_user_entry_ids
+                        .iter()
+                        .any(|id| !entries.contains_key(id)))
+            {
+                return Err(bad("unknown compaction entry ID"));
+            }
             let thread = threads
                 .get(&owned.thread)
                 .ok_or_else(|| bad("unknown entry owner"))?;
@@ -402,14 +417,6 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    /// A v3 file keeps its identity even when moved or renamed.
-    fn session_id<'a>(&'a self, stem: &'a str) -> &'a str {
-        self.interchange
-            .as_ref()
-            .and_then(|data| data.header.session.as_deref())
-            .unwrap_or(stem)
-    }
-
     /// A legacy empty file is a draft. An explicit thread structure is stored
     /// history even when pending omission left it with no entries.
     pub(crate) fn is_empty_draft(&self) -> bool {
@@ -417,24 +424,56 @@ impl Source {
     }
 
     pub(crate) fn import_into(
-        &self,
+        mut self,
         store: &mut SqliteStore,
-        id: &str,
+        stem: &str,
         legacy_source: Option<&str>,
-    ) -> Result<(), SessionError> {
-        if let Some(data) = &self.interchange {
-            store.import_interchange(self.session_id(id), data, self.modified, legacy_source)?;
+    ) -> Result<String, SessionError> {
+        // Early v3 exports preserved pre-UUID session and entry names.
+        // Never remint a UUID from one of those files to avoid a collision.
+        if let Some(data) = &mut self.interchange
+            && let Some(id) = &data.header.session
+        {
+            let mut id = id.clone();
+            if data.header.version == 3 {
+                if canonical_uuid(&id).is_none() {
+                    id = migration_uuid(crate::session_created_at(&id).or(Some(self.modified)))
+                        .to_string();
+                }
+                remap_entries(
+                    store,
+                    data.entries.iter_mut().map(|owned| &mut owned.entry),
+                    true,
+                )?;
+            }
+            store.import_interchange(&id, data, self.modified, legacy_source)?;
+            return Ok(id);
+        }
+        let created = crate::session_created_at(stem).unwrap_or(self.modified);
+        let id = match canonical_uuid(stem) {
+            Some(id) if !store.has_session_uuid(id)? => id,
+            _ => migration_uuid(Some(created)),
+        }
+        .to_string();
+        if let Some(data) = &mut self.interchange {
+            remap_entries(
+                store,
+                data.entries.iter_mut().map(|owned| &mut owned.entry),
+                false,
+            )?;
+            store.import_interchange(&id, data, self.modified, legacy_source)?;
         } else {
+            remap_entries(store, self.entries.iter_mut(), false)?;
             let entries: Vec<_> = self.entries.iter().collect();
             store.import_session(
-                id,
+                &id,
                 &entries,
                 self.modified,
                 &self.annotations,
                 legacy_source,
             )?;
         }
-        Ok(())
+        Ok(id)
     }
 
     pub(crate) fn nonempty(self) -> Result<Self, SessionError> {
@@ -445,6 +484,59 @@ impl Source {
         }
         Ok(self)
     }
+}
+
+/// Resolve each legacy identity once for the whole source. A fork's parent
+/// and a compaction cut can both name entries in an ancestor. Provider IDs,
+/// tool call IDs and message content are not entry addresses.
+fn remap_entries<'a>(
+    store: &SqliteStore,
+    entries: impl Iterator<Item = &'a mut LogEntry>,
+    preserve: bool,
+) -> Result<(), SessionError> {
+    let entries: Vec<_> = entries.collect();
+    let mut ids = HashMap::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.id.is_empty() {
+            return Err(SessionError::Corrupt("empty entry identity".into()));
+        }
+        let id = match canonical_uuid(&entry.id) {
+            Some(id) if preserve || !store.has_entry_uuid(id)? => id,
+            _ => migration_uuid(
+                entry
+                    .timestamp
+                    .or_else(|| crate::session_created_at(&entry.id)),
+            ),
+        };
+        ids.insert(entry.id.clone(), id);
+    }
+
+    let resolve = |old: &str| {
+        ids.get(old)
+            .map(ToString::to_string)
+            .ok_or_else(|| SessionError::Corrupt(format!("missing entry reference {old:?}")))
+    };
+    for entry in entries {
+        entry.id = resolve(&entry.id)?;
+        if let Some(parent) = &mut entry.parent_id {
+            *parent = resolve(parent)?;
+        }
+        match &mut entry.entry {
+            LogEntryKind::Message { message } => message.set_id(entry.id.clone()),
+            LogEntryKind::Compaction {
+                first_kept_entry_id,
+                retained_user_entry_ids,
+                ..
+            } => {
+                *first_kept_entry_id = resolve(first_kept_entry_id)?;
+                for id in retained_user_entry_ids {
+                    *id = resolve(id)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Store legacy `entries` as session `id` in one transaction. A legacy file names no
@@ -515,14 +607,17 @@ impl ProjectSessions {
             .ok_or_else(|| SessionError::InvalidSessionId(file.display().to_string()))?;
         let directory = file.parent().unwrap_or_else(|| Path::new("."));
         let source = Directory(directory).source(id, false)?.nonempty()?;
-        let id = source.session_id(id);
-        if self.in_database(id)? {
+        let named = source
+            .interchange
+            .as_ref()
+            .and_then(|data| data.header.session.as_deref())
+            .unwrap_or(id);
+        if canonical_uuid(named).is_some() && self.in_database(named)? {
             return Err(SessionError::MigrationConflict(format!(
-                "this project already has a session {id}"
+                "this project already has a session {named}"
             )));
         }
-        source.import_into(&mut self.sqlite_writer()?, id, None)?;
-        Ok(id.to_owned())
+        source.import_into(&mut self.sqlite_writer()?, id, None)
     }
 }
 
@@ -544,7 +639,7 @@ pub fn read_jsonl(path: &Path) -> Result<Vec<LogEntry>, SessionError> {
 /// [`SessionError::Corrupt`]. The final line may lack its newline,
 /// which is what an interrupted append left behind. A `tolerant` read
 /// adopts such a line when it is a complete entry, drops it when it is
-/// an incomplete JSON prefix,. It also keeps the first
+/// an incomplete JSON prefix. It also keeps the first
 /// occurrence of a duplicated entry id. A strict read refuses both. An
 /// undelimited final line that is neither shape, such as a complete
 /// value that is not an entry, is [`SessionError::UnsafeTail`].
@@ -750,6 +845,138 @@ mod tests {
     use aj_agent::events::AgentId;
 
     #[test]
+    fn legacy_entry_links_are_remapped_but_provider_data_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("sessions.sqlite3");
+        let project = |name: &str| {
+            ProjectSessions::for_project(db.clone(), root.path().join(name), name.into())
+        };
+        let source = project("source");
+        fs::create_dir_all(source.sessions_dir()).unwrap();
+        let stem = "2024-02-01-03-04-05-006_1";
+        let path = source.sessions_dir().join(format!("{stem}.jsonl"));
+        let answer = Uuid::now_v7().to_string();
+        let body = [
+            serde_json::json!({"id":"old","timestamp":"2024-02-01T03:04:05.007Z","thread":"user","type":"message","message":{
+                "role":"user","content":[{"type":"text","text":"old"}],"timestamp":0
+            }}),
+            serde_json::json!({"id":answer,"parent_id":"old","thread":"user","type":"message","message": aj_models::types::Message::Assistant(aj_models::types::AssistantMessage {
+                response_id:Some("old".into()),
+                ..aj_models::types::AssistantMessage::empty()
+            })}),
+            serde_json::json!({"id":"checkpoint","thread":"user","parent_id":answer,"type":"compaction","summary":"old","first_kept_entry_id":answer,"retained_user_entry_ids":["old"],"tokens_before":10}),
+        ].map(|entry|format!("{entry}\n")).concat();
+        fs::write(&path, &body).unwrap();
+
+        let (result, id) = source.migrate_jsonl_with_id(stem).unwrap();
+        assert_eq!(result, crate::MigrationResult::Imported);
+        let id = id.unwrap();
+        assert_eq!(
+            crate::session_created_at(&id),
+            crate::session_created_at(stem)
+        );
+        assert_eq!(
+            source.migrate_jsonl_with_id(stem).unwrap(),
+            (crate::MigrationResult::AlreadyImported, None)
+        );
+
+        // A second legacy source repeats the first session and entry IDs.
+        // Remint the collisions, including every reference to the old answer.
+        let other = project("other");
+        let copy = root.path().join(format!("{id}.jsonl"));
+        fs::write(&copy, body).unwrap();
+        let new_id = other.import_jsonl(&copy).unwrap();
+        assert_ne!(id, new_id);
+        for (store, id, reminted) in [(&source, id, false), (&other, new_id, true)] {
+            let entries = store.read_entries(&id).unwrap();
+            let [first, second, checkpoint] = entries.as_slice() else {
+                panic!("unexpected entries")
+            };
+            assert!(entries.iter().all(|e| canonical_uuid(&e.id).is_some()));
+            assert_eq!(crate::session_created_at(&first.id), first.timestamp);
+            assert_eq!(second.id != answer, reminted);
+            assert_eq!(second.parent_id.as_ref(), Some(&first.id));
+            assert_eq!(checkpoint.parent_id.as_ref(), Some(&second.id));
+            let LogEntryKind::Message { message } = &second.entry else {
+                panic!("missing message")
+            };
+            assert_eq!(message.id(), second.id);
+            assert_eq!(serde_json::to_value(message).unwrap()["response_id"], "old");
+            let LogEntryKind::Compaction {
+                first_kept_entry_id,
+                retained_user_entry_ids,
+                summary,
+                ..
+            } = &checkpoint.entry
+            else {
+                panic!("missing checkpoint")
+            };
+            assert_eq!(first_kept_entry_id, &second.id);
+            assert_eq!(retained_user_entry_ids, std::slice::from_ref(&first.id));
+            assert_eq!(summary, "old");
+        }
+    }
+
+    #[test]
+    fn early_v3_keeps_thread_uuids_and_upgrades_legacy_names() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectSessions::new(root.path().join("store"));
+        let thread = Uuid::now_v7();
+        let header = serde_json::json!({"format":"aj-session","version":3,"session":"2026-03-05-15-33-27-012","entry_count":1,"annotations":{"archived":false},
+            "threads":[{"id":thread,"kind":"main","archived":false}]});
+        let record = serde_json::json!({"thread":thread,"entry":{"id":"agent-1-run-end","type":"code_mode_store","thread":"user","writes":{}}});
+        let path = root.path().join("file.jsonl");
+        fs::write(&path, format!("{header}\n{record}\n")).unwrap();
+        let id = store.import_jsonl(&path).unwrap();
+        assert_eq!(
+            crate::session_created_at(&id),
+            crate::session_created_at("2026-03-05-15-33-27-012")
+        );
+        assert_eq!(store.user_threads(&id).unwrap().unwrap(), [thread]);
+        assert!(canonical_uuid(&store.read_entries(&id).unwrap()[0].id).is_some());
+        assert!(store.import_jsonl(&path).is_err());
+    }
+
+    #[test]
+    fn version_four_rejects_noncanonical_addresses_instead_of_reminting() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectSessions::new(root.path().join("store"));
+        let session = Uuid::now_v7();
+        let thread = Uuid::now_v7();
+        let id = Uuid::now_v7();
+        let header = serde_json::json!({"format":"aj-session","version":4,"session":session,"entry_count":1,"annotations":{"archived":false},
+            "threads":[{"id":thread,"kind":"main","archived":false}]});
+        let record = serde_json::json!({"thread":thread,"entry":{"id":id,"type":"code_mode_store","thread":"user","writes":{}}});
+        let path = root.path().join("file.jsonl");
+        let write = |h: &serde_json::Value, r: &serde_json::Value| {
+            fs::write(&path, format!("{h}\n{r}\n")).unwrap()
+        };
+        write(&header, &record);
+        assert!(read_jsonl(&path).is_ok());
+        for bad in [
+            "legacy".to_string(),
+            id.simple().to_string(),
+            Uuid::nil().to_string(),
+        ] {
+            let mut h = header.clone();
+            h["session"] = bad.clone().into();
+            write(&h, &record);
+            assert!(store.import_jsonl(&path).is_err());
+            let mut r = record.clone();
+            r["entry"]["id"] = bad.clone().into();
+            write(&header, &r);
+            assert!(store.import_jsonl(&path).is_err());
+            let mut h = header.clone();
+            h["threads"][0]["id"] = bad.clone().into();
+            let mut r = record.clone();
+            r["thread"] = bad.into();
+            write(&h, &r);
+            assert!(store.import_jsonl(&path).is_err());
+        }
+        assert!(store.list_sessions().unwrap().is_empty());
+    }
+
+    #[test]
     fn interchange_remaps_sparse_forks_without_restoring_deleted_threads() {
         let root = tempfile::tempdir().unwrap();
         let project = |name: &str| {
@@ -782,7 +1009,7 @@ mod tests {
 
         let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
         let mut data = read_interchange(&file).unwrap().unwrap();
-        assert_eq!(data.header.version, 3);
+        assert_eq!(data.header.version, 4);
         assert!(data.header.threads[0].history_only);
         assert_eq!(
             data.header.threads[2].parent,
@@ -847,7 +1074,7 @@ mod tests {
 
         data.header.version = 1;
         assert!(data.validate().is_err());
-        data.header.version = 3;
+        data.header.version = 4;
         data.header.threads[2].history_only = true;
         assert!(data.validate().is_err(), "orphaned retained thread");
     }

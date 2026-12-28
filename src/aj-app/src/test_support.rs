@@ -940,8 +940,7 @@ pub struct SpawnOf {
 /// the spawn entry of the run for that call. Returns the call's id with
 /// the two entries, in order.
 ///
-/// The response's id is the call's with `m-` before it, so that two
-/// sessions written alike show alike.
+/// Use a repeatable response ID so equivalent transcripts compare equal.
 pub fn delegation(child: AgentId, start: SpawnOf) -> (String, [Sent; 2]) {
     let AgentId::Sub(n) = child else {
         panic!("a run is a sub-agent's");
@@ -957,7 +956,7 @@ pub fn delegation(child: AgentId, start: SpawnOf) -> (String, [Sent; 2]) {
     let Sent::Entry(_, LogEntryKind::Message { mut message }) = delegating else {
         unreachable!("a response is a message");
     };
-    message.set_id(format!("m-{call}"));
+    message.set_id(format!("01000000-0000-7000-8000-{n:012x}"));
     let delegating = Sent::message(AgentId::Main, message);
     let spawn = Sent::spawn(child, &call, start);
     (call, [delegating, spawn])
@@ -2033,7 +2032,7 @@ mod tests {
         response.stop_reason = StopReason::ToolUse;
         let mut message = AgentMessage::wire(Message::Assistant(response));
         // Fixed, so that two sessions with this response show the same.
-        message.set_id(format!("m-{call}"));
+        message.set_id("01000000-0000-7000-8000-000000000001".into());
         message
     }
 

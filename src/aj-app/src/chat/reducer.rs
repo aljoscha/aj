@@ -1632,7 +1632,10 @@ mod tests {
     /// A session whose sub-agent run has no end entry and stopped with
     /// `stop`, which the client has not been given.
     fn unseen_run_without_an_end(host: &mut Watcher, stop: StopReason) {
-        let delegating = with_id(calls(AgentId::Main, &[("spawn-1", "agent")]), "m-spawn-1");
+        let delegating = with_id(
+            calls(AgentId::Main, &[("spawn-1", "agent")]),
+            "01000000-0000-7000-8000-000000000001",
+        );
         host.store_unseen(delegating);
         let start = started(1, sub_settings("scripted", "scripted"));
         host.store_unseen(Sent::spawn(AgentId::Sub(1), "spawn-1", start));
@@ -2709,7 +2712,11 @@ mod tests {
             arguments: serde_json::json!({}),
         })];
         tools_only.stop_reason = StopReason::ToolUse;
-        apply(&mut s, &mut host, with_id(response(tools_only), "m-tools"));
+        apply(
+            &mut s,
+            &mut host,
+            with_id(response(tools_only), "01000000-0000-7000-8000-000000000002"),
+        );
         assert_eq!(
             count_kind(&s, AgentId::Main, |k| matches!(k, EntryKind::Assistant(_))),
             0,
@@ -2718,7 +2725,10 @@ mod tests {
 
         let rows = usage_rows(&s, AgentId::Main);
         assert_eq!(rows.len(), 1, "one usage row for one message");
-        assert_eq!(rows[0].source_entry.as_deref(), Some("m-tools"));
+        assert_eq!(
+            rows[0].source_entry.as_deref(),
+            Some("01000000-0000-7000-8000-000000000002")
+        );
         assert_eq!(rows[0].usage.turn_input, 100);
     }
 
@@ -3466,13 +3476,20 @@ mod tests {
         let mut s = state();
         let mut host = Watcher::default();
         let answer = response(response_using("answer", [100, 10, 0, 0]));
-        apply(&mut s, &mut host, with_id(answer, "m-answer"));
+        apply(
+            &mut s,
+            &mut host,
+            with_id(answer, "01000000-0000-7000-8000-000000000003"),
+        );
 
         reattach(&mut s, &mut host, HostState::default());
 
         let rows = usage_rows(&s, AgentId::Main);
         assert_eq!(rows.len(), 1, "one usage row for one message");
-        assert_eq!(rows[0].source_entry.as_deref(), Some("m-answer"));
+        assert_eq!(
+            rows[0].source_entry.as_deref(),
+            Some("01000000-0000-7000-8000-000000000003")
+        );
         assert_eq!(rows[0].usage.turn_input, 100);
     }
 
@@ -3755,7 +3772,11 @@ mod tests {
         let used = |turn| {
             let (mut used, mut used_host) = base();
             let answer = response(response_using("answer", turn));
-            apply(&mut used, &mut used_host, with_id(answer, "m-answer"));
+            apply(
+                &mut used,
+                &mut used_host,
+                with_id(answer, "01000000-0000-7000-8000-000000000003"),
+            );
             let rows = usage_rows(&used, AgentId::Main).len();
             (canon(&used, &used_host), rows)
         };
@@ -3768,7 +3789,7 @@ mod tests {
         apply(
             &mut unused,
             &mut unused_host,
-            with_id(response(silent), "m-answer"),
+            with_id(response(silent), "01000000-0000-7000-8000-000000000003"),
         );
         assert_eq!(
             usage_rows(&unused, AgentId::Main).len(),

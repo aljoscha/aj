@@ -24,16 +24,26 @@ impl ProjectSessions {
     /// The history and its migration record commit together. Only the record
     /// survives deletion. A retry never needs to open a migrated file.
     pub fn migrate_jsonl(&self, session_id: &str) -> Result<MigrationResult, SessionError> {
+        self.migrate_jsonl_with_id(session_id)
+            .map(|(result, _)| result)
+    }
+
+    /// Return the new session's UUID on a fresh import. A migration record
+    /// identifies a processed file, not a way to find the session afterward.
+    pub fn migrate_jsonl_with_id(
+        &self,
+        session_id: &str,
+    ) -> Result<(MigrationResult, Option<String>), SessionError> {
         let _lock = SessionLock::try_acquire(self, session_id, "migration")?
             .ok_or_else(|| SessionError::MigrationBusy(session_id.into()))?;
         if self.already_migrated(session_id)? {
-            return Ok(MigrationResult::AlreadyImported);
+            return Ok((MigrationResult::AlreadyImported, None));
         }
-        Directory(self.sessions_dir())
+        let imported = Directory(self.sessions_dir())
             .source(session_id, true)?
             .nonempty()?
             .import_into(&mut self.sqlite_writer()?, session_id, Some(session_id))?;
-        Ok(MigrationResult::Imported)
+        Ok((MigrationResult::Imported, Some(imported)))
     }
 
     /// Validate a possible import without changing the store or creating locks.
@@ -83,6 +93,8 @@ pub struct MigrationReport {
     pub project_id: String,
     /// Absent when a project directory could not be enumerated.
     pub session_id: Option<String>,
+    /// The UUID of a newly imported session, never the source filename.
+    pub imported_id: Option<String>,
     pub result: Result<MigrationResult, SessionError>,
 }
 
@@ -152,22 +164,26 @@ pub fn migrate_all_jsonl(
                         return Ok(None);
                     }
                     let result = if dry_run {
-                        store.check_jsonl_migration(&id)
+                        store
+                            .check_jsonl_migration(&id)
+                            .map(|result| (result, None))
                     } else {
-                        store.migrate_jsonl(&id)
+                        store.migrate_jsonl_with_id(&id)
                     }?;
                     Ok(Some(result))
                 })();
                 match result {
                     Ok(None) => continue,
-                    Ok(Some(result)) => report(MigrationReport {
+                    Ok(Some((result, imported_id))) => report(MigrationReport {
                         project_id: project.clone(),
                         session_id: Some(id),
+                        imported_id,
                         result: Ok(result),
                     }),
                     Err(error) => report(MigrationReport {
                         project_id: project.clone(),
                         session_id: Some(id),
+                        imported_id: None,
                         result: Err(error),
                     }),
                 }
@@ -178,6 +194,7 @@ pub fn migrate_all_jsonl(
             report(MigrationReport {
                 project_id: project,
                 session_id: None,
+                imported_id: None,
                 result: Err(error),
             });
         }

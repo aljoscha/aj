@@ -6,7 +6,7 @@ are stored and what an operator needs to know.
 Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`, scoped by
 project. Listings, previews and resume see the current project only.
 
-New sessions and entries use canonical UUIDv7 strings. A pending input or
+Sessions, threads and entries use canonical UUIDv7 strings outside SQLite. A pending input or
 message carries the ID of the entry it becomes. Provider response IDs are
 separate. UUID timestamps give new sessions their UTC sidebar time. Neither
 timestamps nor UUID order determine conversation history.
@@ -48,7 +48,7 @@ final line and an ID the project already uses.
 
 Export writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
-with `format: "aj-session"`, `version: 3`, `session`, `entry_count`,
+with `format: "aj-session"`, `version: 4`, `session`, `entry_count`,
 `annotations: {archived}` and `threads`. The entry count detects a file
 cut short between complete records. Threads are listed in creation order, each with its UUID as `id`,
 `kind` (`main` or `sub`), optional `agent`, optional `parent` pair
@@ -58,10 +58,12 @@ in the database sequence numbers. Each following line is
 `{"thread": thread_id, "entry": LogEntry}` in causal order. Every record ends
 with a newline. No sidecars are needed.
 
-Version 3 preserves session, thread and entry identities. Renaming a file
+Version 4 preserves session, thread and entry identities. Renaming a file
 does not create a copy. Import rejects an identity already present in the
 destination store and commits no partial history. Threads with
 `history_only: true` remain ancestors, not selectable conversations.
+Version 3 already preserved thread UUIDs but could contain older session and
+entry IDs. Import replaces those older IDs and rewrites references.
 Versions 1 and 2 have file-local integer thread IDs. AJ assigns new UUIDs
 to those threads on import.
 
@@ -94,7 +96,7 @@ AJ itself does not read the index. It is there for tools and agents that open
 the database read-only and query it:
 
 ```sql
-SELECT s.name, e.thread, e.seq, snippet(entry_text, 0, '[', ']', '…', 32)
+SELECT hex(s.id), hex(e.thread), e.seq, snippet(entry_text, 0, '[', ']', '…', 32)
 FROM entry_text t
 JOIN entries e ON e.thread = t.thread AND e.seq = t.seq
 JOIN threads th ON th.id = e.thread
@@ -111,6 +113,12 @@ The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
 Run only one AJ process during the identity upgrade. Stop other hosts first.
+Schema 014 stores all UUID keys as standard 16-byte blobs. It rewrites
+entry links within each conversation, including compaction references,
+without changing message bodies, provider IDs or task records. It preserves
+the row IDs used by the search index and the order of pending inputs. The
+session identity is now the primary key. There is no separate session name.
+
 Schema 013 replaces old session names with UUIDv7s. It keeps existing unique
 UUIDv7s and the creation time encoded in old timestamp names. Thread ownership
 and migration records stay intact. The upgrade does not hand off locks or
@@ -140,8 +148,7 @@ On open, it reads streams in Main creation order. It then projects new
 commits in arrival order, including inherited agent transcripts. A new
 epoch may interleave the same streams differently. No export or reader
 can rely on the relative order of independent forks. Export keeps parents
-before children and translates anchors to file positions. Legacy entry
-IDs remain unique within an export because parent links use them.
+before children and translates anchors to file positions. Entry IDs are unique across the store.
 
 Schema 008 moves task allocation to the owning Main and records commands
 on their originating threads. Migration seeds existing Main threads from

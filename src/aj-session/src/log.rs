@@ -6460,7 +6460,10 @@ mod tests {
         let err = persistence
             .migrate_jsonl(&session_id)
             .expect_err("an orphan cannot be filed");
-        assert!(matches!(err, SessionError::Sqlite(_)), "{err}");
+        assert!(
+            matches!(&err, SessionError::Corrupt(reason) if reason.contains("deadbeef")),
+            "{err}"
+        );
         assert!(!persistence.in_database(&session_id).expect("look up"));
         assert_eq!(std::fs::read(&path).expect("source bytes"), bytes);
     }
@@ -6797,21 +6800,35 @@ mod tests {
         )
         .expect("write legacy fixture");
 
-        persistence.migrate_jsonl(session_id).expect("migrate");
-        let resumed = SessionLog::resume(&persistence, session_id).expect("resume");
-        let mut message_entries = 0;
-        for entry in resumed.all().entries_in_order() {
-            if let LogEntryKind::Message { message } = &entry.entry {
-                message_entries += 1;
-                assert!(!message.id().is_empty(), "backfilled id is non-empty");
-                assert_eq!(
-                    message.id(),
-                    entry.id,
-                    "legacy entry id becomes the message id"
-                );
-            }
+        let (_, migrated_id) = persistence
+            .migrate_jsonl_with_id(session_id)
+            .expect("migrate");
+        let migrated_id = migrated_id.expect("new session id");
+        let session = uuid::Uuid::parse_str(&migrated_id).unwrap();
+        assert_eq!(session.get_version_num(), 7);
+        assert_eq!(
+            crate::session_created_at(&migrated_id),
+            crate::session_created_at(session_id)
+        );
+        let resumed = SessionLog::resume(&persistence, &migrated_id).expect("resume");
+        let all = resumed.all();
+        let entries = all.entries_in_order();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].parent_id.as_ref(), Some(&entries[0].id));
+        for entry in entries {
+            let LogEntryKind::Message { message } = &entry.entry else {
+                panic!("expected a message");
+            };
+            assert_eq!(
+                uuid::Uuid::parse_str(&entry.id).unwrap().get_version_num(),
+                7
+            );
+            assert_eq!(
+                message.id(),
+                entry.id,
+                "remapped entry id becomes the message id"
+            );
         }
-        assert_eq!(message_entries, 2, "both message entries were backfilled");
     }
 
     #[test]
@@ -8931,7 +8948,7 @@ mod tests {
             .append_compaction(
                 AgentId::Main,
                 "s".into(),
-                "no-such-id".into(),
+                uuid::Uuid::now_v7().to_string(),
                 Vec::new(),
                 0,
                 None,
@@ -9020,7 +9037,7 @@ mod tests {
         let sibling = log.bind_branch(sibling).unwrap().head().cloned().unwrap();
         let before = fingerprint(&log);
         for ids in [
-            vec!["missing".into()],
+            vec![uuid::Uuid::now_v7().to_string()],
             vec![assistant.clone()],
             vec![kept.clone()],
             vec![sibling.clone()],
@@ -9057,7 +9074,7 @@ mod tests {
                         assistant,
                         sibling,
                         kept,
-                        "missing".into(),
+                        uuid::Uuid::now_v7().to_string(),
                     ],
                     tokens_before: 0,
                     details: None,
