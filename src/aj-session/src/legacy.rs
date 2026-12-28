@@ -1,155 +1,18 @@
-//! Session files that were never imported.
-//!
-//! Before the database, a session was a JSONL file in its project's
-//! sessions directory, with its label and archive marker as sidecars
-//! beside it (the layout of [`crate::jsonl::Directory`]). Such a file is
-//! still a session until it is imported. It is listed by its id, with the
-//! file's modification time and whether it is archived, and opening it
-//! imports it. Only an import reads the file. From then on the database is
-//! the session and the file is never read again. Nothing here writes a
-//! session file or a sidecar.
-//!
-//! Everything that touches those files is in this module. The rest of the
-//! crate deals with the database, and asks here only which sessions the
-//! database does not hold yet, and to import one. Whether it holds one is
-//! the caller's knowledge: no function here opens the database to find
-//! out, except the imports, which write to it.
-//!
-//! Removing this module and its callers removes the support. JSONL as the
-//! export and import format is [`crate::jsonl`] and stays.
+//! Explicit migration of pre-database JSONL files and their sidecars.
+//! Normal session lookups never consult this directory.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use crate::jsonl::{ARCHIVED_SIDECAR, Directory, TailRepair};
-use crate::persistence::SessionMetadata;
-use crate::sqlite::{SessionAnnotations, SqliteStore};
+use crate::jsonl::Directory;
+use crate::sqlite::SqliteStore;
 use crate::{ProjectSessions, SessionError, SessionLock};
+use std::fs;
+use std::path::Path;
 
-fn directory(store: &ProjectSessions) -> Directory<'_> {
-    Directory(store.sessions_dir())
-}
-
-/// Where the file of session `session_id` is, whether or not it exists.
-pub(crate) fn session_path(store: &ProjectSessions, session_id: &str) -> PathBuf {
-    directory(store).session_path(session_id)
-}
-
-/// Whether `sessions_dir` has a session file under `session_id`, which
-/// makes the id taken.
-pub(crate) fn takes_id(sessions_dir: &Path, session_id: &str) -> bool {
-    Directory(sessions_dir).session_path(session_id).exists()
-}
-
-/// Whether the project has a session file under `session_id`.
-pub(crate) fn holds(store: &ProjectSessions, session_id: &str) -> std::io::Result<bool> {
-    session_path(store, session_id).try_exists()
-}
-
-/// Every session file of the project whose stem is a session id, as a
-/// row with its modification time and nothing else. One directory read
-/// and a `stat` per file. Contents are not opened. The caller leaves out
-/// the sessions the database holds.
-///
-/// A stem the grammar rejects (see [`crate::id`]) is skipped: the store
-/// refuses that id at every later lookup. A file that vanishes or turns
-/// unreadable between the directory read and its `stat` is skipped too: a
-/// listing must not break over one file.
-pub(crate) fn sessions(store: &ProjectSessions) -> Result<Vec<SessionMetadata>, SessionError> {
-    let mut sessions = Vec::new();
-    for (session_id, metadata) in store.session_files(store.sessions_dir(), "jsonl")? {
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        sessions.push(SessionMetadata::unimported(session_id, modified.into()));
-    }
-    Ok(sessions)
-}
-
-/// The row of one session file, `Ok(None)` when there is none. One
-/// `stat`, no directory read. The caller has checked the id.
-pub(crate) fn metadata(
-    store: &ProjectSessions,
-    session_id: &str,
-) -> Result<Option<SessionMetadata>, SessionError> {
-    let metadata = match fs::metadata(session_path(store, session_id)) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(SessionError::Io(err)),
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let modified = metadata.modified().map_err(SessionError::Io)?;
-    Ok(Some(SessionMetadata::unimported(
-        session_id.to_string(),
-        modified.into(),
-    )))
-}
-
-/// The session files that have an archive marker, which the import will
-/// honour. One read of the sidecar directory and two `stat`s per marker.
-/// No session file is opened. The caller leaves out the sessions the
-/// database holds: a marker kept beside an imported session says nothing.
-///
-/// A marker that cannot be `stat`-ed fails the answer. A caller choosing
-/// the latest session must not be handed one the user put away, and a
-/// listing can show its rows without the markers.
-pub(crate) fn archived(store: &ProjectSessions) -> Result<Vec<String>, SessionError> {
-    let directory = directory(store);
-    let mut archived = Vec::new();
-    for (session_id, _) in store.sidecar_candidates(&directory.meta_dir(), ARCHIVED_SIDECAR)? {
-        if directory.read_archived(&session_id)? && holds(store, &session_id)? {
-            archived.push(session_id);
-        }
-    }
-    Ok(archived)
-}
-
-/// The import [`crate::SessionLog::resume`] runs for a session the
-/// database does not hold, under the caller's writer lock: the file's
-/// entries with its label and archive marker, in one transaction. Returns
-/// what the read did about an interrupted final entry.
-///
-/// A legacy file without entries has nothing to import: the session opens empty
-/// and its first commit creates it. Its label and archive marker are
-/// returned for that commit to store.
-pub(crate) fn import_on_resume(
-    store: &ProjectSessions,
-    session_id: &str,
-) -> Result<(Option<TailRepair>, Option<SessionAnnotations>), SessionError> {
-    let source = directory(store).source(session_id, true)?;
-    if source.is_empty_draft() {
-        return Ok((source.tail_repair, Some(source.annotations)));
-    }
-    source.import(store, session_id)?;
-    Ok((source.tail_repair, None))
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn session_path(store: &ProjectSessions, id: &str) -> std::path::PathBuf {
+    Directory(store.sessions_dir()).session_path(id)
 }
 
 impl ProjectSessions {
-    /// Resolve an opening to its first user thread without recovering any
-    /// agent or settling a turn. The caller holds the session's writer lock.
-    /// Legacy history is imported atomically. An empty legacy draft remains
-    /// unstored and returns `None`; its sidecars remain available to its first
-    /// durable action. This operation is not a read or a reservation.
-    pub fn resolve_open(&self, session_id: &str) -> Result<Option<i64>, SessionError> {
-        let mut threads = self.user_threads(session_id)?;
-        if threads.is_none() {
-            if !holds(self, session_id)? {
-                return Err(SessionError::NotStored(session_id.into()));
-            }
-            let (_, draft) = import_on_resume(self, session_id)?;
-            if draft.is_some() {
-                return Ok(None);
-            }
-            threads = self.user_threads(session_id)?;
-        }
-        threads
-            .and_then(|ids| ids.first().copied())
-            .map(Some)
-            .ok_or_else(|| SessionError::Corrupt("stored session has no Main thread".into()))
-    }
-
     /// Import a session file under the ordinary session lock. Commit switches
     /// authority for entries and annotations together. The file and its
     /// sidecars remain untouched. A session file is never written after its
@@ -161,7 +24,7 @@ impl ProjectSessions {
         if self.in_database(session_id)? {
             return Ok(MigrationResult::AlreadyImported);
         }
-        directory(self)
+        Directory(self.sessions_dir())
             .source(session_id, true)?
             .nonempty()?
             .import(self, session_id)?;
@@ -178,7 +41,9 @@ impl ProjectSessions {
         if self.in_database(session_id)? {
             return Ok(MigrationResult::AlreadyImported);
         }
-        let source = directory(self).source(session_id, true)?.nonempty()?;
+        let source = Directory(self.sessions_dir())
+            .source(session_id, true)?
+            .nonempty()?;
         // Run the actual import against a store in memory, not a weaker
         // parallel validator. No persistent database is created for this
         // check.

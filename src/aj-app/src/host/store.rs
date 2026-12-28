@@ -18,10 +18,8 @@
 //!
 //! An enumeration is one read of the store ([`ProjectSessions::listing`]):
 //! every session with its stamp, last position, label and archived bit, the
-//! stored ones from one query. It replaces the rows, and never reads a
-//! session's entries. A session file that was never imported is a row like
-//! any other, with the file's modification time as its stamp and no label
-//! until it is opened. Enumerations run one at a time, so each reads the
+//! from SQLite. It replaces the rows without reading conversation history.
+//! Enumerations run one at a time, so each reads the
 //! store after the one before it published.
 //!
 //! The rows cover live sessions too. The host answers a live session off
@@ -185,22 +183,8 @@ impl ColdSessions {
 
     /// Whether the store holds a session under `id`.
     ///
-    /// The membership test materialization gates on. It costs one query, and
-    /// one `stat` when the database does not hold the session, so it says
-    /// nothing about how many sessions the store holds: that is what the id
-    /// grammar buys ([`crate::host::validate_session_id`]).
-    ///
-    /// A session this store cannot read is a failure rather than an absence, so
-    /// a store nothing can read refuses a request loudly instead of reporting
-    /// every session in it as gone.
-    ///
-    /// NOTE(aljoscha): a `stat` answers under the filesystem's own name
-    /// matching, where an enumeration answered under exact string equality.
-    /// On a case-insensitive filesystem `ABC` therefore now finds `abc.jsonl`,
-    /// and materializing under the id as spelled would put the same log in the
-    /// directory twice, once live and once cold, until the next enumeration
-    /// drops the alias. Unreachable through a client that only ever echoes ids
-    /// the directory gave it.
+    /// A failed lookup is not absence. An unreadable store must not make
+    /// every session appear to have vanished.
     pub(crate) fn contains(&self, id: &str) -> Result<bool, SessionError> {
         self.membership_lookups.fetch_add(1, Ordering::Relaxed);
         Ok(self.store.session_metadata(id)?.is_some())
@@ -309,12 +293,8 @@ mod tests {
         assert_eq!(cold.label(&id), None);
     }
 
-    /// A session file that was never imported is a row with the file's
-    /// modification time, no label, and the archived bit of its marker.
-    /// Imported, it is one row with what the database holds. Removed, it
-    /// leaves no row.
     #[test]
-    fn an_unimported_session_file_is_a_thin_row() {
+    fn legacy_files_do_not_enter_the_directory_until_explicit_migration() {
         let (_dir, store, cold) = fixture();
         let id = unimported(&store);
         let hidden = unimported(&store);
@@ -324,11 +304,8 @@ mod tests {
         std::fs::write(meta.join(format!("{hidden}.archived")), "").expect("marker");
 
         cold.enumerate().expect("enumerate");
-        let listed = row(&cold, &id).expect("the file's row");
-        assert_eq!(listed.last_activity, modified(&store, &id));
-        assert_eq!((listed.tag, listed.archived), (None, false));
-        assert!(row(&cold, &hidden).expect("the marked file's row").archived);
-        assert!(cold.contains(&id).expect("membership"));
+        assert!(cold.rows().is_empty());
+        assert!(!cold.contains(&id).unwrap());
 
         store.migrate_jsonl(&id).expect("import");
         std::fs::remove_file(store.sessions_dir().join(format!("{hidden}.jsonl")))

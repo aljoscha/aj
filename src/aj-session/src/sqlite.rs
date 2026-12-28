@@ -3751,10 +3751,6 @@ mod tests {
             .import_session("broken", &[], time(), &SessionAnnotations::default())
             .unwrap();
         assert_eq!(project.user_threads("broken").unwrap(), Some(vec![]));
-        assert!(matches!(
-            project.resolve_open("broken"),
-            Err(crate::SessionError::Corrupt(_))
-        ));
 
         let first = create(&mut store, &plain("root", None));
         let write = store.begin("s", time()).unwrap();
@@ -3764,7 +3760,6 @@ mod tests {
         assert_eq!(project.user_threads("s").unwrap(), Some(vec![first]));
         write.commit().unwrap();
         assert_eq!(project.user_threads("s").unwrap(), Some(vec![first, fork]));
-        assert_eq!(project.resolve_open("s").unwrap(), Some(first));
     }
 
     #[test]

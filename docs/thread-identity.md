@@ -47,3 +47,7 @@ conversation. Users can still group related conversations in a session.
     conversations. Each running thread uses its own working directory for
     tools, project configuration and skill discovery. Project filters narrow
     what clients see by default, not what they can access.
+11. **Discovery.** Only SQLite sessions are listed, opened and exported.
+    Legacy files and their sidecars are read only by explicit file commands.
+    Repeating a legacy migration must not duplicate a stored conversation
+    when the store switches to UUIDs.

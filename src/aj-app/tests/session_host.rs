@@ -1831,7 +1831,7 @@ async fn a_legacy_session_without_a_recorded_prompt_gets_one_on_every_open() {
     harness.host.shutdown().await;
     harness.demote_to_jsonl(&session);
 
-    // First open imports the file. The next opens the stored thread directly.
+    harness.persistence.migrate_jsonl(&session).unwrap();
     for _ in 0..2 {
         let reopened = harness.revive(Vec::new());
         let handles = reopened.host.local_handles(&session).await.unwrap();
@@ -1851,11 +1851,11 @@ async fn a_legacy_session_without_a_recorded_prompt_gets_one_on_every_open() {
 }
 
 /// A session that a host from before the database left as a JSONL file. The
-/// first resume imports it. The file and its sidecars stay byte-identical,
+/// explicit migration imports it. The file and its sidecars stay byte-identical,
 /// later work lands in the database, and the session lists once with its
 /// label and archive marker.
 #[tokio::test]
-async fn a_resumed_jsonl_session_is_imported_and_leaves_its_source_unchanged() {
+async fn explicit_migration_keeps_legacy_sources_unchanged_across_resumes() {
     let mut harness = Harness::new(vec![finalized_text_message("legacy answer")]);
     let env = BTreeMap::from([("BEADS_ACTOR".to_string(), "legacy-actor".to_string())]);
     let session = harness
@@ -1895,12 +1895,8 @@ async fn a_resumed_jsonl_session_is_imported_and_leaves_its_source_unchanged() {
     assert!(!harness.persistence.in_database(&session).unwrap());
 
     let revived = harness.revive(vec![finalized_text_message("SQLite answer")]);
-    // Not imported, the session is a row with its id, the file's date and
-    // the archive marker. Nothing was read from the file or the label.
     let ids = [session.clone()];
-    let row = summary(&revived.host, &session).await.expect("listed");
-    assert!(!row.live && row.archived);
-    assert_eq!(row.tag, None);
+    assert!(summary(&revived.host, &session).await.is_none());
     assert!(
         revived
             .host
@@ -1911,6 +1907,7 @@ async fn a_resumed_jsonl_session_is_imported_and_leaves_its_source_unchanged() {
     );
     assert!(!revived.persistence.in_database(&session).unwrap());
 
+    revived.persistence.migrate_jsonl(&session).unwrap();
     // Import assigns new database thread IDs. Resolve Main afresh rather
     // than addressing the thread ID from the database that was removed.
     let mut client = Client::attach(&revived.host, &session).await;
@@ -3721,13 +3718,10 @@ async fn a_live_session_holds_its_lock_until_teardown() {
     rival.host.shutdown().await;
 }
 
-/// A materialization the lock refuses must not have touched the log. The
-/// build is not read-only: a resume truncates a torn trailing line and the
-/// repair walk appends synthesized tool results, so taking the lock after
-/// it would let a refused host rewrite the file the real writer owns.
+/// A lock refusal must precede recovery, which can append synthesized results.
 #[tokio::test]
 async fn a_refused_materialization_leaves_the_log_untouched() {
-    let mut harness = Harness::new(vec![finalized_text_message("on the record")]);
+    let harness = Harness::new(vec![finalized_text_message("on the record")]);
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
@@ -3735,16 +3729,7 @@ async fn a_refused_materialization_leaves_the_log_untouched() {
     drop(client);
     harness.host.shutdown().await;
 
-    // A JSONL session with a torn trailing line, which a resume imports
-    // without.
-    let path = harness.demote_to_jsonl(&session);
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .expect("reopen the log");
-    std::io::Write::write_all(&mut file, b"{\"id\":\"torn\"").expect("append a torn line");
-    drop(file);
-    let before = std::fs::read(&path).expect("read the log");
+    let before = harness.stored(&session);
 
     // Another writer holds the session, so every attempt below is refused.
     let held = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
@@ -3781,35 +3766,14 @@ async fn a_refused_materialization_leaves_the_log_untouched() {
         assert!(refusal.contains("is held by pid"), "{what}: {refusal}");
         assert!(refusal.contains("a-rival-writer"), "{what}: {refusal}");
         assert_eq!(
-            std::fs::read(&path).expect("read the log"),
+            harness.stored(&session),
             before,
-            "the refused {what} rewrote the log",
-        );
-        assert!(
-            !harness.persistence.in_database(&session).unwrap(),
-            "the refused {what} imported the session",
+            "the refused {what} rewrote the log"
         );
     }
-
-    // Once admitted, the open imports the session and tells its client about
-    // the record it left out, right after the attach block. The file stays.
     drop(held);
-    let mut opened = Client::attach(&rival.host, &session).await;
-    let notice = bounded("the recovery notice", opened.stream.recv())
-        .await
-        .expect("an open stream");
-    match &notice {
-        Frame::Event { event, .. } => match event.known() {
-            Some(AgentEvent::Notice { text, .. }) => assert!(
-                text.starts_with("This session was interrupted while saving."),
-                "the recovery notice: {text}"
-            ),
-            other => panic!("expected the recovery notice, got {other:?}"),
-        },
-        other => panic!("expected the recovery notice frame, got {other:?}"),
-    }
-    assert!(harness.persistence.in_database(&session).unwrap());
-    assert_eq!(std::fs::read(&path).expect("read the log"), before);
+    let _opened = Client::attach(&rival.host, &session).await;
+    assert_eq!(harness.stored(&session), before);
     rival.host.shutdown().await;
 }
 
@@ -5224,21 +5188,8 @@ async fn a_released_session_can_be_taken_over_by_another_host() {
 )]
 async fn a_release_never_drops_a_session_out_of_the_directory() {
     let harness = Harness::with_idle_grace(vec![finalized_text_message("recorded")], IDLE_GRACE);
-    let sessions_dir = harness.persistence.sessions_dir().to_path_buf();
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-    let entry = serde_json::json!({
-        "id": "00000000",
-        "timestamp": "2024-01-01T00:00:00Z",
-        "thread": "meta",
-        "type": "system_prompt",
-        "text": "x",
-    });
     for i in 0..200 {
-        std::fs::write(
-            sessions_dir.join(format!("2020-01-01-00-00-00-{i:03}.jsonl")),
-            format!("{entry}\n"),
-        )
-        .expect("write a cold log");
+        sibling_log(&harness, &format!("2020-01-01-00-00-00-{i:03}"));
     }
 
     let session = harness.create().await;
@@ -10022,6 +9973,7 @@ fn sibling_log(harness: &Harness, id: &str) -> String {
         format!("{entry}\n"),
     )
     .expect("write a sibling's log");
+    harness.persistence.migrate_jsonl(id).unwrap();
     id.to_string()
 }
 
@@ -10993,8 +10945,8 @@ async fn a_tag_and_an_archived_bit_survive_a_release_and_a_restart() {
     revived.host.shutdown().await;
 }
 
-/// Importing a JSONL session reads its sidecars. One the host cannot read for
-/// a moment refuses the open rather than importing the session without its
+/// Importing a JSONL session reads its sidecars. An unreadable sidecar
+/// refuses migration rather than importing the session without its
 /// label, which nothing could put back afterwards.
 #[tokio::test]
 async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label() {
@@ -11035,12 +10987,13 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
     }
     let revived = harness.revive(Vec::new());
     assert!(
-        revived.host.local_handles(&session).await.is_err(),
-        "the open is refused while the label cannot be read",
+        revived.persistence.migrate_jsonl(&session).is_err(),
+        "migration is refused while the label cannot be read",
     );
     assert!(!revived.persistence.in_database(&session).unwrap());
 
     std::fs::set_permissions(&sidecar, mode).expect("restore the mode");
+    revived.persistence.migrate_jsonl(&session).unwrap();
     revived
         .host
         .local_handles(&session)
@@ -11426,18 +11379,11 @@ async fn reads_do_not_materialize_a_cold_session() {
     revived.host.shutdown().await;
 }
 
-/// A live session's mark comes from the host's own bookkeeping, and the cold
-/// half of the directory tracks the store rather than a snapshot of it: a log
-/// that grows behind the host's back reports its new stamp, a session file
-/// that appears is listed, and one that is deleted goes away.
-///
-/// This is the correctness half of the list-production contract.
-/// The caches it exercises are what keep a refresh from re-reading the store,
-/// and the unit tests over `ColdSessions` are the oracle for the reads they
-/// avoid.
+/// A live session carries its cursor. Cold sessions follow SQLite across
+/// writes by other processes, regardless of files alongside the store.
 #[tokio::test]
 async fn the_directory_follows_the_store_it_caches() {
-    let mut harness = Harness::new(vec![finalized_text_message("on the record")]);
+    let harness = Harness::new(vec![finalized_text_message("on the record")]);
     let session = harness.create().await;
     let mut client = Client::attach(&harness.host, &session).await;
     harness.prompt(&session, "hi").await;
@@ -11468,11 +11414,7 @@ async fn the_directory_follows_the_store_it_caches() {
     drop(client);
     harness.host.shutdown().await;
 
-    // The rest is about JSONL sessions that have not been imported, whose
-    // rows are read from their files.
-    harness.demote_to_jsonl(&session);
     let revived = harness.revive(Vec::new());
-    let sessions_dir = revived.persistence.sessions_dir().to_path_buf();
     // The row's activity stamp, or `None` when the directory does not name
     // the session at all.
     let stamp = async |id: &str| {
@@ -11486,74 +11428,50 @@ async fn the_directory_follows_the_store_it_caches() {
             .find(|entry| entry.id == id)
             .map(|entry| entry.last_activity)
     };
-    let modified = |id: &str| -> chrono::DateTime<chrono::Utc> {
-        std::fs::metadata(sessions_dir.join(format!("{id}.jsonl")))
-            .expect("the log")
-            .modified()
-            .expect("a modification time")
-            .into()
+    let modified = || {
+        revived
+            .persistence
+            .session_metadata(&session)
+            .unwrap()
+            .unwrap()
+            .modified_at
     };
-    assert_eq!(
-        stamp(&session).await,
-        Some(modified(&session)),
-        "a cold row's stamp is its log file's modification time",
-    );
+    assert_eq!(stamp(&session).await, Some(modified()));
+    let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
+    log.append(
+        AgentId::Main,
+        aj_session::LogEntryKind::Message {
+            message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+                aj_models::types::UserMessage::text("added outside this host"),
+            )),
+        },
+    )
+    .unwrap();
+    drop(log);
+    assert_eq!(stamp(&session).await, Some(modified()));
 
-    // A line appended behind this host's back (a sibling process holding the
-    // session, say) moves the file's size and modification time, which is what
-    // the next enumeration point picks the row up from.
-    let appended = serde_json::json!({
-        "id": "ffffffff",
-        "timestamp": "2024-01-01T00:00:00Z",
-        "thread": "meta",
-        "type": "system_prompt",
-        "text": "appended behind our back",
-    });
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(sessions_dir.join(format!("{session}.jsonl")))
-        .expect("reopen the log");
-    std::io::Write::write_all(&mut file, format!("{appended}\n").as_bytes())
-        .expect("append an entry");
-    drop(file);
-    assert_eq!(
-        stamp(&session).await,
-        Some(modified(&session)),
-        "a log that grew reports the stamp it grew to",
+    let appeared = sibling_log(&revived, "2000-01-01-00-00-00-000");
+    assert!(stamp(&appeared).await.is_some());
+    let path = revived
+        .persistence
+        .sessions_dir()
+        .join(format!("{appeared}.jsonl"));
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        stamp(&appeared).await.is_some(),
+        "the source is no longer needed"
     );
-
-    // A session file that appears is listed, and one that is deleted goes
-    // away: the enumeration is what notices either, so no cached verdict can
-    // outlive the file it was taken from.
-    let appeared = "2000-01-01-00-00-00-000";
-    let appeared_path = sessions_dir.join(format!("{appeared}.jsonl"));
-    let entry = serde_json::json!({
-        "id": "00000000",
-        "timestamp": "2024-01-01T00:00:00Z",
-        "thread": "meta",
-        "type": "system_prompt",
-        "text": "a log written behind the host's back",
-    });
-    std::fs::write(&appeared_path, format!("{entry}\n")).expect("write a session file");
-    assert_eq!(
-        stamp(appeared).await,
-        Some(modified(appeared)),
-        "the new file is listed",
-    );
-    std::fs::remove_file(&appeared_path).expect("delete it again");
-    assert_eq!(stamp(appeared).await, None, "and the deleted one is gone");
 
     let malformed = "1999-01-01-00-00-00-000";
     std::fs::write(
-        sessions_dir.join(format!("{malformed}.jsonl")),
+        revived
+            .persistence
+            .sessions_dir()
+            .join(format!("{malformed}.jsonl")),
         "not json at all\n",
     )
-    .expect("write a malformed session file");
-    assert_eq!(
-        stamp(malformed).await,
-        Some(modified(malformed)),
-        "session membership does not depend on log contents",
-    );
+    .unwrap();
+    assert_eq!(stamp(malformed).await, None);
     revived.host.shutdown().await;
 }
 

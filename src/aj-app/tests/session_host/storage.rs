@@ -690,7 +690,7 @@ async fn an_interrupted_turn_belongs_to_its_branch() {
 }
 
 #[tokio::test]
-async fn resolving_a_legacy_open_imports_annotations_without_starting_runtime() {
+async fn navigation_refuses_legacy_files_until_explicit_migration() {
     let mut h = Harness::new(vec![finalized_text_message("answer")]);
     let session = h
         .host
@@ -707,9 +707,14 @@ async fn resolving_a_legacy_open_imports_annotations_without_starting_runtime() 
     assert!(!cold.persistence.in_database(&session).unwrap());
     assert!(matches!(
         cold.host.open_target(&session, Some(99)).await,
-        Err(HostError::UnknownThread(99))
+        Err(HostError::UnknownSession(_))
+    ));
+    assert!(matches!(
+        cold.host.open_target(&session, None).await,
+        Err(HostError::UnknownSession(_))
     ));
     assert!(!cold.persistence.in_database(&session).unwrap());
+    cold.persistence.migrate_jsonl(&session).unwrap();
     let thread = cold
         .host
         .open_target(&session, None)
@@ -725,7 +730,7 @@ async fn resolving_a_legacy_open_imports_annotations_without_starting_runtime() 
 }
 
 #[tokio::test]
-async fn resolving_an_empty_legacy_open_keeps_it_unsaved() {
+async fn an_empty_file_is_not_a_draft() {
     let h = Harness::new(Vec::new());
     let session = "20261210-120000";
     let file = h
@@ -734,9 +739,12 @@ async fn resolving_an_empty_legacy_open_keeps_it_unsaved() {
         .join(format!("{session}.jsonl"));
     std::fs::create_dir_all(h.persistence.sessions_dir()).unwrap();
     std::fs::write(&file, "").unwrap();
-    assert_eq!(h.host.open_target(session, None).await.unwrap(), None);
+    assert!(matches!(
+        h.host.open_target(session, None).await,
+        Err(HostError::UnknownSession(_))
+    ));
     assert!(!h.persistence.in_database(session).unwrap());
-    assert!(!summary(&h.host, session).await.unwrap().live);
+    assert!(summary(&h.host, session).await.is_none());
     assert!(std::fs::read(file).unwrap().is_empty());
     h.host.shutdown().await;
 }

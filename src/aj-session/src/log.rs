@@ -1,7 +1,6 @@
 //! A session's writer and the reads of its store.
 //!
-//! Every opened session lives in SQLite. Resuming a legacy JSONL session
-//! imports its file first and leaves the file as it was.
+//! Every opened session lives in SQLite. JSONL files must be imported explicitly.
 //!
 //! [`SessionLog`] is the one object a host writes a session through. It
 //! holds no entry of the stored session. It holds what it needs to write:
@@ -83,7 +82,6 @@ pub use aj_session_format::{
     tokens_spent,
 };
 
-use crate::jsonl::TailRepair;
 use crate::sqlite::SqliteError;
 use crate::tool_details::{compact_message, expand_message};
 
@@ -123,12 +121,7 @@ pub enum SessionError {
          The session log was left unchanged."
     )]
     UnsafeTail { reason: String },
-    /// The database does not hold the session. It may be a JSONL session
-    /// that was never imported, which opening it does.
-    #[error(
-        "session {0} is not in the session database. \
-         A JSONL session is imported when it is opened, so open it first."
-    )]
+    #[error("session {0} is not in the session database")]
     NotStored(String),
     /// The session's journal was closed: its owner let the session go, so
     /// nothing was written.
@@ -285,7 +278,7 @@ pub(crate) fn validate_recorded_session_env(
     order: &[EntryId],
     entries: &HashMap<EntryId, LogEntry>,
 ) -> Result<(), SessionError> {
-    // Validate every map before resume repairs framing, including branch edits.
+    // Validate every map before importing, including branch edits.
     for entry in entries.values() {
         if let LogEntryKind::EnvChange { env } = &entry.entry {
             validate_session_env(env)
@@ -2665,8 +2658,7 @@ impl ThreadRead {
     /// Blocking database I/O.
     ///
     /// A session the database does not hold is refused with
-    /// [`SessionError::NotStored`]: a JSONL session is imported by an
-    /// open, which is a write.
+    /// [`SessionError::NotStored`].
     pub fn of_stored(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
@@ -2835,42 +2827,25 @@ impl SessionLog {
         // Reserve even a draft atomically. The writer will acquire this same lock file.
         loop {
             let id = candidate.to_string();
-            if !crate::legacy::takes_id(sessions_dir, &id) {
-                match crate::lock::claim_session_id(sessions_dir, &id) {
-                    Ok(()) => return Ok(id),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(SessionError::Io(err)),
-                }
+            match crate::lock::claim_session_id(sessions_dir, &id) {
+                Ok(()) => return Ok(id),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(SessionError::Io(err)),
             }
             candidate = uuid::Uuid::now_v7();
         }
     }
 
     /// Open an existing session for append. The caller holds the session's
-    /// writer lock. Selects the first surviving Main thread in creation order.
-    ///
-    /// A session the database does not hold yet is imported from its JSONL
-    /// file first, with its label and archive sidecars, in one transaction
-    /// (see [`crate::legacy::import_on_resume`]). The file and sidecars are
-    /// left byte-identical.
+    /// writer lock. Selects the first surviving user thread in creation order.
     pub fn resume(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
     ) -> Result<Self, SessionError> {
-        Self::resume_reporting(persistence, session_id).map(|(log, _)| log)
-    }
-
-    /// [`Self::resume`], also returning what an import this open ran did
-    /// about an interrupted final entry. A later open imports nothing and
-    /// reports nothing.
-    pub fn resume_reporting(
-        persistence: &crate::persistence::ProjectSessions,
-        session_id: &str,
-    ) -> Result<(Self, Option<TailRepair>), SessionError> {
         Self::resume_selected(persistence, session_id, None)
     }
 
-    /// Open the shared writer on one explicit Main thread, settling only that
+    /// Open the shared writer on one explicit user thread, settling only that
     /// thread. Unselected siblings retain their stored turn state. The caller
     /// holds the session writer lock.
     pub fn resume_branch(
@@ -2878,23 +2853,22 @@ impl SessionLog {
         session_id: &str,
         thread: i64,
     ) -> Result<Self, SessionError> {
-        Self::resume_selected(persistence, session_id, Some(thread)).map(|(log, _)| log)
+        Self::resume_selected(persistence, session_id, Some(thread))
     }
 
     fn resume_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
         requested: Option<i64>,
-    ) -> Result<(Self, Option<TailRepair>), SessionError> {
-        let (tail_repair, unstored) = if persistence.in_database(session_id)? {
-            (None, None)
-        } else {
-            crate::legacy::import_on_resume(persistence, session_id)?
-        };
+    ) -> Result<Self, SessionError> {
+        if !persistence.in_database(session_id)? {
+            return Err(SessionError::NotStored(session_id.into()));
+        }
         let store = persistence.sqlite_writer()?;
-        let stored = store.contains_session(session_id)?;
+        let metadata = store
+            .session_metadata(session_id)?
+            .ok_or_else(|| SessionError::NotStored(session_id.into()))?;
         let threads = crate::threads::Threads::stored(store.threads(session_id)?)?;
-        let metadata = store.session_metadata(session_id)?;
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
         let mut waiting: HashMap<_, aj_agent::queue::WaitingList> = HashMap::new();
@@ -2929,14 +2903,14 @@ impl SessionLog {
         let writer = StoreHandle {
             session_id: session_id.to_owned(),
             store: Some(store),
-            stored,
+            stored: true,
             write_state: WriteState::Writable,
             failure_signals: Vec::new(),
             held: Arc::new(std::sync::Mutex::new(held)),
         };
         let mut log = Self::open(persistence, writer);
         log.threads = threads;
-        log.count = metadata.map_or(0, |metadata| metadata.last_seq);
+        log.count = metadata.last_seq;
         log.first = first;
         log.head = head;
         let read = log.branch_read(AgentId::Main);
@@ -2947,12 +2921,7 @@ impl SessionLog {
             writer.held().turns.insert(thread_id, turn);
         }
         drop(writer);
-        if let (Some(annotations), Some(draft)) = (unstored, log.draft.as_mut()) {
-            // A file without entries was not imported. The session's first
-            // commit stores what its sidecars label it with.
-            draft.annotations = annotations;
-        }
-        Ok((log, tail_repair))
+        Ok(log)
     }
 
     /// Append one entry for `agent`, which names the thread it goes to.
@@ -5571,9 +5540,6 @@ mod tests {
         result.details.as_ref().expect("tool details")
     }
 
-    /// A materialized log's persistence, its session id, and the entries on
-    /// disk, plus the guard that removes the directory. Callers rewrite that
-    /// file, so the guard has to outlive their use of the persistence.
     /// A second store under `dir` that holds `persistence`'s session `id`
     /// only as a JSONL file, not yet imported, and that file's path.
     fn as_jsonl(
@@ -5607,13 +5573,12 @@ mod tests {
             .storage_metadata()
             .expect("read metadata")
             .expect("a stored session");
-        let last_seq = stored.last_seq.expect("a stored session");
-        (stored.modified_at, last_seq)
+        (stored.modified_at, stored.last_seq)
     }
 
     /// A store whose one session is a JSONL file that has not been imported:
     /// a system prompt and a user message. Returns the file's lines.
-    fn resume_fixture() -> (TempDir, ProjectSessions, String, Vec<String>) {
+    fn migration_fixture() -> (TempDir, ProjectSessions, String, Vec<String>) {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let (session_id, path) = test_support::jsonl_session(&persistence, |log| {
@@ -5910,8 +5875,21 @@ mod tests {
     }
 
     #[test]
-    fn resume_ignores_blank_and_whitespace_lines_including_crlf() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn resume_requires_explicit_migration_even_for_a_valid_file() {
+        let (_dir, persistence, session_id, _) = migration_fixture();
+        assert!(matches!(
+            SessionLog::resume(&persistence, &session_id),
+            Err(SessionError::NotStored(id)) if id == session_id
+        ));
+        assert!(!persistence.in_database(&session_id).expect("look up"));
+        persistence.migrate_jsonl(&session_id).expect("migrate");
+        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        assert_eq!(resumed.all().entries_in_order().len(), 2);
+    }
+
+    #[test]
+    fn migration_ignores_blank_and_whitespace_lines_including_crlf() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let expected_ids = records
             .iter()
@@ -5927,6 +5905,7 @@ mod tests {
         )
         .expect("rewrite fixture log");
 
+        persistence.migrate_jsonl(&session_id).expect("migrate");
         let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
 
         let resumed_ids: Vec<_> = resumed
@@ -5944,15 +5923,15 @@ mod tests {
     /// own delimiter. It refuses as corruption and mutates nothing, even when
     /// only whitespace follows it.
     #[test]
-    fn resume_refuses_a_malformed_delimited_final_record_without_changing_bytes() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_refuses_a_malformed_delimited_final_record_without_changing_bytes() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let bytes = format!("{}\n{}\n{{\"id\":\n \t\r\n\r\n", records[0], records[1]).into_bytes();
         std::fs::write(&path, &bytes).expect("rewrite fixture log");
 
-        let err = SessionLog::resume(&persistence, &session_id)
-            .err()
-            .expect("a delimited malformed record is corruption");
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("a delimited malformed record is corruption");
         match err {
             SessionError::Corrupt(message) => {
                 assert!(message.contains("line 3"), "{message}");
@@ -5966,24 +5945,16 @@ mod tests {
         );
     }
 
-    /// A final entry cut between its last byte and its newline is whole.
-    /// The import adopts it, reports that once, and leaves the file alone.
-    /// A clean file reports nothing.
+    /// A complete entry without a final newline is still imported.
     #[test]
-    fn resume_adopts_a_complete_final_record_without_its_newline() {
-        let (_dir, persistence, session_id, _) = resume_fixture();
-        let (_, repair) =
-            SessionLog::resume_reporting(&persistence, &session_id).expect("clean resume");
-        assert_eq!(repair, None);
-
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_adopts_a_complete_final_record_without_its_newline() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let bytes = format!("{}\n{}", records[0], records[1]).into_bytes();
         std::fs::write(&path, &bytes).expect("remove trailing newline");
 
-        let (mut resumed, repair) =
-            SessionLog::resume_reporting(&persistence, &session_id).expect("resume log");
-        assert_eq!(repair, Some(TailRepair::CompletedFraming));
+        persistence.migrate_jsonl(&session_id).expect("migrate");
+        let mut resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
         assert_eq!(resumed.all().entries_in_order().len(), 2);
 
         resumed
@@ -5992,21 +5963,18 @@ mod tests {
         drop(resumed);
         assert_eq!(std::fs::read(&path).expect("source bytes"), bytes);
 
-        let (again, repair) =
-            SessionLog::resume_reporting(&persistence, &session_id).expect("later resume");
-        assert_eq!(repair, None, "a later open reports nothing");
+        let again = SessionLog::resume(&persistence, &session_id).expect("later resume");
         assert_eq!(again.all().entries_in_order().len(), 3);
         assert_eq!(again.all().held(), 3);
     }
 
     /// An interrupted append leaves a strict prefix of one entry without its
     /// newline. Wherever the cut fell, including inside a multi-byte
-    /// character, the import leaves the prefix out and reports its length
-    /// once. The file keeps it.
+    /// character, migration leaves the prefix out. The file keeps it.
     #[test]
-    fn resume_drops_an_interrupted_final_record() {
+    fn migration_drops_an_interrupted_final_record() {
         for which in 0..5 {
-            let (_dir, persistence, session_id, records) = resume_fixture();
+            let (_dir, persistence, session_id, records) = migration_fixture();
             let path = crate::legacy::session_path(&persistence, &session_id);
             let parent = serde_json::from_str::<LogEntry>(&records[1])
                 .expect("parse fixture record")
@@ -6029,15 +5997,10 @@ mod tests {
             bytes.extend_from_slice(&line.as_bytes()[..cut]);
             std::fs::write(&path, &bytes).expect("write cut fixture");
 
-            let (log, repair) = SessionLog::resume_reporting(&persistence, &session_id)
+            persistence
+                .migrate_jsonl(&session_id)
                 .unwrap_or_else(|err| panic!("cut {cut}: {err}"));
-            assert_eq!(
-                repair,
-                Some(TailRepair::RemovedIncompleteEntry {
-                    bytes: u64::try_from(cut).expect("cut fits u64"),
-                }),
-                "cut {cut}"
-            );
+            let log = SessionLog::resume(&persistence, &session_id).expect("resume");
             assert_eq!(log.all().entries_in_order().len(), 2, "cut {cut}");
             drop(log);
             assert_eq!(
@@ -6046,9 +6009,7 @@ mod tests {
                 "cut {cut}"
             );
 
-            let (again, repair) =
-                SessionLog::resume_reporting(&persistence, &session_id).expect("later resume");
-            assert_eq!(repair, None, "a later open reports nothing");
+            let again = SessionLog::resume(&persistence, &session_id).expect("later resume");
             assert_eq!(again.all().entries_in_order().len(), 2, "cut {cut}");
         }
     }
@@ -6056,8 +6017,8 @@ mod tests {
     /// An undelimited final line that no interrupted append could have
     /// produced refuses without touching a byte.
     #[test]
-    fn resume_refuses_an_undelimited_final_line_that_is_not_a_record_prefix() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_refuses_an_undelimited_final_line_that_is_not_a_record_prefix() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let base = format!("{}\n{}\n", records[0], records[1]);
         let tails: [&[u8]; 5] = [
@@ -6071,7 +6032,8 @@ mod tests {
             let bytes = [base.as_bytes(), tail].concat();
             std::fs::write(&path, &bytes).expect("write refused fixture");
 
-            let err = SessionLog::resume(&persistence, &session_id)
+            let err = persistence
+                .migrate_jsonl(&session_id)
                 .err()
                 .unwrap_or_else(|| panic!("{tail:?} must refuse"));
             assert!(
@@ -6090,8 +6052,8 @@ mod tests {
     /// resume rejects it, which would project its message twice and hand
     /// the same entry id two seqs.
     #[test]
-    fn resume_keeps_the_first_occurrence_of_a_duplicated_entry() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_keeps_the_first_occurrence_of_a_duplicated_entry() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         std::fs::write(
             &path,
@@ -6099,6 +6061,7 @@ mod tests {
         )
         .expect("rewrite fixture log with a duplicated line");
 
+        persistence.migrate_jsonl(&session_id).expect("migrate");
         let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
 
         assert_eq!(
@@ -6122,7 +6085,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_refuses_a_duplicated_legacy_root_without_changing_bytes() {
+    fn migration_refuses_a_duplicated_legacy_root_without_changing_bytes() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let session_id = "2000-01-01-00-00-00-000_9";
@@ -6143,9 +6106,9 @@ mod tests {
         let bytes = format!("{line}\n{line}").into_bytes();
         std::fs::write(&path, &bytes).expect("write duplicated legacy root");
 
-        let err = SessionLog::resume(&persistence, session_id)
-            .err()
-            .expect("a duplicated physical root is corruption");
+        let err = persistence
+            .migrate_jsonl(session_id)
+            .expect_err("a duplicated physical root is corruption");
         match err {
             SessionError::Corrupt(message) => assert_eq!(
                 message,
@@ -6159,7 +6122,7 @@ mod tests {
         assert_eq!(
             std::fs::read(&path).expect("source bytes"),
             bytes,
-            "resume changed the refused legacy log"
+            "migration changed the refused legacy log"
         );
     }
 
@@ -6208,8 +6171,8 @@ mod tests {
     }
 
     #[test]
-    fn resume_reports_physical_line_for_malformed_non_final_record() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_reports_physical_line_for_malformed_non_final_record() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         std::fs::write(
             &path,
@@ -6220,10 +6183,9 @@ mod tests {
         )
         .expect("rewrite fixture log");
 
-        let err = match SessionLog::resume(&persistence, &session_id) {
-            Ok(_) => panic!("non-final malformed record must fail"),
-            Err(err) => err,
-        };
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("non-final malformed record must fail");
 
         match err {
             SessionError::Corrupt(message) => assert!(
@@ -6237,17 +6199,16 @@ mod tests {
     /// A physical line that is not UTF-8 can never be a current entry, so it
     /// refuses as corruption naming its line, leaving every byte in place.
     #[test]
-    fn resume_reports_invalid_utf8_as_corruption_with_its_line() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_reports_invalid_utf8_as_corruption_with_its_line() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let mut contents = records[0].as_bytes().to_vec();
         contents.extend_from_slice(b"\n\xff\n");
         std::fs::write(&path, &contents).expect("rewrite fixture log");
 
-        let err = match SessionLog::resume(&persistence, &session_id) {
-            Ok(_) => panic!("invalid UTF-8 must fail"),
-            Err(err) => err,
-        };
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("invalid UTF-8 must fail");
 
         match err {
             SessionError::Corrupt(message) => {
@@ -6268,8 +6229,8 @@ mod tests {
     /// The first malformed line names the failure even when later lines are
     /// also damaged: refusal is deterministic over the earliest defect.
     #[test]
-    fn resume_reports_the_earliest_corruption_when_later_lines_are_also_damaged() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_reports_the_earliest_corruption_when_later_lines_are_also_damaged() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let mut contents = records[0].as_bytes().to_vec();
         contents.extend_from_slice(b"\n{\"id\":\n");
@@ -6277,10 +6238,9 @@ mod tests {
         contents.extend_from_slice(b"\n\xff\n");
         std::fs::write(&path, &contents).expect("rewrite fixture log");
 
-        let err = match SessionLog::resume(&persistence, &session_id) {
-            Ok(_) => panic!("interior corruption must fail"),
-            Err(err) => err,
-        };
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("interior corruption must fail");
 
         match err {
             SessionError::Corrupt(message) => {
@@ -6298,8 +6258,8 @@ mod tests {
     /// A duplicated creation identity is corruption at its own line, and a
     /// later damaged line does not displace or reorder that refusal.
     #[test]
-    fn resume_reports_a_duplicate_creation_identity_before_later_damage() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_reports_a_duplicate_creation_identity_before_later_damage() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let mut contents = records[0].as_bytes().to_vec();
         contents.extend_from_slice(b"\n");
@@ -6309,10 +6269,9 @@ mod tests {
         contents.extend_from_slice(b"\n\xff\n");
         std::fs::write(&path, &contents).expect("rewrite fixture log");
 
-        let err = match SessionLog::resume(&persistence, &session_id) {
-            Ok(_) => panic!("duplicate creation identity must fail"),
-            Err(err) => err,
-        };
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("duplicate creation identity must fail");
 
         match err {
             SessionError::Corrupt(message) => {
@@ -6492,17 +6451,17 @@ mod tests {
     /// parent link names no earlier entry (a hand-edited file) cannot be
     /// imported. It is refused and left as it was.
     #[test]
-    fn resume_refuses_a_broken_parent_link() {
-        let (_dir, persistence, session_id, records) = resume_fixture();
+    fn migration_refuses_a_broken_parent_link() {
+        let (_dir, persistence, session_id, records) = migration_fixture();
         let path = crate::legacy::session_path(&persistence, &session_id);
         let mut orphan: serde_json::Value = serde_json::from_str(&records[1]).expect("json");
         orphan["parent_id"] = serde_json::json!("deadbeef");
         let bytes = format!("{}\n{orphan}\n", records[0]).into_bytes();
         std::fs::write(&path, &bytes).expect("rewrite");
 
-        let err = SessionLog::resume(&persistence, &session_id)
-            .err()
-            .expect("an orphan cannot be filed");
+        let err = persistence
+            .migrate_jsonl(&session_id)
+            .expect_err("an orphan cannot be filed");
         assert!(matches!(err, SessionError::Sqlite(_)), "{err}");
         assert!(!persistence.in_database(&session_id).expect("look up"));
         assert_eq!(std::fs::read(&path).expect("source bytes"), bytes);
@@ -6840,6 +6799,7 @@ mod tests {
         )
         .expect("write legacy fixture");
 
+        persistence.migrate_jsonl(session_id).expect("migrate");
         let resumed = SessionLog::resume(&persistence, session_id).expect("resume");
         let mut message_entries = 0;
         for entry in resumed.all().entries_in_order() {
@@ -7117,7 +7077,7 @@ mod tests {
     }
 
     #[test]
-    fn session_env_validation_is_exact_and_resume_refuses_invalid_identity_without_writes() {
+    fn session_env_validation_is_exact_and_migration_refuses_invalid_identity_without_writes() {
         let distinct_case = env_map(&[("AJ_CASE", "upper"), ("aj_case", "lower")]);
         validate_session_env(&distinct_case).expect("supported hosts keep exact key spelling");
 
@@ -7192,9 +7152,9 @@ mod tests {
             std::fs::write(&path, &bytes)
                 .expect("write invalid recorded env without final newline");
 
-            let err = SessionLog::resume(&persistence, session_id)
-                .err()
-                .expect("invalid recorded identity is corruption");
+            let err = persistence
+                .migrate_jsonl(session_id)
+                .expect_err("invalid recorded identity is corruption");
             assert!(
                 err.to_string().contains("environment key \"\" is empty"),
                 "{err}"
@@ -7202,7 +7162,7 @@ mod tests {
             assert_eq!(
                 std::fs::read(&path).expect("source bytes"),
                 bytes,
-                "validation ran after resume normalized the source file"
+                "validation ran after migration normalized the source file"
             );
         }
     }
@@ -7256,7 +7216,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_refuses_a_non_meta_system_prompt_without_an_env_record() {
+    fn migration_refuses_a_non_meta_system_prompt_without_an_env_record() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let session_id = "2000-01-01-00-00-00-000_8";
@@ -7287,19 +7247,19 @@ mod tests {
         let path = crate::legacy::session_path(&persistence, session_id);
         std::fs::write(&path, &bytes).expect("write malformed prompt layout");
 
-        let err = SessionLog::resume(&persistence, session_id)
-            .err()
-            .expect("a non-meta system prompt is corruption without EnvChange too");
+        let err = persistence
+            .migrate_jsonl(session_id)
+            .expect_err("a non-meta system prompt is corruption without EnvChange too");
         assert!(matches!(err, SessionError::Corrupt(_)), "{err}");
         assert_eq!(
             std::fs::read(&path).expect("source bytes"),
             bytes,
-            "resume changed malformed system-prompt layout"
+            "migration changed malformed system-prompt layout"
         );
     }
 
     #[test]
-    fn resume_refuses_every_malformed_env_creation_layout_without_changing_bytes() {
+    fn migration_refuses_every_malformed_env_creation_layout_without_changing_bytes() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let root = LogEntry {
@@ -7414,14 +7374,14 @@ mod tests {
                 .into_bytes();
             let path = crate::legacy::session_path(&persistence, session_id);
             std::fs::write(&path, &bytes).expect("write malformed env layout");
-            let err = SessionLog::resume(&persistence, session_id)
-                .err()
-                .expect("malformed creation identity is refused");
+            let err = persistence
+                .migrate_jsonl(session_id)
+                .expect_err("malformed creation identity is refused");
             assert!(matches!(err, SessionError::Corrupt(_)), "{err}");
             assert_eq!(
                 std::fs::read(&path).expect("source bytes"),
                 bytes,
-                "resume changed malformed env layout {session_id}"
+                "migration changed malformed env layout {session_id}"
             );
         }
     }
@@ -7452,7 +7412,7 @@ mod tests {
             };
             // A repairable torn tail: complete canonical envelope anchors, then
             // parser EOF inside the payload. Only the earlier invalid env entry
-            // must keep resume from mutating it.
+            // must keep migration from mutating it.
             let bytes = format!(
             "{}\n{}\n{{\"id\":\"torn\",\"parent_id\":\"env\",\"timestamp\":null,\"thread\":\"user\",\"type\":\"message\",\"message\":{{\"ro",
             serde_json::to_string(&root).expect("root"),
@@ -7462,9 +7422,9 @@ mod tests {
             let path = crate::legacy::session_path(&persistence, session_id);
             std::fs::write(&path, &bytes).expect("write invalid identity and torn tail");
 
-            let err = SessionLog::resume(&persistence, session_id)
-                .err()
-                .expect("invalid identity wins over tail repair");
+            let err = persistence
+                .migrate_jsonl(session_id)
+                .expect_err("invalid identity wins over tail repair");
             assert!(
                 err.to_string().contains("environment key \"\" is empty"),
                 "{err}"
@@ -8132,6 +8092,7 @@ mod tests {
         let (legacy, path) = as_jsonl(&dir, &persistence, log.session_id());
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         writeln!(file, "{}", serde_json::to_string(&duplicate).unwrap()).unwrap();
+        legacy.migrate_jsonl(log.session_id()).expect("migrate");
         let resumed = SessionLog::resume(&legacy, log.session_id()).expect("ordinary duplicate");
         assert_eq!(resumed.len(), log.len());
         assert_eq!(

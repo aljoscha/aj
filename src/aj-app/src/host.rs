@@ -882,9 +882,7 @@ impl SessionHost {
         // store that cannot be read is not fatal: the next enumeration point
         // tries again.
         //
-        // Synchronous, because this constructor is: one query, a `readdir`
-        // of the sessions and lock directories, and a `stat` per lock file
-        // and per session file that was never imported. No entry is read.
+        // Populate the directory from SQLite without opening any conversations.
         if let Err(err) = inner.cold.enumerate() {
             tracing::warn!("could not read the session store at startup: {err}");
         }
@@ -1347,9 +1345,6 @@ impl SessionHost {
         if matches!(command, Command::Tag { .. } | Command::Archive { .. }) {
             return self.metadata(session, None, command).await;
         }
-        // A legacy import may reveal multiple Main threads. Resolve it without
-        // recovery before deciding whether this session-only execution is safe.
-        self.open_target(session, None).await?;
         let (reply, outcome) = oneshot::channel();
         {
             let (_sessions, live) = self.open_locked(session, None, true).await?;
@@ -1552,18 +1547,10 @@ impl SessionHost {
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _lock = lock;
-                let target = match target {
-                    Some(target) => Some(target),
-                    None => store.resolve_open(&session).map_err(internal)?,
-                };
                 match command {
                     Command::Tag { tag } => store.write_branch_tag(
                         &session,
-                        target.ok_or_else(|| {
-                            HostError::Unsupported(
-                                "attach the empty legacy draft before naming it".into(),
-                            )
-                        })?,
+                        target.expect("validated thread"),
                         tag.as_deref(),
                     ),
                     Command::Archive { archived } if thread.is_none() => {
@@ -2622,24 +2609,7 @@ impl SessionHost {
         validate_session_id(session)?;
         let permit = self.reserve(session).await?;
         let live = permit.update(|entry| entry.is_some());
-        let target = self.validate_target(session, thread, live, false)?;
-        if target.is_some() || live {
-            return Ok(target);
-        }
-        let lock = self.acquire(session)?;
-        let store = self.inner.persistence.clone();
-        let session = session.to_owned();
-        let target = tokio::task::spawn_blocking(move || {
-            let _reservation = permit;
-            let _lock = lock;
-            store.resolve_open(&session)
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-        self.enumerate().await?;
-        self.inner.shared.fanout.request_list_publish();
-        Ok(target)
+        self.validate_target(session, thread, live, false)
     }
 
     fn validate_target(
@@ -2891,9 +2861,7 @@ impl SessionHost {
     /// - Any other session is read as the store holds it, on the thread an
     ///   open would land on, with an empty epoch. Nothing is repaired: an
     ///   interrupted turn shows its tool calls without results. Whoever
-    ///   holds the session's lock, the read answers. A session file that
-    ///   was never imported is refused, because importing it is an open's
-    ///   to do.
+    ///   holds the session's lock, the read answers.
     ///
     /// Both run the same read of the store on a connection of its own,
     /// with no lock of this host held.
@@ -3036,12 +3004,7 @@ impl SessionHost {
                 return Err(HostError::UnknownSession(id.to_string()));
             }
         }
-        // A resume's lock is taken before the build, because the build is
-        // not read-only: `SessionLog::resume` imports a JSONL session
-        // into the database and the repair walk appends synthesized tool
-        // results. A materialization this host refuses must have done
-        // neither.
-        //
+        // Acquire the lock before recovery can append synthesized tool results.
         // A create has nothing on disk to read or repair, and it mints its
         // id by an atomic `create_new` claim on that id's lock-file path,
         // so no other writer can be holding the lock it takes below.
@@ -3079,9 +3042,8 @@ impl SessionHost {
             .await
             .map_err(HostError::Invalid)?;
         }
-        // The build does blocking I/O: a resume reads the session, imports
-        // it first when it is still a JSONL file, and the agent environment
-        // reads the context files and skills. It runs on the blocking pool
+        // The build does blocking I/O: a resume reads the session and the agent
+        // environment reads the context files and skills. It runs on the blocking pool
         // so the drivers of the sessions already live keep running
         // meanwhile. Only this session waits for the build.
         let (persistence, restore) = (

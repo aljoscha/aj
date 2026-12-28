@@ -25,7 +25,7 @@ use aj_models::{
     ThinkingConfig, speed_name, thinking_config_from_name, thinking_config_name,
     verbosity_from_name, verbosity_name,
 };
-use aj_session::{LogEntryKind, ProjectSessions, SessionError, SessionLog, TailRepair};
+use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
 use aj_tools::{BuiltinToolOptions, builtin_tools_for_model};
 use anyhow::{Context, Result};
 
@@ -798,56 +798,29 @@ pub struct PreparedLog {
     pub session_env: Option<BTreeMap<String, String>>,
 }
 
-/// The user-facing text for one performed tail repair, as the failed-write
-/// recovery design words it for the reopen flow.
-fn recovery_notice_text(repair: &TailRepair) -> String {
-    match repair {
-        TailRepair::RemovedIncompleteEntry { .. } | TailRepair::CompletedFraming => {
-            "This session was interrupted while saving. Check the last action and retry it if \
-             needed."
-                .to_string()
-        }
-    }
-}
-
 /// Resolve the log for `source`, settle what its last host left
 /// ([`crate::recovery::recover`]), and (on a resume with a
 /// [`RestoreContext`]) restore the recorded settings into `run_config`.
 ///
-/// The caller holds the session's lock for a resume: the import and the
-/// settling write. On error nothing is shared or installed.
+/// The caller holds the session's lock for recovery writes. On error nothing
+/// is shared or installed.
 pub fn prepare_log(
     persistence: &ProjectSessions,
     source: &SessionSource,
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
     restore: Option<&RestoreContext>,
 ) -> Result<PreparedLog> {
-    let (mut log, tail_repair) = match source {
+    let mut log = match source {
         SessionSource::Create { .. } => {
-            let log =
-                SessionLog::create(persistence).context("failed to create a fresh session log")?;
-            (log, None)
+            SessionLog::create(persistence).context("failed to create a fresh session log")?
         }
-        SessionSource::Resume { session_id, .. } => {
-            SessionLog::resume_reporting(persistence, session_id).map_err(|err| match &err {
-                // The refusal copy is the user-facing report the recovery
-                // design fixes; a generic resume context on top would bury
-                // it behind surfaces that show only an error's top line.
-                SessionError::UnsafeTail { .. } => anyhow::Error::new(err),
-                _ => anyhow::Error::new(err)
-                    .context(format!("failed to resume session {session_id}")),
-            })?
-        }
+        SessionSource::Resume { session_id, .. } => SessionLog::resume(persistence, session_id)
+            .with_context(|| format!("failed to resume session {session_id}"))?,
     };
     let mut restore_notices = Vec::new();
     let mut recovered = Recovered::default();
     if source.is_resume() {
         recovered = crate::recovery::recover(&mut log)?;
-        // An import this open ran repaired an interrupted final write. A
-        // later open imports nothing and says nothing.
-        if let Some(repair) = &tail_repair {
-            recovered.notices.insert(0, recovery_notice_text(repair));
-        }
         let settings = &recovered.main.settings;
         if log.head().is_some() {
             run_config

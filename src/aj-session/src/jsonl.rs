@@ -281,20 +281,6 @@ pub(crate) const TAG_SIDECAR: &str = "tag";
 /// The extension of the sidecar whose existence archives a session.
 pub(crate) const ARCHIVED_SIDECAR: &str = "archived";
 
-/// What importing a JSONL file did about an undelimited final line, which
-/// is what an interrupted append left behind. The file itself is not
-/// changed. [`crate::SessionLog::resume_reporting`] returns it for the
-/// opening surface's recovery notice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TailRepair {
-    /// The final entry was complete and valid but lacked its framing
-    /// newline. It was imported.
-    CompletedFraming,
-    /// The final line was an incomplete entry prefix of `bytes` bytes. It
-    /// was left out.
-    RemovedIncompleteEntry { bytes: u64 },
-}
-
 /// A directory of session files with their sidecars.
 #[derive(Clone, Copy)]
 pub(crate) struct Directory<'a>(pub(crate) &'a Path);
@@ -365,8 +351,8 @@ impl Directory<'_> {
         }
         let path = self.session_path(session_id);
         let interchange = read_interchange(&path)?;
-        let (entries, tail_repair) = if let Some(data) = &interchange {
-            (data.entries.iter().map(|e| e.entry.clone()).collect(), None)
+        let entries = if interchange.is_some() {
+            Vec::new()
         } else {
             read(&path, tolerant)?
         };
@@ -378,7 +364,6 @@ impl Directory<'_> {
                 None => self.annotations(session_id)?,
             },
             interchange,
-            tail_repair,
         })
     }
 }
@@ -389,7 +374,6 @@ pub(crate) struct Source {
     pub(crate) entries: Vec<LogEntry>,
     modified: DateTime<Utc>,
     pub(crate) annotations: SessionAnnotations,
-    pub(crate) tail_repair: Option<TailRepair>,
 }
 
 impl Source {
@@ -451,18 +435,16 @@ impl ProjectSessions {
         directory: &Path,
     ) -> Result<PathBuf, SessionError> {
         use std::io::Write;
-        let data = if self.in_database(session_id)? {
-            self.sqlite_reader()?
-                .expect("stored session")
-                .export_interchange(session_id)?
-        } else {
-            let source = Directory(self.sessions_dir()).source(session_id, false)?;
-            let scratch = tempfile::tempdir()?;
-            let mut store =
-                SqliteStore::open_project(&scratch.path().join("session.sqlite3"), "export")?;
-            source.import_into(&mut store, session_id)?;
-            store.export_interchange(session_id)?
-        };
+        let data = self
+            .sqlite_reader()?
+            .ok_or_else(|| SessionError::NotStored(session_id.into()))?
+            .export_interchange(session_id)
+            .map_err(|error| match error {
+                crate::sqlite::SqliteError::SessionNotFound(_) => {
+                    SessionError::NotStored(session_id.into())
+                }
+                other => other.into(),
+            })?;
         data.validate()?;
         fs::create_dir_all(directory)?;
         let target = Directory(directory);
@@ -497,7 +479,7 @@ impl ProjectSessions {
             .ok_or_else(|| SessionError::InvalidSessionId(file.display().to_string()))?;
         let directory = file.parent().unwrap_or_else(|| Path::new("."));
         let source = Directory(directory).source(id, false)?.nonempty()?;
-        if self.in_database(id)? || crate::legacy::holds(self, id).unwrap_or(false) {
+        if self.in_database(id)? {
             return Err(SessionError::MigrationConflict(format!(
                 "this project already has a session {id}"
             )));
@@ -515,7 +497,7 @@ pub fn read_jsonl(path: &Path) -> Result<Vec<LogEntry>, SessionError> {
     if let Some(data) = read_interchange(path)? {
         Ok(data.entries.into_iter().map(|e| e.entry).collect())
     } else {
-        Ok(read(path, false)?.0)
+        read(path, false)
     }
 }
 
@@ -525,14 +507,11 @@ pub fn read_jsonl(path: &Path) -> Result<Vec<LogEntry>, SessionError> {
 /// [`SessionError::Corrupt`]. The final line may lack its newline,
 /// which is what an interrupted append left behind. A `tolerant` read
 /// adopts such a line when it is a complete entry, drops it when it is
-/// an incomplete JSON prefix, and reports which. It also keeps the first
+/// an incomplete JSON prefix,. It also keeps the first
 /// occurrence of a duplicated entry id. A strict read refuses both. An
 /// undelimited final line that is neither shape, such as a complete
 /// value that is not an entry, is [`SessionError::UnsafeTail`].
-pub(crate) fn read(
-    path: &Path,
-    tolerant: bool,
-) -> Result<(Vec<LogEntry>, Option<TailRepair>), SessionError> {
+fn read(path: &Path, tolerant: bool) -> Result<Vec<LogEntry>, SessionError> {
     let file = File::open(&path)?;
     // The captured length defines this resume's boundary. Appends after this
     // snapshot belong to a later resume.
@@ -652,7 +631,7 @@ pub(crate) fn read(
         return Err(err);
     }
 
-    let mut repair = None;
+    let mut interrupted = false;
     match final_line {
         None => {}
         Some((line, line_number)) if line.ends_with(b"\n") => {
@@ -662,6 +641,7 @@ pub(crate) fn read(
             process_delimited(&mut entries, &mut order, &line, line_number)?;
         }
         Some((tail, line_number)) => {
+            interrupted = true;
             // Only appends write this file and each append is one entry
             // plus its newline, so an undelimited final line is the
             // interrupted append's partial entry. The parser decides
@@ -684,7 +664,6 @@ pub(crate) fn read(
             match serde_json::from_str::<LogEntry>(text) {
                 Ok(entry) => {
                     adopt(&mut order, &mut entries, entry, line_number)?;
-                    repair = Some(TailRepair::CompletedFraming);
                 }
                 Err(err) if err.is_eof() => {
                     tracing::warn!(
@@ -692,9 +671,6 @@ pub(crate) fn read(
                         path.display(),
                         tail.len(),
                     );
-                    repair = Some(TailRepair::RemovedIncompleteEntry {
-                        bytes: u64::try_from(tail.len()).expect("line length fits u64"),
-                    });
                 }
                 Err(err) => {
                     return Err(SessionError::UnsafeTail {
@@ -708,7 +684,7 @@ pub(crate) fn read(
     validate_recorded_system_prompt(&order, &entries)?;
     validate_recorded_session_env(&order, &entries)?;
 
-    if !tolerant && repair.is_some() {
+    if !tolerant && interrupted {
         return Err(SessionError::UnsafeTail {
             reason: "the final entry's write was interrupted".into(),
         });
@@ -727,7 +703,7 @@ pub(crate) fn read(
             Some(entry)
         })
         .collect();
-    Ok((entries, repair))
+    Ok(entries)
 }
 
 #[cfg(test)]

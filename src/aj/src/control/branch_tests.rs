@@ -276,6 +276,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
     let (legacy, _) = aj_session::jsonl_session(&store, |log| {
         log.append(AgentId::Main, entry("legacy")).unwrap();
     });
+    store.migrate_jsonl(&legacy).unwrap();
     let (empty, _) = aj_session::jsonl_session(&store, |_| {});
     let host = SessionHost::new(host_setup(
         dir,
@@ -355,12 +356,11 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
+        assert!(
             control
                 .open_target(&format!("{prefix}{empty}"), None)
                 .await
-                .unwrap(),
-            None
+                .is_err()
         );
         for selector in [0, -1] {
             assert!(

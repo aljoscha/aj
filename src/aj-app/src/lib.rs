@@ -263,8 +263,7 @@ fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
 }
 
 /// One `list-sessions` row: `<session_id> (modified: <utc-ts>)`, with a
-/// trailing ` [archived]` when the session is archived. The row of a JSONL
-/// session that was never imported says `not imported` after the time.
+/// trailing ` [archived]` when the session is archived.
 /// Nothing in a row is computed from the session's entries, so the listing
 /// costs the same however long the sessions are.
 ///
@@ -272,14 +271,9 @@ fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
 /// and every row that carries one carries it at the end.
 fn session_line(session: &SessionMetadata, archived: bool) -> String {
     format!(
-        "{} (modified: {}{}){}",
+        "{} (modified: {}){}",
         session.session_id,
         session.modified_display(),
-        if session.is_stored() {
-            ""
-        } else {
-            ", not imported"
-        },
         if archived { " [archived]" } else { "" }
     )
 }
@@ -342,11 +336,7 @@ mod tests {
         );
     }
 
-    /// Two sessions in one store: a stored one, and a JSONL copy of it under
-    /// a second id that was never imported and has an archive marker.
-    ///
-    /// Copied rather than minted twice because ids carry the time of day, so a
-    /// second mint would either collide or cost the test a wall-clock second.
+    /// A stored session and a legacy file with an archive sidecar.
     fn store_with_two_sessions() -> (TempDir, ProjectSessions, String, String) {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
@@ -370,12 +360,15 @@ mod tests {
             log.session_id().to_string()
         };
         let put_away = "2024-02-03-04-05-06-007".to_string();
-        // A JSONL copy of the first session under another id.
-        let copy = persistence
-            .export_jsonl(&kept, &dir.path().join("exported"))
-            .expect("export the first session");
+        // Legacy sidecars only apply to unversioned streams.
         let second = persistence.sessions_dir().join(format!("{put_away}.jsonl"));
-        std::fs::copy(copy, second).expect("a second session in the store");
+        let entries = persistence.read_entries(&kept).unwrap();
+        let mut lines = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut lines, &entry).unwrap();
+            lines.push(b'\n');
+        }
+        std::fs::write(second, lines).unwrap();
         let meta = persistence.sessions_dir().join("meta");
         std::fs::create_dir_all(&meta).expect("the sidecar directory");
         std::fs::write(meta.join(format!("{put_away}.archived")), "")
@@ -383,12 +376,10 @@ mod tests {
         (dir, persistence, kept, put_away)
     }
 
-    /// The marker follows the store's archive metadata, and every session is
-    /// listed either way. A session that was never imported is listed with
-    /// its id and date, and says so.
     #[test]
     fn the_listing_marks_the_sessions_the_store_says_are_archived() {
         let (_dir, persistence, kept, put_away) = store_with_two_sessions();
+        persistence.migrate_jsonl(&put_away).unwrap();
         let lines = session_listing(&persistence).expect("the listing");
         assert_eq!(lines.len(), 2, "a listing lists every session: {lines:?}");
         assert!(lines[0].starts_with(&kept), "newest session first");
@@ -400,8 +391,8 @@ mod tests {
                 .clone()
         };
         assert!(
-            line_for(&put_away).ends_with(", not imported) [archived]"),
-            "the archived session that was never imported printed as: {}",
+            line_for(&put_away).ends_with(") [archived]"),
+            "the archived session printed as: {}",
             line_for(&put_away),
         );
         assert!(
@@ -412,14 +403,14 @@ mod tests {
     }
 
     #[test]
-    fn listing_requires_legacy_archive_metadata_only_until_import() {
+    fn listing_ignores_legacy_files_and_sidecars() {
         let (_dir, persistence, _, put_away) = store_with_two_sessions();
         let meta = persistence.sessions_dir().join("meta");
         let saved = persistence.sessions_dir().join("saved-meta");
         std::fs::rename(&meta, &saved).unwrap();
         std::fs::write(&meta, "not a directory").unwrap();
-        assert!(session_listing(&persistence).is_err());
-        assert!(persistence.get_latest_session_id().is_err());
+        assert_eq!(session_listing(&persistence).unwrap().len(), 1);
+        assert!(persistence.get_latest_session_id().unwrap().is_some());
 
         std::fs::remove_file(&meta).unwrap();
         std::fs::rename(&saved, &meta).unwrap();

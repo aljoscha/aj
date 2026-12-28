@@ -123,17 +123,17 @@ impl Fixture {
         let host = scripted_host(host_dir, scripted(vec![], 0, Duration::ZERO), handles, None);
         let session = if stored {
             use aj_session::{LogEntryKind, ProjectSessions};
-            // A JSONL session that has not been imported, so a resume of it
-            // would show in the store.
             let persistence = ProjectSessions::new(host_dir.path().join("sessions"));
             let message = aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
                 aj_models::types::UserMessage::text("stored"),
             ));
-            let (session, _) = aj_session::jsonl_session(&persistence, |log| {
-                let entry = LogEntryKind::Message { message };
-                log.append(aj_agent::events::AgentId::Main, entry).unwrap();
-            });
-            session
+            let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+            log.append(
+                aj_agent::events::AgentId::Main,
+                LogEntryKind::Message { message },
+            )
+            .unwrap();
+            log.session_id().to_owned()
         } else {
             host.create().await.unwrap()
         };
@@ -488,19 +488,11 @@ async fn credentials_http_and_gateway_refuse_unknown_fields_and_unknown_sessions
 #[tokio::test]
 async fn credentials_cold_and_locked_anchors_never_resume_or_repair_logs() {
     use aj_session::{ProjectSessions, SessionLock};
-    use std::io::Write;
     let fixture = Fixture::build(true).await;
     let session = &fixture.controls[0].1;
     let persistence = ProjectSessions::new(fixture._host_dir.path().join("sessions"));
-    let path = persistence.sessions_dir().join(format!("{session}.jsonl"));
-    // A recoverable partial tail makes an accidental resume/repair observable.
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(b"{\"partial\":")
-        .unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let stored = || serde_json::to_value(persistence.read_entries(session).unwrap()).unwrap();
+    let before = stored();
     for locked in [false, true] {
         let guard = locked.then(|| {
             SessionLock::try_acquire(&persistence, session, "external")
@@ -546,7 +538,7 @@ async fn credentials_cold_and_locked_anchors_never_resume_or_repair_logs() {
                     .unwrap(),
                 Outcome::Applied
             );
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(stored(), before);
             assert_eq!(SessionLock::is_held(&persistence, session).unwrap(), locked);
             assert!(!live().await);
         }

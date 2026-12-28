@@ -681,11 +681,11 @@ pub enum Command {
     Version,
     /// Import older JSONL sessions into the session store.
     ///
-    /// The JSONL files are kept. Once a session is imported, aj uses the
-    /// imported copy and no longer writes to the file.
+    /// AJ only lists and opens sessions in SQLite. Migration leaves the
+    /// source files and their sidecars unchanged.
     MigrateSession {
-        /// Session ID from `aj list-sessions`. The session must not be open
-        /// in a running aj. Importing a session a second time is safe.
+        /// Legacy filename without `.jsonl` in the current project's
+        /// session directory. Repeat migrations skip imported sessions.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         session_id: Option<String>,
         /// Import the sessions of every project under `~/.aj/sessions` and

@@ -123,6 +123,8 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         (output.status.success(), stdout)
     };
 
+    let (ok, before) = run(&["list-sessions"]);
+    assert!(ok && before.contains("No sessions found"), "{before}");
     let (ok, dry) = run(&["migrate-session", &id, "--dry-run"]);
     assert!(ok && dry.contains("would import into SQLite"), "{dry}");
     assert!(!database.exists());

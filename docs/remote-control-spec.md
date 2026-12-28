@@ -59,10 +59,8 @@ gateway fronting another gateway.
 
 ## 4. The session host
 
-The host opens and writes sessions in one SQLite database. A JSONL session
-that is not imported yet is listed by its ID and its file's modification
-time, and imported when it is first opened. Until then it has no preview
-and no label, and its prompts are in no prompt history. Session discovery
+The host opens and writes sessions in one SQLite database. Only explicit
+migration or import adds a JSONL file to the store. Session discovery
 and lookups are scoped to the host's project. Explicit all-project
 prompt-history queries read across projects. See
 [session storage](session-storage.md) for import rules, commit strength
@@ -971,7 +969,7 @@ work or recorded commands block deletion. A rival writer is 409 `locked`.
 A successful commit returns the confirmed preview. The host refreshes the
 directory and ends existing attachments with a session-wide `reset` for
 surviving sessions or an `unknown_session` error for a deleted session.
-Legacy JSONL files are untouched and may appear in the directory again.
+Legacy files remain untouched and do not appear in the directory.
 
 A branch owns the child runs spawned by its Main thread, not runs merely
 visible through history ancestry. Forks inherit no executable child work or
@@ -1150,9 +1148,7 @@ thread ID, so the client retains its requested namespaced session ID.
   answered from the store alone, on the branch an open would land on,
   whoever holds its lock. Such a read settles nothing: an interrupted turn
   shows its tool calls without results, and a sub-agent's run that was cut
-  short shows no end, until an open settles them. A session file that was
-  never imported is refused with 409 `unsupported`, because importing it
-  is an open's to do: attach to it first.
+  short shows no end, until an open settles them. An unimported file is not a session.
 - `GET /v1/sessions/{id}/info`: the session's aggregate facts, encoded as
   `SessionInfo` in `aj-wire`: identity, the project it is stored under, the
   host-local path of the database that stores it, timestamps, the summed size of the session's
@@ -1259,8 +1255,7 @@ thread ID, so the client retains its requested namespaced session ID.
   modification timestamps, tag, and archive bit, describing the whole
   session, not the addressed branch. The read opens no session. An id the
   host does not have, cannot read, or could never hold is left out rather than
-  refusing the batch. So is a JSONL session not yet imported, which has no
-  preview until it is opened. A gateway splits a batch by owning host, reads each host
+  refusing the batch. A gateway splits a batch by owning host, reads each host
   once, returns previews under the ids the client asked with, and names a host
   it could not read once in `incomplete` `[{host, message}]`, keeping the other
   hosts' rows. Owning hosts are read concurrently within one batch deadline,
@@ -1292,8 +1287,7 @@ None of this changes whether a host accepted a prompt.
   Text is the full trimmed prompt, joining user text blocks with newlines.
   Only top-level main-thread messages contribute, across all branches and
   archived sessions. Assistant, tool-result, sub-agent, and task-notification
-  content is excluded. A session that cannot be read is skipped. A JSONL
-  session not yet imported contributes nothing. History reads the requested
+  content is excluded. A session that cannot be read is skipped. History reads the requested
   projects from one SQLite snapshot, without enumerating legacy directories.
   `project` is the sessions-store workspace directory label in All scope and
   null in Workspace scope. `timestamp` is the entry's UTC timestamp,
@@ -1352,8 +1346,7 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
 - `last_activity`: the session's stored update timestamp, identical for live
   and cold rows. Commits that append entries update it. Opening, releasing,
   or switching the viewed branch without a commit does not. A draft uses
-  its creation time until its first commit. A JSONL session not yet imported
-  uses its file's modification time.
+  its creation time until its first commit.
 - `last_seq`: only on live rows. A thread row tracks its Main's own
   activity including owned agents. Activity in inherited transcripts does
   not advance it. A list-observed number is never a cursor (section 5.5).
@@ -1362,10 +1355,7 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   until its first durable action. Stored names belong to threads.
 - `archived`: user-set bit, display metadata with no lifecycle meaning:
   an archived session keeps its entries, its lock, and any turn it is
-  running. Stored on the session's SQLite row. For a JSONL session not yet
-  imported the bit is the existence of its sidecar
-  (`meta/<session id>.archived`), which the host reads and never writes: the
-  archive command opens the session, which imports it. Absent reads false.
+  running. Stored on the session's SQLite row. Absent reads false.
   Changed only by the archive command, deliberately with no create-time field.
 - `host`: which enrolled host the row belongs to, filled by a gateway
   and absent from a plain host's rows. Clients group by it and must not

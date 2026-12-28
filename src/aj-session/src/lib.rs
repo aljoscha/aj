@@ -82,7 +82,7 @@ pub use tag::{MAX_TAG_BYTES, TagError, normalize_tag};
 pub use tool_details::{compact_tool_details, resolve_tool_details};
 
 mod pending;
-pub use jsonl::{TailRepair, read_jsonl};
+pub use jsonl::read_jsonl;
 pub use legacy::{MigrationReport, MigrationResult, migrate_all_jsonl};
 pub use tasks::TaskRecord;
 pub use turn::TurnState;

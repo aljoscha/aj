@@ -176,10 +176,8 @@ fn write_sidecars(store: &ProjectSessions, id: &str) {
     std::fs::write(meta.join(format!("{id}.archived")), "").unwrap();
 }
 
-/// A JSONL file without entries is not imported. Its sidecars' label and
-/// archive marker are stored with the session once it has an entry.
 #[test]
-fn an_empty_jsonl_session_keeps_its_sidecar_labels_when_it_is_stored() {
+fn empty_legacy_files_and_sidecars_cannot_create_a_session() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     let id = "2024-01-01-00-00-00-000";
@@ -187,14 +185,12 @@ fn an_empty_jsonl_session_keeps_its_sidecar_labels_when_it_is_stored() {
     std::fs::write(store.sessions_dir().join(format!("{id}.jsonl")), "").unwrap();
     write_sidecars(&store, id);
 
-    let mut log = SessionLog::resume(&store, id).unwrap();
+    assert!(store.check_jsonl_migration(id).is_err());
+    assert!(store.migrate_jsonl(id).is_err());
+    assert!(SessionLog::resume(&store, id).is_err());
     assert!(!store.in_database(id).unwrap());
-    append(&mut log, "prompt");
-    drop(log);
-    // The database answers now, not the sidecars.
-    std::fs::remove_dir_all(store.sessions_dir().join("meta")).unwrap();
-    assert_eq!(store.read_tag(id).unwrap().as_deref(), Some("label"));
-    assert!(store.read_archived(id).unwrap());
+    assert_eq!(store.read_tag(id).unwrap(), None);
+    assert!(!store.read_archived(id).unwrap());
 }
 
 #[test]
@@ -215,6 +211,13 @@ fn migration_preserves_history_and_makes_sqlite_authoritative() {
     });
     write_sidecars(&store, &id);
     let source = std::fs::read(&path).unwrap();
+
+    assert!(store.list_sessions().unwrap().is_empty());
+    assert!(store.listing().unwrap().is_empty());
+    assert!(store.session_metadata(&id).unwrap().is_none());
+    assert!(store.export_jsonl(&id, &root.path().join("out")).is_err());
+    assert!(SessionLog::resume(&store, &id).is_err());
+    assert!(!store.in_database(&id).unwrap());
 
     assert_eq!(store.migrate_jsonl(&id).unwrap(), MigrationResult::Imported);
     assert!(store.in_database(&id).unwrap());
@@ -328,7 +331,9 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
     let root = tempfile::tempdir().unwrap();
     let (one, two) = (project(root.path(), "one"), project(root.path(), "two"));
     let (good_one, _) = legacy_session(&one, "one prompt");
-    let (good_two, _) = legacy_session(&two, "two prompt");
+    // A filename in another project is an independent migration source.
+    let (_, second) = legacy_session(&two, "two prompt");
+    std::fs::rename(second, two.sessions_dir().join(format!("{good_one}.jsonl"))).unwrap();
     std::fs::write(one.sessions_dir().join("broken.jsonl"), "not json\n").unwrap();
     let run = |dry_run| {
         let mut reports = Vec::new();
@@ -344,7 +349,7 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
         let mut reports = vec![
             ("one".to_owned(), "broken".to_owned(), None),
             ("one".to_owned(), good_one.clone(), Some(result)),
-            ("two".to_owned(), good_two.clone(), Some(result)),
+            ("two".to_owned(), good_one.clone(), Some(result)),
         ];
         reports.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         reports
@@ -1204,7 +1209,7 @@ fn a_session_compacted_long_ago(log: &mut SessionLog) -> Vec<(String, Vec<String
 }
 
 /// The model context read back from a store is the one the transcript
-/// defines, for every branch, also of a session resumed from its JSONL file.
+/// defines, for every branch, including after explicit JSONL migration.
 #[test]
 fn the_model_context_read_back_is_what_the_transcript_says() {
     let scenarios: [Scenario; 3] = [
@@ -1226,7 +1231,9 @@ fn the_model_context_read_back_is_what_the_transcript_says() {
             }
         };
         let id = if jsonl {
-            jsonl_session(&store, write).0
+            let (id, _) = jsonl_session(&store, write);
+            assert_eq!(store.migrate_jsonl(&id).unwrap(), MigrationResult::Imported);
+            id
         } else {
             let mut log = SessionLog::create(&store).unwrap();
             write(&mut log);
@@ -3451,15 +3458,19 @@ fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
     assert_eq!(threads(&target, &id), threads(&source, &id));
     let restored = SessionLog::resume(&target, &id).unwrap();
     assert!(waiting(&restored, AgentId::Main).is_empty());
-    let lazy = project(root.path(), "lazy");
-    std::fs::create_dir_all(lazy.sessions_dir()).unwrap();
-    std::fs::copy(&file, lazy.sessions_dir().join(format!("{id}.jsonl"))).unwrap();
-    drop(SessionLog::resume(&lazy, &id).unwrap());
+    let migrated = project(root.path(), "migrated");
+    std::fs::create_dir_all(migrated.sessions_dir()).unwrap();
+    std::fs::copy(&file, migrated.sessions_dir().join(format!("{id}.jsonl"))).unwrap();
+    assert!(SessionLog::resume(&migrated, &id).is_err());
+    assert_eq!(
+        migrated.migrate_jsonl(&id).unwrap(),
+        MigrationResult::Imported
+    );
     assert!(
-        lazy.in_database(&id).unwrap(),
+        migrated.in_database(&id).unwrap(),
         "explicit empty structure is not an unsaved draft"
     );
-    for store in [&target, &lazy] {
+    for store in [&target, &migrated] {
         let branches = store.branches(&id).unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].tag.as_deref(), Some("empty root"));
@@ -3580,7 +3591,7 @@ fn truncated_versioned_files_are_not_repaired_as_legacy_drafts() {
         std::fs::write(&file, &damaged).unwrap();
         assert!(target.import_jsonl(&file).is_err());
         assert!(
-            SessionLog::resume(&target, &id).is_err(),
+            target.migrate_jsonl(&id).is_err(),
             "damaged export became a draft: {damaged}"
         );
         assert!(!target.in_database(&id).unwrap());

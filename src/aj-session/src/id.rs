@@ -2,8 +2,7 @@
 //!
 //! A session id is a key in the database and a filename stem: it becomes
 //! `<sessions_dir>/locks/<id>.lock` for the advisory lock, and
-//! `<sessions_dir>/<id>.jsonl` when the store looks for a session file that
-//! was never imported. An id that arrives from outside this process must
+//! `<sessions_dir>/<id>.jsonl` during explicit migration. An id that arrives from outside this process must
 //! therefore be checked before it becomes a path, or a peer could name a file
 //! outside the store, and taking a lock would create the directories to go
 //! with it.
@@ -117,11 +116,19 @@ mod tests {
         std::fs::create_dir_all(&sessions).expect("the store");
         let persistence = ProjectSessions::new(sessions.clone());
 
-        // An empty log is a session, resumable, and a `stat` target. Both
-        // copies are empty, so the two ids below differ in nothing but whether
-        // the grammar admits them.
-        const CONTROL: &str = "2026-01-01-00-00-00-000";
-        std::fs::write(sessions.join(format!("{CONTROL}.jsonl")), b"").expect("a log in the store");
+        let mut log = SessionLog::create(&persistence).unwrap();
+        log.set_system_prompt("sys".into()).unwrap();
+        log.append(
+            aj_agent::events::AgentId::Main,
+            crate::LogEntryKind::Message {
+                message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+                    aj_models::types::UserMessage::text("hello"),
+                )),
+            },
+        )
+        .unwrap();
+        let control = log.session_id().to_string();
+        drop(log);
         std::fs::write(dir.path().join("escaped.jsonl"), b"").expect("a log outside the store");
         assert!(
             dir.path().join("escaped.jsonl").is_file(),
@@ -130,13 +137,13 @@ mod tests {
 
         assert!(
             persistence
-                .session_metadata(CONTROL)
+                .session_metadata(&control)
                 .expect("stat")
                 .is_some(),
         );
-        SessionLog::resume(&persistence, CONTROL).expect("the control log resumes");
+        SessionLog::resume(&persistence, &control).expect("the control log resumes");
         drop(
-            SessionLock::try_acquire(&persistence, CONTROL, "host-under-test")
+            SessionLock::try_acquire(&persistence, &control, "host-under-test")
                 .expect("acquire")
                 .expect("the control id locks"),
         );

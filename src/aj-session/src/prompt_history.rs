@@ -4,7 +4,7 @@
 //! user submitted in a project, so prompt-history search reads them and
 //! keeps no history of its own. One SQLite query reads main-thread user
 //! messages across the requested projects at one snapshot. A session file
-//! that was never imported yields no prompts until it is opened. A session that
+//! that was never imported yields no prompts. A session that
 //! cannot be read yields no prompts and does not end the scan.
 //!
 //! [`recent_history_streaming`] ranks prompts by their recorded timestamps for
@@ -314,7 +314,11 @@ mod tests {
             b"ignored intermediate store",
         )
         .unwrap();
-        assert_eq!(persistence.list_sessions().unwrap().len(), 3);
+        assert_eq!(
+            persistence.list_sessions().unwrap().len(),
+            2,
+            "only SQLite sessions are listed"
+        );
         assert!(persistence.in_database(newer).unwrap());
         assert!(project.join(format!("{newer}.jsonl")).exists());
 

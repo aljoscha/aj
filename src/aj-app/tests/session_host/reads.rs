@@ -185,9 +185,7 @@ async fn a_read_answers_alike_live_and_from_the_store() {
     harness.host.shutdown().await;
 }
 
-/// A session file that was never imported is not read: importing it is a
-/// write, which an open makes. The reads say so, and answer once the
-/// session was opened.
+/// Unimported files do not exist for any read operation.
 #[tokio::test]
 async fn a_read_does_not_import_a_session_file() {
     let mut harness = Harness::new(vec![finalized_text_message("on the record")]);
@@ -201,8 +199,10 @@ async fn a_read_does_not_import_a_session_file() {
 
     let revived = harness.revive(Vec::new());
     let refusal = answers(&revived.host, &session).await.expect_err("refused");
-    assert!(matches!(refusal, HostError::Unsupported(_)), "{refusal:?}");
-    assert!(refusal.to_string().contains("open it first"), "{refusal}");
+    assert!(
+        matches!(refusal, HostError::UnknownSession(_)),
+        "{refusal:?}"
+    );
     for refused in [
         revived.host.session_info(&session).await.is_err(),
         revived
@@ -214,8 +214,8 @@ async fn a_read_does_not_import_a_session_file() {
         assert!(refused);
     }
     assert!(!revived.persistence.in_database(&session).unwrap());
-    assert!(!live(&revived.host, &session).await);
-
+    assert!(summary(&revived.host, &session).await.is_none());
+    revived.persistence.migrate_jsonl(&session).unwrap();
     let _client = Client::attach(&revived.host, &session).await;
     assert!(revived.persistence.in_database(&session).unwrap());
     let answered = answers(&revived.host, &session).await.expect("the reads");

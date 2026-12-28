@@ -9396,43 +9396,6 @@ mod tests {
         ));
     }
 
-    /// Restores a path's permissions when it goes out of scope.
-    ///
-    /// A test that drops permission bits and restores them at the end leaves
-    /// the directory unsearchable if an assertion between the two panics, and
-    /// then the `TempDir` cannot be removed either. Ownership is the fix: the
-    /// restore rides on unwinding.
-    #[cfg(unix)]
-    struct PermissionGuard {
-        path: std::path::PathBuf,
-        restore: std::fs::Permissions,
-    }
-
-    #[cfg(unix)]
-    impl PermissionGuard {
-        /// Drop every permission bit on `path`, restoring on drop.
-        fn seal(path: &std::path::Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
-            let restore = std::fs::metadata(path)
-                .expect("stat before sealing")
-                .permissions();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))
-                .expect("drop the permission bits");
-            Self {
-                path: path.to_path_buf(),
-                restore,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PermissionGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.path, self.restore.clone());
-        }
-    }
-
     /// One listable session in `persistence`, returning its id.
     ///
     /// A fresh log writes nothing until its first append, so a store seeded
@@ -9442,20 +9405,6 @@ mod tests {
         let mut log = aj_session::SessionLog::create(persistence).expect("create");
         seed(&mut log);
         log.session_id().to_string()
-    }
-
-    /// [`seed_session`] as a JSONL file that has not been imported, whose
-    /// label and archive marker live in sidecars.
-    fn seed_jsonl_session(persistence: &ProjectSessions) -> String {
-        aj_session::jsonl_session(persistence, seed).0
-    }
-
-    /// Give a JSONL session that was never imported an archive marker, as
-    /// a build from before the database left one.
-    fn mark_archived(persistence: &ProjectSessions, id: &str) {
-        let meta = persistence.sessions_dir().join("meta");
-        std::fs::create_dir_all(&meta).expect("the sidecar directory");
-        std::fs::write(meta.join(format!("{id}.archived")), "").expect("the archive marker");
     }
 
     fn seed(log: &mut aj_session::SessionLog) {
@@ -10785,6 +10734,9 @@ mod tests {
             (start + (end - start) / 2, agent)
         };
         std::fs::write(&log_path, &bytes[..keep]).expect("truncate persisted log");
+        persistence
+            .migrate_jsonl(&session_id)
+            .expect("migrate torn legacy log");
 
         let mut resumed = resumed_world(&dir, "parallel-agents", &session_id).await;
 
@@ -11022,18 +10974,14 @@ mod tests {
     async fn bare_continue_opens_the_newest_unarchived_session_through_the_composed_build() {
         let dir = TempDir::new().expect("tempdir");
         let persistence = store_in(&dir);
-        let older = seed_jsonl_session(&persistence);
-        // Minted by hand rather than created, because ids come from the clock
-        // and two creates inside one test can collide.
-        let newer = "2999-01-01-00-00-00-000";
-        let log_path = |id: &str| persistence.sessions_dir().join(format!("{id}.jsonl"));
-        std::fs::copy(log_path(&older), log_path(newer)).expect("a younger session");
+        let older = seed_session(&persistence);
+        let newer = seed_session(&persistence);
         assert_eq!(
             listed_session_ids(&persistence),
             vec![newer.to_string(), older.clone()],
-            "the copied session is listable and outranks the older one",
+            "the newer session is listable and outranks the older one",
         );
-        mark_archived(&persistence, newer);
+        persistence.write_archived(&newer, true).unwrap();
         assert_eq!(
             persistence
                 .listing()
@@ -11099,54 +11047,23 @@ mod tests {
 
     /// A store that cannot be read fails the run rather than opening a fresh
     /// session, through the real composed build.
-    ///
-    /// This is the harm the strict archive read exists to prevent, and it is
-    /// the one outcome the policy test cannot pin: `build_world` could consume
-    /// the error instead of propagating it, and every success-path subject
-    /// would stay green while an unreadable store silently minted a new
-    /// session and left the user's work out of reach.
-    #[cfg(unix)]
     #[tokio::test]
     async fn bare_continue_fails_through_the_composed_build_when_the_store_cannot_be_read() {
         let dir = TempDir::new().expect("tempdir");
         let persistence = store_in(&dir);
-        let only = seed_jsonl_session(&persistence);
-        assert_eq!(
-            listed_session_ids(&persistence),
-            vec![only.clone()],
-            "the seeded session is listable before archiving",
-        );
-        mark_archived(&persistence, &only);
-        assert_eq!(
-            persistence
-                .listing()
-                .expect("the archive set")
-                .into_iter()
-                .filter(|row| row.archived)
-                .map(|row| row.metadata.session_id)
-                .collect::<Vec<_>>(),
-            vec![only.clone()],
-            "the intended archive bit is readable before sealing metadata",
-        );
-
-        let meta = dir.path().join("sessions").join("meta");
-        let _sealed = PermissionGuard::seal(&meta);
-        if std::fs::read_dir(&meta).is_ok() {
-            // Root ignores the read bit, so the failure this test is about
-            // cannot be produced. Skipping beats asserting something that
-            // cannot fail.
-            return;
-        }
-
+        let only = seed_session(&persistence);
+        let database = persistence.sqlite_path();
+        let hidden = dir.path().join("saved.sqlite3");
+        std::fs::rename(&database, &hidden).unwrap();
+        std::fs::create_dir(&database).unwrap();
         match world_from_argv(&dir, &["aj", "--scripted", "streaming-text", "continue"]).await {
             Err(_) => {
+                std::fs::remove_dir(&database).unwrap();
+                std::fs::rename(&hidden, &database).unwrap();
                 assert_eq!(
-                    persistence
-                        .list_sessions()
-                        .expect("the session records are still readable")
-                        .len(),
-                    1,
-                    "the refused run minted no session",
+                    listed_session_ids(&persistence),
+                    [only],
+                    "the refused run minted no session"
                 );
             }
             // Torn down before failing: a World that should not exist still

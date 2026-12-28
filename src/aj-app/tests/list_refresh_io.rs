@@ -49,8 +49,7 @@ const LOG_BYTES: usize = 16 * 1024;
 /// regression rather than on runtime or filesystem noise.
 const BUDGET: u64 = 16 * 1024;
 
-/// What composing a host over `COLD_LOGS` logs may read. Listing is a
-/// names-and-stats operation, so startup has the same byte budget as a refresh.
+/// Composing a host must not read old JSONL files, even when SQLite is absent.
 const STARTUP_BUDGET: u64 = BUDGET;
 
 /// This process's cumulative read bytes, `rchar` from `/proc/self/io`. Counts
@@ -134,11 +133,7 @@ fn setup(dir: &TempDir, persistence: &ProjectSessions) -> HostSetup {
 /// oracle is a process-wide counter and two tests would run concurrently.
 ///
 /// Composing a host enumerates its store, before the shell paints anything.
-/// That enumeration may not open a log: a row's stamp comes from the `stat`,
-/// and it carries no position at all. The failure this pins is not
-/// subtle in the wild, deriving each cold row's `last_seq` means parsing every
-/// log in the store, which on a real one is a multi-second, multi-gigabyte
-/// read before first paint.
+/// That enumeration must ignore old JSONL files entirely.
 ///
 /// Then a streaming turn with explicit listings throughout. Durable appends
 /// and working-state changes also wake the coalesced publisher. Those refreshes
@@ -164,9 +159,7 @@ async fn jsonl_directory_io() {
     let before = read_bytes();
     let host = SessionHost::new(setup).expect("host");
     let composed = read_bytes() - before;
-    // Asserted beside the bytes because a directory read and a `stat` transfer
-    // none: a startup that enumerated once per session, rather than once, would
-    // sit inside the budget below.
+    // The byte budget alone cannot catch repeated enumerations of an empty store.
     assert_eq!(
         host.store_listings(),
         1,
@@ -175,15 +168,7 @@ async fn jsonl_directory_io() {
     );
 
     let listed = host.sessions().await.expect("sessions").sessions;
-    assert_eq!(
-        listed.len(),
-        COLD_LOGS,
-        "the store's logs are all in the listing",
-    );
-    assert!(
-        listed.iter().all(|row| !row.live && row.last_seq.is_none()),
-        "and every one of them is a cold row with no position",
-    );
+    assert!(listed.is_empty(), "the host listed legacy files");
     assert!(
         composed < STARTUP_BUDGET,
         "composing a host over {COLD_LOGS} logs of {LOG_BYTES} bytes read \

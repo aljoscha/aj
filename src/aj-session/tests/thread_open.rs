@@ -102,29 +102,36 @@ fn old_export_names_follow_visible_session_tag_precedence() {
 }
 
 #[test]
-fn resolving_empty_legacy_draft_preserves_names_without_creating_a_thread() {
+fn resolving_a_legacy_file_requires_explicit_migration() {
     let root = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(root.path().join("sessions"));
     let meta = store.sessions_dir().join("meta");
     std::fs::create_dir_all(&meta).unwrap();
-    std::fs::write(store.sessions_dir().join(format!("{ID}.jsonl")), "").unwrap();
-    std::fs::write(meta.join(format!("{ID}.tag")), "draft name\n").unwrap();
-    let _lock = SessionLock::try_acquire(&store, ID, "test")
+    let (id, _) = aj_session::jsonl_session(&store, |log| {
+        log.append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text(
+                    "first durable action",
+                ))),
+            },
+        )
+        .unwrap();
+    });
+    std::fs::write(meta.join(format!("{id}.tag")), "stored name\n").unwrap();
+    {
+        let _lock = SessionLock::try_acquire(&store, &id, "test")
+            .unwrap()
+            .unwrap();
+        assert!(store.user_threads(&id).unwrap().is_none());
+        assert!(!store.in_database(&id).unwrap());
+    }
+    store.migrate_jsonl(&id).unwrap();
+    let _lock = SessionLock::try_acquire(&store, &id, "test")
         .unwrap()
         .unwrap();
-    assert_eq!(store.resolve_open(ID).unwrap(), None);
-    assert!(!store.in_database(ID).unwrap());
-    let mut log = SessionLog::resume(&store, ID).unwrap();
-    assert!(!store.in_database(ID).unwrap());
-    log.append(
-        AgentId::Main,
-        LogEntryKind::Message {
-            message: AgentMessage::wire(Message::User(UserMessage::text("first durable action"))),
-        },
-    )
-    .unwrap();
-    assert_eq!(store.read_tag(ID).unwrap().as_deref(), Some("draft name"));
-    assert!(store.resolve_open(ID).unwrap().is_some());
+    assert!(!store.user_threads(&id).unwrap().unwrap().is_empty());
+    assert_eq!(store.read_tag(&id).unwrap().as_deref(), Some("stored name"));
 }
 
 #[test]
@@ -146,7 +153,7 @@ fn resolving_stored_target_does_not_settle_its_open_turn() {
     let _lock = SessionLock::try_acquire(&store, &id, "test")
         .unwrap()
         .unwrap();
-    assert!(store.resolve_open(&id).unwrap().is_some());
+    assert!(!store.user_threads(&id).unwrap().unwrap().is_empty());
     assert!(store.branches(&id).unwrap()[0].has_open_turn);
     assert_eq!(
         serde_json::to_value(store.read_entries(&id).unwrap()).unwrap(),

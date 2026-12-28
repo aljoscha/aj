@@ -364,6 +364,7 @@ mod tests {
         let id = "test-session";
         fs::write(dir.path().join(format!("{id}.jsonl")), lines.join("\n")).expect("write fixture");
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
+        persistence.migrate_jsonl(id).expect("import fixture");
         let log = SessionLog::resume(&persistence, id).expect("resume fixture");
         (dir, log)
     }

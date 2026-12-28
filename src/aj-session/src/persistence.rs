@@ -5,20 +5,14 @@
 //! session without opening it, and hands [`crate::log::SessionLog`]
 //! its connection to the database.
 //!
-//! The sessions are the ones in the database, plus the session files that
-//! were never imported. Such a file is listed with its id, its modification
-//! time and whether it is archived, and nothing else is known of it until
-//! it is opened, which imports it (see [`crate::legacy`]). Everything else
-//! here answers for stored sessions only. No file of a session is read
-//! here.
+//! SQLite alone supplies session discovery and metadata.
 
 use aj_models::types::{Message, UserContent};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::legacy;
 use crate::log::{LogEntry, LogEntryKind, SessionError, ThreadKind};
 
 pub use crate::legacy::MigrationResult;
@@ -59,33 +53,10 @@ impl ProjectSessions {
         &self.project_id
     }
 
-    /// Explicitly discover sibling projects in this database and legacy root.
-    /// Missing legacy directories do not hide database-only projects. This
-    /// never opens SQLite files found inside individual project directories.
+    /// Projects in this database, including the current project.
     pub fn projects(&self) -> Result<Vec<Self>, SessionError> {
         let root = self.sessions_dir.parent().unwrap_or(&self.sessions_dir);
         let mut projects = BTreeMap::from([(self.project_id.clone(), self.clone())]);
-        let directories = match fs::read_dir(root) {
-            Ok(entries) => Some(entries),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        for entry in directories.into_iter().flatten() {
-            let entry = entry?;
-            if !entry.path().is_dir() || entry.path() == self.sessions_dir {
-                continue;
-            }
-            let name = entry.file_name().into_string().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "project directory name is not UTF-8",
-                )
-            })?;
-            projects.insert(
-                name.clone(),
-                Self::for_project(self.database_path.clone(), entry.path(), name),
-            );
-        }
         if let Some(store) = self.sqlite_reader()? {
             for project in store.project_ids()? {
                 // Catalog identities become legacy paths here, not at SQL query
@@ -365,8 +336,7 @@ impl ProjectSessions {
     /// lock, which is what orders two writers.
     ///
     /// A session the database does not hold is refused with
-    /// [`SessionError::NotStored`]. A JSONL session is imported when it is
-    /// opened, and its file and sidecars are never written. A session
+    /// [`SessionError::NotStored`]. A session
     /// that is not stored yet keeps its label with its log (see
     /// [`crate::SessionLog::set_tag`]).
     ///
@@ -394,126 +364,17 @@ impl ProjectSessions {
         Ok(self.sqlite_writer()?.set_archived(session_id, archived)?)
     }
 
-    /// Every per-session file under `dir` carrying `extension`, with the stat
-    /// it was found at.
-    ///
-    /// The sweep shape every per-session axis shares: one directory read plus
-    /// one `stat` per file found, never a `stat` per session in the store. A
-    /// directory that does not exist reads empty, which is what makes an axis
-    /// no session has used cost a single failed `read_dir`.
-    ///
-    /// Display semantics: a file whose stat fails for any reason is dropped,
-    /// because a listing that loses one row is still worth rendering. A caller
-    /// whose control flow turns on the answer starts from
-    /// [`Self::sidecar_candidates`] and judges each `stat` itself.
-    pub(crate) fn session_files(
-        &self,
-        dir: &Path,
-        extension: &str,
-    ) -> Result<Vec<(String, fs::Metadata)>, SessionError> {
-        let mut found = Vec::new();
-        for (session_id, path) in self.sidecar_candidates(dir, extension)? {
-            let Ok(metadata) = fs::metadata(&path) else {
-                // Vanished since the directory read, or unreadable; either
-                // way this axis would rather lose the row than the listing.
-                continue;
-            };
-            // A directory named like one of these files is not one, and
-            // offering it would cost a failed open at every enumeration for
-            // the life of the store: the read fails, so nothing is cached, so
-            // it is tried again next time.
-            if !metadata.is_file() {
-                continue;
-            }
-            found.push((session_id, metadata));
-        }
-        Ok(found)
-    }
-
-    /// Every path under `dir` that is named like a per-session `extension`
-    /// sidecar, with the session id its stem carries.
-    ///
-    /// One directory read and no `stat`: this is only the question of what a
-    /// name claims to be, which is the half both the display sweep and the
-    /// strict sweep agree on. What a caller does about a file that will not
-    /// stat is the half they differ on, so it is left to them.
-    pub(crate) fn sidecar_candidates(
-        &self,
-        dir: &Path,
-        extension: &str,
-    ) -> Result<Vec<(String, PathBuf)>, SessionError> {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-        };
-        let mut found = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some(extension) {
-                continue;
-            }
-            let Some(session_id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !crate::id::is_valid_session_id(session_id) {
-                continue;
-            }
-            found.push((session_id.to_string(), path));
-        }
-        Ok(found)
-    }
-
-    /// Every session of the project, latest first. A stored session comes
-    /// with the facts that fingerprint it. A session file that was never
-    /// imported comes with its modification time only (see
-    /// [`SessionMetadata::last_seq`]). No entry of a session is read.
+    /// Stored sessions, newest first. Reads no entries.
     pub fn list_sessions(&self) -> Result<Vec<SessionMetadata>, SessionError> {
-        let (mut sessions, stored) = self.files_and_stored()?;
-        sessions.extend(stored.into_iter().map(|session| session.metadata));
+        let mut sessions: Vec<_> = self.listing()?.into_iter().map(|s| s.metadata).collect();
         sessions.sort_by(|left, right| newest_session_first(&left.session_id, &right.session_id));
         Ok(sessions)
     }
 
-    /// Every session of the project with its label and archived bit, in no
-    /// particular order. No entry of a session is read.
-    ///
-    /// The stored sessions come from one query, so no row mixes two states
-    /// of its session and the rows together are one state of the database.
-    /// A session file that was never imported has no label, and is archived
-    /// when a marker beside it says so.
-    ///
-    /// A store that cannot be read is an error, the markers included: a
-    /// caller keeps what it knew rather than taking a part for the whole.
+    /// Session metadata, labels and archive state from one database snapshot.
     pub fn listing(&self) -> Result<Vec<SessionListing>, SessionError> {
-        let (files, mut sessions) = self.files_and_stored()?;
-        // The markers say something about unimported files only, so a
-        // project without any does not read their directory.
-        let marked: HashSet<String> = if files.is_empty() {
-            HashSet::new()
-        } else {
-            legacy::archived(self)?.into_iter().collect()
-        };
-        sessions.extend(files.into_iter().map(|metadata| SessionListing {
-            archived: marked.contains(&metadata.session_id),
-            tag: None,
-            metadata,
-        }));
-        Ok(sessions)
-    }
-
-    /// The session files the database does not hold, and the sessions it
-    /// holds.
-    ///
-    /// The files are listed before the database is read. An import that
-    /// commits in between is then a stored session whose file is left out.
-    /// The other order would list it as a file that was never imported.
-    fn files_and_stored(
-        &self,
-    ) -> Result<(Vec<SessionMetadata>, Vec<SessionListing>), SessionError> {
-        let mut files = legacy::sessions(self)?;
         let Some(store) = self.sqlite_reader()? else {
-            return Ok((files, Vec::new()));
+            return Ok(Vec::new());
         };
         let stored: Vec<SessionListing> = store
             .list_sessions()?
@@ -524,22 +385,10 @@ impl ProjectSessions {
                 archived: annotations.archived,
             })
             .collect();
-        let imported: HashSet<&str> = stored
-            .iter()
-            .map(|session| session.metadata.session_id.as_str())
-            .collect();
-        files.retain(|m| !imported.contains(m.session_id.as_str()));
-        Ok((files, stored))
+        Ok(stored)
     }
 
-    /// The row [`Self::list_sessions`] has for one session, `Ok(None)` when
-    /// the store holds no session under that id.
-    ///
-    /// The single-id form of [`Self::list_sessions`], for the membership
-    /// question a lookup asks. It costs one query, and one `stat` when the
-    /// database does not hold the session, which is what keeps "is this id
-    /// one of mine" off the size of the store.
-    ///
+    /// Look up one session without enumerating the store.
     /// An id the grammar rejects answers `Ok(None)` without touching the
     /// filesystem: it cannot name a session in this store, and turning it
     /// into a path is exactly what must not happen (see [`crate::id`]).
@@ -560,7 +409,7 @@ impl ProjectSessions {
         {
             return Ok(Some(SessionMetadata::new(m.id, m.updated_at, m.last_seq)));
         }
-        legacy::metadata(self, session_id)
+        Ok(None)
     }
 
     /// Get the latest session ID, if any exist.
@@ -581,12 +430,11 @@ impl ProjectSessions {
             .into_iter()
             .filter(|session| !session.archived)
             .map(|session| session.metadata.session_id)
-            .max())
+            .min_by(|a, b| newest_session_first(a, b)))
     }
 
     /// The preview of a stored session, read without loading or locking it.
-    /// `Ok(None)` when the database does not hold the session: a session
-    /// file that was never imported has no preview until it is opened. A
+    /// `Ok(None)` when the database does not hold the session. A
     /// sticky `cancel` drops an interrupted read, which is `Ok(None)` too,
     /// rather than returning partial counts.
     pub fn session_preview(
@@ -644,8 +492,7 @@ impl ProjectSessions {
 #[derive(Clone, Debug)]
 pub struct SessionListing {
     pub metadata: SessionMetadata,
-    /// `None` when the session has no label, and for a session file that
-    /// was never imported.
+    /// `None` when the session has no label.
     pub tag: Option<String>,
     pub archived: bool,
 }
@@ -737,17 +584,12 @@ impl Drop for Reader {
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
     pub session_id: String,
-    /// When a stored session last changed. For a session file that was
-    /// never imported, the file's modification time.
+    /// When the stored session last changed.
     pub modified_at: DateTime<Utc>,
     /// Aggregate of the surviving Main clocks, not a cursor. Paired with
     /// `modified_at` this fingerprints the session for callers caching
     /// values derived from it.
-    ///
-    /// `None` for a session file that was never imported. Its id and
-    /// `modified_at` are all that is known of it: it has no preview, size
-    /// or label, and its prompts are in no history, until it is opened.
-    pub last_seq: Option<u64>,
+    pub last_seq: u64,
 }
 
 impl SessionMetadata {
@@ -756,23 +598,8 @@ impl SessionMetadata {
         Self {
             session_id,
             modified_at,
-            last_seq: Some(last_seq),
+            last_seq,
         }
-    }
-
-    /// The row of a session file that was never imported.
-    pub(crate) fn unimported(session_id: String, modified_at: DateTime<Utc>) -> Self {
-        Self {
-            session_id,
-            modified_at,
-            last_seq: None,
-        }
-    }
-
-    /// Whether the database holds the session. A session that it does not
-    /// hold is imported when it is opened.
-    pub fn is_stored(&self) -> bool {
-        self.last_seq.is_some()
     }
 
     /// The modification time, formatted for the `list-sessions` output.
@@ -932,7 +759,6 @@ fn first_user_text(content: &[UserContent]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::log::test_support::message_entry;
-    use std::fs::File;
 
     use crate::GoalRecord;
     use crate::jsonl::ARCHIVED_SIDECAR;
@@ -1036,15 +862,10 @@ mod tests {
         );
     }
 
-    /// A session file that was never imported is a row with its id and the
-    /// file's modification time. Nothing else is read from it or its
-    /// sidecars, except whether it is archived, and nothing is written.
-    /// Opening it makes it a stored session with everything the file and
-    /// sidecars held.
     #[test]
-    fn an_unimported_session_is_a_thin_row_until_it_is_opened() {
+    fn only_explicit_migration_exposes_legacy_files_and_annotations() {
         let (dir, persistence) = fixture();
-        let (id, path) = legacy_session(&persistence, "hello", "hi");
+        let (id, _) = legacy_session(&persistence, "hello", "hi");
         let meta = dir.path().join("meta");
         std::fs::create_dir_all(&meta).expect("meta");
         std::fs::write(meta.join(format!("{id}.tag")), "fix-auth\n").expect("label");
@@ -1069,29 +890,25 @@ mod tests {
         let before = files();
         assert_eq!(before.len(), 3, "the session file and its two sidecars");
 
-        let rows = persistence.list_sessions().expect("list");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].session_id, id);
-        assert_eq!(rows[0].last_seq, None);
-        assert!(!rows[0].is_stored());
-        let modified: DateTime<Utc> = std::fs::metadata(&path)
-            .and_then(|file| file.modified())
-            .expect("the file's modification time")
-            .into();
-        assert_eq!(rows[0].modified_at, modified);
-
+        assert!(persistence.list_sessions().unwrap().is_empty());
+        assert!(persistence.listing().unwrap().is_empty());
+        assert!(persistence.session_metadata(&id).unwrap().is_none());
         assert!(
             persistence
                 .session_preview(&id, &|| false)
-                .expect("ask for a preview")
+                .unwrap()
                 .is_none()
         );
-        assert_eq!(persistence.read_tag(&id).expect("tag"), None);
-        let listed = persistence.listing().expect("listing");
-        assert_eq!(listed.len(), 1);
-        assert!(!listed[0].metadata.is_stored());
-        assert_eq!(listed[0].tag, None, "the label sidecar is not read");
-        assert!(listed[0].archived, "the marker is");
+        assert!(persistence.get_latest_session_id().unwrap().is_none());
+        assert!(persistence.user_threads(&id).unwrap().is_none());
+        assert!(matches!(
+            SessionLog::resume(&persistence, &id),
+            Err(SessionError::NotStored(_))
+        ));
+        assert!(matches!(
+            persistence.export_jsonl(&id, &dir.path().join("exported")),
+            Err(SessionError::NotStored(_))
+        ));
         let mut history = Vec::new();
         crate::prompt_history::recent_history_streaming(
             &persistence,
@@ -1112,24 +929,30 @@ mod tests {
         ] {
             let error = refused.expect_err("a write to a session that is not stored");
             assert!(matches!(&error, SessionError::NotStored(named) if *named == id));
-            assert!(error.to_string().contains("open it first"), "{error}");
         }
         assert!(!persistence.sqlite_path().exists(), "nothing was stored");
-        let exported = persistence
-            .export_jsonl(&id, &dir.path().join("exported"))
-            .expect("export the session from its file");
         assert_eq!(
-            serde_json::to_value(crate::read_jsonl(&exported).expect("read the export")).unwrap(),
-            serde_json::to_value(crate::read_jsonl(&path).expect("read the source")).unwrap(),
+            persistence.check_jsonl_migration(&id).unwrap(),
+            MigrationResult::WouldImport
         );
-
+        assert_eq!(
+            persistence.migrate_jsonl(&id).unwrap(),
+            MigrationResult::Imported
+        );
+        assert_eq!(
+            persistence.migrate_jsonl(&id).unwrap(),
+            MigrationResult::AlreadyImported
+        );
+        assert_eq!(
+            persistence.check_jsonl_migration(&id).unwrap(),
+            MigrationResult::AlreadyImported
+        );
         let log = SessionLog::resume(&persistence, &id).expect("open the session");
         drop(log);
         assert_eq!(files(), before, "the files are never written");
 
         let rows = persistence.list_sessions().expect("list");
         assert_eq!(rows.len(), 1, "the file is not a second session");
-        assert!(rows[0].is_stored());
         let preview = preview_of(&persistence, &id);
         assert_eq!(preview.first_user_message.as_deref(), Some("hello"));
         assert_eq!(preview.message_count, 2);
@@ -1137,7 +960,6 @@ mod tests {
         assert!(preview.archived);
         let listed = persistence.listing().expect("listing");
         assert_eq!(listed.len(), 1, "the file is not a second row");
-        assert!(listed[0].metadata.is_stored());
         assert_eq!(listed[0].tag.as_deref(), Some("fix-auth"));
         assert!(listed[0].archived);
         crate::prompt_history::recent_history_streaming(
@@ -1239,60 +1061,6 @@ mod tests {
         );
     }
 
-    /// Enumerating the archived session files is one directory read that
-    /// opens no file, and a store with nothing archived does not even have
-    /// the directory. A stray in `meta/` is not the bit, and neither is a
-    /// directory named like a sidecar, which the import does not read as
-    /// archived either.
-    #[test]
-    fn enumerating_archived_finds_the_sidecars_that_exist() {
-        let (dir, persistence) = fixture();
-        assert!(
-            persistence
-                .listing()
-                .expect("enumerate")
-                .iter()
-                .all(|row| !row.archived),
-            "an unarchived store has no meta directory and nothing archived",
-        );
-
-        for id in ["2024-01-01-00-00-00", "2024-01-02-00-00-00"] {
-            legacy_file(&persistence, id);
-        }
-        let meta = dir.path().join("meta");
-        std::fs::create_dir_all(&meta).expect("meta");
-        std::fs::write(meta.join("notes.txt"), "not a sidecar").expect("write");
-        std::fs::write(meta.join("with slash.archived"), "invalid id").expect("write");
-        std::fs::create_dir_all(meta.join("2024-01-01-00-00-00.archived")).expect("a directory");
-
-        assert!(
-            persistence
-                .listing()
-                .expect("enumerate")
-                .iter()
-                .all(|row| !row.archived),
-            "none of those is an archived session",
-        );
-        mark_archived(&persistence, "2024-01-02-00-00-00");
-        mark_archived(&persistence, "2024-01-03-00-00-00");
-        let found = persistence
-            .listing()
-            .expect("enumerate")
-            .into_iter()
-            .filter(|row| row.archived)
-            .map(|row| row.metadata.session_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            found.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["2024-01-02-00-00-00"],
-            "a marker without its session file is not a session",
-        );
-    }
-
-    /// A listing never shows a row that mixes two states of its session.
-    /// An import commits a session's entries, label and archived bit in
-    /// one transaction, so while imports run every row is either the file
-    /// as it was, with no label, or the whole stored session.
     #[test]
     fn a_listing_row_is_one_state_of_its_session() {
         let (dir, persistence) = fixture();
@@ -1307,17 +1075,12 @@ mod tests {
             })
             .collect();
         let whole = |listed: &[SessionListing]| {
-            assert_eq!(listed.len(), ids.len(), "every session is one row");
             for session in listed {
-                let stored = session.metadata.is_stored();
-                assert_eq!(
-                    (session.tag.as_deref(), session.archived),
-                    (stored.then_some("fix-auth"), true),
-                    "{} is stored: {stored}",
-                    session.metadata.session_id,
-                );
+                assert!(ids.contains(&session.metadata.session_id));
+                assert_eq!(session.tag.as_deref(), Some("fix-auth"));
+                assert!(session.archived);
             }
-            listed.iter().all(|session| session.metadata.is_stored())
+            listed.len() == ids.len()
         };
         assert!(!whole(&persistence.listing().expect("listing")));
 
@@ -1342,14 +1105,6 @@ mod tests {
         std::fs::write(meta.join(format!("{id}.{ARCHIVED_SIDECAR}")), "").expect("mark");
     }
 
-    /// Make `id` a JSONL session that has not been imported, so its label
-    /// and archive marker live in sidecars.
-    fn legacy_file(persistence: &ProjectSessions, id: &str) {
-        std::fs::write(crate::legacy::session_path(persistence, id), "")
-            .expect("write the session file");
-    }
-
-    /// A JSONL session holding one exchange. Returns its id and path.
     fn legacy_session(persistence: &ProjectSessions, u: &str, a: &str) -> (String, PathBuf) {
         crate::log::test_support::jsonl_session(persistence, |log| {
             append_user_then_assistant(log, u, a)
@@ -1588,9 +1343,6 @@ mod tests {
         assert_eq!(listed, vec![real]);
     }
 
-    /// The single-id membership primitive: one `stat`, and nothing at all for
-    /// an id the grammar rejects.
-    ///
     /// The traversal case puts a real, readable log where the id points, so
     /// the refusal has to come from the grammar rather than from the file not
     /// being there.
@@ -1602,12 +1354,13 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let (session_id, _) = legacy_session(&persistence, "hello", "hi");
 
+        assert!(persistence.session_metadata(&session_id).unwrap().is_none());
+        persistence.migrate_jsonl(&session_id).unwrap();
         let metadata = persistence
             .session_metadata(&session_id)
             .expect("the stat succeeded")
             .expect("the log is there");
         assert_eq!(metadata.session_id, session_id);
-        assert!(!metadata.is_stored());
 
         assert!(
             persistence
@@ -1636,43 +1389,6 @@ mod tests {
         }
     }
 
-    /// Restores a path's permissions when it goes out of scope.
-    ///
-    /// A test that drops permission bits and restores them at the end leaves
-    /// the directory unsearchable if an assertion between the two panics, and
-    /// then the `TempDir` cannot be removed either. Ownership is the fix: the
-    /// restore rides on unwinding.
-    #[cfg(unix)]
-    struct PermissionGuard {
-        path: PathBuf,
-        restore: fs::Permissions,
-    }
-
-    #[cfg(unix)]
-    impl PermissionGuard {
-        /// Drop every permission bit on `path`, restoring on drop.
-        fn seal(path: &Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
-            let restore = fs::metadata(path)
-                .expect("stat before sealing")
-                .permissions();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o000))
-                .expect("drop the permission bits");
-            Self {
-                path: path.to_path_buf(),
-                restore,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PermissionGuard {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.path, self.restore.clone());
-        }
-    }
-
     /// The default pick passes over an archived session, and archiving is not
     /// closing: the row still lists, and only the pick filters. Bare `aj connect` already reads its peer's rows this way, and
     /// this is the local analogue.
@@ -1681,24 +1397,16 @@ mod tests {
         let (_dir, persistence) = fixture();
         let (older, _) = legacy_session(&persistence, "older", "hi");
 
-        // The younger log is written by hand rather than minted: ids come from
-        // the clock, so two creates inside one test can collide, and the
-        // enumeration orders by id. A file has to exist for the id to list,
-        // and a fresh log writes nothing until its first append.
+        persistence.migrate_jsonl(&older).unwrap();
         let newer = "2999-01-01-00-00-00-000";
-        std::fs::copy(
-            persistence.sessions_dir().join(format!("{older}.jsonl")),
-            persistence.sessions_dir().join(format!("{newer}.jsonl")),
-        )
-        .expect("write a younger log");
-
+        stored_session(&persistence, newer);
         assert_eq!(
             persistence.get_latest_session_id().expect("pick"),
             Some(newer.to_string()),
             "the younger session is the default pick",
         );
 
-        mark_archived(&persistence, newer);
+        persistence.write_archived(newer, true).unwrap();
         assert_eq!(
             persistence.get_latest_session_id().expect("pick"),
             Some(older.clone()),
@@ -1710,7 +1418,7 @@ mod tests {
             "and the listing still lists both, because only the pick filters",
         );
 
-        mark_archived(&persistence, &older);
+        persistence.write_archived(&older, true).unwrap();
         assert_eq!(
             persistence.get_latest_session_id().expect("pick"),
             None,
@@ -1718,100 +1426,6 @@ mod tests {
         );
     }
 
-    /// An archive set that cannot be read is not an empty archive set.
-    ///
-    /// The unnamed pick is control flow, so a lost archived bit does not
-    /// degrade the answer, it inverts it: the session the store was told to
-    /// put away is exactly the one handed back. A listing may show its rows
-    /// without the bit and still be worth showing. This branch may not.
-    #[cfg(unix)]
-    #[test]
-    fn the_default_pick_raises_when_the_archive_set_cannot_be_read() {
-        let (_dir, persistence) = fixture();
-        let (older, _) = legacy_session(&persistence, "older", "hi");
-        let newer = "2999-01-01-00-00-00-000";
-        std::fs::copy(
-            persistence.sessions_dir().join(format!("{older}.jsonl")),
-            persistence.sessions_dir().join(format!("{newer}.jsonl")),
-        )
-        .expect("write a younger log");
-        mark_archived(&persistence, newer);
-
-        let meta = crate::jsonl::Directory(persistence.sessions_dir()).meta_dir();
-        let pick = {
-            let _sealed = PermissionGuard::seal(&meta);
-            if fs::read_dir(&meta).is_ok() {
-                // Root ignores the read bit, so the failure this test is about
-                // cannot be produced. Skipping beats asserting something that
-                // cannot fail.
-                return;
-            }
-            persistence.get_latest_session_id()
-        };
-
-        assert!(
-            pick.is_err(),
-            "an unreadable archive set must raise rather than hand back {newer}: {pick:?}",
-        );
-
-        assert_eq!(
-            persistence.get_latest_session_id().expect("pick"),
-            Some(older),
-            "and the pick is answerable again once the set can be read",
-        );
-    }
-
-    /// A sidecar the store cannot stat is not a sidecar that is gone.
-    ///
-    /// The directory read succeeding is not the whole answer: the archived bit
-    /// is one `stat` per sidecar, and a permission denial or an I/O error
-    /// there loses exactly the bit that decides which session the user gets.
-    /// Only `NotFound` means the sidecar vanished between the read and the
-    /// stat, which is a session unarchived as of this read.
-    #[cfg(unix)]
-    #[test]
-    fn the_default_pick_raises_when_one_sidecar_cannot_be_stat_ed() {
-        let (_dir, persistence) = fixture();
-        let (older, _) = legacy_session(&persistence, "older", "hi");
-        let newer = "2999-01-01-00-00-00-000";
-        std::fs::copy(
-            persistence.sessions_dir().join(format!("{older}.jsonl")),
-            persistence.sessions_dir().join(format!("{newer}.jsonl")),
-        )
-        .expect("write a younger log");
-        mark_archived(&persistence, newer);
-
-        // The sidecar is replaced by a symlink into a directory that cannot be
-        // searched, so `meta/` still reads and only this entry's stat fails.
-        // A dangling symlink would be NotFound, which is the case that
-        // legitimately means "gone".
-        let sidecar = crate::jsonl::Directory(persistence.sessions_dir())
-            .meta_dir()
-            .join(format!("{newer}.{ARCHIVED_SIDECAR}"));
-        let vault = persistence.sessions_dir().join("vault");
-        std::fs::create_dir(&vault).expect("vault");
-        let hidden = vault.join("target");
-        std::fs::write(&hidden, b"").expect("target");
-        std::fs::remove_file(&sidecar).expect("drop the real sidecar");
-        std::os::unix::fs::symlink(&hidden, &sidecar).expect("symlink the sidecar");
-        let _sealed = PermissionGuard::seal(&vault);
-        if fs::metadata(&sidecar).is_ok() {
-            // Root ignores the search bit, so the failure this test is about
-            // cannot be produced. Skipping beats asserting something that
-            // cannot fail.
-            return;
-        }
-
-        let pick = persistence.get_latest_session_id();
-        assert!(
-            pick.is_err(),
-            "a sidecar that cannot be stat-ed must raise rather than read as unarchived: {pick:?}",
-        );
-    }
-
-    /// Listing is a names-and-stats operation. A validly named `.jsonl` is a
-    /// session regardless of its contents, while unrelated files and
-    /// directories remain outside the store.
     #[test]
     fn listing_does_not_parse_session_contents() {
         let (_dir, persistence) = fixture();
@@ -1835,44 +1449,13 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            vec![session_id.clone(), "2000-01-01-00-00-00-000".to_string()],
-            "both session files are listed, latest first",
+            vec![session_id],
+            "only the stored session is listed",
         );
     }
 
     /// Listing never opens a log, which is what the host's directory build
     /// depends on: an unreadable log is still a session.
-    #[cfg(unix)]
-    #[test]
-    fn listing_opens_no_log() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (_dir, persistence) = fixture();
-        let (session_id, path) = legacy_session(&persistence, "hello", "hi");
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-            .expect("drop the read bit");
-        if File::open(&path).is_ok() {
-            // Root ignores the permission bits, so there is nothing to prove
-            // here. Skipping beats asserting something that cannot fail.
-            return;
-        }
-
-        let listed: Vec<String> = persistence
-            .list_sessions()
-            .expect("list")
-            .into_iter()
-            .map(|metadata| metadata.session_id)
-            .collect();
-        assert_eq!(
-            listed,
-            vec![session_id.clone()],
-            "a log nothing can open is still listed, so nothing opened it",
-        );
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .expect("restore the read bit");
-    }
-
     /// A preview carries the label its session's sidecar holds, and only that
     /// session's.
     #[test]

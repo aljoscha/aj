@@ -1230,8 +1230,7 @@ mod preview_tests {
         let _lock = SessionLock::try_acquire(&persistence, &id, "other-writer")
             .expect("lock")
             .expect("not held");
-        // An empty JSONL file left in the store is a session too. It is
-        // not imported, so it is listed and has no preview.
+        // Legacy files are invisible to host and client.
         let empty = persistence
             .sessions_dir()
             .join("2000-01-01-00-00-00-000.jsonl");
@@ -1247,7 +1246,7 @@ mod preview_tests {
             .expect("server");
         let client = RemoteClient::new(&server.url()).expect("client");
         let before = host.sessions().await.expect("directory");
-        assert_eq!(before.sessions.len(), 2);
+        assert_eq!(before.sessions.len(), 1);
         assert!(before.sessions.iter().all(|row| !row.live));
         assert!(SessionLock::is_held(&persistence, &id).expect("rival holds the session"));
         let ids: Vec<String> = before.sessions.iter().map(|row| row.id.clone()).collect();

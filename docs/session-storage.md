@@ -13,15 +13,10 @@ timestamps nor UUID order determine conversation history.
 
 ## JSONL import and export
 
-JSONL is the import and export format. A JSONL session under
-`~/.aj/sessions/` that is not imported yet is listed with its ID and the
-file's modification time, and nothing else. It has no preview, size or label,
-it is not searched, and its prompts are in no prompt history. Its
-info, history and environment are refused until it is opened. Export can read
-it without importing it into the project store. An
-archive marker beside it still hides it. Opening it imports it in one transaction,
-with the label and archive marker of its sidecars. From then on the database
-is the session.
+Only sessions in SQLite appear in listings and can be resumed or exported.
+An old JSONL file in `~/.aj/sessions/` is a migration source, not a session.
+Use `aj migrate-session --all --dry-run` to check every project before
+migrating. Migration leaves the files and their sidecars untouched.
 
 Outside explicit exports, AJ never writes a session file or its sidecars.
 Thread labels and session/thread archive markers live in the database.
@@ -38,14 +33,18 @@ aj export-session SESSION_ID exported/
 aj import-session exported/SESSION_ID.jsonl
 ```
 
-`migrate-session` refuses a session a running host holds. `--all` continues
-past failures and exits nonzero if there was one.
+`migrate-session` takes the session lock, then checks the project and
+filename stem against stored session IDs. A match means already imported.
+It does not compare contents or replace the stored session if the file
+changed. The same stem in another project is independent. A renamed file is
+a new source. Dry runs use the same check without claiming a lock.
+`--all` continues past failures and exits nonzero if there was one.
 
-A legacy resume or migration keeps a final line without its newline when it is a complete
-entry and drops it when it is not, and a resume says so. Of a duplicated
-entry ID the first is kept. A malformed line, a parent link that names no
-earlier entry or an unreadable sidecar refuses the import. `import-session`
-also refuses an interrupted final line and an ID the project already uses.
+Migration accepts a complete final entry without a newline and ignores an
+incomplete final entry. For duplicate entry IDs it keeps the first. A
+malformed line, a parent link that names no earlier entry or an unreadable
+sidecar refuses the import. `import-session` also refuses an interrupted
+final line and an ID the project already uses.
 
 Export writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
@@ -72,8 +71,7 @@ destination. Invalid or unsupported new-format files fail atomically, without
 falling back to legacy thread reconstruction. Plain entry JSONL files with
 optional `meta/ID.tag` and `meta/ID.archived` sidecars still import. The legacy
 and versioned formats both require a Main thread. Sub-agent-only histories
-are refused without storing the session. A genuinely empty legacy draft is
-still left unstored when opened. The legacy
+are refused without storing the session. An empty entry-only file has nothing to import. The legacy
 tag becomes original Main's tag. Older versioned files may contain
 `annotations.tag`: it becomes the original thread's tag, taking precedence
 over a conflicting hidden thread name. Without it, that thread keeps its
@@ -210,8 +208,8 @@ with the thread, so it holds across hosts and belongs to the branch.
 
 Archive hides a thread. Delete removes its continuation. Deleting a session
 or its last thread removes the whole session from SQLite. Neither operation
-touches JSONL files or their sidecars. An old file can therefore show up
-again and be imported on open. Move or remove it separately if necessary.
+touches JSONL files or their sidecars. Only an explicit import or migration
+can bring that history back.
 
 Deletion previews count threads, entries and child transcripts that will
 disappear. Confirmation names the same target and revision. The host holds
@@ -316,9 +314,8 @@ An attach, a prompt and every other command open the session.
 A host keeps the list of its project's sessions in memory. It reads the list
 from the store when it starts, when a client asks for it, and when a client
 opens a stream that carries it. That is one query for the stored sessions,
-with their labels and archive markers, plus the names of the session files
-that were never imported. A change another process made shows at the next of
-those reads.
+with their labels and archive markers. A change another process made shows
+at the next of those reads.
 
 A session has no selected execution branch. A runtime store handle is bound
 to one Main thread and never moves. Clients select the branch they display
