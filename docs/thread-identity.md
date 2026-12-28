@@ -26,3 +26,7 @@ conversation. Users can still group related conversations in a session.
 6. **CLI addressing.** `aj continue <id>` and `aj connect <url> <id>` accept
    a user thread ID directly. Keep session IDs as a convenience that opens
    the first surviving user thread. Remove the separate `--thread` selector.
+7. **Project scope.** Resolve explicit local thread IDs and check suffix
+   ambiguity across the store. Keep listings and implicit continuation
+   project-scoped. Finding a thread does not by itself establish which
+   directory is safe to run it in.
