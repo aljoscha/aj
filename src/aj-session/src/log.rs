@@ -2033,6 +2033,7 @@ pub struct SessionLog {
     first: Option<First>,
     /// The shared session database.
     path: PathBuf,
+    working_directory: PathBuf,
     project_id: String,
     /// The session's write connection.
     store: SharedStore,
@@ -2787,13 +2788,19 @@ impl SessionLog {
             failure_signals: Vec::new(),
             held: SharedHeld::default(),
         };
-        Ok(Self::open(persistence, writer))
+        let directory = persistence.default_directory()?;
+        crate::sqlite::check_directory(&directory)?;
+        Ok(Self::open(persistence, writer, directory))
     }
 
     /// A log of the session `writer` is for, which writes through it and
     /// knows no thread yet. It holds a draft when the writer's main agent
     /// has no thread.
-    fn open(persistence: &crate::persistence::ProjectSessions, writer: StoreHandle) -> Self {
+    fn open(
+        persistence: &crate::persistence::ProjectSessions,
+        writer: StoreHandle,
+        working_directory: PathBuf,
+    ) -> Self {
         let draft = writer.held().main.is_none().then(Draft::default);
         Self {
             timeline: writer
@@ -2810,6 +2817,7 @@ impl SessionLog {
             store: Arc::new(std::sync::Mutex::new(writer)),
             path: persistence.sqlite_path(),
             project_id: persistence.project_id().to_owned(),
+            working_directory,
             draft,
             #[cfg(any(test, feature = "test-support"))]
             sqlite_commit_fault: false,
@@ -2817,6 +2825,38 @@ impl SessionLog {
             committed: Vec::new(),
             committed_at: None,
         }
+    }
+
+    pub fn working_directory(&self) -> &std::path::Path {
+        &self.working_directory
+    }
+
+    fn restore_directory(
+        store: &crate::sqlite::SqliteStore,
+        session: &str,
+        thread: ThreadId,
+        default: &std::path::Path,
+    ) -> Result<PathBuf, SessionError> {
+        if let Some(path) = store.thread_directory(session, thread)? {
+            crate::sqlite::check_directory(&path)?;
+            Ok(path)
+        } else {
+            crate::sqlite::check_directory(default)?;
+            store.adopt_directory(session, thread, default)?;
+            Ok(default.to_path_buf())
+        }
+    }
+
+    /// Materialize a sibling for execution. Never use this for a cold read.
+    pub fn thread_working_directory(&self, thread: ThreadId) -> Result<PathBuf, SessionError> {
+        self.branch_index(thread)?;
+        let writer = self.store.lock().expect("SQLite mutex poisoned");
+        Self::restore_directory(
+            writer.writable()?,
+            &self.session_id,
+            thread,
+            &self.working_directory,
+        )
     }
 
     fn mint_session_id(
@@ -2889,6 +2929,12 @@ impl SessionLog {
             }
         };
         let main = selected.and_then(|thread| threads.get(thread)?.id);
+        let directory = match main {
+            Some(id) => {
+                Self::restore_directory(&store, session_id, id, &persistence.default_directory()?)?
+            }
+            None => persistence.default_directory()?,
+        };
         let turn = match main {
             Some(thread_id) => store.turn(session_id, thread_id)?,
             None => crate::TurnState::Idle,
@@ -2907,7 +2953,7 @@ impl SessionLog {
             failure_signals: Vec::new(),
             held: Arc::new(std::sync::Mutex::new(held)),
         };
-        let mut log = Self::open(persistence, writer);
+        let mut log = Self::open(persistence, writer, directory);
         log.threads = threads;
         log.count = metadata.last_seq;
         log.first = first;
@@ -3382,7 +3428,7 @@ impl SessionLog {
         };
         let created = match draft {
             Some(draft) => {
-                let thread = write.root()?;
+                let thread = write.root_in(&self.working_directory)?;
                 let entries: Vec<&LogEntry> = draft.entries.iter().map(Arc::as_ref).collect();
                 Some((thread, write.append(thread, &entries)?))
             }

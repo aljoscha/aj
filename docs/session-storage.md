@@ -112,6 +112,17 @@ JSONL session that is not imported yet is not in it.
 The schema version is counted in `PRAGMA user_version`. The first process to
 open the database applies the migrations it lacks.
 
+Schema 015 stores the working directory on each user thread. A new root
+records its directory with its first durable action. Forks inherit the
+directory of the user thread they continue. Sub-agents run in the directory
+of their owning user thread. Resuming a thread whose directory is missing
+fails before starting an agent. Older threads adopt the local directory on
+first resume in their project. A read does not set it.
+
+The directory is local execution state. Export omits it and import sets the
+destination directory for every user thread. Absolute paths in historical
+messages and frozen prompts remain unchanged.
+
 Run only one AJ process during the identity upgrade. Stop other hosts first.
 Schema 014 stores all UUID keys as standard 16-byte blobs. It rewrites
 entry links within each conversation, including compaction references,

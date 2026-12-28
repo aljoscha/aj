@@ -703,6 +703,21 @@ pub struct AgentParts {
 /// Skill-discovery diagnostics ride on the returned `env`. The caller
 /// decides how to surface them.
 pub fn agent_parts(config: &Config, run: &RunConfigSnapshot) -> AgentParts {
+    let env = AgentEnv::new(SYSTEM_PROMPT, &config.disabled_skills);
+    parts_with_env(config, run, env)
+}
+
+/// Session runtimes always use the selected user thread's directory.
+pub(crate) fn agent_parts_in(
+    config: &Config,
+    run: &RunConfigSnapshot,
+    working_directory: PathBuf,
+) -> AgentParts {
+    let env = AgentEnv::new_in(working_directory, SYSTEM_PROMPT, &config.disabled_skills);
+    parts_with_env(config, run, env)
+}
+
+fn parts_with_env(config: &Config, run: &RunConfigSnapshot, env: AgentEnv) -> AgentParts {
     let mut tools = builtin_tools_for_model(
         &builtin_tool_options(config, run.tasks_dir.as_deref()),
         &config.disabled_tools,
@@ -710,7 +725,6 @@ pub fn agent_parts(config: &Config, run: &RunConfigSnapshot) -> AgentParts {
     );
     crate::oracle::configure_tool(&mut tools, config, run);
     let include_skills = tools.iter().any(|tool| tool.name == "read_file");
-    let env = AgentEnv::new(SYSTEM_PROMPT, &config.disabled_skills);
     AgentParts {
         tools,
         env,
@@ -1469,6 +1483,74 @@ mod tests {
             run.main.model_key,
             ("openai".to_string(), "gpt-5.5".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn resumed_threads_discover_their_own_directory_not_the_launch_directory() {
+        use crate::session::{SessionCore, SessionEntry, SessionSpec};
+        use aj_agent::message::AgentMessage;
+        use aj_models::types::{Message, UserMessage};
+
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("original");
+        let skill = project.join(".aj/skills/project-only/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\ndescription: Project skill.\n---\n").unwrap();
+        let instructions = project.join("AGENTS.md");
+        std::fs::write(&instructions, "Local instructions").unwrap();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let mut log =
+            SessionLog::create(&store.clone().with_working_directory(project.clone())).unwrap();
+        let message = || LogEntryKind::Message {
+            message: AgentMessage::wire(Message::User(UserMessage::text("hello"))),
+        };
+        let at = log.append(AgentId::Main, message()).unwrap().id;
+        let fork = log.fork_branch(&at, vec![message()], None).unwrap();
+        let session_id = log.session_id().to_owned();
+        drop(log);
+
+        let config = Config::default();
+        let (run, _) = build_initial_run_config(
+            &Args::parse_from(["aj", "--scripted", "streaming-text"]),
+            &config,
+            &empty_auth(&dir),
+            None,
+            None,
+            Arc::new(ModelRegistry::load(None)),
+        )
+        .unwrap();
+        let launch = store.with_working_directory(dir.path().to_path_buf());
+        let (main, _) = SessionCore::build(
+            &config,
+            run.clone(),
+            &launch,
+            &SessionSpec::Resume {
+                session_id,
+                entry: SessionEntry::Startup,
+            },
+            None,
+        )
+        .unwrap();
+        let sibling = SessionCore::build_branch(
+            &config,
+            run,
+            Arc::clone(&main.log),
+            main.journal.branch(fork).await.unwrap(),
+            main.sub_agent_ids.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        for core in [&main, &sibling] {
+            assert_eq!(core.env.working_directory, project);
+            assert!(
+                core.env
+                    .context_files
+                    .iter()
+                    .any(|file| file.path == instructions)
+            );
+            assert!(core.env.skills.iter().any(|found| found.path == skill));
+        }
     }
 
     #[test]

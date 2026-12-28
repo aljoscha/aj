@@ -905,6 +905,7 @@ fn task_migration_preserves_running_commands_and_allocated_numbers() {
         project_id: "p".into(),
         timeline: Timeline::default(),
         read_only: false,
+        destination: None,
     };
     let name = store.list_sessions().unwrap().remove(0).0.id;
     let threads = store.user_threads(&name).unwrap().unwrap();
@@ -944,6 +945,7 @@ fn pending_migration_keeps_queue_order_and_thread_ownership() {
         project_id: "p".into(),
         timeline: Timeline::default(),
         read_only: false,
+        destination: None,
     };
     let name = store.list_sessions().unwrap().remove(0).0.id;
     let threads = store.user_threads(&name).unwrap().unwrap();
@@ -1978,6 +1980,7 @@ fn released_migrations_keep_their_fingerprints() {
         ("012-thread-uuid", 1941798511),
         ("013-session-uuid", 648966443),
         ("014-binary-identities", 115470263),
+        ("015-thread-directory", 2008694803),
     ];
     let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
         .map(|applied| {

@@ -36,7 +36,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::recovery::{Recovered, RecoveredSubAgent};
 use crate::session_setup::{
-    AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts,
+    AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts_in,
     build_agent, freeze_system_prompt, prepare_log, restore_model_settings,
 };
 
@@ -405,9 +405,10 @@ impl SessionCore {
             tools,
             env,
             include_skills,
-        } = agent_parts(
+        } = agent_parts_in(
             config,
             &run_config.lock().expect("run config mutex poisoned"),
+            log.working_directory().to_path_buf(),
         );
 
         // Freeze the system prompt (fresh log) or reuse the persisted
@@ -543,10 +544,17 @@ impl SessionCore {
         sub_agent_ids: aj_agent::SubAgentIds,
         restore: Option<&RestoreContext>,
     ) -> Result<Self> {
+        let thread = journal.id().expect("a bound journal has a stored thread");
+        let (session_id, working_directory) = {
+            let log = log.lock().await;
+            (
+                log.session_id().to_owned(),
+                log.thread_working_directory(thread)?,
+            )
+        };
         let mut recovered = journal
             .record_with(|log| crate::recovery::recover(log))
             .await?;
-        let session_id = log.lock().await.session_id().to_owned();
         let recorded_prompt = journal.lock().await.system_prompt()?;
         let run_config = Arc::new(StdMutex::new(run_config));
         run_config
@@ -564,7 +572,6 @@ impl SessionCore {
                 &run_config.lock().expect("run config mutex poisoned"),
             ),
         };
-        let thread = journal.id().expect("a bound branch has a stored thread");
         run_config
             .lock()
             .expect("run config mutex poisoned")
@@ -573,9 +580,10 @@ impl SessionCore {
             tools,
             env,
             include_skills,
-        } = agent_parts(
+        } = agent_parts_in(
             config,
             &run_config.lock().expect("run config mutex poisoned"),
+            working_directory,
         );
         // A legacy history can lack a frozen prompt. Assemble one for
         // this runtime without appending to the imported history.

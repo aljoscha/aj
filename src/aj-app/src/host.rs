@@ -843,6 +843,7 @@ impl SessionHost {
             live_capacity,
             list_coalesce,
         } = setup;
+        let persistence = persistence.with_working_directory(working_directory.clone());
         let host_id = resolve_host_id(persistence.sessions_dir())?;
         // A startup fact like the id. Derived per hello instead, it could
         // answer two clients differently when the environment moves under a

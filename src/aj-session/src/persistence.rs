@@ -25,6 +25,7 @@ pub struct ProjectSessions {
     sessions_dir: PathBuf,
     database_path: PathBuf,
     project_id: String,
+    working_directory: Option<PathBuf>,
 }
 
 impl ProjectSessions {
@@ -46,7 +47,34 @@ impl ProjectSessions {
             sessions_dir,
             database_path,
             project_id,
+            working_directory: None,
         }
+    }
+
+    /// The local directory for new conversations, explicit imports and the
+    /// first resume of a pre-upgrade user thread in this project.
+    pub fn with_working_directory(mut self, directory: PathBuf) -> Self {
+        self.working_directory = Some(directory);
+        self
+    }
+
+    pub(crate) fn default_directory(&self) -> Result<PathBuf, SessionError> {
+        Ok(match &self.working_directory {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()?,
+        })
+    }
+
+    /// Read the recorded directory without opening or adopting the thread.
+    pub fn thread_directory(
+        &self,
+        session: &str,
+        thread: crate::ThreadId,
+    ) -> Result<Option<PathBuf>, SessionError> {
+        let store = self
+            .sqlite_reader()?
+            .ok_or_else(|| SessionError::NotStored(session.into()))?;
+        Ok(store.thread_directory(session, thread)?)
     }
 
     pub fn project_id(&self) -> &str {
@@ -100,10 +128,10 @@ impl ProjectSessions {
     }
 
     pub(crate) fn sqlite_writer(&self) -> Result<crate::sqlite::SqliteStore, SessionError> {
-        Ok(crate::sqlite::SqliteStore::open_project(
-            &self.database_path,
-            &self.project_id,
-        )?)
+        let mut store =
+            crate::sqlite::SqliteStore::open_project(&self.database_path, &self.project_id)?;
+        store.destination = self.working_directory.clone();
+        Ok(store)
     }
 
     /// A connection to an existing database for queries, `None` when there

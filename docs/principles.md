@@ -18,7 +18,7 @@ flight, or when it is one client's view.
 | A background command, before it starts | Live output of a running tool |
 | The end of a task, until its agent is told | Spinners, timers, running counts |
 | A goal and its status | Which thread, overlay or view a client shows |
-| Settings, account and environment of a thread | A new session or fork, and settings chosen for it, before its first durable action |
+| Working directory, settings, account and environment of a thread | A new session or fork, and settings chosen for it, before its first durable action |
 | A sub-agent's thread | The running state of work that lives in the host |
 | Whether a turn is open | |
 | Labels and archive markers | |
@@ -78,6 +78,10 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
    A user thread and its sub-agents share one durable order. Independent forks
    have no durable order relative to one another. A client cursor belongs
    to one live epoch.
+
+   The user thread owns its working directory. A fork inherits it. An import
+   takes the local destination directory. A missing directory stops execution
+   rather than sending work to a different project.
 
 9. **One host per session.** Several hosts may share the store.
 

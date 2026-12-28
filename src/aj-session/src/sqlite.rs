@@ -24,7 +24,8 @@
 
 mod binary;
 mod timeline;
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 pub(crate) use timeline::Timeline;
@@ -150,6 +151,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("012-thread-uuid", include_str!("sqlite/012.sql")),
     ("013-session-uuid", include_str!("sqlite/013.sql")),
     ("014-binary-identities", include_str!("sqlite/014.sql")),
+    ("015-thread-directory", include_str!("sqlite/015.sql")),
 ];
 
 // Only running commands still have records. Seed every existing Main
@@ -605,6 +607,7 @@ pub struct SqliteStore {
     connection: Connection,
     project_id: String,
     read_only: bool,
+    pub(crate) destination: Option<PathBuf>,
 }
 
 impl SqliteStore {
@@ -620,6 +623,7 @@ impl SqliteStore {
             project_id: project_id.into(),
             timeline: Timeline::default(),
             read_only: false,
+            destination: None,
         })
     }
 
@@ -662,6 +666,7 @@ impl SqliteStore {
             project_id: project_id.to_owned(),
             timeline: Timeline::default(),
             read_only: false,
+            destination: None,
         })
     }
 
@@ -696,6 +701,7 @@ impl SqliteStore {
             project_id: project_id.to_owned(),
             timeline: Timeline::default(),
             read_only: true,
+            destination: None,
         })
     }
 
@@ -822,6 +828,47 @@ impl SqliteStore {
         Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE entry_id=?1 UNION ALL SELECT 1 FROM pending WHERE id=?1)",[id],|row| row.get(0))?)
     }
 
+    pub(crate) fn thread_directory(
+        &self,
+        session: &str,
+        thread: ThreadId,
+    ) -> Result<Option<PathBuf>, SqliteError> {
+        let path: Option<Vec<u8>> = self.connection.query_row(
+            "SELECT working_directory FROM threads WHERE id=?1 AND kind='main'
+             AND session=?2 AND session IN (SELECT id FROM sessions WHERE project=?3)",
+            params![thread, key(session)?, self.project_id],
+            |r| r.get(0),
+        )?;
+        Ok(path.map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))))
+    }
+
+    /// Record a legacy directory under the caller's session writer lock.
+    pub(crate) fn adopt_directory(
+        &self,
+        session: &str,
+        thread: ThreadId,
+        path: &Path,
+    ) -> Result<(), SqliteError> {
+        let (tx, id) = self.write(session)?;
+        let changed=tx.execute("UPDATE threads SET working_directory=?1 WHERE id=?2 AND session=?3 AND kind='main' AND working_directory IS NULL",params![path.as_os_str().as_bytes(),thread,id])?;
+        if changed != 1 {
+            return Err(SqliteError::Invalid(
+                "thread directory changed during resume".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn import_directory(&self) -> Result<PathBuf, SqliteError> {
+        let path = match &self.destination {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()?,
+        };
+        check_directory(&path)?;
+        Ok(path)
+    }
+
     fn begin_import(
         &mut self,
         id: &str,
@@ -862,6 +909,7 @@ impl SqliteStore {
         updated_at: DateTime<Utc>,
         legacy_source: Option<&str>,
     ) -> Result<(), SqliteError> {
+        let directory = self.import_directory()?;
         let tx = self.begin_import(
             id,
             data.header.annotations.archived,
@@ -947,6 +995,10 @@ impl SqliteStore {
             }
         }
 
+        tx.execute(
+            "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
+            params![directory.as_os_str().as_bytes(), session],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -969,6 +1021,7 @@ impl SqliteStore {
     ) -> Result<(), SqliteError> {
         validate_tag(annotations.tag.as_deref())?;
         let stored = serialize(entries)?;
+        let directory = self.import_directory()?;
         let tx = self.begin_import(session_id, annotations.archived, updated_at, legacy_source)?;
         let session = key(session_id)?;
         import_entries(&tx, session, session_id, entries, &stored, updated_at)?;
@@ -992,6 +1045,10 @@ impl SqliteStore {
         tx.execute(
             "UPDATE threads SET label = ?2 WHERE id = (SELECT id FROM threads WHERE session = ?1 AND kind = 'main' ORDER BY ordinal LIMIT 1)",
             params![session, annotations.tag],
+        )?;
+        tx.execute(
+            "UPDATE threads SET working_directory=?1 WHERE session=?2 AND kind='main'",
+            params![directory.as_os_str().as_bytes(), session],
         )?;
         tx.commit()?;
         Ok(())
@@ -2699,6 +2756,16 @@ fn insert_pending(
     Ok(Some(saved))
 }
 
+pub(crate) fn check_directory(path: &Path) -> Result<(), SqliteError> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(SqliteError::Invalid(format!(
+            "working directory unavailable: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn canonical_uuid(value: &str) -> Option<Uuid> {
     Uuid::try_parse(value).ok().filter(|id| {
         id.get_version() == Some(uuid::Version::SortRand)
@@ -2902,11 +2969,17 @@ impl Write<'_> {
 
     /// Create a main thread that continues from no entry: the first
     /// thread of a session. It holds no entry yet.
+    #[cfg(test)]
     pub(crate) fn root(&self) -> Result<ThreadId, SqliteError> {
+        self.root_in(&std::env::current_dir()?)
+    }
+
+    pub(crate) fn root_in(&self, path: &Path) -> Result<ThreadId, SqliteError> {
+        check_directory(path)?;
         let id = ThreadId::now_v7();
         self.tx.execute(
-            "INSERT INTO threads (id, ordinal, session, kind, last_seq, label) VALUES (?3, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?1), ?1, 'main', 0, ?2)",
-            params![self.session, self.initial_tag,id],
+            "INSERT INTO threads (id, ordinal, session, kind, last_seq, label, working_directory) VALUES (?3, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?1), ?1, 'main', 0, ?2, ?4)",
+            params![self.session, self.initial_tag,id,path.as_os_str().as_bytes()],
         )?;
         self.changes.borrow_mut().threads.push((id, None));
         Ok(id)
@@ -2955,8 +3028,8 @@ impl Write<'_> {
         let started = self
             .tx
             .prepare_cached(
-                "INSERT INTO threads (id, ordinal, session, kind, agent, parent, forked_at, last_seq)
-                 SELECT ?6, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?3), t.session, ?1, ?2, e.thread, e.seq, 0 FROM entries e JOIN threads t ON t.id=e.thread
+                "INSERT INTO threads (id, ordinal, session, kind, agent, parent, forked_at, last_seq, working_directory)
+                 SELECT ?6, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?3), t.session, ?1, ?2, e.thread, e.seq, 0, CASE WHEN ?1='main' THEN t.working_directory END FROM entries e JOIN threads t ON t.id=e.thread
                  WHERE t.session = ?3 AND e.seq = ?4 AND e.thread = ?5",
             )?
             .execute(params![kind, agent, self.session, integer(local)?, thread,id])?;

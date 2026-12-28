@@ -106,6 +106,16 @@ impl AgentEnv {
     /// skills are discovered but marked disabled.
     pub fn new(builtin_system_prompt: &str, disabled_skills: &[String]) -> Self {
         let working_directory = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::new_in(working_directory, builtin_system_prompt, disabled_skills)
+    }
+
+    /// Discover a thread's project context and skills without changing the
+    /// process working directory. Home and date still come from the host.
+    pub fn new_in(
+        working_directory: PathBuf,
+        builtin_system_prompt: &str,
+        disabled_skills: &[String],
+    ) -> Self {
         let home = home_dir();
         let today_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
         Self::discover_at(

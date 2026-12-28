@@ -3932,3 +3932,80 @@ fn bulk_branch_directory_projects_tags_and_owned_open_turns_without_recovery() {
         .unwrap();
     assert!(!store.branches(&id).unwrap()[0].has_open_turn);
 }
+
+#[test]
+fn execution_directory_follows_a_thread_but_not_its_export() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original-checkout");
+    let destination = root.path().join("destination-checkout");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let source = project(root.path(), "p").with_working_directory(original.clone());
+    let mut log = SessionLog::create(&source).unwrap();
+    let id = log.session_id().to_owned();
+    let at = append(&mut log, "hello");
+    let main = log.current_branch_id().unwrap();
+    drop(log);
+    let reopened = source.clone().with_working_directory(destination.clone());
+    let mut log = SessionLog::resume(&reopened, &id).unwrap();
+    assert_eq!(log.working_directory(), original);
+    let fork = log
+        .fork_branch(&at, vec![message("on the fork")], None)
+        .unwrap();
+    drop(log);
+    for thread in [main, fork] {
+        assert_eq!(
+            reopened.thread_directory(&id, thread).unwrap(),
+            Some(original.clone())
+        );
+    }
+    let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("original-checkout")
+    );
+    let target =
+        project(&root.path().join("other"), "p").with_working_directory(destination.clone());
+    assert_eq!(target.import_jsonl(&file).unwrap(), id);
+    for thread in [main, fork] {
+        assert_eq!(
+            target.thread_directory(&id, thread).unwrap(),
+            Some(destination.clone())
+        );
+    }
+    std::fs::remove_dir(&original).unwrap();
+    let Err(error) = SessionLog::resume_branch(&reopened, &id, fork) else {
+        panic!("missing directory silently redirected work")
+    };
+    assert!(error.to_string().contains("original-checkout"), "{error}");
+    assert_eq!(
+        reopened.thread_directory(&id, fork).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
+fn legacy_directory_is_adopted_on_resume_not_on_read() {
+    let root = tempfile::tempdir().unwrap();
+    let store = project(root.path(), "project").with_working_directory(root.path().to_owned());
+    let mut log = SessionLog::create(&store).unwrap();
+    let id = log.session_id().to_owned();
+    append(&mut log, "hello");
+    let thread = log.current_branch_id().unwrap();
+    drop(log);
+    rusqlite::Connection::open(store.sqlite_path())
+        .unwrap()
+        .execute(
+            "UPDATE threads SET working_directory=NULL WHERE id=?1",
+            [thread],
+        )
+        .unwrap();
+    assert!(store.session_preview(&id, &|| false).unwrap().is_some());
+    assert!(store.thread_directory(&id, thread).unwrap().is_none());
+    drop(SessionLog::resume(&store, &id).unwrap());
+    assert_eq!(
+        store.thread_directory(&id, thread).unwrap().as_deref(),
+        Some(root.path())
+    );
+}
