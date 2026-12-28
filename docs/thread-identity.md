@@ -39,3 +39,8 @@ conversation. Users can still group related conversations in a session.
    metadata. Assign the destination working directory to every imported user
    thread. Paths in conversation history remain part of the history and do
    not determine where a thread runs.
+10. **Host scope.** A host serves all projects in its AJ store, including
+    over remote connections. Its startup directory is the default for new
+    conversations. Each running thread uses its own working directory for
+    tools, project configuration and skill discovery. Project filters narrow
+    what clients see by default, not what they can access.
