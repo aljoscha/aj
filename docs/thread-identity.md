@@ -30,3 +30,8 @@ conversation. Users can still group related conversations in a session.
    ambiguity across the store. Keep listings and implicit continuation
    project-scoped. Finding a thread does not by itself establish which
    directory is safe to run it in.
+8. **Working directory.** Each new user thread records its working directory.
+   Forks inherit it. Explicit continuation restores it, even from another
+   project. If the directory is missing, report the error rather than running
+   elsewhere. A legacy thread without a recorded directory must first resume
+   in its project. Record its working directory then.
