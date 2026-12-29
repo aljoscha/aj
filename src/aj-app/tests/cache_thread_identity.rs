@@ -138,7 +138,7 @@ async fn probe(override_key: Option<&str>) {
 
     let (h, mut requests) = host(&dir, override_key);
     let mut stream = attach(&h, &session, Some(main.thread)).await;
-    h.thread_command(&main, prompt()).await.unwrap();
+    h.thread_command(main.thread, prompt()).await.unwrap();
     let request = next(&mut requests).await;
     check(
         &request,
@@ -167,11 +167,11 @@ async fn probe(override_key: Option<&str>) {
         matches!(f, Frame::State { working: false, .. })
     })
     .await;
-    let handles = h.thread_local_handles(&main).await.unwrap();
+    let handles = h.thread_local_handles(main.thread).await.unwrap();
     let at = handles.journal.lock().await.head().unwrap().clone();
     let fork = h
         .fork(
-            &main,
+            main.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes: Default::default(),
@@ -204,7 +204,7 @@ async fn probe(override_key: Option<&str>) {
 
     let (h, mut requests) = host(&dir, override_key);
     let mut stream = attach(&h, &session, Some(fork.thread)).await;
-    h.thread_command(&fork, prompt()).await.unwrap();
+    h.thread_command(fork.thread, prompt()).await.unwrap();
     let request = next(&mut requests).await;
     check(
         &request,
@@ -238,15 +238,7 @@ async fn probe(override_key: Option<&str>) {
     );
     // Commands must name a thread once a fork exists. This must use the
     // runtime already materialized by the session-only attach above.
-    h.thread_command(
-        &ThreadAddress {
-            session: session.clone(),
-            thread: selected,
-        },
-        prompt(),
-    )
-    .await
-    .unwrap();
+    h.thread_command(selected, prompt()).await.unwrap();
     let request = next(&mut requests).await;
     let expected = &main_key;
     check(

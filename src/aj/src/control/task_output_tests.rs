@@ -154,14 +154,7 @@ async fn sibling_task_numbers_never_redirect_reads_or_kills() {
                 None,
             )
             .unwrap();
-        let other = host
-            .thread_local_handles(&aj_wire::ThreadAddress {
-                session: session.clone(),
-                thread: fork,
-            })
-            .await
-            .unwrap()
-            .task_registry;
+        let other = host.thread_local_handles(fork).await.unwrap().task_registry;
         let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
             .await
             .unwrap();

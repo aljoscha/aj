@@ -26,13 +26,13 @@ async fn inherited_controls_are_refused(h: &Harness, address: &ThreadAddress) {
             axis: SettingsAxis::Thinking(Some(aj_models::ThinkingConfig::High)),
         }),
     ] {
-        let result = h.host.thread_command(address, action).await;
+        let result = h.host.thread_command(address.thread, action).await;
         assert!(
             matches!(result, Err(HostError::Conflict { .. })),
             "{result:?}"
         );
     }
-    let handles = h.host.thread_local_handles(address).await.unwrap();
+    let handles = h.host.thread_local_handles(address.thread).await.unwrap();
     assert!(handles.registry.ids().is_empty());
     let history = Client::attach_branch(&h.host, address).await;
     // History retains the spawn even though runtime ownership does not.
@@ -124,7 +124,7 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
     );
     active
         .host
-        .thread_command(&source, Command::Continue)
+        .thread_command(source.thread, Command::Continue)
         .await
         .unwrap();
     let child = next(&mut requests).await;
@@ -151,7 +151,7 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
     assert!(
         active
             .host
-            .thread_command(&source, Command::Continue)
+            .thread_command(source.thread, Command::Continue)
             .await
             .is_err()
     );

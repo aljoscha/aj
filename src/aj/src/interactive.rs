@@ -367,7 +367,7 @@ async fn build_world(
     let stream = open_stream(&control, &mut directory).await?;
     let host = control.host().expect("a local run holds the host");
     let handles = match directory.focused_address() {
-        Some(address) => host.thread_local_handles(&address).await?,
+        Some(address) => host.thread_local_handles(address.thread).await?,
         None => host.local_handles(&session).await?,
     };
     let env = handles.env.clone();
@@ -1865,7 +1865,7 @@ async fn refresh_local_handles(world: &mut World) -> Result<(), ControlError> {
         return Ok(());
     };
     let handles = match world.directory.focused_address() {
-        Some(address) => host.thread_local_handles(&address).await?,
+        Some(address) => host.thread_local_handles(address.thread).await?,
         None => host.local_handles(world.session()).await?,
     };
     world.working_directory = handles.env.working_directory.clone();
@@ -23874,14 +23874,14 @@ mod tests {
                 "accepted thread consumes its draft"
             );
             let address = world.directory.focused_address().unwrap();
-            let fork_handles = host.thread_local_handles(&address).await.unwrap();
+            let fork_handles = host.thread_local_handles(address.thread).await.unwrap();
             let applied = fork_handles.run_config.lock().unwrap().settings();
             assert_eq!(applied.model_id, preview.model.unwrap().name);
             assert_eq!(Some(applied.thinking), preview.thinking);
             assert_eq!(Some(applied.speed), preview.speed);
             assert_eq!(Some(applied.verbosity), preview.verbosity);
             assert_eq!(
-                host.thread_environment(&address).await.unwrap(),
+                host.thread_environment(address.thread).await.unwrap(),
                 expected_env
             );
             {
@@ -32377,7 +32377,11 @@ mod tests {
             "the source runtime was changed by the fork",
         );
         let target = world.directory.focused_address().unwrap();
-        let handles = world.host().thread_local_handles(&target).await.unwrap();
+        let handles = world
+            .host()
+            .thread_local_handles(target.thread)
+            .await
+            .unwrap();
         // Observe the queue and transcript under the same lock. Delivery
         // moves the prompt from one to the other in one commit.
         let guard = handles.journal.lock().await;
@@ -35287,7 +35291,7 @@ mod tests {
         entry: &str,
     ) -> Vec<String> {
         let handles = host
-            .thread_local_handles(address)
+            .thread_local_handles(address.thread)
             .await
             .expect("the host holds the session live");
         let log = handles.log.lock().await;
@@ -35442,7 +35446,7 @@ mod tests {
         let address = world.directory.focused_address().unwrap();
         let moved = remote
             .host
-            .thread_local_handles(&address)
+            .thread_local_handles(address.thread)
             .await
             .unwrap()
             .journal

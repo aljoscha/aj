@@ -360,7 +360,7 @@ async fn a_sub_agent_stays_promptable_on_its_owner_after_an_independent_fork() {
         agent: AgentId::Sub(1),
         content: vec![UserContent::text("still there?")],
     };
-    let refused = revived.host.thread_command(&fork, prompt).await;
+    let refused = revived.host.thread_command(fork.thread, prompt).await;
     assert!(
         matches!(refused, Err(HostError::Conflict { .. })),
         "{refused:?}"
@@ -369,7 +369,7 @@ async fn a_sub_agent_stays_promptable_on_its_owner_after_an_independent_fork() {
     revived
         .host
         .thread_command(
-            &source,
+            source.thread,
             Command::Prompt {
                 agent: AgentId::Sub(1),
                 content: vec![UserContent::text("still there?")],
@@ -1809,7 +1809,11 @@ async fn opening_a_fork_does_not_move_the_original_foreground_assignment() {
     own.answer(finalized_text_message("independent fork ready"));
     fork_client.pump_until_idle().await;
 
-    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    let alternative = revived
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(alternative.registry.assignment(1).is_none());
     assert!(
         handles.registry.assignment(1).is_some(),

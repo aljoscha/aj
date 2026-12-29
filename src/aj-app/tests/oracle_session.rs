@@ -389,7 +389,7 @@ async fn named_fork(
 ) -> ThreadAddress {
     let created = host
         .fork(
-            source,
+            source.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes,
@@ -639,7 +639,7 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
     .unwrap();
     let source = initial_branch(&host, &session).await;
     settle_branch(&host, &source).await;
-    let handles = host.thread_local_handles(&source).await.unwrap();
+    let handles = host.thread_local_handles(source.thread).await.unwrap();
     {
         let run = handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", "fast", "low");
@@ -666,7 +666,7 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         },
     )
     .await;
-    let fork_handles = host.thread_local_handles(&fork).await.unwrap();
+    let fork_handles = host.thread_local_handles(fork.thread).await.unwrap();
     {
         let run = fork_handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", "standard", "low");
@@ -709,7 +709,7 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         .len();
     assert!(
         host.fork(
-            &fork,
+            fork.thread,
             ForkRequest {
                 at: ForkPoint::Entry(head.clone().unwrap()),
                 changes: ThreadChanges {
@@ -821,7 +821,7 @@ async fn captured_defaults_survive_resume_and_forks_restore_each_oracle_axis() {
         (edited.clone(), "oracle-b", "off", "fast", "default"),
     ] {
         let fork = named_fork(&host, &source, target, ThreadChanges::default()).await;
-        let fork_handles = host.thread_local_handles(&fork).await.unwrap();
+        let fork_handles = host.thread_local_handles(fork.thread).await.unwrap();
         let run = fork_handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", speed, "low");
         assert_bundle(&run.oracle, id, thinking, speed, verbosity);
@@ -837,7 +837,7 @@ async fn captured_defaults_survive_resume_and_forks_restore_each_oracle_axis() {
     );
     host.shutdown().await;
     let (host, _) = store.host("oracle-a");
-    let handles = host.thread_local_handles(&source).await.unwrap();
+    let handles = host.thread_local_handles(source.thread).await.unwrap();
     assert_bundle(
         &handles.run_config.lock().unwrap().oracle,
         "oracle-b",
@@ -846,7 +846,7 @@ async fn captured_defaults_survive_resume_and_forks_restore_each_oracle_axis() {
         "default",
     );
     for (address, id, thinking, speed, verbosity) in alternatives {
-        let handles = host.thread_local_handles(&address).await.unwrap();
+        let handles = host.thread_local_handles(address.thread).await.unwrap();
         let run = handles.run_config.lock().unwrap();
         assert_bundle(&run.main, "main-a", "low", speed, "low");
         assert_bundle(&run.oracle, id, thinking, speed, verbosity);
@@ -1120,10 +1120,10 @@ async fn fork_uses_configured_verbosity_when_the_fork_point_records_none() {
         select(&host, &session, axis).await;
     }
     let source = initial_branch(&host, &session).await;
-    let original = host.thread_local_handles(&source).await.unwrap();
+    let original = host.thread_local_handles(source.thread).await.unwrap();
     let source_head = original.journal.lock().await.head().cloned();
     let fork = named_fork(&host, &source, historical, ThreadChanges::default()).await;
-    let handles = host.thread_local_handles(&fork).await.unwrap();
+    let handles = host.thread_local_handles(fork.thread).await.unwrap();
     {
         let run = handles.run_config.lock().unwrap();
         assert_eq!(run.main.model_key.1, "main-b");

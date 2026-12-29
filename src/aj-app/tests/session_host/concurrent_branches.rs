@@ -16,7 +16,7 @@ async fn address(h: &Harness, session: &str) -> ThreadAddress {
 }
 
 async fn transcript(h: &Harness, address: &ThreadAddress) -> String {
-    let handles = h.host.thread_local_handles(address).await.unwrap();
+    let handles = h.host.thread_local_handles(address.thread).await.unwrap();
     let snapshot = handles
         .journal
         .lock()
@@ -41,7 +41,7 @@ async fn fork_prompt_from_unanswered_history_is_not_a_continue_gesture() {
         .await;
     let source_request = next(&mut requests).await;
     let original = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&original).await.unwrap();
+    let handles = h.host.thread_local_handles(original.thread).await.unwrap();
     let at = {
         let log = handles.journal.lock().await;
         let snapshot = log.branch_read(AgentId::Main).read().unwrap();
@@ -53,7 +53,7 @@ async fn fork_prompt_from_unanswered_history_is_not_a_continue_gesture() {
     let fork = complete(
         h.host
             .fork(
-                &original,
+                original.thread,
                 ForkRequest {
                     at: ForkPoint::Entry(at),
                     changes: Default::default(),
@@ -100,13 +100,13 @@ async fn fork_and_original_run_concurrently_without_moving_either_owner() {
     base.answer(finalized_text_message("shared answer"));
     initial.pump_until_idle().await;
     let original = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&original).await.unwrap();
+    let handles = h.host.thread_local_handles(original.thread).await.unwrap();
     let fork_at = handles.journal.lock().await.head().unwrap().clone();
     let original_epoch = epoch_of(&initial.applied);
 
     h.host
         .thread_command(
-            &original,
+            original.thread,
             Command::Prompt {
                 agent: AgentId::Main,
                 content: vec![UserContent::text("original-only question")],
@@ -118,7 +118,7 @@ async fn fork_and_original_run_concurrently_without_moving_either_owner() {
     let fork = h
         .host
         .fork(
-            &original,
+            original.thread,
             ForkRequest {
                 at: ForkPoint::Entry(fork_at),
                 changes: Default::default(),
@@ -218,12 +218,12 @@ async fn concurrent_children_reuse_numbers_and_notify_only_their_owners() {
     base.answer(finalized_text_message("base complete"));
     initial.pump_until_idle().await;
     let a = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&a).await.unwrap();
+    let handles = h.host.thread_local_handles(a.thread).await.unwrap();
     let at = handles.journal.lock().await.head().unwrap().clone();
     let b = h
         .host
         .fork(
-            &a,
+            a.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes: Default::default(),
@@ -270,7 +270,7 @@ async fn concurrent_children_reuse_numbers_and_notify_only_their_owners() {
     for (owner, name) in [(&a, "A"), (&b, "B")] {
         h.host
             .thread_command(
-                owner,
+                owner.thread,
                 Command::Prompt {
                     agent: AgentId::Main,
                     content: vec![UserContent::text(format!("delegate {name}"))],
@@ -302,8 +302,8 @@ async fn concurrent_children_reuse_numbers_and_notify_only_their_owners() {
     }
     assert_eq!(children.len(), 2);
     assert_eq!(parents.len(), 2);
-    let a_handles = h.host.thread_local_handles(&a).await.unwrap();
-    let b_handles = h.host.thread_local_handles(&b).await.unwrap();
+    let a_handles = h.host.thread_local_handles(a.thread).await.unwrap();
+    let b_handles = h.host.thread_local_handles(b.thread).await.unwrap();
     let a_ids = a_handles.registry.ids();
     let b_ids = b_handles.registry.ids();
     assert_eq!((a_ids.len(), b_ids.len()), (1, 1));
@@ -397,19 +397,19 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     let a = address(&h, &session).await;
     h.host
         .thread_command(
-            &a,
+            a.thread,
             Command::Tag {
                 tag: Some("original".into()),
             },
         )
         .await
         .unwrap();
-    let a_handles = h.host.thread_local_handles(&a).await.unwrap();
+    let a_handles = h.host.thread_local_handles(a.thread).await.unwrap();
     let at = a_handles.journal.lock().await.head().unwrap().clone();
     let b = h
         .host
         .fork(
-            &a,
+            a.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes: Default::default(),
@@ -430,7 +430,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     fork_client.pump_until_idle().await;
     h.host
         .thread_command(
-            &b,
+            b.thread,
             Command::Tag {
                 tag: Some("alternative".into()),
             },
@@ -438,7 +438,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
         .await
         .unwrap();
     h.host
-        .thread_command(&b, Command::Archive { archived: true })
+        .thread_command(b.thread, Command::Archive { archived: true })
         .await
         .unwrap();
     assert!(
@@ -465,7 +465,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     ] {
         h.host
             .thread_command(
-                thread,
+                thread.thread,
                 Command::Prompt {
                     agent: AgentId::Main,
                     content: vec![UserContent::text(text)],
@@ -475,7 +475,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
             .unwrap();
         running.push(next(&mut requests).await);
     }
-    let b_handles = h.host.thread_local_handles(&b).await.unwrap();
+    let b_handles = h.host.thread_local_handles(b.thread).await.unwrap();
     h.host.shutdown().await;
     assert!(a_handles.journal.is_closed());
     assert!(b_handles.journal.is_closed());
@@ -496,7 +496,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     assert!(rows.iter().all(|row| !row.live));
     let _ = reopened
         .host
-        .thread_history(&b, AgentId::Main, u64::MAX, 100)
+        .thread_history(b.thread, AgentId::Main, u64::MAX, 100)
         .await
         .unwrap();
     assert!(
@@ -514,8 +514,8 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
             .all(|row| !row.live),
         "reading history must not materialize a thread"
     );
-    let b_handles = reopened.host.thread_local_handles(&b).await.unwrap();
-    let a_handles = reopened.host.thread_local_handles(&a).await.unwrap();
+    let b_handles = reopened.host.thread_local_handles(b.thread).await.unwrap();
+    let a_handles = reopened.host.thread_local_handles(a.thread).await.unwrap();
     assert_eq!(
         b_handles.journal.turn(AgentId::Main),
         aj_session::TurnState::Interrupted
@@ -534,7 +534,7 @@ async fn named_branches_and_interrupted_owners_survive_session_shutdown() {
     ] {
         reopened
             .host
-            .thread_command(thread, Command::Continue)
+            .thread_command(thread.thread, Command::Continue)
             .await
             .unwrap();
         let request = next(&mut requests).await;
@@ -573,7 +573,7 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
     base.answer(finalized_text_message("base answer"));
     client.pump_until_idle().await;
     let source = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&source).await.unwrap();
+    let handles = h.host.thread_local_handles(source.thread).await.unwrap();
     // A stored call without its result is a legal fork point. Recovery of
     // the new thread must answer it before driving the accepted prompt.
     let at = handles
@@ -602,7 +602,7 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
     let created = h
         .host
         .fork(
-            &source,
+            source.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes: Default::default(),
@@ -641,12 +641,12 @@ async fn a_writer_failure_leaves_the_sibling_attached_and_writable() {
     base.answer(finalized_text_message("base answer"));
     initial.pump_until_idle().await;
     let a = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&a).await.unwrap();
+    let handles = h.host.thread_local_handles(a.thread).await.unwrap();
     let at = handles.journal.lock().await.head().unwrap().clone();
     let b = complete(
         h.host
             .fork(
-                &a,
+                a.thread,
                 ForkRequest {
                     at: ForkPoint::Entry(at),
                     changes: Default::default(),
@@ -684,7 +684,7 @@ async fn a_writer_failure_leaves_the_sibling_attached_and_writable() {
     }
     h.host
         .thread_command(
-            &a,
+            a.thread,
             Command::Prompt {
                 agent: AgentId::Main,
                 content: vec![UserContent::text("write a response")],
@@ -751,7 +751,7 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
     ));
     let original_request = next(&mut requests).await;
     let source = address(&h, &session).await;
-    let original = h.host.thread_local_handles(&source).await.unwrap();
+    let original = h.host.thread_local_handles(source.thread).await.unwrap();
     let at = original.journal.lock().await.head().unwrap().clone();
     let tasks = original.task_registry.snapshot();
     assert_eq!(tasks.len(), 1);
@@ -764,7 +764,7 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
     let fork = complete(
         h.host
             .fork(
-                &source,
+                source.thread,
                 ForkRequest {
                     at: ForkPoint::Entry(at),
                     changes: Default::default(),
@@ -779,7 +779,7 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
             .unwrap(),
     );
     let fork_request = next(&mut requests).await;
-    let alternative = h.host.thread_local_handles(&fork).await.unwrap();
+    let alternative = h.host.thread_local_handles(fork.thread).await.unwrap();
     assert!(alternative.task_registry.snapshot().is_empty());
     assert_eq!(
         original.task_registry.summary(cell).unwrap().status,
@@ -788,7 +788,7 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
     assert!(!original_request.cancel.is_cancelled());
     assert!(matches!(
         h.host
-            .thread_command(&fork, Command::KillTask { task: cell })
+            .thread_command(fork.thread, Command::KillTask { task: cell })
             .await,
         Err(HostError::UnknownTask(_))
     ));
@@ -823,12 +823,12 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
     base.answer(finalized_text_message("original answer"));
     client.pump_until_idle().await;
     let original = address(&h, &session).await;
-    let handles = h.host.thread_local_handles(&original).await.unwrap();
+    let handles = h.host.thread_local_handles(original.thread).await.unwrap();
     let at = handles.journal.lock().await.head().unwrap().clone();
     let fork = complete(
         h.host
             .fork(
-                &original,
+                original.thread,
                 ForkRequest {
                     at: ForkPoint::Entry(at),
                     changes: Default::default(),
@@ -849,7 +849,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
     fork_client.pump_until_idle().await;
     h.host
         .thread_command(
-            &original,
+            original.thread,
             Command::Prompt {
                 agent: AgentId::Main,
                 content: vec![UserContent::text("unfinished original turn")],
@@ -887,7 +887,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         );
         assert_eq!(
             cold.host
-                .thread_environment(&invalid)
+                .thread_environment(invalid.thread)
                 .await
                 .unwrap_err()
                 .code(),
@@ -895,7 +895,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         );
         assert_eq!(
             cold.host
-                .thread_command(&invalid, Command::Continue)
+                .thread_command(invalid.thread, Command::Continue)
                 .await
                 .unwrap_err()
                 .code(),
@@ -910,7 +910,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
     );
     cold.host
         .thread_command(
-            &original,
+            original.thread,
             Command::Tag {
                 tag: Some("main name".into()),
             },
@@ -919,7 +919,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         .unwrap();
     cold.host
         .thread_command(
-            &fork,
+            fork.thread,
             Command::Tag {
                 tag: Some("fork name".into()),
             },
@@ -927,7 +927,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         .await
         .unwrap();
     cold.host
-        .thread_command(&fork, Command::Archive { archived: true })
+        .thread_command(fork.thread, Command::Archive { archived: true })
         .await
         .unwrap();
     cold.host
@@ -963,7 +963,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
     );
     cold.host
         .thread_command(
-            &original,
+            original.thread,
             Command::Tag {
                 tag: Some("main name".into()),
             },
@@ -1017,7 +1017,7 @@ async fn separate_hosts_can_fork_and_write_siblings_without_taking_over() {
     let original = address(&a, &session).await;
     let at = a
         .host
-        .thread_local_handles(&original)
+        .thread_local_handles(original.thread)
         .await
         .unwrap()
         .journal
@@ -1031,7 +1031,7 @@ async fn separate_hosts_can_fork_and_write_siblings_without_taking_over() {
         finalized_text_message("after deletion"),
     ]);
     assert!(matches!(
-        b.host.thread_local_handles(&original).await,
+        b.host.thread_local_handles(original.thread).await,
         Err(HostError::Locked { .. })
     ));
     let fork = fork_with_prompt(
@@ -1047,7 +1047,7 @@ async fn separate_hosts_can_fork_and_write_siblings_without_taking_over() {
         fork_client.pump_until_idle().await;
     }
     assert!(matches!(
-        a.host.thread_local_handles(&fork).await,
+        a.host.thread_local_handles(fork.thread).await,
         Err(HostError::Locked { .. })
     ));
     branch_prompt(&a.host, &original, "original prompt").await;

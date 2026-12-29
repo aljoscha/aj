@@ -261,7 +261,7 @@ impl Harness {
     ) {
         let handles = self
             .host
-            .thread_local_handles(address)
+            .thread_local_handles(address.thread)
             .await
             .expect("thread runtime");
         handles
@@ -1030,16 +1030,7 @@ async fn initial_command(
 ) -> Result<CommandOutcome, HostError> {
     let handles = host.local_handles(session).await?;
     match handles.journal.id() {
-        Some(thread) => {
-            host.thread_command(
-                &ThreadAddress {
-                    session: session.to_owned(),
-                    thread,
-                },
-                command,
-            )
-            .await
-        }
+        Some(thread) => host.thread_command(thread, command).await,
         None => host.command(session, command).await,
     }
 }
@@ -1062,7 +1053,7 @@ async fn fork_with_prompt(
 ) -> ThreadAddress {
     let created = host
         .fork(
-            source,
+            source.thread,
             ForkRequest {
                 at,
                 changes,
@@ -1079,7 +1070,7 @@ async fn fork_with_prompt(
 
 async fn branch_prompt(host: &SessionHost, address: &ThreadAddress, text: &str) {
     host.thread_command(
-        address,
+        address.thread,
         Command::Prompt {
             agent: AgentId::Main,
             content: vec![UserContent::text(text)],
@@ -1729,7 +1720,7 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
     assert!(
         harness
             .host
-            .thread_environment(&fork)
+            .thread_environment(fork.thread)
             .await
             .unwrap()
             .is_empty()
@@ -1748,11 +1739,18 @@ async fn session_env_edits_follow_branches_in_real_bash_and_after_restart() {
             .to_string()
             .contains(&inherited)
     );
-    assert_eq!(harness.host.thread_environment(&source).await.unwrap(), env);
+    assert_eq!(
+        harness
+            .host
+            .thread_environment(source.thread)
+            .await
+            .unwrap(),
+        env
+    );
     harness
         .host
         .thread_command(
-            &source,
+            source.thread,
             Command::Env {
                 key: "AJ_CASE".into(),
                 value: Some("reselected".into()),
@@ -3103,7 +3101,11 @@ async fn forking_keeps_source_epoch_and_queued_input_with_its_owner() {
     }
     let source = branch_address(&harness.host, &session).await;
     let before_epoch = epoch_of(&client.applied);
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let head = handles.journal.lock().await.head().unwrap().clone();
     queue_follow_up(&handles.journal, AgentId::Main, "leftover").await;
     let fork = fork_with_prompt(
@@ -3116,7 +3118,11 @@ async fn forking_keeps_source_epoch_and_queued_input_with_its_owner() {
     .await;
     assert_eq!(queued_text(&handles.journal, AgentId::Main), "leftover");
     assert_eq!(handles.journal.lock().await.head(), Some(&head));
-    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let fork_handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(fork_handles.journal.all_waiting().is_empty());
     let fork_client = Client::attach_branch(&harness.host, &fork).await;
     assert_ne!(epoch_of(&fork_client.applied), before_epoch);
@@ -3141,7 +3147,11 @@ async fn fork_changes_are_visible_only_on_the_new_branch() {
         source_client.pump_until_idle().await;
     }
     let source = branch_address(&harness.host, &session).await;
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let head = handles.journal.lock().await.head().unwrap().clone();
     source_client.drain_into_fold();
     let fork = fork_with_prompt(
@@ -3272,7 +3282,11 @@ async fn invalid_fork_points_create_no_branch() {
     harness.prompt(&session, "delegate it").await;
     client.pump_until_idle().await;
     let source = branch_address(&harness.host, &session).await;
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let sub_entry = handles
         .log
         .lock()
@@ -3292,7 +3306,7 @@ async fn invalid_fork_points_create_no_branch() {
         let error = harness
             .host
             .fork(
-                &source,
+                source.thread,
                 ForkRequest {
                     at,
                     changes: Default::default(),
@@ -3372,7 +3386,7 @@ async fn forking_before_a_message_uses_its_parent() {
     .await;
     let landed = harness
         .host
-        .thread_local_handles(&fork)
+        .thread_local_handles(fork.thread)
         .await
         .unwrap()
         .journal
@@ -3381,7 +3395,11 @@ async fn forking_before_a_message_uses_its_parent() {
         .head()
         .cloned()
         .unwrap();
-    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let log = handles.journal.lock().await;
     let thread = log.branch().branch(AgentId::Main).unwrap();
     let ids: Vec<_> = thread
@@ -3400,7 +3418,7 @@ async fn forking_before_a_message_uses_its_parent() {
         let error = harness
             .host
             .fork(
-                &source,
+                source.thread,
                 ForkRequest {
                     at,
                     changes: Default::default(),
@@ -3467,7 +3485,7 @@ async fn a_fork_refusal_names_the_entry_the_request_sent() {
     let err = harness
         .host
         .fork(
-            &source,
+            source.thread,
             ForkRequest {
                 at: ForkPoint::Before(sub_entry.clone()),
                 changes: Default::default(),
@@ -3563,7 +3581,11 @@ async fn a_fork_inherits_committed_code_mode_values_without_moving_the_source_st
         "create alternative",
     )
     .await;
-    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let fork_handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let mut stream = harness
         .host
         .attach(&[AttachRequest {
@@ -3647,7 +3669,11 @@ async fn forking_preserves_source_children_and_grants_no_inherited_controls() {
     harness.prompt(&session, "kick it off").await;
     settle(&harness, &session, &mut stream).await;
     let source = branch_address(&harness.host, &session).await;
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     assert_eq!(handles.registry.ids(), vec![1]);
     let retained = handles.task_registry.snapshot().len();
     assert!(retained > 0);
@@ -3660,7 +3686,11 @@ async fn forking_preserves_source_children_and_grants_no_inherited_controls() {
         "create alternative",
     )
     .await;
-    let fork_handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let fork_handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(fork_handles.registry.ids().is_empty());
     assert!(fork_handles.task_registry.snapshot().is_empty());
     assert_eq!(
@@ -3673,7 +3703,7 @@ async fn forking_preserves_source_children_and_grants_no_inherited_controls() {
     let error = harness
         .host
         .thread_command(
-            &fork,
+            fork.thread,
             Command::Prompt {
                 agent: AgentId::Sub(1),
                 content: vec![UserContent::text("keep going")],
@@ -4158,14 +4188,18 @@ async fn shutdown_drains_both_threads_commands_before_closing_the_shared_writer(
     if fork_client.client.working() {
         fork_client.pump_until_idle().await;
     }
-    let handles = harness.host.thread_local_handles(&main).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(main.thread)
+        .await
+        .unwrap();
     let held = handles.log.lock().await;
     let mut commands = Vec::new();
     for address in [main, fork] {
         let host = harness.host.clone();
         let mut command = Box::pin(async move {
             host.thread_command(
-                &address,
+                address.thread,
                 Command::Settings(SettingsChange {
                     agent: AgentId::Main,
                     persist: PersistAction::None,
@@ -4305,7 +4339,11 @@ async fn an_unwatched_forks_task_and_pending_input_prevent_its_retirement() {
     if fork_client.client.working() {
         fork_client.pump_until_idle().await;
     }
-    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let (task, _cancel) = handles.task_registry.register_unowned_for_test(
         AgentId::Main,
         "retention-task".into(),
@@ -4352,7 +4390,7 @@ async fn an_unwatched_forks_task_and_pending_input_prevent_its_retirement() {
     );
     harness
         .host
-        .thread_command(&fork, Command::Queue(QueueOp::Clear))
+        .thread_command(fork.thread, Command::Queue(QueueOp::Clear))
         .await
         .unwrap();
     until_only_thread_released(&mut main_client.stream, &fork, &main).await;
@@ -5289,7 +5327,7 @@ async fn a_released_session_keeps_its_stamp_label_and_archived_bit() {
     let main = branch_address(&harness.host, &session).await;
     harness
         .host
-        .thread_command(&main, Command::Tag { tag })
+        .thread_command(main.thread, Command::Tag { tag })
         .await
         .expect("Main is named");
     harness
@@ -11086,7 +11124,11 @@ async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
     );
 
     let source = branch_address(&harness.host, &session).await;
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let root = handles.log.lock().await.system_prompt_id().unwrap().clone();
     let fork = fork_with_prompt(
         &harness.host,
@@ -11099,7 +11141,7 @@ async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
     harness
         .host
         .thread_command(
-            &fork,
+            fork.thread,
             Command::Tag {
                 tag: Some("experiment".into()),
             },
@@ -11108,7 +11150,7 @@ async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
         .unwrap();
     harness
         .host
-        .thread_command(&fork, Command::Archive { archived: true })
+        .thread_command(fork.thread, Command::Archive { archived: true })
         .await
         .unwrap();
     let threads = harness.persistence.branches(&session).unwrap();
@@ -13356,7 +13398,11 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
     if created.client.working() {
         created.pump_until_idle().await;
     }
-    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let settings = handles.run_config.lock().unwrap().settings();
     assert_eq!(settings.model_id, "active");
     assert_eq!(
@@ -13382,7 +13428,7 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
         ("REMOVE".into(), "historical".into()),
     ]);
     assert_eq!(
-        harness.host.thread_environment(&fork).await.unwrap(),
+        harness.host.thread_environment(fork.thread).await.unwrap(),
         expected_env
     );
     {
@@ -13518,7 +13564,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
             harness
                 .host
                 .fork(
-                    &source,
+                    source.thread,
                     ForkRequest {
                         at: ForkPoint::Entry(historical.clone()),
                         changes,
@@ -13601,7 +13647,11 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
         "create alternative",
     )
     .await;
-    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     let settings = run.settings();
     assert_eq!(settings.model_id, "historical");
@@ -13618,7 +13668,7 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
         "synthetic-active"
     );
     assert_eq!(
-        harness.host.thread_environment(&fork).await.unwrap(),
+        harness.host.thread_environment(fork.thread).await.unwrap(),
         baseline_env
     );
     let count = non_message_entries(&*handles.log.lock().await);
@@ -13630,7 +13680,11 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
         "create alternative",
     )
     .await;
-    let handles = harness.host.thread_local_handles(&baseline).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(baseline.thread)
+        .await
+        .unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     assert_eq!(run.settings().model_id, "historical");
     assert_eq!(run.settings().thinking, "high");
@@ -13647,7 +13701,11 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
         count,
         "a baseline fork appends no overrides"
     );
-    let edited = harness.host.thread_local_handles(&fork).await.unwrap();
+    let edited = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert_eq!(edited.run_config.lock().unwrap().settings().thinking, "low");
     harness.host.shutdown().await;
 }
@@ -13698,7 +13756,7 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
             },
         };
         assert!(matches!(
-            harness.host.fork(&source, request).await,
+            harness.host.fork(source.thread, request).await,
             Err(HostError::UnknownEntry(_))
         ));
     }
@@ -13726,7 +13784,11 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
         "create alternative",
     )
     .await;
-    let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     let run = handles.run_config.lock().unwrap().clone();
     assert_eq!(
         run.settings().model_id,

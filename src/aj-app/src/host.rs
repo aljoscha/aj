@@ -565,10 +565,10 @@ impl Registry {
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, Slot>> {
         self.0.lock().expect("thread registry poisoned")
     }
-    fn runtime(&self, session: &str, id: ThreadId) -> Option<Arc<ThreadRuntime>> {
+    fn runtime(&self, id: ThreadId) -> Option<Arc<ThreadRuntime>> {
         let slots = self.slots();
         let runtime = &slots.get(&id)?.live.as_ref()?.session;
-        (runtime.id() == session && runtime.thread() == Some(id)).then(|| Arc::clone(runtime))
+        (runtime.thread() == Some(id)).then(|| Arc::clone(runtime))
     }
     fn runtimes(&self, session: &str) -> Vec<Arc<ThreadRuntime>> {
         self.slots()
@@ -1374,10 +1374,7 @@ impl SessionHost {
         for (request, subscription) in requests.iter().zip(subscriptions) {
             let live = match request.thread {
                 Some(thread) => self
-                    .live_branch_locked(&aj_wire::ThreadAddress {
-                        session: request.session.clone(),
-                        thread,
-                    })
+                    .open_locked(&request.session, Some(thread), false)
                     .await
                     .map(|(_, live)| live),
                 None => self.live(&request.session).await,
@@ -1485,36 +1482,56 @@ impl SessionHost {
         session: &str,
         command: Command,
     ) -> Result<CommandOutcome, HostError> {
-        if matches!(command, Command::Tag { .. } | Command::Archive { .. }) {
-            return self.metadata(session, None, command).await;
-        }
-        let (reply, outcome) = oneshot::channel();
-        {
-            let (_sessions, live) = self.open_locked(session, None, true).await?;
-            if !live.send(Request::Command { command, reply }) {
-                return Err(HostError::Internal("session driver is gone".into()));
-            }
-        }
-        outcome
-            .await
-            .map_err(|_| HostError::Internal("session driver dropped the request".into()))?
+        self.dispatch(session, None, command).await
     }
 
-    /// Apply an operation to an explicitly named Main thread. Labels and
-    /// archive markers belong to that thread, not its session group.
+    /// Check the session component of a client or gateway route. Internal
+    /// operations address the thread directly.
+    pub fn checked_thread(&self, session: &str, thread: ThreadId) -> Result<ThreadId, HostError> {
+        self.alive()?;
+        validate_session_id(session)?;
+        if let Some(live) = self.inner.registry.runtime(thread)
+            && live.id() == session
+        {
+            return Ok(thread);
+        }
+        self.validate_target(session, Some(thread), false, false)?;
+        Ok(thread)
+    }
+
+    fn session_of(&self, thread: ThreadId) -> Result<String, HostError> {
+        self.alive()?;
+        if let Some(live) = self.inner.registry.runtime(thread) {
+            return Ok(live.id().to_owned());
+        }
+        self.inner
+            .persistence
+            .user_thread_session(thread)
+            .map_err(internal)?
+            .ok_or(HostError::UnknownThread(thread))
+    }
+
     pub async fn thread_command(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
+        command: Command,
+    ) -> Result<CommandOutcome, HostError> {
+        self.dispatch(&self.session_of(thread)?, Some(thread), command)
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        session: &str,
+        thread: Option<ThreadId>,
         command: Command,
     ) -> Result<CommandOutcome, HostError> {
         if matches!(command, Command::Tag { .. } | Command::Archive { .. }) {
-            return self
-                .metadata(&address.session, Some(address.thread), command)
-                .await;
+            return self.metadata(session, thread, command).await;
         }
         let (reply, outcome) = oneshot::channel();
         {
-            let (_sessions, live) = self.live_branch_locked(address).await?;
+            let (_permit, live) = self.open_locked(session, thread, thread.is_none()).await?;
             if !live.send(Request::Command { command, reply }) {
                 return Err(HostError::Internal("thread driver is gone".into()));
             }
@@ -1743,27 +1760,24 @@ impl SessionHost {
     /// remains bound to its original thread throughout preparation and commit.
     pub async fn fork(
         &self,
-        source: &aj_wire::ThreadAddress,
+        source: ThreadId,
         request: aj_wire::ForkRequest,
     ) -> Result<aj_wire::ThreadCreated, HostError> {
         use aj_agent::queue::{PendingInput, PendingKind, Waiting};
         use aj_wire::ForkStart;
-        self.alive()?;
-        let (project, _) = self
-            .project_context(&source.session, Some(source.thread))
-            .await?;
+        let session = self.session_of(source)?;
+        let (project, _) = self.project_context(&session, Some(source)).await?;
         let config = project
             .config
             .lock()
             .expect("config mutex poisoned")
             .clone();
         let run = self.resolve_creator_settings(None, &config, &project)?;
-        let store = self.store_for(&source.session)?;
-        let origin = source.clone();
+        let store = self.store_for(&session)?;
+        let origin = session.clone();
         let point = request.at;
         let (mut log, at, settings) = tokio::task::spawn_blocking(move || {
-            let log = SessionLog::fork_source(&store, &origin.session, origin.thread)
-                .map_err(internal)?;
+            let log = SessionLog::fork_source(&store, &origin, source).map_err(internal)?;
             let at = head::resolve_target(&log, &point)?;
             let settings = log
                 .branch_read_at(&at)
@@ -1816,7 +1830,7 @@ impl SessionHost {
         // A client leaving during the blocking commit must not strand a
         // durable first input without a driver to receive it.
         let host = self.clone();
-        let session = source.session.clone();
+
         tokio::spawn(async move {
             let thread = tokio::task::spawn_blocking(move || log.fork_branch(&at, entries, input))
                 .await
@@ -1874,13 +1888,13 @@ impl SessionHost {
 
     pub async fn thread_history(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
         agent: AgentId,
         before: u64,
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, HostError> {
         let (page, epoch) = self
-            .read_branch(address, move |read| {
+            .read_thread(thread, move |read| {
                 read.for_client()
                     .page(agent, before, limit.min(MAX_HISTORY_PAGE))
             })
@@ -1891,39 +1905,33 @@ impl SessionHost {
         })
     }
 
-    async fn read_branch<T: Send + 'static>(
+    async fn read_thread<T: Send + 'static>(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
         answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<(T, String), HostError> {
         self.alive()?;
-        validate_session_id(&address.session)?;
-        self.open_target(&address.session, Some(address.thread))
-            .await?;
-        let live = self
-            .inner
-            .registry
-            .runtime(&address.session, address.thread);
-        let planned = match live {
+        let planned = match self.inner.registry.runtime(thread) {
             Some(live) => {
                 let log = live.core.journal.lock().await;
                 Some((log.branch_read(AgentId::Main), live.status().epoch.clone()))
             }
             None => None,
         };
-        let persistence = self.store_for(&address.session)?;
-        let address = address.clone();
+        let host = self.clone();
         tokio::task::spawn_blocking(move || {
             let (read, epoch) = match planned {
-                Some(planned) => planned,
-                None => (
-                    ThreadRead::of_stored_branch(&persistence, &address.session, address.thread)
-                        .map_err(internal)?,
-                    String::new(),
-                ),
+                Some(pair) => pair,
+                None => {
+                    let session = host.session_of(thread)?;
+                    let store = host.store_for(&session)?;
+                    (
+                        ThreadRead::of_stored_branch(&store, &session, thread).map_err(internal)?,
+                        String::new(),
+                    )
+                }
             };
-            let value = answer(read).map_err(internal)?;
-            Ok((value, epoch))
+            Ok((answer(read).map_err(internal)?, epoch))
         })
         .await
         .map_err(internal)?
@@ -1931,10 +1939,10 @@ impl SessionHost {
 
     pub async fn thread_environment(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
     ) -> Result<BTreeMap<String, String>, HostError> {
         let (env, _) = self
-            .read_branch(address, |read| {
+            .read_thread(thread, |read| {
                 Ok(read
                     .state_only()
                     .read()?
@@ -1948,20 +1956,16 @@ impl SessionHost {
 
     pub async fn thread_accounts(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, HostError> {
-        self.open_target(&address.session, Some(address.thread))
-            .await?;
-        let live = self
-            .inner
-            .registry
-            .runtime(&address.session, address.thread);
+        self.alive()?;
+        let live = self.inner.registry.runtime(thread);
         let run = match live {
             Some(live) => Arc::clone(&live.core.run_config),
             None => {
                 let (settings, _) = self
-                    .read_branch(address, |read| {
+                    .read_thread(thread, |read| {
                         Ok(read
                             .state_only()
                             .read()?
@@ -1971,7 +1975,7 @@ impl SessionHost {
                     })
                     .await?;
                 let (project, _) = self
-                    .project_context(&address.session, Some(address.thread))
+                    .project_context(&self.session_of(thread)?, Some(thread))
                     .await?;
                 let config = project
                     .config
@@ -2168,7 +2172,12 @@ impl SessionHost {
         validate_session_id(session)?;
         // An explicitly addressed live reader polls without touching the store.
         // Never open a cold thread or scan siblings for a matching task number.
-        let runtime = thread.and_then(|id| self.inner.registry.runtime(session, id));
+        let runtime = thread.and_then(|id| {
+            self.inner
+                .registry
+                .runtime(id)
+                .filter(|live| live.id() == session)
+        });
         let runtime = match runtime {
             Some(runtime) => runtime,
             None => {
@@ -2405,9 +2414,9 @@ impl SessionHost {
     /// Session totals with the settings and environment of the addressed thread.
     pub async fn thread_session_info(
         &self,
-        address: &aj_wire::ThreadAddress,
+        thread: ThreadId,
     ) -> Result<aj_session::SessionStats, HostError> {
-        self.read_branch(address, |read| read.stats())
+        self.read_thread(thread, |read| read.stats())
             .await
             .map(|(stats, _)| stats)
     }
@@ -2560,11 +2569,10 @@ impl SessionHost {
         Ok(Self::handles_of(&live))
     }
 
-    pub async fn thread_local_handles(
-        &self,
-        address: &aj_wire::ThreadAddress,
-    ) -> Result<LocalHandles, HostError> {
-        let (_sessions, live) = self.live_branch_locked(address).await?;
+    pub async fn thread_local_handles(&self, thread: ThreadId) -> Result<LocalHandles, HostError> {
+        let (_permit, live) = self
+            .open_locked(&self.session_of(thread)?, Some(thread), false)
+            .await?;
         Ok(Self::handles_of(&live))
     }
 
@@ -2833,14 +2841,6 @@ impl SessionHost {
     /// A caller that has to queue something on the session's driver keeps the
     /// reservation until it has (see [`Self::command`]): letting go first would let a
     /// release land in between and take the driver with it.
-    async fn live_branch_locked(
-        &self,
-        address: &aj_wire::ThreadAddress,
-    ) -> Result<(Reservation, Arc<ThreadRuntime>), HostError> {
-        self.open_locked(&address.session, Some(address.thread), false)
-            .await
-    }
-
     async fn open_locked(
         &self,
         session: &str,
@@ -4516,7 +4516,7 @@ mod tests {
         tokio::select! {
             biased;
             _=&mut same=>panic!("same-thread admission passed its reservation"),
-            opened=host.thread_local_handles(&other)=>assert_eq!(opened.unwrap().journal.id(),Some(fork)),
+            opened=host.thread_local_handles(other.thread)=>assert_eq!(opened.unwrap().journal.id(),Some(fork)),
             _=tokio::time::sleep(Duration::from_secs(5))=>panic!("sibling blocked behind another thread"),
         }
         drop(held);
@@ -4559,7 +4559,7 @@ mod tests {
         };
         // Hold the log across cancellation so construction cannot yet finish.
         let log = journal.lock().await;
-        let mut open = Box::pin(host.thread_local_handles(&address));
+        let mut open = Box::pin(host.thread_local_handles(address.thread));
         let polled = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(std::future::Future::poll(open.as_mut(), cx))
         })
@@ -4569,7 +4569,7 @@ mod tests {
         drop(open);
         // No scheduling assumption: the first open already transferred the
         // reservation. A second opener has to wait but B remains responsive.
-        let mut second = Box::pin(host.thread_local_handles(&address));
+        let mut second = Box::pin(host.thread_local_handles(address.thread));
         tokio::select! {
             biased;
             _ = &mut second => panic!("second open passed blocked recovery"),
@@ -4577,14 +4577,16 @@ mod tests {
         }
         let unrelated = async {
             host.thread_command(
-                &other_address,
+                other_address.thread,
                 Command::Cancel {
                     agent: AgentId::Main,
                 },
             )
             .await
             .unwrap();
-            host.thread_local_handles(&other_address).await.unwrap();
+            host.thread_local_handles(other_address.thread)
+                .await
+                .unwrap();
             assert_eq!(host.directory().sessions.len(), 2);
         };
         tokio::time::timeout(Duration::from_secs(5), unrelated)

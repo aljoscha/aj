@@ -38,6 +38,20 @@ pub struct WriterInfo {
 }
 
 impl crate::ProjectSessions {
+    /// Store-wide lookup. Retained ancestors and sub-agents cannot be opened
+    /// as independent conversations.
+    pub fn user_thread_session(
+        &self,
+        thread: ThreadId,
+    ) -> Result<Option<String>, crate::SessionError> {
+        let Some(store) = self.sqlite_reader()? else {
+            return Ok(None);
+        };
+        Ok(store
+            .user_thread_session(thread)?
+            .map(|session| session.to_string()))
+    }
+
     pub fn writer_info(
         &self,
         session: &str,

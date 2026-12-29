@@ -1685,7 +1685,7 @@ async fn goal_reopen_and_fork_pause_without_implicitly_resuming_on_a_prompt() {
     .await;
     let CommandOutcome::Goal(Some(restored)) = revived
         .host
-        .thread_command(&fork, Command::Goal(GoalAction::Get.into()))
+        .thread_command(fork.thread, Command::Goal(GoalAction::Get.into()))
         .await
         .unwrap()
     else {

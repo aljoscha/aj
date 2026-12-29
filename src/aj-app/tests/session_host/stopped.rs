@@ -264,7 +264,11 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
         [sub],
         "source interruption stays owned by source"
     );
-    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    let alternative = revived
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(alternative.journal.interrupted().is_empty());
     let mut client = Client::attach_branch(&revived.host, &fork).await;
     let inference = next(&mut requests).await;
@@ -279,7 +283,7 @@ async fn continue_resumes_the_interrupted_turns_of_the_branch_it_is_on() {
     let _client = Client::attach_branch(&revived.host, &source).await;
     revived
         .host
-        .thread_command(&source, Command::Continue)
+        .thread_command(source.thread, Command::Continue)
         .await
         .unwrap();
     let inference = next(&mut requests).await;

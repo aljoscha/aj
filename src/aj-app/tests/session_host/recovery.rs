@@ -401,7 +401,11 @@ async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
     harness.prompt(&session, "first").await;
     client.pump_until_idle().await;
     let source = branch_address(&harness.host, &session).await;
-    let handles = harness.host.thread_local_handles(&source).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let point = handles.journal.lock().await.head().unwrap().clone();
     harness.prompt(&session, "second").await;
     client.pump_until_idle().await;
@@ -425,7 +429,7 @@ async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
         },
     };
     harness.persistence.refuse_sqlite_entry_writes(true);
-    let refused = harness.host.fork(&source, request()).await;
+    let refused = harness.host.fork(source.thread, request()).await;
     harness.persistence.refuse_sqlite_entry_writes(false);
     assert!(refused.is_err());
     assert_eq!(stored_state(&harness, &session), before);
@@ -440,7 +444,7 @@ async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
     );
     let again = Client::attach_branch(&harness.host, &source).await;
     assert_eq!(epoch_of(&again.applied), epoch);
-    let created = harness.host.fork(&source, request()).await.unwrap();
+    let created = harness.host.fork(source.thread, request()).await.unwrap();
     assert!(created.incomplete.is_none(), "{created:?}");
     let fork = created.address;
     let mut fork_client = Client::attach_branch(&harness.host, &fork).await;

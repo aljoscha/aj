@@ -2,6 +2,9 @@
 
 Agreed design, implementation in progress. A thread ID alone should identify a
 conversation. Users can still group related conversations in a session.
+The host accepts a thread ID for execution, history, environment, accounts
+and forking. Clients and gateways still route by session. Validate that
+pair at the boundary before dispatching by thread ID.
 
 1. **Terminology.** A user thread is a conversation the user directs. A
    sub-agent thread belongs to the user thread that spawned it. The original

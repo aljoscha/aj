@@ -41,7 +41,7 @@ async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
         session: id.clone(),
         thread: fork,
     };
-    let handles = h.host.thread_local_handles(&address).await.unwrap();
+    let handles = h.host.thread_local_handles(address.thread).await.unwrap();
     assert_eq!(
         handles.journal.lock().await.turn(AgentId::Main),
         aj_session::TurnState::Idle
@@ -116,7 +116,10 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
                 .unwrap()
                 .has_open_turn
         );
-        h.host.thread_command(&address, command).await.unwrap();
+        h.host
+            .thread_command(address.thread, command)
+            .await
+            .unwrap();
         assert!(
             h.persistence
                 .branches(&id)
@@ -394,7 +397,11 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
 
     // Opening another thread never moves or consumes the original queue.
     let source = branch_address(&revived.host, &session).await;
-    let handles = revived.host.thread_local_handles(&source).await.unwrap();
+    let handles = revived
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let root = handles
         .log
         .lock()
@@ -410,7 +417,11 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
         "create alternative",
     )
     .await;
-    let other = revived.host.thread_local_handles(&fork).await.unwrap();
+    let other = revived
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(other.journal.all_waiting().is_empty());
     assert_eq!(
         queued_kind(&handles.journal, AgentId::Main),
@@ -419,7 +430,11 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
     assert_eq!(queued_text(&handles.journal, AgentId::Main), "steer me");
     revived.host.shutdown().await;
     let again = revived.revive(vec![finalized_text_message("steered")]);
-    let original = again.host.thread_local_handles(&source).await.unwrap();
+    let original = again
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     assert_eq!(
         queued_kind(&original.journal, AgentId::Main),
         Some(aj_agent::queue::PendingKind::Steering)
@@ -428,7 +443,7 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
     assert!(
         again
             .host
-            .thread_local_handles(&fork)
+            .thread_local_handles(fork.thread)
             .await
             .unwrap()
             .journal
@@ -438,7 +453,7 @@ async fn a_restart_restores_the_queue_as_the_session_left_it() {
     let mut client = Client::attach_branch(&again.host, &source).await;
     again
         .host
-        .thread_command(&source, Command::Continue)
+        .thread_command(source.thread, Command::Continue)
         .await
         .expect("continue owner");
     client.pump_until_idle().await;
@@ -579,7 +594,11 @@ async fn opens_interrupted(harness: &Harness, session: &str) -> (bool, bool) {
 
 async fn opens_interrupted_branch(harness: &Harness, address: &ThreadAddress) -> (bool, bool) {
     let mut client = Client::attach_branch(&harness.host, address).await;
-    let handles = harness.host.thread_local_handles(address).await.unwrap();
+    let handles = harness
+        .host
+        .thread_local_handles(address.thread)
+        .await
+        .unwrap();
     let turn = handles.journal.turn(AgentId::Main);
     let stored = turn == aj_session::TurnState::Interrupted;
     drop(handles);
@@ -677,7 +696,7 @@ async fn an_interrupted_turn_belongs_to_its_branch() {
     assert_eq!(
         revived
             .host
-            .thread_local_handles(&source)
+            .thread_local_handles(source.thread)
             .await
             .unwrap()
             .journal

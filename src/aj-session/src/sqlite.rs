@@ -1236,6 +1236,20 @@ impl SqliteStore {
         Ok(sessions)
     }
 
+    pub(crate) fn user_thread_session(
+        &self,
+        thread: ThreadId,
+    ) -> Result<Option<Uuid>, SqliteError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT session FROM threads WHERE id=?1 AND kind='main' AND NOT history_only",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn session_project(&self, session: Uuid) -> Result<Option<String>, SqliteError> {
         Ok(self
             .connection

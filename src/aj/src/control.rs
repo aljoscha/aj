@@ -414,7 +414,10 @@ impl Control {
                         },
                     )?);
                 }
-                Ok(local.host.thread_command(address, command).await?)
+                let thread = local
+                    .host
+                    .checked_thread(&address.session, address.thread)?;
+                Ok(local.host.thread_command(thread, command).await?)
             }
             Self::Remote(remote) => Ok(remote
                 .client
@@ -443,7 +446,12 @@ impl Control {
         request: aj_wire::ForkRequest,
     ) -> Result<aj_wire::ThreadCreated, ControlError> {
         match self {
-            Self::Local(local) => Ok(local.host.fork(address, request).await?),
+            Self::Local(local) => {
+                let thread = local
+                    .host
+                    .checked_thread(&address.session, address.thread)?;
+                Ok(local.host.fork(thread, request).await?)
+            }
             Self::Remote(remote) => Ok(remote.client.fork(address, &request).await?),
         }
     }
@@ -456,10 +464,15 @@ impl Control {
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, ControlError> {
         match self {
-            Self::Local(local) => Ok(local
-                .host
-                .thread_history(address, agent, before, limit)
-                .await?),
+            Self::Local(local) => {
+                let thread = local
+                    .host
+                    .checked_thread(&address.session, address.thread)?;
+                Ok(local
+                    .host
+                    .thread_history(thread, agent, before, limit)
+                    .await?)
+            }
             Self::Remote(remote) => Ok(remote
                 .client
                 .thread_history(address, agent, before, limit)
@@ -545,15 +558,20 @@ impl Control {
         let Some(thread) = thread else {
             return self.session_info(session).await;
         };
-        let address = aj_wire::ThreadAddress {
-            session: session.to_owned(),
-            thread,
-        };
         match self {
             Self::Local(local) => Ok(aj_app::session_info::to_wire(
-                &local.host.thread_session_info(&address).await?,
+                &local
+                    .host
+                    .thread_session_info(local.host.checked_thread(session, thread)?)
+                    .await?,
             )),
-            Self::Remote(remote) => Ok(remote.client.thread_session_info(&address).await?),
+            Self::Remote(remote) => Ok(remote
+                .client
+                .thread_session_info(&aj_wire::ThreadAddress {
+                    session: session.to_owned(),
+                    thread,
+                })
+                .await?),
         }
     }
 
@@ -685,13 +703,18 @@ impl Control {
         let Some(thread) = thread else {
             return self.environment(session).await;
         };
-        let address = aj_wire::ThreadAddress {
-            session: session.to_owned(),
-            thread,
-        };
         match self {
-            Self::Local(local) => Ok(local.host.thread_environment(&address).await?),
-            Self::Remote(remote) => Ok(remote.client.thread_environment(&address).await?),
+            Self::Local(local) => Ok(local
+                .host
+                .thread_environment(local.host.checked_thread(session, thread)?)
+                .await?),
+            Self::Remote(remote) => Ok(remote
+                .client
+                .thread_environment(&aj_wire::ThreadAddress {
+                    session: session.to_owned(),
+                    thread,
+                })
+                .await?),
         }
     }
 
@@ -704,13 +727,21 @@ impl Control {
         let Some(thread) = thread else {
             return self.accounts(session, provider).await;
         };
-        let address = aj_wire::ThreadAddress {
-            session: session.to_owned(),
-            thread,
-        };
         match self {
-            Self::Local(local) => Ok(local.host.thread_accounts(&address, provider).await?),
-            Self::Remote(remote) => Ok(remote.client.thread_accounts(&address, provider).await?),
+            Self::Local(local) => Ok(local
+                .host
+                .thread_accounts(local.host.checked_thread(session, thread)?, provider)
+                .await?),
+            Self::Remote(remote) => Ok(remote
+                .client
+                .thread_accounts(
+                    &aj_wire::ThreadAddress {
+                        session: session.to_owned(),
+                        thread,
+                    },
+                    provider,
+                )
+                .await?),
         }
     }
 

@@ -36,16 +36,19 @@ async fn branch_answers(
     address: &ThreadAddress,
 ) -> Result<serde_json::Value, HostError> {
     let page = async |agent| {
-        let mut value =
-            serde_json::to_value(host.thread_history(address, agent, u64::MAX, 50).await?).unwrap();
+        let mut value = serde_json::to_value(
+            host.thread_history(address.thread, agent, u64::MAX, 50)
+                .await?,
+        )
+        .unwrap();
         value.as_object_mut().unwrap().remove("epoch");
         Ok::<_, HostError>(value)
     };
     Ok(serde_json::json!({
-        "info": aj_app::session_info::to_wire(&host.thread_session_info(address).await?),
+        "info": aj_app::session_info::to_wire(&host.thread_session_info(address.thread).await?),
         "main": page(AgentId::Main).await?, "sub": page(AgentId::Sub(1)).await?,
-        "environment": host.thread_environment(address).await?,
-        "accounts": host.thread_accounts(address, None).await?,
+        "environment": host.thread_environment(address.thread).await?,
+        "accounts": host.thread_accounts(address.thread, None).await?,
         "export": host.export_html(&address.session).await?.html,
     }))
 }
@@ -266,7 +269,7 @@ async fn navigation_and_cold_metadata_leave_an_open_turn_unrecovered() {
     assert_eq!(stored_state(&cold, &session), before);
     cold.host
         .thread_command(
-            &original,
+            original.thread,
             Command::Tag {
                 tag: Some("interrupted".into()),
             },
@@ -274,7 +277,7 @@ async fn navigation_and_cold_metadata_leave_an_open_turn_unrecovered() {
         .await
         .unwrap();
     cold.host
-        .thread_command(&original, Command::Archive { archived: true })
+        .thread_command(original.thread, Command::Archive { archived: true })
         .await
         .unwrap();
     let row = summary(&cold.host, &session).await.unwrap();

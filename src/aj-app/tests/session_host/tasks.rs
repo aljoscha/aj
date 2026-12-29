@@ -175,7 +175,7 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
     assert!(process_running(pid), "the recorded process runs");
     let tasks = harness
         .host
-        .thread_local_handles(&fork)
+        .thread_local_handles(fork.thread)
         .await
         .unwrap()
         .task_registry;
@@ -191,7 +191,11 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
     eventually("the process to be gone", || !process_running(pid)).await;
     bounded("fork notification delivered", async {
         loop {
-            let handles = harness.host.thread_local_handles(&fork).await.unwrap();
+            let handles = harness
+                .host
+                .thread_local_handles(fork.thread)
+                .await
+                .unwrap();
             if waiting_notices(&handles.journal, AgentId::Main) == 0
                 && handles.task_registry.status(task) != Some(TaskStatus::Running)
                 && !harness
@@ -216,7 +220,7 @@ async fn a_task_started_on_a_forks_first_turn_is_recorded() {
     assert!(
         harness
             .host
-            .thread_local_handles(&source)
+            .thread_local_handles(source.thread)
             .await
             .unwrap()
             .task_registry
@@ -558,7 +562,11 @@ async fn forking_leaves_running_tasks_and_pending_notices_with_their_owner() {
     let source = branch_address(&harness.host, &session).await;
     let (task, pid) = recorded[0];
     let (root, tip) = root_and_tip(&harness, &session).await;
-    let original = harness.host.thread_local_handles(&source).await.unwrap();
+    let original = harness
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     let fork = fork_from(&harness, &session, &root).await;
     assert!(
         process_running(pid),
@@ -570,16 +578,28 @@ async fn forking_leaves_running_tasks_and_pending_notices_with_their_owner() {
         Some(TaskStatus::Running)
     );
     assert_eq!(original.journal.lock().await.head(), Some(&tip));
-    let alternative = harness.host.thread_local_handles(&fork).await.unwrap();
+    let alternative = harness
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(alternative.task_registry.snapshot().is_empty());
     assert!(alternative.journal.all_waiting().is_empty());
     harness.host.shutdown().await;
     std::fs::write(&gate, "").unwrap();
     eventually("command finishes", || !process_running(pid)).await;
     let revived = harness.revive(vec![finalized_text_message("noted")]);
-    let original = revived.host.thread_local_handles(&source).await.unwrap();
+    let original = revived
+        .host
+        .thread_local_handles(source.thread)
+        .await
+        .unwrap();
     assert_eq!(waiting_notices(&original.journal, AgentId::Main), 1);
-    let alternative = revived.host.thread_local_handles(&fork).await.unwrap();
+    let alternative = revived
+        .host
+        .thread_local_handles(fork.thread)
+        .await
+        .unwrap();
     assert!(alternative.journal.all_waiting().is_empty());
     assert!(alternative.task_registry.snapshot().is_empty());
     let fork_client = Client::attach_branch(&revived.host, &fork).await;
@@ -588,7 +608,7 @@ async fn forking_leaves_running_tasks_and_pending_notices_with_their_owner() {
     assert_eq!(original_client.chat.task_notifications(AgentId::Main), 1);
     revived
         .host
-        .thread_command(&source, Command::Continue)
+        .thread_command(source.thread, Command::Continue)
         .await
         .unwrap();
     original_client.pump_until_idle().await;
@@ -662,7 +682,7 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
     assert!(
         harness
             .host
-            .thread_local_handles(&fork)
+            .thread_local_handles(fork.thread)
             .await
             .unwrap()
             .task_registry
@@ -677,7 +697,7 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
     let revived = harness.revive(vec![finalized_text_message("noted")]);
     let tasks = revived
         .host
-        .thread_local_handles(&source)
+        .thread_local_handles(source.thread)
         .await
         .unwrap()
         .task_registry;
@@ -716,7 +736,7 @@ async fn a_sub_agents_task_outlives_its_host_and_reports_to_the_sub_agent() {
     let third = revived.revive(Vec::new());
     let tasks = third
         .host
-        .thread_local_handles(&source)
+        .thread_local_handles(source.thread)
         .await
         .unwrap()
         .task_registry;

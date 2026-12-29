@@ -243,7 +243,7 @@ async fn fork_prompt(
     harness
         .host
         .fork(
-            &source,
+            source.thread,
             ForkRequest {
                 at: ForkPoint::Entry(entry.to_owned()),
                 changes,
@@ -304,7 +304,7 @@ async fn the_first_prompt_at_a_fork_point_survives_a_crash() {
     assert_eq!(
         harness
             .host
-            .thread_local_handles(&original)
+            .thread_local_handles(original.thread)
             .await
             .unwrap()
             .journal
@@ -323,7 +323,7 @@ async fn the_first_prompt_at_a_fork_point_survives_a_crash() {
     assert_eq!(revived.stored(&session), created);
     revived
         .host
-        .thread_command(&fork, Command::Continue)
+        .thread_command(fork.thread, Command::Continue)
         .await
         .unwrap();
     let resumed = next(&mut requests).await;
@@ -352,7 +352,7 @@ async fn inspecting_a_fork_point_creates_no_branch() {
     );
     let _history = harness
         .host
-        .thread_history(&source, AgentId::Main, u64::MAX, 100)
+        .thread_history(source.thread, AgentId::Main, u64::MAX, 100)
         .await
         .unwrap();
     let _view = Client::attach_branch(&harness.host, &source).await;
@@ -387,7 +387,7 @@ async fn explicit_branch_addresses_survive_reopen_without_persisting_selection()
     assert_eq!(
         harness
             .host
-            .thread_local_handles(&original)
+            .thread_local_handles(original.thread)
             .await
             .unwrap()
             .journal

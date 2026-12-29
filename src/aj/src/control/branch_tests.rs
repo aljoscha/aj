@@ -140,7 +140,7 @@ async fn named_branch_operations_match_local_and_remote_without_switching_source
         );
         let epoch = settled(&control, &original).await;
         let anchor = host
-            .thread_local_handles(&original)
+            .thread_local_handles(original.thread)
             .await
             .unwrap()
             .journal
@@ -403,6 +403,37 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
                 .await
                 .is_err()
         );
+        // A valid UUID on the wrong session route must not reach its
+        // actual owner, even through the gateway.
+        let mismatch = ThreadAddress {
+            session: format!("{prefix}{legacy}"),
+            thread: fork,
+        };
+        let rejected = [
+            control
+                .environment_at(&mismatch.session, Some(fork))
+                .await
+                .unwrap_err(),
+            control
+                .thread_command(
+                    &mismatch,
+                    Command::Tag {
+                        tag: Some("wrong owner".into()),
+                    },
+                )
+                .await
+                .unwrap_err(),
+        ];
+        for refusal in rejected {
+            match refusal {
+                ControlError::Host(HostError::UnknownThread(id)) => assert_eq!(id, fork),
+                ControlError::Remote(error) => {
+                    assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+                    assert_eq!(error.code(), Some("unknown_thread"));
+                }
+                other => panic!("wrong refusal: {other}"),
+            }
+        }
         let missing = ThreadId::now_v7();
         // The editor can inspect a cold fork, but a stale or omitted
         // selector must never read or write the original thread instead.

@@ -3396,7 +3396,11 @@ async fn a_fork_before_an_entry_resolves_over_http() {
             },
         },
     };
-    let source = fixture.host.thread_local_handles(&address).await.unwrap();
+    let source = fixture
+        .host
+        .thread_local_handles(address.thread)
+        .await
+        .unwrap();
     let source_head = source.journal.lock().await.head().cloned();
     let fork = fixture
         .client
@@ -3406,7 +3410,7 @@ async fn a_fork_before_an_entry_resolves_over_http() {
     assert!(fork.incomplete.is_none());
     let handles = fixture
         .host
-        .thread_local_handles(&fork.address)
+        .thread_local_handles(fork.address.thread)
         .await
         .unwrap();
     let history = {
@@ -5965,7 +5969,7 @@ async fn fork_output_and_reattachment_leave_the_source_client_unchanged() {
     fixture
         .host
         .thread_command(
-            &fork.address,
+            fork.address.thread,
             Command::Prompt {
                 agent: AgentId::Main,
                 content: vec![aj_models::types::UserContent::text("three")],
@@ -6496,7 +6500,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
     };
     let source_head = fixture
         .host
-        .thread_local_handles(&address)
+        .thread_local_handles(address.thread)
         .await
         .unwrap()
         .journal
@@ -6537,7 +6541,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
         assert_eq!(
             fixture
                 .host
-                .thread_local_handles(&fork.address)
+                .thread_local_handles(fork.address.thread)
                 .await
                 .unwrap()
                 .run_config
@@ -6557,7 +6561,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
         assert_eq!(
             fixture
                 .host
-                .thread_local_handles(&address)
+                .thread_local_handles(address.thread)
                 .await
                 .unwrap()
                 .journal

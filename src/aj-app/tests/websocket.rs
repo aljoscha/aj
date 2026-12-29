@@ -181,7 +181,7 @@ async fn exercise() {
     let at = handles.journal.lock().await.head().unwrap().clone();
     let fork = host
         .fork(
-            &source,
+            source.thread,
             ForkRequest {
                 at: ForkPoint::Entry(at),
                 changes: Default::default(),
@@ -226,7 +226,7 @@ async fn exercise() {
     let mut source_frames = host.attach(&[attach(source.thread)]).await.unwrap();
     let mut fork_frames = host.attach(&[attach(fork.thread)]).await.unwrap();
     host.thread_command(
-        &source,
+        source.thread,
         Command::Cancel {
             agent: AgentId::Main,
         },
@@ -261,7 +261,7 @@ async fn exercise() {
 
     answer(&mut b, "resp_b", message("alternative_answer")).await;
     until_idle(&mut fork_frames).await;
-    host.thread_command(&fork, prompt("followup"))
+    host.thread_command(fork.thread, prompt("followup"))
         .await
         .unwrap();
     let next = request(&mut b).await;
