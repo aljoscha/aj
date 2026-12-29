@@ -83,7 +83,7 @@ When a case is not in the table, apply the test. When the test is unclear, ask.
    takes the local destination directory. A missing directory stops execution
    rather than sending work to a different project.
 
-9. **One host per session.** Several hosts may share the store. A host
+9. **One writer per user thread.** Siblings run independently. Several hosts may share the store. A host
    serves every project in its store. Its launch directory sets the defaults
    for creation and browsing, not the scope of an explicit address. Settings
    and tools follow the addressed thread's directory.
@@ -94,9 +94,9 @@ AJ carries the complexity its user experience needs and does the work its
 workload needs. These are aims to weigh, not limits. A design that misses one
 says why.
 
-- Cost follows activity, not size. An idle session does no work. Neither does
+- Cost follows activity, not size. An idle thread does no work. Neither does
   a quiet task.
-- Opening a session costs what is shown and what the model needs, not what is
+- Opening a thread costs what is shown and what the model needs, not what is
   stored.
 - One commit per entry. A prompt and its answer are two.
 
@@ -107,18 +107,18 @@ machine loses power. That is enough.
 
 ## Words
 
-- **Session**: a group of related threads, owned by one host.
+- **Session**: a group of related threads for navigation and discovery.
 - **Thread**: one conversation with one agent. A user thread is one the user directs.
   A sub-agent thread belongs to the user thread that spawned it.
 - **Fork**: start a user thread from a chosen point in another thread.
   The two can work concurrently. Neither owns the other's work.
 - **Thread history**: a thread's own entries plus inherited history up to
-  each fork point. Inherited sub-agent transcripts stay live and read-only.
+  each fork point. Inherited sub-agent transcripts are read-only and stop at that point.
 - **Entry**: one committed item of a thread.
 - **Input**: a prompt the host accepted while its agent was busy. It waits,
   then becomes a message.
 - **Task**: background work with an ID.
 - **Turn**: an agent working, from taking a prompt to going idle.
-- **Host**: the process that runs a session's agents and writes its state.
+- **Host**: the process that runs a user thread's agents and writes its state.
 - **Client**: what a user looks at. It may be the host's own terminal or
   another machine.

@@ -3605,6 +3605,56 @@ fn a_block_with_no_live_runs_shows_like_the_whole_session() {
 }
 
 #[test]
+fn a_fork_shows_only_recorded_sub_agent_conclusions() {
+    let (_dir, mut log) = open_sub_log();
+    // Show the same parent prefix in a different user thread, first with
+    // the fork point before the end record and then after it.
+    let fork = aj_session::ThreadId::now_v7();
+    let inherited = |log: &SessionLog| {
+        let block = log.client_read().block(None).unwrap();
+        let mut view = ClientView::new(log.session_id().to_owned(), &block.start.unwrap());
+        view.hold(block.entries).unwrap();
+        let mut chat = empty_chat();
+        chat.bound_thread = Some(fork);
+        let mut lifecycle = AgentLifecycle::default();
+        let _ = view
+            .show(&mut chat, &mut lifecycle, &BTreeSet::new())
+            .unwrap();
+        assert!(!view.settle(&mut chat, &live([1])).0);
+        Walked::of(chat, lifecycle)
+    };
+    let before = inherited(&log);
+    let sub = before.sub_box(1);
+    assert_eq!(sub.status, SubAgentStatus::AtFork);
+    assert!(sub.finished_at.is_none());
+    assert!(sub.report.is_none());
+    assert!(sub.running_activity().is_none());
+    assert!(
+        before
+            .chat
+            .agents()
+            .iter()
+            .find(|row| row.id == AgentId::Sub(1))
+            .unwrap()
+            .runtime
+            .is_none()
+    );
+    assert!(
+        before
+            .lines(AgentId::Sub(1))
+            .join("\n")
+            .contains("sub reply")
+    );
+
+    log.append_subagent_end(1, SubAgentConclusion::Failed, "failed after reply", None)
+        .unwrap();
+    let after = inherited(&log);
+    let sub = after.sub_box(1);
+    assert_eq!(sub.status, SubAgentStatus::Failed);
+    assert_eq!(sub.report.as_deref(), Some("failed after reply"));
+}
+
+#[test]
 fn a_live_runs_box_is_left_open() {
     let (_dir, log) = open_sub_log();
     let closed = whole(&log.all());

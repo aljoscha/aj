@@ -121,6 +121,8 @@ pub(crate) struct Thread {
     /// it continues from here, and the session's first names none, at
     /// position `0`.
     pub tip: u64,
+    /// A run only exists in a fork if its first entry was already committed.
+    pub first: Option<u64>,
     pub tip_id: EntryId,
     /// The id the store keeps this thread under, `None` for the
     /// thread a read files a draft's entries in.
@@ -158,7 +160,10 @@ pub(crate) struct Threads {
 impl Threads {
     /// The threads the store holds for a session, which arrive in the
     /// order they started.
-    pub(crate) fn stored(rows: Vec<ThreadRow>) -> Result<Self, SqliteError> {
+    pub(crate) fn stored(
+        rows: Vec<ThreadRow>,
+        timeline: &crate::sqlite::Timeline,
+    ) -> Result<Self, SqliteError> {
         let mut threads = Self::default();
         for row in rows {
             let parent = match row.parent {
@@ -180,6 +185,7 @@ impl Threads {
                 history_only: row.history_only,
                 parent,
                 tip: row.last_seq,
+                first: timeline.first_run_entry(row.id),
                 tip_id: row.last_entry_id,
                 id: Some(row.id),
             });
@@ -207,6 +213,7 @@ impl Threads {
             history_only: false,
             parent,
             tip: parent.map_or(0, |(_, at)| at),
+            first: None,
             tip_id: parent_id,
             id,
         });
@@ -224,6 +231,7 @@ impl Threads {
     /// Move the end of `thread` to the entry `id` at position `seq`.
     pub(crate) fn extend(&mut self, thread: usize, seq: u64, id: &EntryId) {
         let thread = &mut self.threads[thread];
+        thread.first.get_or_insert(seq);
         thread.tip = seq;
         thread.tip_id = id.clone();
     }
@@ -285,7 +293,7 @@ impl Threads {
         // on a branch the later one is kept.
         for (index, thread) in self.threads.iter().enumerate() {
             if let AgentId::Sub(agent) = thread.owner
-                && path.holds(index, thread.tip)
+                && path.tip(index, thread).is_some()
             {
                 runs.insert(agent, index);
             }
@@ -368,8 +376,16 @@ impl Threads {
         for (index, thread) in self.threads.iter().enumerate() {
             if let (AgentId::Sub(_), Some((parent, at))) = (thread.owner, thread.parent)
                 && bounds[parent] >= at
+                && bounds[index] == 0
             {
-                bounds[index] = u64::MAX;
+                // Only the selected user thread can keep advancing its
+                // children. An ancestor contributes a fixed prefix, including
+                // for a run that began before the cut and finished after it.
+                bounds[index] = if Some(parent) == head.map(|(i, _)| i) {
+                    u64::MAX
+                } else {
+                    bounds[parent]
+                };
             }
         }
         Path { bounds }
@@ -383,6 +399,12 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// Last position up to which this run can contribute entries.
+    pub(crate) fn tip(&self, index: usize, run: &Thread) -> Option<u64> {
+        let end = run.tip.min(self.bounds[index]);
+        (run.first? <= end).then_some(end)
+    }
+
     /// Whether the entry of `thread` at position `seq` is on the
     /// path. A thread that started after the path was taken is not.
     pub(crate) fn holds(&self, thread: usize, seq: u64) -> bool {

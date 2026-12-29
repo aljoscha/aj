@@ -596,10 +596,10 @@ pub struct SessionMetadata {
 
 /// One SQLite connection bound to an immutable project scope.
 ///
-/// Mutations are atomic and never replace existing entries. One host
-/// writes a session at a time: the caller holds the session lock across
-/// its read and append lifecycle, and the store relies on it. SQLite
-/// serializes transactions across sessions, and a statement waits for
+/// Mutations are atomic and never replace existing entries. The caller
+/// holds one user thread's lock across its read and append lifecycle.
+/// Siblings may have separate writers. SQLite serializes transactions
+/// across the store, and a statement waits for
 /// another connection's lock up to the busy timeout, five seconds unless
 /// [`Self::set_busy_timeout`] says otherwise.
 pub struct SqliteStore {
@@ -726,7 +726,11 @@ impl SqliteStore {
             },
         )?;
         let mut threads = Vec::new();
-        let rows = self.threads(id)?;
+        // The writer's cursors belong to its own epoch. A sibling may have
+        // committed through another connection. Read topology and entries
+        // against one fresh projection without changing a live writer.
+        let timeline = Timeline::default();
+        let rows = self.thread_rows(session, &timeline)?;
         for row in rows {
             let (kind, agent) = thread_kind(row.owner);
             threads.push(ExportThread {
@@ -748,8 +752,8 @@ impl SqliteStore {
             .filter_map(|thread| thread.parent.map(|(_, at)| (at, None)))
             .collect();
         let mut entries = Vec::new();
-        let mut ordered = self.ordered_entries(session)?;
-        self.timeline.order_for_export(&mut ordered)?;
+        let mut ordered = self.project_entries(session, &timeline)?;
+        timeline.order_for_export(&mut ordered)?;
         for (cursor, thread, entry) in ordered {
             entries.push(OwnedEntry {
                 thread: ExportId::Thread(thread),
@@ -1460,13 +1464,8 @@ impl SqliteStore {
         let Some(session) = self.session(session_id)? else {
             return Ok(Vec::new());
         };
-        let timeline = if self.read_only {
-            Timeline::default()
-        } else {
-            self.timeline.clone()
-        };
         Ok(self
-            .project_entries(session, &timeline)?
+            .project_entries(session, &Timeline::default())?
             .into_iter()
             .map(|(_, _, e)| e)
             .collect())
@@ -1544,7 +1543,15 @@ impl SqliteStore {
         let Some(session) = self.session(session_id)? else {
             return Ok(Vec::new());
         };
-        self.timeline.load(&self.connection, session)?;
+        self.thread_rows(session, &self.timeline)
+    }
+
+    fn thread_rows(
+        &self,
+        session: Uuid,
+        timeline: &Timeline,
+    ) -> Result<Vec<ThreadRow>, SqliteError> {
+        timeline.load(&self.connection, session)?;
         let mut stmt = self.connection.prepare_cached(
             "SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.last_seq, e.entry_id, th.history_only, th.label, th.archived
              FROM threads th INDEXED BY threads_session
@@ -1573,12 +1580,12 @@ impl SqliteStore {
                 (Some(thread), Some(_)) => Some((thread, unsigned_column(row, 4)?)),
                 _ => None,
             };
-            let parent = parent.map(|(owner, seq)| (owner, self.timeline.cursor(owner, seq)));
+            let parent = parent.map(|(owner, seq)| (owner, timeline.cursor(owner, seq)));
             let tip = unsigned_column(row, 5)?;
             let last_seq = if tip == 0 {
                 parent.map_or(0, |p| p.1)
             } else {
-                self.timeline.cursor(row.get(0)?, tip)
+                timeline.cursor(row.get(0)?, tip)
             };
             threads.push(ThreadRow {
                 history_only: row.get(7)?,
@@ -1786,7 +1793,10 @@ impl SqliteStore {
                     })
                 },
             )
-            .optional()?)
+            .optional()?
+            // Another writer may have committed since this view opened.
+            // Those entries have no position in this writer's epoch.
+            .filter(|located| located.seq != u64::MAX))
     }
 
     /// The entries at `positions`, in append order.
@@ -2761,10 +2771,18 @@ fn owner_thread(
     owner: (AgentId, ThreadId),
 ) -> Result<Option<ThreadId>, SqliteError> {
     let (agent, thread) = owner;
-    let (kind, _) = thread_kind(agent);
+    let (kind, number) = thread_kind(agent);
     let found = connection.query_row(
-        "SELECT id FROM threads WHERE id = ?2 AND session = ?1 AND kind = ?3",
-        params![session, thread, kind],
+        "SELECT id FROM threads WHERE id = ?2 AND session = ?1 AND kind = ?3
+           AND agent IS ?4 AND NOT history_only
+           AND (kind != 'sub' OR NOT EXISTS
+               (SELECT 1 FROM threads p WHERE p.id = threads.parent AND p.history_only))",
+        params![
+            session,
+            thread,
+            kind,
+            number.map(limit_integer).transpose()?
+        ],
         |row| row.get(0),
     );
     Ok(found.optional()?)
@@ -3053,6 +3071,15 @@ impl Write<'_> {
         Ok(id)
     }
 
+    /// The anchor may survive as history after its source was deleted.
+    /// Check the source itself under the same transaction as the fork.
+    pub(crate) fn require_source(&self, source: ThreadId) -> Result<(), SqliteError> {
+        if !self.tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE session=?1 AND id=?2 AND kind='main' AND NOT history_only)",params![self.session,source],|row|row.get::<_,bool>(0))?{
+            return Err(SqliteError::Invalid(format!("unknown source thread {source}")));
+        }
+        Ok(())
+    }
+
     /// Create a main thread that continues from the entry at position
     /// `at` of `thread`. It holds no entry yet.
     pub(crate) fn fork(&self, thread: ThreadId, at: u64) -> Result<ThreadId, SqliteError> {
@@ -3098,7 +3125,8 @@ impl Write<'_> {
             .prepare_cached(
                 "INSERT INTO threads (id, ordinal, session, kind, agent, parent, forked_at, last_seq, working_directory)
                  SELECT ?6, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?3), t.session, ?1, ?2, e.thread, e.seq, 0, CASE WHEN ?1='main' THEN t.working_directory END FROM entries e JOIN threads t ON t.id=e.thread
-                 WHERE t.session = ?3 AND e.seq = ?4 AND e.thread = ?5",
+                 WHERE t.session = ?3 AND e.seq = ?4 AND e.thread = ?5
+                   AND (?1 = 'main' OR NOT t.history_only)",
             )?
             .execute(params![kind, agent, self.session, integer(local)?, thread,id])?;
         if started != 1 {
@@ -3142,6 +3170,9 @@ impl Write<'_> {
             "UPDATE threads SET last_seq = COALESCE(?3, last_seq),
                  turn = COALESCE(?4, turn)
              WHERE id = ?1 AND session = ?2 AND kind = ?5 AND agent IS ?6
+               AND NOT history_only
+               AND (kind != 'sub' OR NOT EXISTS
+                   (SELECT 1 FROM threads p WHERE p.id = threads.parent AND p.history_only))
                AND (?3 IS NOT NULL OR parent IS NULL)",
         )?;
         let mut retire_pending =
@@ -3235,8 +3266,8 @@ impl Write<'_> {
 const INSERT_ENTRY: &str = "INSERT INTO entries (seq, thread, entry_id, type, entry)
      VALUES (?1, ?2, ?3, ?4, ?5)";
 
-/// Number a main thread and its owned agents together. Publication positions
-/// merge live, inherited transcripts without making them part of this clock.
+/// Number a user thread and its own agents together. The clock is
+/// independent of other writers and of the reader's history projection.
 fn advance(
     connection: &Connection,
     thread: ThreadId,

@@ -916,9 +916,17 @@ impl ThreadRead {
             }
             // Without a branch to select there is no long thread either,
             // so that session is read whole too.
-            (Some(store), _) => {
+            (Some(store), plan) => {
                 // Exclude later commits: the draft in this plan may now be stored.
-                LogSnapshot::whole(store, &self.session_id, self.count)?
+                let mut whole = LogSnapshot::whole(store, &self.session_id, self.count)?;
+                // Deleting an unrelated sibling can change the in-memory
+                // indexes, never the selected thread's UUID.
+                whole.anchor = plan.and_then(|plan| {
+                    let (head, index, at) = plan.head;
+                    let id = plan.threads.get(index)?.id?;
+                    Some((head, whole.threads.thread_of(id)?, at))
+                });
+                whole
             }
             (None, _) => LogSnapshot::new(self.session_id),
         };
@@ -956,10 +964,10 @@ impl HistoryPlan {
             let mut entries = BTreeMap::new();
             let runs = threads.iter().enumerate();
             let owner = AgentId::Sub(n);
-            for (index, run) in
-                runs.filter(|(i, run)| run.owner == owner && path.holds(*i, run.tip))
-            {
-                if let Some(span) = span(threads, index, run.tip) {
+            for (index, run) in runs.filter(|(_, run)| run.owner == owner) {
+                if let Some(tip) = path.tip(index, run)
+                    && let Some(span) = span(threads, index, tip)
+                {
                     for (seq, entry) in store.entries(span, false)? {
                         entries.insert(seq, (index, entry));
                     }
@@ -1089,9 +1097,8 @@ impl HistoryPlan {
         if scope == Scope::Window {
             sub_usage = runs_in_window(store, session, threads, &path, from..end, &mut entries)?;
         } else if !matches!(scope, Scope::Context { runs: false, .. }) {
-            for index in runs_reaching(threads, &path, from..end) {
-                let run = threads.get(index).expect("a thread of the plan");
-                if let Some(span) = span(threads, index, run.tip) {
+            for (index, tip) in runs_reaching(threads, &path, from..end) {
+                if let Some(span) = span(threads, index, tip) {
                     for (seq, entry) in store.entries(span, true)? {
                         entries.insert(seq, (index, entry));
                     }
@@ -1181,28 +1188,9 @@ impl HistoryPlan {
                 .iter()
                 .filter_map(|(thread, tip)| within(*thread, *tip));
             let runs = runs_reaching(threads, &path, record + 1..upto + 1);
-            let runs = runs.into_iter().filter_map(|index| {
-                let run = threads.get(index).expect("a thread of the plan");
-                let mut owner = run.parent.map(|(parent, _)| parent);
-                while let Some(parent) = owner {
-                    let thread = threads.get(parent).expect("a stored parent");
-                    if thread.owner == AgentId::Main {
-                        break;
-                    }
-                    owner = thread.parent.map(|(parent, _)| parent);
-                }
-                // Displayed child history may grow after a fork, but the
-                // fork never owns that new work or its goal expenditure.
-                let cutoff = if owner == Some(head.0) {
-                    run.tip
-                } else {
-                    ancestry
-                        .iter()
-                        .find(|(thread, _)| Some(*thread) == owner)
-                        .map_or(0, |(_, at)| *at)
-                };
-                within(index, run.tip.min(cutoff))
-            });
+            let runs = runs
+                .into_iter()
+                .filter_map(|(index, tip)| within(index, tip));
             let spans: Vec<_> = branch.chain(runs).collect();
             for span in &spans {
                 store.usage(*span, true, |_, reported| {
@@ -1412,9 +1400,8 @@ impl HistoryPlan {
             }
         }
         let end = self.count.saturating_add(1);
-        for index in runs_reaching(threads, &path, after.saturating_add(1)..end) {
-            let run = threads.get(index).expect("a thread of the plan");
-            if let Some(mut span) = span(threads, index, run.tip) {
+        for (index, tip) in runs_reaching(threads, &path, after.saturating_add(1)..end) {
+            if let Some(mut span) = span(threads, index, tip) {
                 span.after = span.after.max(after);
                 for (seq, entry) in store.entries(span, false)? {
                     entries.insert(seq, (index, entry));
@@ -1472,14 +1459,13 @@ impl HistoryPlan {
             // The agent's runs on the branch.
             _ => {
                 let runs = threads.iter().enumerate();
-                let runs =
-                    runs.filter(|(index, run)| run.owner == owner && path.holds(*index, run.tip));
-                runs.map(|(index, _)| index).collect()
+                runs.filter(|(_, run)| run.owner == owner)
+                    .filter_map(|(index, run)| Some((index, path.tip(index, run)?)))
+                    .collect()
             }
         };
-        for index in runs {
-            let run = threads.get(index).expect("a thread of the plan");
-            if let Some(span) = span(threads, index, run.tip) {
+        for (index, tip) in runs {
+            if let Some(span) = span(threads, index, tip) {
                 for (seq, entry) in store.entries(span, false)? {
                     entries.insert(seq, (index, entry));
                 }
@@ -1590,16 +1576,18 @@ fn runs_reaching(
     threads: &crate::threads::Threads,
     path: &crate::threads::Path,
     range: std::ops::Range<u64>,
-) -> Vec<usize> {
-    let reaches = |(index, thread): &(usize, &crate::threads::Thread)| {
-        let started = thread.parent.map_or(1, |(_, at)| at + 1);
-        matches!(thread.owner, AgentId::Sub(_))
-            && path.holds(*index, thread.tip)
-            && started < range.end
-            && thread.tip >= range.start
-    };
-    let runs = threads.iter().enumerate().filter(reaches);
-    runs.map(|(index, _)| index).collect()
+) -> Vec<(usize, u64)> {
+    threads
+        .iter()
+        .enumerate()
+        .filter_map(|(index, run)| {
+            let AgentId::Sub(_) = run.owner else {
+                return None;
+            };
+            let tip = path.tip(index, run)?;
+            (run.first? < range.end && tip >= range.start).then_some((index, tip))
+        })
+        .collect()
 }
 
 /// What a window over `range` holds of the sub-agent runs on `path` that
@@ -1629,12 +1617,12 @@ fn runs_in_window(
     entries: &mut BTreeMap<u64, (usize, LogEntry)>,
 ) -> Result<BTreeMap<usize, aj_models::types::Usage>, SqliteError> {
     let mut reported = BTreeMap::new();
-    for index in runs_reaching(threads, path, range.clone()) {
+    for (index, tip) in runs_reaching(threads, path, range.clone()) {
         let run = threads.get(index).expect("a thread of the plan");
-        let (AgentId::Sub(n), Some(whole)) = (run.owner, span(threads, index, run.tip)) else {
+        let (AgentId::Sub(n), Some(whole)) = (run.owner, span(threads, index, tip)) else {
             continue;
         };
-        let own = [(index, run.tip)];
+        let own = [(index, tip)];
         let mut part = whole;
         part.upto = part.upto.min(range.end - 1);
         if let Some((response, _)) = last_response(store, threads, &own, range.start)? {
@@ -1690,8 +1678,8 @@ fn stored_page_start(
             AgentId::Main => matches!(thread.owner, AgentId::Sub(_)),
             sub => thread.owner == sub,
         };
-        if counted && path.holds(index, thread.tip) {
-            spans.extend(span(threads, index, thread.tip.min(last)));
+        if counted && let Some(tip) = path.tip(index, thread) {
+            spans.extend(span(threads, index, tip.min(last)));
         }
     }
     // The session's first entry starts no page.
@@ -2107,7 +2095,7 @@ impl LogSnapshot {
             .iter_mut()
             .map(|row| (row.tag.take(), row.archived))
             .collect::<Vec<_>>();
-        core.threads = crate::threads::Threads::stored(threads)?;
+        core.threads = crate::threads::Threads::stored(threads, &store.timeline)?;
         // A writer may have advanced the tips since the read was planned.
         // Derive the ends from the entries this snapshot actually holds.
         let mut tips = vec![None; annotations.len()];
@@ -2296,7 +2284,17 @@ impl LogSnapshot {
     /// The entries a view of the branch ending at `head` shows (see
     /// [`crate::threads::Threads::path`]).
     pub(crate) fn path(&self, head: Option<&EntryId>) -> crate::threads::Path {
-        self.threads.path(head.and_then(|id| self.where_is(id)))
+        // An empty fork names the parent's entry as its head. Preserve
+        // which user thread selected that entry so its runs stay frozen.
+        self.threads.path(head.and_then(|id| self.selection(id)))
+    }
+
+    fn selection(&self, id: &EntryId) -> Option<(usize, u64)> {
+        self.anchor
+            .as_ref()
+            .filter(|(head, _, _)| head == id)
+            .map(|(_, i, seq)| (*i, *seq))
+            .or_else(|| self.where_is(id))
     }
 
     /// The held entries with their position and thread, in append
@@ -2426,7 +2424,21 @@ impl LogSnapshot {
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
         let first = self.held.get(&1);
         let first_is_main = first.is_none_or(|(_, entry)| entry.thread == ThreadKind::Main);
-        let head = self.head.as_ref().and_then(|id| self.where_is(id));
+        let head = self.head.as_ref().and_then(|id| self.selection(id));
+        if let AgentId::Sub(n) = agent {
+            let path = self.threads.path(head);
+            let index = *self.threads.runs(&path).get(&n)?;
+            let run = self.threads.get(index)?;
+            let end = path.tip(index, run)?;
+            if end < run.tip {
+                return self
+                    .held
+                    .range(..=end)
+                    .rev()
+                    .find_map(|(_, (i, entry))| (*i == index).then(|| entry.id.clone()));
+            }
+            return Some(run.tip_id.clone());
+        }
         self.threads.leaf(agent, head, first_is_main).cloned()
     }
 
@@ -2707,7 +2719,7 @@ impl ThreadRead {
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
         let _snapshot = store.snapshot()?;
         let metadata = store.session_metadata(session_id)?.ok_or_else(not_stored)?;
-        let threads = crate::threads::Threads::stored(store.threads(session_id)?)?;
+        let threads = crate::threads::Threads::stored(store.threads(session_id)?, &store.timeline)?;
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
         let (selected, head) = match branch {
@@ -2911,7 +2923,7 @@ impl SessionLog {
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
     ) -> Result<Self, SessionError> {
-        Self::resume_selected(persistence, session_id, None)
+        Self::resume_selected(persistence, session_id, None, true)
     }
 
     /// Open the shared writer on one explicit user thread, settling only that
@@ -2922,22 +2934,35 @@ impl SessionLog {
         session_id: &str,
         thread: ThreadId,
     ) -> Result<Self, SessionError> {
-        Self::resume_selected(persistence, session_id, Some(thread))
+        Self::resume_selected(persistence, session_id, Some(thread), true)
+    }
+
+    /// Prepare a fork without recovering or changing the source writer's turn.
+    pub fn fork_source(
+        persistence: &crate::persistence::ProjectSessions,
+        session_id: &str,
+        thread: ThreadId,
+    ) -> Result<Self, SessionError> {
+        Self::resume_selected(persistence, session_id, Some(thread), false)
     }
 
     fn resume_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
         requested: Option<ThreadId>,
+        recover: bool,
     ) -> Result<Self, SessionError> {
         if !persistence.in_database(session_id)? {
             return Err(SessionError::NotStored(session_id.into()));
         }
         let store = persistence.sqlite_writer()?;
+        // A sibling may commit independently. Keep the timeline, tips and
+        // pending rows at one snapshot, then release it before any repair.
+        let snapshot = store.snapshot()?;
         let metadata = store
             .session_metadata(session_id)?
             .ok_or_else(|| SessionError::NotStored(session_id.into()))?;
-        let threads = crate::threads::Threads::stored(store.threads(session_id)?)?;
+        let threads = crate::threads::Threads::stored(store.threads(session_id)?, &store.timeline)?;
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
         let mut waiting: HashMap<_, aj_agent::queue::WaitingList> = HashMap::new();
@@ -2959,7 +2984,8 @@ impl SessionLog {
             }
         };
         let main = selected.and_then(|thread| threads.get(thread)?.id);
-        let default = (!persistence.foreign)
+        drop(snapshot);
+        let default = (recover && !persistence.foreign)
             .then(|| persistence.default_directory())
             .transpose()?;
         let directory = match main {
@@ -2990,6 +3016,9 @@ impl SessionLog {
         log.count = metadata.last_seq;
         log.first = first;
         log.head = head;
+        if !recover {
+            return Ok(log);
+        }
         let read = log.branch_read(AgentId::Main);
         let writer = log.store.lock().expect("SQLite mutex poisoned");
         log.note_runs(&writer);
@@ -4301,9 +4330,8 @@ impl SessionLog {
     /// The last entry of `agent`'s thread, or `None` if it has none. For
     /// the main agent that is the most recently appended main entry of
     /// the session, on any branch or on the draft the main agent is on.
-    /// For a sub-agent it is the last entry of its run on the selected
-    /// branch (see [`crate::threads::Threads::leaf`]). Answered from the
-    /// threads.
+    /// For a sub-agent, the last entry of an owned run. An inherited
+    /// transcript can be inspected through [`Self::branch`] but not extended.
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
         if agent == AgentId::Main {
             let drafted = self.draft.iter().flat_map(|draft| draft.entries.iter());
@@ -4313,8 +4341,13 @@ impl SessionLog {
             }
         }
         let first_is_main = self.first.as_ref().is_none_or(|first| first.main);
-        let leaf = self.threads.leaf(agent, self.head_at(), first_is_main);
-        leaf.cloned()
+        if let AgentId::Sub(n) = agent {
+            let index = *self.runs().get(&n)?;
+            return Some(self.threads.get(index)?.tip_id.clone());
+        }
+        self.threads
+            .leaf(agent, self.head_at(), first_is_main)
+            .cloned()
     }
 
     /// The entry the main agent is at: the one its next entry follows.
@@ -4344,21 +4377,22 @@ impl SessionLog {
         self.len() == 0
     }
 
-    /// The largest sub-agent number of any run in the session, or `None`
-    /// if it has none. Used on resume to seed the session's sub-agent
-    /// counter so freshly spawned sub-agents don't reuse a number.
+    /// The highest number already visible in this conversation. Siblings
+    /// allocate independently but never shadow an inherited agent.
     pub fn max_agent_id(&self) -> Option<usize> {
-        self.sub_agent_ids().into_iter().max()
+        self.threads
+            .runs(&self.threads.path(self.head_at()))
+            .into_keys()
+            .max()
     }
 
-    /// Every sub-agent number that has a run in the session, on any
-    /// branch and whether its run has finished or not.
+    /// Every sub-agent in the stored session, including sibling histories.
     pub fn sub_agent_ids(&self) -> BTreeSet<usize> {
-        let owners = self.threads.iter().map(|thread| thread.owner);
-        owners
-            .filter_map(|owner| match owner {
+        self.threads
+            .iter()
+            .filter_map(|thread| match thread.owner {
                 AgentId::Sub(n) => Some(n),
-                _ => None,
+                AgentId::Main => None,
             })
             .collect()
     }
@@ -4901,6 +4935,9 @@ impl SessionLog {
             previous = id;
             prepared.push(entry);
         }
+        let source = self
+            .current_branch_id()
+            .ok_or_else(|| SessionError::InvalidHead("a fork needs a stored source".into()))?;
         let shared = Arc::clone(&self.store);
         let writer = shared.lock().expect("SQLite mutex poisoned");
         #[cfg(any(test, feature = "test-support"))]
@@ -4916,6 +4953,7 @@ impl SessionLog {
             return Err(Self::missing_directory(parent_id));
         }
         let mut write = writer.writable()?.begin(&self.session_id, Utc::now())?;
+        write.require_source(source)?;
         let id = write.fork(parent_id, seq)?;
         let refs: Vec<_> = prepared.iter().map(Arc::as_ref).collect();
         let landed = write.append(id, &refs).map_err(|error| match error {
@@ -4965,30 +5003,13 @@ impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
                     None
                 }
             });
-        let ancestry = self.log.threads.ancestry(head);
-        let visible = |mut thread: usize, mut at: u64| {
-            // Child history remains live wherever its originating Main
-            // entry is inherited. Walk only this entry's parent chain.
-            loop {
-                let Some(run) = self.log.threads.get(thread) else {
-                    return false;
-                };
-                if run.owner == AgentId::Main {
-                    return on_branch(&ancestry, thread, at);
-                }
-                let Some((parent, spawned_at)) = run.parent else {
-                    return false;
-                };
-                thread = parent;
-                at = spawned_at;
-            }
-        };
+        let path = self.log.threads.path(head);
         let kept = entries
             .entries
             .iter()
             .filter_map(|entry| {
                 let index = self.log.threads.thread_of(entry.thread)?;
-                (entry.entry.thread == ThreadKind::Meta || visible(index, entry.seq))
+                (entry.entry.thread == ThreadKind::Meta || path.holds(index, entry.seq))
                     .then(|| (entry.seq, index, Arc::clone(&entry.entry)))
             })
             .collect();
@@ -5007,7 +5028,16 @@ impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
         self.log.len()
     }
     pub fn max_agent_id(&self) -> Option<usize> {
-        self.log.max_agent_id()
+        let Some(id) = self.id else {
+            return self.log.max_agent_id();
+        };
+        let index = self.log.threads.branch(id)?;
+        let head = (index, self.log.threads.get(index)?.tip);
+        self.log
+            .threads
+            .runs(&self.log.threads.path(Some(head)))
+            .into_keys()
+            .max()
     }
     pub fn storage_metadata(&self) -> Result<Option<crate::SessionMetadata>, SessionError> {
         self.log.storage_metadata()
@@ -7987,11 +8017,9 @@ mod tests {
             .unwrap()
             .branch(AgentId::Sub(1))
             .unwrap();
-        assert!(
-            serde_json::to_string(&visible.entries_in_order())
-                .unwrap()
-                .contains("late original child")
-        );
+        let inherited = serde_json::to_string(&visible.entries_in_order()).unwrap();
+        assert!(inherited.contains("before fork"));
+        assert!(!inherited.contains("late original child"));
 
         let mut own = log.bind_branch(fork).unwrap();
         let resumed = own

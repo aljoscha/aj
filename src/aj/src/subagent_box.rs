@@ -123,6 +123,7 @@ pub(crate) fn build_subagent_box(
         SubAgentStatus::Running => {
             span(spinner_frame(entry.started_at.elapsed()).into(), styles.dim)
         }
+        SubAgentStatus::AtFork => span("[at fork]".into(), styles.dim),
         SubAgentStatus::Done => span("✓".into(), styles.success),
         // A truncated run finished but its report is partial, and a failed
         // run errored: distinct glyphs and tints so the box reads its
@@ -151,6 +152,7 @@ pub(crate) fn build_subagent_box(
     // sub-agent that concluded on a tool call), and renders a thin
     // title-only box.
     let body = match entry.status {
+        SubAgentStatus::AtFork => BoxBody::Empty,
         SubAgentStatus::Running => match entry.latest_activity.as_deref() {
             Some(activity) if !activity.is_empty() => {
                 BoxBody::Activity(vec![span(activity.into(), styles.dim)])
@@ -709,6 +711,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn at_fork_box_has_a_static_title_and_no_live_activity() {
+        let entry = SubAgentEntry {
+            child: 2,
+            task: "check the build".into(),
+            tool_name: "agent".into(),
+            description: None,
+            background: true,
+            status: SubAgentStatus::AtFork,
+            latest_activity: Some("bash".into()),
+            report: None,
+            started_at: std::time::Instant::now(),
+            finished_at: None,
+        };
+        let mut widget = build_subagent_box(&entry, false, false, &styles());
+        let shown = rows(&widget.draw(&draw_ctx(60, None)));
+        assert_eq!(shown[1].trim(), "[at fork] agent 2 · check the build");
+        assert!(!shown.join(" ").contains("bash"));
     }
 
     #[test]

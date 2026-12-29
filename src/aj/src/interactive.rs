@@ -11648,8 +11648,9 @@ mod tests {
             .iter()
             .find(|t| t.contains(&held))
             .unwrap_or_else(|| panic!("the refusal is toasted: {toasts:?}"));
+        let thread = store_of(&dir).user_threads(&held).unwrap().unwrap()[0];
         let exact = format!(
-            "session {held} is held by pid {} of host a-rival-writer",
+            "thread {thread} is held by pid {} of host a-rival-writer",
             std::process::id(),
         );
         assert!(
@@ -24891,8 +24892,6 @@ mod tests {
             .cloned()
             .expect("a persisted head");
 
-        // The handed-off prompt has to still be running when we look.
-        install_busy_script(world.handles());
         apply_focus_request(
             &mut app,
             &shell,
@@ -24905,8 +24904,12 @@ mod tests {
         .await;
         settle_pending_transition(&mut app, &shell, &mut world).await;
 
-        fold_ready_frames(&mut world);
-        assert!(world.client().working(), "the thread prompt ran as a turn");
+        settle(&mut world).await;
+        assert_eq!(
+            user_messages(&world),
+            ["seed", "thread turn"],
+            "the fork committed exactly one handed-off prompt"
+        );
         assert!(
             toast_lines(&shell)
                 .iter()
@@ -24920,7 +24923,6 @@ mod tests {
             "the prompt was submitted, not restored",
         );
 
-        settle(&mut world).await;
         shut_down(&world).await;
     }
 
@@ -35283,11 +35285,11 @@ mod tests {
     /// Every entry from `entry` up to the log's root, `entry` included.
     async fn ancestors(
         host: &aj_app::host::SessionHost,
-        session: &str,
+        address: &aj_wire::ThreadAddress,
         entry: &str,
     ) -> Vec<String> {
         let handles = host
-            .local_handles(session)
+            .thread_local_handles(address)
             .await
             .expect("the host holds the session live");
         let log = handles.log.lock().await;
@@ -35454,7 +35456,7 @@ mod tests {
         assert_ne!(moved, head, "the head moved off the branched-from message");
         assert_ne!(moved, message, "the head is not the message itself");
         assert!(
-            ancestors(&remote.host, world.session(), &moved)
+            ancestors(&remote.host, &address, &moved)
                 .await
                 .contains(&parent),
             "the new thread hangs off the message's parent",

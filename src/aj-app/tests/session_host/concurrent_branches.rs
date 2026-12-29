@@ -209,7 +209,7 @@ async fn fork_and_original_run_concurrently_without_moving_either_owner() {
 }
 
 #[tokio::test]
-async fn concurrent_children_have_distinct_ids_and_notify_only_their_owners() {
+async fn concurrent_children_reuse_numbers_and_notify_only_their_owners() {
     let (h, mut requests) = held();
     let session = h.create().await;
     h.prompt(&session, "shared base").await;
@@ -307,21 +307,11 @@ async fn concurrent_children_have_distinct_ids_and_notify_only_their_owners() {
     let a_ids = a_handles.registry.ids();
     let b_ids = b_handles.registry.ids();
     assert_eq!((a_ids.len(), b_ids.len()), (1, 1));
-    assert_ne!(a_ids, b_ids, "the session owns one child-ID allocator");
+    assert_eq!(
+        a_ids, b_ids,
+        "each user thread allocates its own child numbers"
+    );
     assert_ne!(children[0].cache_key, children[1].cache_key);
-    for (owner, foreign) in [(&a, b_ids[0]), (&b, a_ids[0])] {
-        assert!(matches!(
-            h.host
-                .thread_command(
-                    owner,
-                    Command::Cancel {
-                        agent: AgentId::Sub(foreign)
-                    }
-                )
-                .await,
-            Err(HostError::Conflict { .. })
-        ));
-    }
     let a_key = parents[0].cache_key.clone();
     let b_key = parents[1].cache_key.clone();
     for (request, name) in parents
@@ -606,7 +596,9 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
         .await
         .unwrap()
         .id;
-    aj_session::fail_sqlite_commits(&mut *handles.log.lock().await);
+    // Enqueuing the first input writes no entry. The first entry
+    // write is the new writer's recovery of the unanswered tool call.
+    h.persistence.refuse_sqlite_entry_writes(true);
     let created = h
         .host
         .fork(
@@ -623,6 +615,7 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
         )
         .await
         .expect("creation committed even though recovery could not append");
+    h.persistence.refuse_sqlite_entry_writes(false);
     assert!(created.incomplete.is_some());
     assert_ne!(created.address.thread, source.thread);
     assert_eq!(h.persistence.branches(&session).unwrap().len(), 2);
@@ -637,7 +630,7 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
 }
 
 #[tokio::test]
-async fn a_shared_writer_failure_notifies_every_attached_branch() {
+async fn a_writer_failure_leaves_the_sibling_attached_and_writable() {
     let (h, mut requests) = held();
     let session = h.create().await;
     h.prompt(&session, "base").await;
@@ -700,18 +693,30 @@ async fn a_shared_writer_failure_notifies_every_attached_branch() {
     let response = next(&mut requests).await;
     aj_session::fail_sqlite_commits(&mut *handles.log.lock().await);
     response.answer(finalized_text_message("this write fails"));
-    for stream in &mut streams {
-        let frames = frames_until(
-            stream,
-            "session-wide storage failure",
-            |frame| matches!(frame, Frame::Error { code, .. } if code == "persistence_failed"),
-        )
-        .await;
-        assert!(matches!(
-            frames.last().unwrap(),
-            Frame::Error { thread: None, .. }
-        ));
-    }
+    let frames = frames_until(
+        &mut streams[0],
+        "thread storage failure",
+        |frame| matches!(frame, Frame::Error{code,..} if code=="persistence_failed"),
+    )
+    .await;
+    assert!(matches!(frames.last().unwrap(),Frame::Error{thread:Some(id),..} if *id==a.thread));
+    branch_prompt(&h.host, &b, "sibling still works").await;
+    next(&mut requests)
+        .await
+        .answer(finalized_text_message("still attached"));
+    fork_client.pump_until_idle().await;
+    assert!(transcript(&h, &b).await.contains("still attached"));
+    let frames = frames_until(
+        &mut streams[1],
+        "sibling activity",
+        |frame| matches!(frame,Frame::Entries{thread:Some(id),..} if *id==b.thread),
+    )
+    .await;
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Error { .. } | Frame::Reset { .. }))
+    );
     h.host.shutdown().await;
 }
 
@@ -995,4 +1000,79 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         Some("main name")
     );
     cold.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn separate_hosts_can_fork_and_write_siblings_without_taking_over() {
+    let a = Harness::new(vec![
+        finalized_text_message("base answer"),
+        finalized_text_message("original answer"),
+    ]);
+    let session = a.create().await;
+    let mut client = Client::attach(&a.host, &session).await;
+    a.prompt(&session, "base").await;
+    client.pump_until_idle().await;
+    let original = address(&a, &session).await;
+    let at = a
+        .host
+        .thread_local_handles(&original)
+        .await
+        .unwrap()
+        .journal
+        .lock()
+        .await
+        .head()
+        .unwrap()
+        .clone();
+    let b = a.revive(vec![
+        finalized_text_message("fork answer"),
+        finalized_text_message("after deletion"),
+    ]);
+    assert!(matches!(
+        b.host.thread_local_handles(&original).await,
+        Err(HostError::Locked { .. })
+    ));
+    let fork = fork_with_prompt(
+        &b.host,
+        &original,
+        ForkPoint::Entry(at),
+        Default::default(),
+        "fork prompt",
+    )
+    .await;
+    let mut fork_client = Client::attach_branch(&b.host, &fork).await;
+    if fork_client.client.working() {
+        fork_client.pump_until_idle().await;
+    }
+    assert!(matches!(
+        a.host.thread_local_handles(&fork).await,
+        Err(HostError::Locked { .. })
+    ));
+    branch_prompt(&a.host, &original, "original prompt").await;
+    client.pump_until_idle().await;
+    assert!(transcript(&a, &original).await.contains("original answer"));
+    assert!(!transcript(&b, &fork).await.contains("original answer"));
+    assert!(matches!(
+        a.host.delete(&session, None, None).await,
+        Err(HostError::Locked { .. })
+    ));
+    let plan = a
+        .host
+        .delete(&session, Some(original.thread), None)
+        .await
+        .unwrap();
+    a.host
+        .delete(&session, Some(original.thread), Some(&plan))
+        .await
+        .unwrap();
+    branch_prompt(&b.host, &fork, "after deletion").await;
+    fork_client.pump_until_idle().await;
+    let history = transcript(&b, &fork).await;
+    assert!(
+        history.contains("base answer")
+            && history.contains("fork answer")
+            && history.contains("after deletion")
+    );
+    a.host.shutdown().await;
+    b.host.shutdown().await;
 }

@@ -466,7 +466,12 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         writes(json!({"common": 1, "value": "base"}))
     );
     let child = AgentId::Sub(1);
-    let run = resumed.branch(child).unwrap().agent_branch(child);
+    assert!(
+        resumed.branch(child).unwrap().agent_branch(child).is_none(),
+        "the child spawned after the fork point"
+    );
+    let original = SessionLog::resume(&persistence, guard.session_id()).unwrap();
+    let run = original.branch(child).unwrap().agent_branch(child);
     assert_eq!(
         run.expect("a run").code_mode_store(),
         writes(json!({"value": "child"}))

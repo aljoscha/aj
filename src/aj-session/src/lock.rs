@@ -1,16 +1,9 @@
-//! Advisory single-writer lock for one session.
+//! Advisory single-writer locks for user threads.
 //!
-//! Materializing a session in a host process takes this lock and holds it
-//! for the session's live lifetime, so a second process that tries the
-//! same session refuses rather than writing to the session beside the
-//! first. The store relies on this: it takes one writer per session for
-//! granted.
-//!
-//! The lock file doubles as the registry of minted session ids: creating
-//! a session claims its id by `create_new` on the same path (see
-//! [`claim_session_id`]). A new session is not stored before its first
-//! input, so until then the lock file is the only thing that holds its
-//! id.
+//! A draft claims a session ID by creating its lock file. The original
+//! user thread keeps that lock after its first commit, without a gap.
+//! Forks use their own IDs. Operations on an entire session take the locks
+//! of all its surviving user threads, not a separate session lock.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -26,31 +19,18 @@ use crate::persistence::ProjectSessions;
 /// The extension of a session's lock file.
 const LOCK_FILE: &str = "lock";
 
-/// Exclusive advisory lock on one session, held while it is live.
-///
-/// Released when the value is dropped, and by the kernel when the process
-/// dies, so a crashed host leaves no stale lock behind.
-///
-/// NOTE: `flock(2)` locks belong to the open file description rather than
-/// to the process, so two `try_acquire` calls in one process conflict
-/// exactly as two processes would. The lock protects a session, not a
-/// thread of control.
-///
-/// NOTE: the lock lives on a path, so unlinking the lock file while a
-/// holder is live defeats it: the next acquire creates a fresh file and
-/// locks that instead, and both processes then believe they hold the
-/// session. Nothing in aj removes lock files, and we do not defend
-/// against a hand-run `rm`.
-///
-/// The lock is a file of its own because a session has none: its records
-/// are rows of a database shared with every other session, and a new
-/// session has no row before its first input.
+/// Exclusive ownership of a thread or every current thread in a session.
+/// Each file is released on drop or process death. Never unlink the files:
+/// a fresh file would allow a second lock on the same thread.
 pub struct SessionLock {
-    /// Dropping this releases the lock.
+    _held: Vec<WriterLock>,
+}
+
+struct WriterLock {
     flock: Flock<File>,
 }
 
-impl Drop for SessionLock {
+impl Drop for WriterLock {
     fn drop(&mut self) {
         // Clear the holder record before the lock goes, while we still hold it.
         // A record that outlived its holder would name a process that has since
@@ -84,17 +64,74 @@ impl fmt::Display for LockHolder {
     }
 }
 
+fn keys(store: &ProjectSessions, id: &str) -> Result<Vec<String>, SessionError> {
+    if !crate::id::is_valid_session_id(id) {
+        return Err(SessionError::InvalidSessionId(id.into()));
+    }
+    if let Some(uuid) = crate::sqlite::canonical_uuid(id)
+        && let Some(reader) = store.sqlite_reader()?
+    {
+        let ids = reader.writer_lock_ids(uuid)?;
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
+    }
+    // Before the first durable action there is no thread row. Explicit
+    // legacy migrations likewise have only a file name to lock.
+    Ok(vec![id.to_owned()])
+}
+
 impl SessionLock {
-    /// Take the lock for `session_id`, or return `Ok(None)` when it is
-    /// already held.
-    ///
-    /// Takes the persistence handle rather than a bare path so the lock
-    /// cannot be sited in a different store than the session it guards.
-    ///
-    /// `host_id` identifies the taker for [`Self::holder`]. Recording it is
-    /// best-effort: a lock we won but could not annotate is still a lock, so a
-    /// failed write is logged and ignored rather than dropping it.
+    /// A user thread ID selects just that writer. A session ID selects its
+    /// entire current set of writers. Refusal releases every partial claim.
+    /// New forks need no permission from existing writers, so an operation
+    /// deleting a session must also check membership at commit.
     pub fn try_acquire(
+        persistence: &ProjectSessions,
+        id: &str,
+        host_id: &str,
+    ) -> Result<Option<Self>, SessionError> {
+        let ids = keys(persistence, id)?;
+        let mut held = Vec::with_capacity(ids.len());
+        for key in &ids {
+            let Some(lock) = WriterLock::acquire(persistence, key, host_id)? else {
+                return Ok(None);
+            };
+            held.push(lock);
+        }
+        // A fork or reimport can change the set as we take the locks.
+        if keys(persistence, id)? != ids {
+            return Ok(None);
+        }
+        Ok(Some(Self { _held: held }))
+    }
+
+    /// Best-effort identification after a refusal. A whole-session claim
+    /// may have been blocked by any sibling. Ignore old crash records from
+    /// free files when searching for the current holder.
+    pub fn holder(persistence: &ProjectSessions, id: &str) -> Option<LockHolder> {
+        keys(persistence, id).ok()?.into_iter().find_map(|key| {
+            if WriterLock::is_held(persistence, &key).ok()? {
+                WriterLock::holder(persistence, &key)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Probe a thread, or ask whether any thread in a session has a writer.
+    pub fn is_held(persistence: &ProjectSessions, id: &str) -> Result<bool, SessionError> {
+        for key in keys(persistence, id)? {
+            if WriterLock::is_held(persistence, &key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl WriterLock {
+    fn acquire(
         persistence: &ProjectSessions,
         session_id: &str,
         host_id: &str,
@@ -127,15 +164,7 @@ impl SessionLock {
         }
     }
 
-    /// The holder `session_id`'s lock file names, `None` when it names nobody
-    /// legible: no file, no current holder, an older build's empty one, or a
-    /// record we cannot parse.
-    ///
-    /// Ask only after an acquire of your own was refused. A record is cleared
-    /// on release, so one that is present belongs to a live holder, but this
-    /// does not check the lock itself and a holder that wrote none (an older
-    /// build) leaves the answer empty rather than wrong.
-    pub fn holder(persistence: &ProjectSessions, session_id: &str) -> Option<LockHolder> {
+    fn holder(persistence: &ProjectSessions, session_id: &str) -> Option<LockHolder> {
         let path = lock_path(persistence.sessions_dir(), session_id)?;
         let recorded = fs::read_to_string(&path).ok()?;
         let (pid, host_id) = recorded.trim().split_once(char::is_whitespace)?;
@@ -158,7 +187,7 @@ impl SessionLock {
     /// description rather than the process, so this reads a lock the calling
     /// process itself holds as held, exactly as a rival's: a caller that wants
     /// "held by somebody else" must exclude its own holdings before asking.
-    pub fn is_held(persistence: &ProjectSessions, session_id: &str) -> Result<bool, SessionError> {
+    fn is_held(persistence: &ProjectSessions, session_id: &str) -> Result<bool, SessionError> {
         let path = lock_path(persistence.sessions_dir(), session_id)
             .ok_or_else(|| SessionError::InvalidSessionId(session_id.to_string()))?;
         let file = match OpenOptions::new().read(true).open(&path) {

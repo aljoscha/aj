@@ -122,7 +122,10 @@ impl PickerSnapshot {
         // A current turn is killable even when its box preserves a historical
         // failed or truncated conclusion. Only the picker overlays that status.
         for agent in &mut agents {
-            if agent.id != AgentId::Main && lifecycle.is_running(agent.id) {
+            if agent.id != AgentId::Main
+                && agent.status != Some(SubAgentStatus::AtFork)
+                && lifecycle.is_running(agent.id)
+            {
                 agent.status = Some(SubAgentStatus::Running);
             }
         }
@@ -432,6 +435,7 @@ fn task_status_label(status: TaskStatus) -> String {
 /// sub-agent box so the two views read the same.
 fn sub_status_glyph(status: SubAgentStatus) -> &'static str {
     match status {
+        SubAgentStatus::AtFork => "[at fork]",
         SubAgentStatus::Running => "\u{25b8}",   // ▸
         SubAgentStatus::Done => "\u{2713}",      // ✓
         SubAgentStatus::Truncated => "\u{26a0}", // ⚠

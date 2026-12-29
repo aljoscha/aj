@@ -42,6 +42,10 @@ impl ToolEntry {
     /// Current activity, including a task that outlives its launching call.
     /// A known task's status takes precedence over the call's status.
     pub fn running_activity(&self, tasks: &BTreeMap<TaskId, TaskInfo>) -> Option<RunningActivity> {
+        // The fork point may fall between an inherited call and its result.
+        if self.inherited_from.is_some() {
+            return None;
+        }
         let task = self.launched_task(tasks);
         let running = task.map_or(self.status == ToolStatus::Running, |t| {
             t.status == TaskStatus::Running

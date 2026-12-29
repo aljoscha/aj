@@ -1,4 +1,4 @@
-//! Reclaim a continuation without changing any surviving branch.
+//! Reclaim a user thread without changing any surviving history.
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -8,8 +8,8 @@ use rusqlite::params;
 use super::{SqliteError, ThreadId, ThreadRow};
 use crate::{ProjectSessions, SessionError};
 
-/// What committing a preview will remove. Threads count selectable Main
-/// continuations, including archived ones. Agents count lost transcripts.
+/// What committing a preview will remove. Threads count selectable user
+/// threads, including archived ones. Agents count lost transcripts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deletion {
     pub session_deleted: bool,
@@ -20,8 +20,10 @@ pub struct Deletion {
 }
 
 impl ProjectSessions {
-    /// Preview with None, then pass that same preview to commit. The host
-    /// must hold the session lock and exclude live writers during deletion.
+    /// Preview with None, then pass that same preview to commit. The caller
+    /// must exclude writers of the thread being deleted, or of every user
+    /// thread for session deletion. A new fork invalidates a whole-session
+    /// preview even if it was created after the caller took those locks.
     /// No legacy files are read, imported or removed.
     pub fn delete(
         &self,
@@ -41,7 +43,11 @@ impl ProjectSessions {
 // Missing means remove the thread. ALL keeps the whole transcript.
 const ALL: u64 = u64::MAX;
 
-fn retained(rows: &[ThreadRow], target: Option<ThreadId>) -> BTreeMap<ThreadId, u64> {
+fn retained(
+    store: &super::SqliteStore,
+    rows: &[ThreadRow],
+    target: Option<ThreadId>,
+) -> Result<BTreeMap<ThreadId, u64>, SqliteError> {
     let mut keep = BTreeMap::new();
     if let Some(target) = target {
         // Parents always precede children. Propagate the furthest needed
@@ -54,26 +60,56 @@ fn retained(rows: &[ThreadRow], target: Option<ThreadId>) -> BTreeMap<ThreadId, 
                 && let Some((parent, at)) = row.parent
             {
                 let end = keep.entry(parent).or_default();
-                *end = (*end).max(at);
+                *end = (*end).max(store.timeline.local(parent, at));
             }
         }
-        // Child history is shared at the parent's spawn anchor, not at
-        // the time the child wrote its first (or last) entry.
+        // A sub-agent shares its owner's sequence. Its spawn anchor can
+        // precede the actual spawn, and its own last entry at the cutoff
+        // can precede the fork point. Keep exactly its visible prefix.
+        let mut tip = store.connection.prepare_cached(
+            "SELECT COALESCE(MAX(seq),0) FROM entries WHERE thread=?1 AND seq<=?2",
+        )?;
         for row in rows {
-            if row.owner != AgentId::Main
-                && (keep.contains_key(&row.id)
-                    || row.parent.is_some_and(|(parent, at)| {
-                        keep.get(&parent).is_some_and(|end| *end >= at)
-                    }))
+            if row.owner == AgentId::Main {
+                continue;
+            }
+            if let Some((parent, _)) = row.parent
+                && let Some(&cutoff) = keep.get(&parent)
             {
-                keep.insert(row.id, ALL);
+                if cutoff == ALL {
+                    keep.insert(row.id, ALL);
+                } else {
+                    let seq = tip.query_row(params![row.id, super::integer(cutoff)?], |r| {
+                        super::unsigned_column(r, 0)
+                    })?;
+                    if seq > 0 {
+                        let end = keep.entry(row.id).or_default();
+                        *end = (*end).max(seq);
+                    }
+                }
             }
         }
     }
-    keep
+    Ok(keep)
 }
 
 impl super::SqliteStore {
+    /// The draft's session ID is the original writer's permanent lock
+    /// key. Only ordinal 1 uses it, never a later surviving default.
+    pub(crate) fn writer_lock_ids(&self, id: uuid::Uuid) -> Result<Vec<String>, SqliteError> {
+        let mut query = self.connection.prepare_cached(
+            "SELECT CASE WHEN t.ordinal = 1 THEN t.session ELSE t.id END
+             FROM threads t JOIN sessions s ON s.id=t.session
+             WHERE (t.id=?1 OR t.session=?1) AND s.project=?2
+               AND t.kind='main' AND NOT t.history_only
+             ORDER BY t.ordinal",
+        )?;
+        let ids = query.query_map(params![id, self.project_id], |r| {
+            Ok(r.get::<_, uuid::Uuid>(0)?.to_string())
+        })?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     pub(super) fn delete(
         &self,
         name: &str,
@@ -81,40 +117,24 @@ impl super::SqliteStore {
         confirm: Option<&Deletion>,
     ) -> Result<Deletion, SqliteError> {
         let (tx, session) = self.write(name)?;
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE thread IN (SELECT id FROM threads WHERE session = ?1))",
-            [session],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err(SqliteError::Invalid(
-                "session has recorded background tasks. Open it and settle them before deleting"
-                    .into(),
-            ));
-        }
         let rows = self.threads(name)?;
         let visible = |r: &&ThreadRow| r.owner == AgentId::Main && !r.history_only;
         if let Some(id) = target
             && !rows.iter().filter(visible).any(|row| row.id == id)
         {
-            return Err(SqliteError::NoThread(format!("branch {id} in {name}")));
+            return Err(SqliteError::NoThread(format!("thread {id} in {name}")));
         }
-        let keep = retained(&rows, target);
+        let keep = retained(self, &rows, target)?;
         let mut revision = DefaultHasher::new();
         (&self.project_id, name, session, target).hash(&mut revision);
-        tx.query_row(
-            "SELECT archived FROM sessions WHERE id = ?1",
-            [session],
-            |r| r.get::<_, bool>(0),
-        )?
-        .hash(&mut revision);
-        let mut annotations =
-            tx.prepare("SELECT label, archived FROM threads WHERE session = ?1 ORDER BY ordinal")?;
-        for annotation in annotations.query_map([session], |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
-        })? {
-            annotation?.hash(&mut revision);
+        if keep.is_empty() {
+            tx.query_row(
+                "SELECT archived FROM sessions WHERE id = ?1",
+                [session],
+                |r| r.get::<_, bool>(0),
+            )?
+            .hash(&mut revision);
         }
-        drop(annotations);
         let mut plan = Deletion {
             session_deleted: keep.is_empty(),
             threads: if target.is_some() {
@@ -126,22 +146,38 @@ impl super::SqliteStore {
             entries: 0,
             revision: String::new(),
         };
-        // Include pending input identities: accepting a prompt need not
-        // advance any thread's tip.
-        let mut pending = tx.prepare("SELECT thread, id FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY thread, id")?;
-        for id in pending.query_map([session], |r| {
-            Ok((r.get::<_, ThreadId>(0)?, r.get::<_, uuid::Uuid>(1)?))
-        })? {
-            id?.hash(&mut revision);
-        }
-        drop(pending);
+        // Only work the operation would remove can block or invalidate
+        // it. An unrelated sibling may keep running throughout confirmation.
         for row in &rows {
-            (row.id, row.last_seq, &row.last_entry_id, row.history_only).hash(&mut revision);
             let end = keep.get(&row.id).copied().unwrap_or(0);
             if end == ALL {
                 continue;
             }
-            if row.owner != AgentId::Main {
+            if tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM tasks WHERE thread=?1)")?
+                .query_row([row.id], |r| r.get::<_, bool>(0))?
+            {
+                return Err(SqliteError::Invalid(
+                    "thread has recorded background tasks. Open it and settle them before deleting"
+                        .into(),
+                ));
+            }
+            (
+                row.id,
+                end,
+                &row.last_entry_id,
+                row.history_only,
+                &row.tag,
+                row.archived,
+            )
+                .hash(&mut revision);
+            // Accepting a prompt need not advance the thread's tip.
+            let mut pending =
+                tx.prepare_cached("SELECT id FROM pending WHERE thread=?1 ORDER BY id")?;
+            for id in pending.query_map([row.id], |r| r.get::<_, uuid::Uuid>(0))? {
+                id?.hash(&mut revision);
+            }
+            if row.owner != AgentId::Main && end == 0 {
                 plan.agents += 1;
             }
             // Creation metadata belongs to the session, not the root's
@@ -151,10 +187,9 @@ impl super::SqliteStore {
                     "SELECT COUNT(*) FROM entries WHERE thread = ?1 AND seq > ?2
                  AND (?2 = 0 OR json_extract(entry, '$.thread') IS NOT 'meta')",
                 )?
-                .query_row(
-                    params![row.id, super::integer(self.timeline.local(row.id, end))?],
-                    |r| super::unsigned_column(r, 0),
-                )?;
+                .query_row(params![row.id, super::integer(end)?], |r| {
+                    super::unsigned_column(r, 0)
+                })?;
         }
         plan.revision = format!("{:016x}", revision.finish());
         let Some(expected) = confirm else {
@@ -173,26 +208,17 @@ impl super::SqliteStore {
                 None => {
                     tx.execute("DELETE FROM threads WHERE id = ?1", [row.id])?;
                 }
-                Some(ALL) if row.owner == AgentId::Main => continue,
-                Some(ALL) => {
-                    if row
-                        .parent
-                        .is_none_or(|(parent, _)| keep.get(&parent) == Some(&ALL))
-                    {
-                        continue;
-                    }
-                    tx.execute("UPDATE threads SET turn = 'idle' WHERE id = ?1", [row.id])?;
-                }
+                Some(ALL) => continue,
                 Some(end) => {
                     tx.execute(
                         "DELETE FROM entries WHERE thread = ?1 AND seq > ?2
                                 AND json_extract(entry, '$.thread') IS NOT 'meta'",
-                        params![row.id, super::integer(self.timeline.local(row.id, end))?],
+                        params![row.id, super::integer(end)?],
                     )?;
                     tx.execute(
-                        "UPDATE threads SET history_only = 1, label = NULL, archived = 0,
+                        "UPDATE threads SET history_only = (kind = 'main'), label = NULL, archived = 0,
                                 last_seq = ?2, turn = 'idle' WHERE id = ?1",
-                        params![row.id, super::integer(self.timeline.local(row.id, end))?],
+                        params![row.id, super::integer(end)?],
                     )?;
                 }
             }

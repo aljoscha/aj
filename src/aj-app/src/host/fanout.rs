@@ -44,15 +44,15 @@ pub(crate) enum BindOutcome {
 
 struct Target {
     session: String,
+    /// Requested thread, resolved at bind for a session shortcut or learned
+    /// from a draft's first committed frame. Only epochless controls use it
+    /// for routing. Live frames always belong to one runtime incarnation.
+    thread: Option<aj_session::ThreadId>,
     runtime: Option<Runtime>,
 }
 
 struct Runtime {
     epoch: String,
-    /// Address metadata only, for the epochless error/reset control frames.
-    /// A draft learns this from its first scoped runtime frame. Routing and
-    /// attach completion never use it as identity.
-    thread: Option<aj_session::ThreadId>,
     phase: AttachState,
 }
 
@@ -139,11 +139,11 @@ impl Subscriber {
                 if runtime.epoch != epoch {
                     return None;
                 }
-                if runtime.thread.is_none() {
-                    runtime.thread = frame.thread();
+                if target.thread.is_none() {
+                    target.thread = frame.thread();
                 }
                 Some(runtime)
-            } else if frame.thread().is_some() && runtime.thread == frame.thread() {
+            } else if frame.thread().is_some() && target.thread == frame.thread() {
                 Some(runtime)
             } else {
                 None
@@ -236,7 +236,8 @@ impl Fanout {
     /// Register a subscriber before serving each target's attach block.
     /// Boundaries and snapshots are independent even within one session.
     ///
-    /// Pending targets retain the session and receive session-wide failures.
+    /// An explicit target retains its thread and receives terminal frames
+    /// for it even before the runtime binds.
     /// Binding to a runtime starts collecting its frames and must precede
     /// reading the block, so every later commit is queued or in the snapshot.
     ///
@@ -261,9 +262,10 @@ impl Fanout {
         };
         let attached = targets
             .iter()
-            .map(|(session, _)| {
+            .map(|(session, thread)| {
                 Some(Target {
                     session: session.clone(),
+                    thread: *thread,
                     runtime: None,
                 })
             })
@@ -325,22 +327,30 @@ impl Fanout {
             target.runtime.is_none(),
             "a subscription is bound only once"
         );
-        if subscriber.attached.iter().flatten().any(|other| {
-            other.session == target.session
-                && other
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.epoch == epoch)
+        if let Some(existing) = subscriber.attached.iter().position(|slot| {
+            slot.as_ref().is_some_and(|other| {
+                other.session == target.session
+                    && other
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.epoch == epoch)
+            })
         }) {
+            // A draft can commit before this alias is resolved. Remember
+            // the address even if the driver has not published it yet.
+            let existing = subscriber.attached[existing]
+                .as_mut()
+                .expect("bound runtime");
+            existing.thread = existing.thread.or(thread);
             subscriber.attached[subscription.slot] = None;
             return BindOutcome::Duplicate;
         }
-        subscriber.attached[subscription.slot]
+        let target = subscriber.attached[subscription.slot]
             .as_mut()
-            .expect("the slot exists")
-            .runtime = Some(Runtime {
+            .expect("the slot exists");
+        target.thread = thread;
+        target.runtime = Some(Runtime {
             epoch: epoch.to_owned(),
-            thread,
             phase: AttachState::Attaching,
         });
         BindOutcome::Bound
@@ -373,7 +383,7 @@ impl Fanout {
                 (Some(epoch), Some(runtime)) => epoch != runtime.epoch,
                 (Some(_), None) => true,
                 (None, _) if frame.thread().is_none() => session_still_attached,
-                (None, Some(runtime)) => frame.thread() != runtime.thread,
+                (None, Some(_)) => frame.thread() != target.thread,
                 (None, None) => true,
             }
         });
@@ -383,19 +393,21 @@ impl Fanout {
     /// lose its slots, or keep its slots for a fresh open. Hold the registry
     /// through both operations, retaining already queued frames in order.
     pub(super) fn end_session(&self, terminal: Frame) {
-        let session = terminal.session().expect("a session-wide failure");
-        debug_assert!(terminal.thread().is_none());
+        let session = terminal.session().expect("terminal frame needs a session");
+        let thread = terminal.thread();
         self.lock().subscribers.retain(|_, subscriber| {
-            let keep = subscriber.offer(&terminal);
+            let mut matched = false;
             for slot in &mut subscriber.attached {
-                if slot
-                    .as_ref()
-                    .is_some_and(|target| target.session == session)
-                {
+                if slot.as_ref().is_some_and(|target| {
+                    target.session == session && (thread.is_none() || target.thread == thread)
+                }) {
                     *slot = None;
+                    matched = true;
                 }
             }
-            keep
+            // Unlike normal delivery, an explicit pending target also needs
+            // this error: it will not receive a runtime or an opening block.
+            !matched || subscriber.live.offer(terminal.clone()) != Offered::Evicted
         });
     }
 
@@ -526,16 +538,21 @@ impl Fanout {
         })
     }
 
-    /// Pending interest protects every runtime in the session until resolved.
-    /// Once bound, a subscription retains only its own runtime incarnation.
-    pub(crate) fn attached_runtime(&self, session: &str, epoch: &str) -> bool {
+    /// An unresolved session shortcut may still select any sibling. An
+    /// explicit target retains only its thread, then its bound incarnation.
+    pub(crate) fn attached_runtime(
+        &self,
+        session: &str,
+        thread: Option<aj_session::ThreadId>,
+        epoch: &str,
+    ) -> bool {
         self.lock().subscribers.values().any(|subscriber| {
             subscriber.attached.iter().flatten().any(|target| {
                 target.session == session
-                    && target
-                        .runtime
-                        .as_ref()
-                        .is_none_or(|runtime| runtime.epoch == epoch)
+                    && match &target.runtime {
+                        Some(runtime) => runtime.epoch == epoch,
+                        None => target.thread.is_none() || target.thread == thread,
+                    }
             })
         })
     }
@@ -871,7 +888,7 @@ mod tests {
 
     #[test]
     fn late_failure_reports_cannot_detach_a_reopen() {
-        use crate::host::SessionResources;
+        use crate::host::ThreadResources;
         use aj_session::{Journal, ProjectSessions, SessionLock, SessionLog};
 
         let dir = tempfile::tempdir().unwrap();
@@ -882,11 +899,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let log = Arc::new(tokio::sync::Mutex::new(log));
-        let owner = SessionResources {
+        let owner = ThreadResources {
             owner: store.clone(),
             journal: Journal::new(Arc::clone(&log)),
             log,
-            sub_agent_ids: aj_agent::SubAgentIds::new(0),
             _lock: Arc::new(lock),
             stopped: CancellationToken::new(),
             failure: std::sync::Once::new(),
@@ -907,21 +923,22 @@ mod tests {
             &fanout,
             Frame::Reset {
                 session: id.clone(),
-                thread: None,
+                thread: Some(FIRST),
             },
         );
         assert!(owner.journal.is_closed() && owner.stopped.is_cancelled());
         assert_eq!(drained(&mut rx), ["reset"]);
-        assert!(!fanout.attached(&id));
+        assert!(!fanout.attached_runtime(&id, Some(FIRST), EPOCH));
+        assert!(fanout.attached_runtime(&id, Some(SECOND), "sibling"));
 
-        // A subscriber has asked to reopen. The old owner's second driver
-        // notices the writer failure before the replacement can start.
+        // The supervisor can notice a driver's failure after a request
+        // to reopen the failed thread has arrived.
         let (_, pending, mut reopened, _) = fanout.register_targets(&targets, ListFrames::Omitted);
         owner.fail(
             &fanout,
             Frame::Error {
                 session: id,
-                thread: None,
+                thread: Some(FIRST),
                 code: "persistence_failed".into(),
                 message: "writer failed".into(),
             },
@@ -934,13 +951,68 @@ mod tests {
     }
 
     #[test]
+    fn terminal_error_removes_only_matching_targets_even_before_bind() {
+        let fanout = Fanout::default();
+        let targets = [
+            (SESSION.to_owned(), Some(FIRST)),
+            (SESSION.to_owned(), Some(SECOND)),
+        ];
+        let (_, slots, mut rx, _) = fanout.register_targets(&targets, ListFrames::Omitted);
+        let (_, pending, mut early, _) = fanout.register_targets(&targets, ListFrames::Omitted);
+        let (_, _, mut sibling, _) = fanout.register_targets(&targets[1..], ListFrames::Omitted);
+        assert_eq!(
+            fanout.bind_runtime(slots[0], EPOCH, Some(FIRST)),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            fanout.bind_runtime(slots[1], "sibling", Some(SECOND)),
+            BindOutcome::Bound
+        );
+
+        fanout.publish(reliable("queued"));
+        fanout.end_session(refusal("persistence_failed"));
+        assert!(!fanout.attached_runtime(SESSION, Some(FIRST), EPOCH));
+        assert!(fanout.attached_runtime(SESSION, Some(SECOND), "sibling"));
+        assert_eq!(
+            fanout.bind_runtime(pending[0], EPOCH, Some(FIRST)),
+            BindOutcome::Detached
+        );
+        assert_eq!(
+            fanout.bind_runtime(pending[1], "sibling", Some(SECOND)),
+            BindOutcome::Bound
+        );
+
+        fanout.finish_block(slots[0], 0);
+        fanout.publish(reliable("after failure"));
+        let mut frame = reliable("still live");
+        frame.set_thread(SECOND);
+        if let Frame::Event { epoch, .. } = &mut frame {
+            "sibling".clone_into(epoch);
+        }
+        fanout.publish(frame);
+        assert_eq!(
+            drained(&mut rx),
+            [
+                "warning queued",
+                "error persistence_failed",
+                "warning still live"
+            ]
+        );
+        assert_eq!(
+            drained(&mut early),
+            ["error persistence_failed", "warning still live"]
+        );
+        assert!(drained(&mut sibling).is_empty());
+    }
+
+    #[test]
     fn pending_slots_retain_sessions_and_failures_but_not_runtime_frames() {
         let fanout = Fanout::default();
         let (_id, slots, mut rx, _) =
             fanout.register_targets(&[(SESSION.to_owned(), Some(FIRST))], ListFrames::Omitted);
         assert!(fanout.attached(SESSION));
-        assert!(fanout.attached_runtime(SESSION, EPOCH));
-        assert!(fanout.attached_runtime(SESSION, "a-sibling"));
+        assert!(fanout.attached_runtime(SESSION, Some(FIRST), EPOCH));
+        assert!(!fanout.attached_runtime(SESSION, Some(SECOND), "a-sibling"));
         fanout.publish(durable(1));
         fanout.publish(reliable("not yet subscribed"));
         fanout.publish(refusal("thread-scoped"));
@@ -966,7 +1038,7 @@ mod tests {
             fanout.register_targets(&[(SESSION.to_owned(), None)], ListFrames::Omitted);
         assert_eq!(fanout.bind_runtime(a[0], EPOCH, None), BindOutcome::Bound);
         assert_eq!(fanout.bind_runtime(b[0], EPOCH, None), BindOutcome::Bound);
-        assert!(!fanout.attached_runtime(SESSION, "a-sibling"));
+        assert!(!fanout.attached_runtime(SESSION, Some(SECOND), "a-sibling"));
 
         // The first committed frame has a durable address. No promotion or
         // notification to the attachment producer takes place.
@@ -1037,6 +1109,27 @@ mod tests {
     }
 
     #[test]
+    fn resolving_a_draft_alias_before_the_first_commit_frame_scopes_termination() {
+        let fanout = Fanout::default();
+        let aliases = [
+            (SESSION.to_owned(), None),
+            (SESSION.to_owned(), Some(FIRST)),
+        ];
+        let (_, slots, mut rx, _) = fanout.register_targets(&aliases, ListFrames::Omitted);
+        assert_eq!(
+            fanout.bind_runtime(slots[0], EPOCH, None),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            fanout.bind_runtime(slots[1], EPOCH, Some(FIRST)),
+            BindOutcome::Duplicate
+        );
+        fanout.end_session(refusal("persistence_failed"));
+        assert!(!fanout.attached(SESSION));
+        assert_eq!(drained(&mut rx), ["error persistence_failed"]);
+    }
+
+    #[test]
     fn aliases_share_one_runtime_block_without_completing_it_early() {
         let fanout = Fanout::default();
         let (_id, slots, mut rx, _) = fanout.register_targets(
@@ -1055,7 +1148,7 @@ mod tests {
             BindOutcome::Duplicate
         );
         assert!(
-            !fanout.attached_runtime(SESSION, "unrelated"),
+            !fanout.attached_runtime(SESSION, Some(SECOND), "unrelated"),
             "the alias left no unresolved interest"
         );
         fanout.finish_block(slots[1], 0);

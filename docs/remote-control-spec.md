@@ -87,12 +87,11 @@ interface and the same commands.
   Attachment is the retention signal (section 8.2). An unsaved original-session
   draft cannot be reconstructed from storage and stays live for the host's
   lifetime. Shutdown drains commands already queued on every thread, then
-  closes the shared writer before stopping their running work.
-- **Single-writer safety.** Opening a session takes an advisory lock (a
+  closes each thread’s writer before stopping its work.
+- **Single-writer safety.** Opening a user thread takes an advisory lock (a
   file in the owning project’s `locks/` directory) before
-  anything reads or settles it, so a refused open has not touched the
-  session. A second process that hits the lock refuses to open that
-  session: HTTP 409 `locked`, or the `error` frame of section 5.5 on an
+  recovery or execution. Reading stored history needs no writer lock. A second process that hits the lock refuses to open that
+  thread: HTTP 409 `locked`, or the `error` frame of section 5.5 on an
   attach. The lock file records its holder (pid and host id) and the
   refusal names it.
 - **Positions.** The journal assigns an entry its epoch-local position
@@ -107,15 +106,16 @@ interface and the same commands.
   command's answer to the client that issued it (section 5.6).
 - **Threads.** A user thread is addressed by its session and thread
   UUID. Each running thread has its own agent, settings, goal, task registry and
-  evaluator, permanently bound to that thread. Threads share the session's
-  writer and ordered commit stream, not a mutable selected head. Several
-  threads may work concurrently under the same session lock.
+  evaluator, permanently bound to that thread. A user thread and its sub-agents share a
+  writer and ordered commit stream. Siblings can run on separate hosts.
+  Each thread allocates sub-agent numbers above those it inherited.
 - **Navigation and forks.** Selecting an existing thread changes only the
   client's view. It never reseeds an agent, stops a task, changes another
   client's selection or replaces a thread's epoch. Fork preparation is local
   to the client. Its first prompt or goal creates the new thread with
   that action in one transaction. Forking at a thread's tip still creates a
-  distinct thread. A fork inherits history and recorded thread state, not
+  distinct thread. Forking uses the store without taking the source lock.
+  A fork inherits history and recorded thread state, not
   executable child work, queued input, notifications or live Code Mode cells.
   Those remain with their original owners. A control request for an inherited
   child is refused with 409 `conflict`.
@@ -144,12 +144,12 @@ interface and the same commands.
   teardown exits immediately. Every write is committed before it is
   acknowledged, so no exit loses an acknowledged write. The gateway uses
   the same process exit policy.
-- **Persistence failure.** A failed write of an entry ends the session in
+- **Persistence failure.** A failed write of an entry ends the user thread in
   this host: nothing more is written to it. A write that only found the
   database busy is not such a failure
   ([session storage](session-storage.md), "Commit strength"). The host
   publishes one `error` frame with code `persistence_failed` on every
-  stream attached to the session, detaches the session from those
+  stream attached to that thread, detaches the thread from those
   streams, and releases it. The streams stay open. A later attach or
   command opens the session again from the store, with every commit that
   landed. The message tells the user to reopen the session and that the
@@ -219,7 +219,7 @@ carry `{code, message}` (section 5.6 for the envelope rules):
 | 404 | `unknown_session`, `unknown_thread`, `unknown_task`, `unknown_entry` | The named thing does not exist. A syntactically invalid session id is `unknown_session`. |
 | 404 | `unknown_endpoint` | No such route on this peer. A client reads it as the peer lacking the feature (section 5.10). |
 | 409 | `conflict` | Well formed but refused by session state: a turn running, tasks live, a turn stored as working that no turn or task owns. |
-| 409 | `locked` | A rival writer holds the session's lock (section 4). |
+| 409 | `locked` | A rival writer holds the thread's lock (section 4). |
 | 409 | `unsupported` | Well formed and unconflicting, but this host cannot serve it: a model it has no credentials for, a settings change for an agent that is not live. |
 | 500 | `internal` | Host or gateway failure. |
 | 503 | `host_unreachable` | Gateway only, on a proxied command, read or create: the owning host's control connection is down or the host did not answer in time. On the event stream the same code is a per-session `error` frame instead (section 5.3). |
@@ -981,14 +981,14 @@ To commit, post `{confirm: <preview>}` to the same route, including the
 opaque revision. A stale or mismatched preview is 409 `conflict`. Running
 work or recorded commands block deletion. A rival writer is 409 `locked`.
 A successful commit returns the confirmed preview. The host refreshes the
-directory and ends existing attachments with a session-wide `reset` for
-surviving sessions or an `unknown_session` error for a deleted session.
+directory and resets attachments to the deleted thread only. Deleting the
+whole session ends its attachments with an `unknown_session` error.
 Legacy files remain untouched and do not appear in the directory.
 
 A branch owns the child runs spawned by its Main thread, not runs merely
 visible through history ancestry. Forks inherit no executable child work or
-pending task state. An inherited child's transcript stays readable, but
-control requests for it are refused. Reports remain addressed to the
+pending task state. An inherited child's transcript stops at the fork point.
+Unfinished runs show as historical, and control requests are refused. Reports remain addressed to the
 originating Main thread and cannot be redirected by client navigation.
 
 `agent_start` marks a running turn and `agent_end` marks it idle.

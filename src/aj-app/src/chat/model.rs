@@ -183,6 +183,8 @@ pub struct ToolEntry {
 /// Assignment or independent continuation status of a sub-agent box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum SubAgentStatus {
+    /// The inherited transcript stops before any recorded end of this run.
+    AtFork,
     /// An outstanding assignment or an independent continuation.
     Running,
     /// Finished cleanly.
@@ -215,7 +217,7 @@ pub struct SubAgentEntry {
     /// When the box was opened.
     pub started_at: Instant,
     /// When the run finished, freezing the displayed runtime. `None` while
-    /// it is outstanding.
+    /// it is outstanding or cut off at a fork.
     pub finished_at: Option<Instant>,
     /// Whether the sub was spawned to run in the background, concurrent with
     /// the parent's turn, rather than blocking it. From the run's spawn
@@ -490,7 +492,7 @@ pub struct AgentEntry {
     /// The sub-agent's run status. `None` for the main agent.
     pub status: Option<SubAgentStatus>,
     /// Elapsed run time, frozen at the sub's end for a finished sub.
-    /// `None` for the main agent.
+    /// `None` for the main agent or a run cut off at a fork.
     pub runtime: Option<Duration>,
     /// Whether the sub runs as a background task (concurrent with the
     /// parent) rather than blocking the parent's turn. Sourced from the
@@ -1026,11 +1028,11 @@ impl ChatState {
                     tool_name: sub.tool_name.clone(),
                     task: Some(sub.task.clone()),
                     status: Some(sub.status),
-                    runtime: Some(
+                    runtime: (sub.status != SubAgentStatus::AtFork).then(|| {
                         sub.finished_at
                             .unwrap_or(now)
-                            .duration_since(sub.started_at),
-                    ),
+                            .duration_since(sub.started_at)
+                    }),
                     background: sub.background,
                 });
             }

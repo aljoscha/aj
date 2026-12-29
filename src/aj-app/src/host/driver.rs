@@ -2,7 +2,7 @@
 //! bound to that Main thread for their lifetime. Client navigation never
 //! mutates them.
 //!
-//! The session's shared journal serializes writes and synchronously delivers
+//! The user thread's journal serializes writes and synchronously delivers
 //! each thread's visible commits before returning to the writer. This driver
 //! publishes them in order for its thread address. Sibling drivers progress
 //! independently. Network delivery never holds a store lock.
@@ -30,8 +30,8 @@ use tokio::sync::oneshot;
 
 use crate::host::live::{self, ReleaseOutcome, Request, ThreadRuntime, settings_of};
 use crate::host::{
-    Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp,
-    SessionResources, SettingsAxis, SettingsChange, persistence_failure_message,
+    Command, CommandOutcome, HostError, HostShared, PERSISTENCE_FAILED_CODE, QueueOp, SettingsAxis,
+    SettingsChange, ThreadResources, persistence_failure_message,
 };
 use crate::settings::{ConfirmOutcome, PersistAction};
 use crate::turn::{Joined, TurnStart, Turns, running_work_counts};
@@ -43,7 +43,7 @@ mod compaction_tests;
 
 pub(crate) struct Driver {
     session: Arc<ThreadRuntime>,
-    resources: Arc<SessionResources>,
+    resources: Arc<ThreadResources>,
     shared: Arc<HostShared>,
     turns: Turns,
     events: UnboundedReceiver<Committed>,
@@ -86,7 +86,7 @@ pub(crate) struct Driver {
 impl Driver {
     pub(super) fn new(
         session: Arc<ThreadRuntime>,
-        resources: Arc<SessionResources>,
+        resources: Arc<ThreadResources>,
         shared: Arc<HostShared>,
         events: UnboundedReceiver<Committed>,
         requests: UnboundedReceiver<Request>,
@@ -200,8 +200,8 @@ impl Driver {
                         Some(Request::Drain { reply, closed }) => {
                             let _ = reply.send(());
                             // No further commands or wakes cross this fence.
-                            // The session owner seals the shared writer once
-                            // every sibling has finished its queued commands.
+                            // The owner seals this thread's writer before
+                            // winding down the runtime.
                             closed.cancelled().await;
                             self.wind_down().await;
                             return;
@@ -1645,12 +1645,12 @@ impl Driver {
         self.stop_with(persistence_failure_message(&failure)).await;
     }
 
-    /// Report a fatal error to the session owner, then stop this driver.
+    /// Report a fatal error to the affected thread, then stop this driver.
     async fn stop_with(&mut self, message: String) {
         self.resources.fail(
             &self.shared.fanout,
             Frame::Error {
-                thread: None,
+                thread: self.session.thread(),
                 session: self.session.id().to_owned(),
                 code: PERSISTENCE_FAILED_CODE.to_owned(),
                 message,
@@ -1661,9 +1661,8 @@ impl Driver {
     }
 
     /// Stop only this runtime, without recording turn ends or goal changes.
-    /// Idle retirement reaches here with no work to cancel. Session shutdown
-    /// first closes the shared writer through the session owner, then asks
-    /// every runtime to stop. A sibling's writer stays usable on retirement.
+    /// Idle retirement reaches here with no work to cancel. Siblings
+    /// retain their own writers and do not participate in teardown.
     async fn wind_down(&mut self) {
         self.session.start_draining();
         self.turns.cancel_all();

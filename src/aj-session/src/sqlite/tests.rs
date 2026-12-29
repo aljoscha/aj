@@ -83,7 +83,7 @@ fn open(dir: &Path, project: &str) -> SqliteStore {
 }
 
 #[test]
-fn forks_number_work_independently_while_live_child_history_keeps_publishing() {
+fn user_threads_number_work_independently_even_when_interleaved() {
     let mut store = SqliteStore::in_memory("p").unwrap();
     let main = create(&mut store, &plain("root", None));
     store
@@ -126,9 +126,81 @@ fn forks_number_work_independently_while_live_child_history_keeps_publishing() {
         addresses,
         [(main, 1), (sub, 2), (fork, 1), (sub, 3), (main, 4)]
     );
+    // The writer's publication order and a standalone reader's projection
+    // both preserve each owner's order. Only the former crosses streams.
+    assert_eq!(
+        store
+            .ordered_entries(key(SESSION).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, entry)| entry.id)
+            .collect::<Vec<_>>(),
+        ["root", "start", "fork", "result", "answer"].map(eid)
+    );
     assert_eq!(
         ids(&store, SESSION),
-        ["root", "start", "fork", "result", "answer"].map(eid)
+        ["root", "start", "result", "answer", "fork"].map(eid)
+    );
+}
+
+#[test]
+fn independent_writers_keep_local_clocks_and_read_complete_session_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent = open(dir.path(), "p");
+    let root = create(&mut parent, &plain("root", None));
+    let fork = open(dir.path(), "p");
+    let left = parent.begin(SESSION, time()).unwrap();
+    let a = left.fork(root, 1).unwrap();
+    left.commit().unwrap();
+    let right = fork.begin(SESSION, time()).unwrap();
+    let b = right.fork(root, 1).unwrap();
+    right.commit().unwrap();
+
+    // Both connections stay open. Only one saw the creation of b, and
+    // neither saw its sibling's first append when it loaded the timeline.
+    let write = |store: &SqliteStore, main, name, child| {
+        let mut tx = store.begin(SESSION, time()).unwrap();
+        let first = tx.append(main, &[&plain(name, Some("root"))]).unwrap()[0].seq;
+        let sub = tx.start_run(1, main, first).unwrap();
+        tx.append(sub, &[&owned(child, Some(name), ThreadKind::Sub, Some(1))])
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.allocate_task(SESSION, main).unwrap(), 1);
+        sub
+    };
+    let sub_a = write(&parent, a, "a", "child-a");
+    let sub_b = write(&fork, b, "b", "child-b");
+    for store in [&parent, &fork] {
+        let export = store.export_interchange(SESSION).unwrap();
+        assert_eq!(export.header.threads.len(), 5);
+        let expected = ["root", "a", "child-a", "b", "child-b"].map(eid);
+        assert_eq!(
+            export
+                .entries
+                .iter()
+                .map(|r| r.entry.id.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(ids(store, SESSION), expected);
+    }
+
+    // Reading the aggregate must not change either writer's live cursors.
+    for (store, main, child, next, prev) in
+        [(&parent, a, sub_a, "a2", "a"), (&fork, b, sub_b, "b2", "b")]
+    {
+        let landed = append(store, main, &[&plain(next, Some(prev))]).unwrap();
+        assert_eq!(landed[0].seq, 4);
+        assert_eq!(store.timeline.local(main, 4), 3);
+        assert_eq!(store.timeline.local(child, 3), 2);
+    }
+    let cleanup = open(dir.path(), "p");
+    let plan = cleanup.delete(SESSION, Some(a), None).unwrap();
+    cleanup.delete(SESSION, Some(a), Some(&plan)).unwrap();
+    append(&fork, b, &[&plain("b3", Some("b2"))]).unwrap();
+    assert_eq!(
+        ids(&fork, SESSION),
+        ["root", "b", "child-b", "b2", "b3"].map(eid)
     );
 }
 
@@ -1115,8 +1187,10 @@ fn the_store_appends_where_its_writer_says_and_an_import_files_the_same() {
         filed_under(&store, SESSION),
         [main, main, sub, main, branch, main, restart]
     );
-    let written: Vec<_> = entries.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids(&store, SESSION), written);
+    assert_eq!(
+        ids(&store, SESSION),
+        ["root", "u1", "s1", "u2", "context", "b1", "r1"].map(eid)
+    );
 
     // Import into a different database. A second copy in this store
     // would reuse entry identities.
@@ -1449,7 +1523,7 @@ fn a_session_with_everything(store: &mut SqliteStore) {
     let filed = filed_under(store, SESSION);
     let (sub, fork) = (filed[6], filed[10]);
     assert_eq!(store.threads(SESSION).unwrap().len(), 3);
-    for (owner, id) in [((AgentId::Main, fork), 3), ((AgentId::Sub(0), sub), 5)] {
+    for (owner, id) in [((AgentId::Main, fork), 3), ((AgentId::Sub(1), sub), 5)] {
         let pending = PendingRow {
             id: eid(&format!("pending-{id}")),
             kind: "follow_up".into(),
@@ -1901,7 +1975,9 @@ fn deleting_continuations_reclaims_shared_history_only_after_the_last_reference(
             .unwrap();
     }
     let preview = store.delete(SESSION, Some(alt), None).unwrap();
-    assert_eq!((preview.entries, preview.agents), (1, 0));
+    // The child's first entry is after the cutoff, even though its spawn
+    // anchor is the same entry as the fork point.
+    assert_eq!((preview.entries, preview.agents), (2, 1));
     assert_eq!(matches(&store, "exclusive").len(), 1);
     store
         .connection
@@ -1913,17 +1989,15 @@ fn deleting_continuations_reclaims_shared_history_only_after_the_last_reference(
     assert!(store.delete(SESSION, Some(alt), Some(&preview)).is_err());
     assert_eq!(
         ids(&store, SESSION),
-        ["root", "shared", "exclusive", "leaf", "child"].map(eid)
+        ["root", "shared", "exclusive", "child", "leaf"].map(eid)
     );
     store
         .connection
         .execute_batch("DROP TRIGGER refuse")
         .unwrap();
     store.delete(SESSION, Some(alt), Some(&preview)).unwrap();
-    assert_eq!(
-        ids(&store, SESSION),
-        ["root", "shared", "child", "leaf"].map(eid)
-    );
+    assert_eq!(ids(&store, SESSION), ["root", "shared", "leaf"].map(eid));
+    assert!(append(&store, alt, &[&message("stale", Some("shared"))]).is_err());
     assert!(matches(&store, "exclusive").is_empty());
     assert_eq!(matches(&store, "shared").len(), 1);
     let pending = store.pending(SESSION).unwrap();
@@ -1931,7 +2005,7 @@ fn deleting_continuations_reclaims_shared_history_only_after_the_last_reference(
     assert_eq!(pending[0].0, main);
 
     let preview = store.delete(SESSION, Some(experiment), None).unwrap();
-    assert_eq!((preview.entries, preview.agents), (3, 1));
+    assert_eq!((preview.entries, preview.agents), (2, 0));
     store
         .delete(SESSION, Some(experiment), Some(&preview))
         .unwrap();

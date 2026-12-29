@@ -157,9 +157,9 @@ address. A thread with no entries has a zero tip, even if it has a parent.
 The index and fork anchors use these native sequences, not wire cursors.
 The session directory derives activity from the threads.
 
-A host projects streams into one in-memory timeline for its readers.
+Each writer projects stored streams into an epoch-local timeline for its readers.
 On open, it reads streams in Main creation order. It then projects new
-commits in arrival order, including inherited agent transcripts. A new
+commits in arrival order. Inherited transcripts stop at the fork point. A new
 epoch may interleave the same streams differently. No export or reader
 can rely on the relative order of independent forks. Export keeps parents
 before children and translates anchors to file positions. Entry IDs are unique across the store.
@@ -252,15 +252,15 @@ source will not restore it. Use `import-session` to restore a file deliberately.
 
 Deletion previews count threads, entries and child transcripts that will
 disappear. Confirmation names the same target and revision. The host holds
-the writer lock, checks that all runtimes sharing the writer are idle and
-refuses sessions with recorded background commands. It checks the preview
+the target writer lock, or all surviving thread locks for session deletion.
+It checks that the targets are idle and have no recorded background commands. It checks the preview
 again inside the write transaction. Confirmed deletion includes pending
 inputs and the search index. It does not erase backups, editor recall or
 free pages in SQLite.
 
 Every surviving Main thread, archived or not, keeps its ancestors up to its
 fork points. A deleted ancestor supplies only history. It cannot be selected,
-run or named. A surviving spawn anchor keeps the child's whole transcript,
+run or named. A surviving spawn anchor keeps the child’s transcript up to the fork,
 not its pending work if its owner was deleted. Deleting the last dependent
 reclaims that history too. Reopen defaults to the first surviving Main in
 creation order. Stored sequence numbers may have gaps. New entries advance
@@ -364,18 +364,17 @@ A fork is a new Main thread, even at an existing thread's tip. Its first
 prompt or goal is committed with that thread. A fork starts unnamed and can
 be named after creation. Naming a session draft creates nothing in the store.
 
-The host owns the session's writer and advisory lock independently of its
-thread runtimes. Any idle, unattached stored runtime can retire, including
-original Main, without closing the writer or stopping siblings. Its next
+Each user thread owns its writer and advisory lock. The original thread
+keeps the lock claimed by its draft. Forks use their own UUIDs. An idle,
+unattached stored thread can retire without closing a sibling. A later
 open reconstructs it from storage. An unsaved draft cannot retire this way.
-The last runtime's departure releases the session owner and its lock.
 
 ## What an open settles
 
 Every exit of a host looks the same to the store, so there is one way back
-in. A host that lets a session go closes it for writing, cancels the
-session's tasks and releases its lock, without waiting for what it stops.
-The closed session refuses whatever that work still tries to write, so
+in. A host that lets a thread go closes it for writing, cancels the
+thread's tasks and releases its lock, without waiting for what it stops.
+The closed thread refuses whatever that work still tries to write, so
 nothing is written once another host can take the lock.
 
 Opening a thread settles its own state, in this order:

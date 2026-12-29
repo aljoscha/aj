@@ -4357,8 +4357,8 @@ async fn an_unwatched_forks_task_and_pending_input_prevent_its_retirement() {
         .unwrap();
     until_only_thread_released(&mut main_client.stream, &fork, &main).await;
     assert!(
-        !handles.journal.is_closed(),
-        "fork retirement must not close the session writer"
+        handles.journal.is_closed(),
+        "fork retirement closes its own writer"
     );
     harness.host.shutdown().await;
 }

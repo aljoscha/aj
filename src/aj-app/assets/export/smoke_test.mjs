@@ -657,6 +657,41 @@ if (branchNode) {
   check('tool-only assistant stays out of the sidebar', !toolOnlyNode);
 }
 
+console.log('frozen sub-agent transcripts');
+{
+  const call = (id, parent_id) => ({ id, parent_id, thread: 'user', type: 'message',
+    message: { role: 'assistant', content: [{ type: 'tool_call', id: 'delegate', name: 'agent', arguments: {} }] } });
+  const spawn = (id, parent_id, agent_id) => ({ id, parent_id, agent_id, thread: 'subagent',
+    type: 'sub_agent_spawn', task: id });
+  const reply = (id, parent_id, agent_id) => ({ id, parent_id, agent_id, thread: 'subagent',
+    type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: id }] } });
+  const entries = [
+    call('original', null), spawn('first-run', 'original', 1), reply('early answer', 'first-run', 1),
+    { id: 'cut', parent_id: 'original', thread: 'user', type: 'message', message: { role: 'user', content: 'fork here' } },
+    reply('late answer', 'early answer', 1),
+    spawn('late spawn', 'original', 2), reply('original second answer', 'late spawn', 2),
+    call('alternative', 'cut'), spawn('fork spawn', 'alternative', 2), reply('fork second answer', 'fork spawn', 2),
+  ];
+  const threads = [
+    { id: '1', head_id: 'cut' },
+    { id: '2', head_id: 'alternative', parent_id: '1', fork_entry_id: 'cut' },
+  ];
+  for (const selected_thread of ['1', '2']) {
+    const view = await renderData({ session_id: 'collisions', threads, entries, selected_thread });
+    const html = view.elements.messages.innerHTML;
+    const original = selected_thread === '1';
+    check('thread ' + selected_thread + ' retains only its visible runs and reports',
+      html.includes('early answer') && html.includes('late answer') === original &&
+      html.includes('late spawn') === original && html.includes('original second answer') === original &&
+      html.includes('fork spawn') !== original && html.includes('fork second answer') !== original);
+    fire(view.entryFilterButtons.find((b) => b.dataset.entryFilter === 'subagents'), 'click');
+    const ids = view.elements['outline-container'].children.map((row) => row.dataset.id);
+    check('thread ' + selected_thread + ' outline follows the same cutoff',
+      ids.includes('early answer') && ids.includes('late answer') === original &&
+      ids.includes('fork second answer') !== original);
+  }
+}
+
 console.log('tool activity');
 {
   const entries = [];

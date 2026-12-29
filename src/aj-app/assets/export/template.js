@@ -50,8 +50,58 @@
   }
 
   const byId = new Map(entries.map((e) => [e.id, e]));
-  // Sub-agent runs live on their own `subagent` thread, keyed by
-  // `agent_id`. A `sub_agent_spawn` entry roots each run. Its persisted
+  // A fork can have the same head as its parent. Index only the entries
+  // written after its fork point, never the inherited prefix.
+  const threads = data.threads;
+  const byThread = new Map(threads.map((t) => [t.id, t]));
+  const owner = new Map();
+  for (const t of threads) {
+    let entry = byId.get(t.head_id);
+    while (entry && entry.id !== t.fork_entry_id && !owner.has(entry.id)) {
+      owner.set(entry.id, t);
+      entry = byId.get(entry.parent_id);
+    }
+  }
+  const execution = new Map(owner);
+  const position = new Map(entries.map((e, i) => [e.id, i]));
+  // A deleted parent can leave a retained prefix shared by survivors.
+  // Route its search results to a survivor with the longest prefix, so
+  // even reports arriving between sibling fork points are reachable.
+  const retained = threads.filter((t) => t.fork_entry_id && !byThread.has(t.parent_id));
+  retained.sort((a, b) => position.get(b.fork_entry_id) - position.get(a.fork_entry_id));
+  for (const t of retained) {
+    let entry = byId.get(t.fork_entry_id);
+    while (entry && !owner.has(entry.id)) {
+      owner.set(entry.id, t);
+      entry = byId.get(entry.parent_id);
+    }
+  }
+  for (const e of entries) {
+    if (e.thread === 'subagent') owner.set(e.id, owner.get(mainThreadHost(e.id)) || threads[0]);
+  }
+
+  // Parent links select a path of user entries, not a time range for a
+  // child transcript. Every inherited segment ends at its own fork point.
+  // Entry order is meaningful within each user thread and its children.
+  function visibleIn(thread, path) {
+    const limits = new Map();
+    let source = thread;
+    let limit = Infinity;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const id = path[i].id;
+      if (execution.get(id) !== source) {
+        source = execution.get(id);
+        limit = position.get(id);
+      }
+      limits.set(id, limit);
+    }
+    return (e) => e.thread === 'subagent'
+      ? position.get(e.id) <= limits.get(mainThreadHost(e.id))
+      : limits.has(e.id);
+  }
+
+  // Agent numbers are unique only within a projected conversation.
+  // A `sub_agent_spawn` entry roots each run. Its persisted
   // parent is the main-thread head when the spawn event is handled, which
   // can be a sibling tool result appended after an assistant's delegation
   // call, including a ToolActivity call. Walk back to that call so the run
@@ -75,29 +125,19 @@
     return spawn.parent_id;
   }
 
-  for (const e of entries) {
-    if (e.type === 'sub_agent_spawn') {
-      const hostId = spawnHostId(e);
-      if (!spawnsByParent.has(hostId)) spawnsByParent.set(hostId, []);
-      spawnsByParent.get(hostId).push(e);
-      spawnByAgentId.set(e.agent_id, e);
-    }
-    if (e.thread === 'subagent' && e.agent_id != null) {
-      if (!subThread.has(e.agent_id)) subThread.set(e.agent_id, []);
-      subThread.get(e.agent_id).push(e);
-    }
-  }
-
   // Tool-result lookup so an assistant's tool call can render its result
   // inline; tool-call lookup so an outline node can name a tool result.
-  const resultByCallId = new Map();
+  function callKey(entry, id) {
+    return JSON.stringify([owner.get(entry.id)?.id, entry.agent_id, id]);
+  }
+  const resultByCall = new Map();
   const toolCallById = new Map();
   for (const e of entries) {
     const m = e.type === 'message' ? e.message : null;
     if (!m) continue;
     if (m.role === 'assistant') {
       for (const b of m.content || []) {
-        if (b.type === 'tool_call') toolCallById.set(b.id, { name: b.name, arguments: b.arguments, entry_id: e.id });
+        if (b.type === 'tool_call') toolCallById.set(callKey(e, b.id), { name: b.name, arguments: b.arguments, entry_id: e.id });
       }
     }
   }
@@ -106,7 +146,7 @@
   const activityCalls = new Map();
   const activityResults = new Map();
   function activityKey(entry, id) {
-    return JSON.stringify([entry.thread, entry.agent_id, entry.message.cell_id, id]);
+    return callKey(entry, [entry.message.cell_id, id]);
   }
   for (const entry of entries) {
     const wrapper = entry.type === 'message' && entry.message;
@@ -120,12 +160,43 @@
   }
 
   // A continuation can supply a different result for a shared call.
-  function indexResults() {
-    resultByCallId.clear();
+  // If the result has no local call, check its own ancestry only.
+  function callForResult(entry) {
+    const id = entry.message.tool_call_id;
+    const local = toolCallById.get(callKey(entry, id));
+    if (local || entry.thread === 'subagent') return local;
+    let parent = byId.get(entry.parent_id);
+    const seen = new Set();
+    while (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      const inherited = toolCallById.get(callKey(parent, id));
+      if (inherited?.entry_id === parent.id) return inherited;
+      parent = byId.get(parent.parent_id);
+    }
+  }
+
+  function indexConversation() {
+    spawnsByParent.clear();
+    spawnByAgentId.clear();
+    subThread.clear();
+    resultByCall.clear();
     activityResults.clear();
     for (const entry of conversation) {
+      if (entry.type === 'sub_agent_spawn') {
+        const hostId = spawnHostId(entry);
+        if (!spawnsByParent.has(hostId)) spawnsByParent.set(hostId, []);
+        spawnsByParent.get(hostId).push(entry);
+        spawnByAgentId.set(entry.agent_id, entry);
+      }
+      if (entry.thread === 'subagent' && entry.agent_id != null) {
+        if (!subThread.has(entry.agent_id)) subThread.set(entry.agent_id, []);
+        subThread.get(entry.agent_id).push(entry);
+      }
       const m = entry.type === 'message' && entry.message;
-      if (m?.role === 'tool_result') resultByCallId.set(m.tool_call_id, m);
+      if (m?.role === 'tool_result') {
+        const call = callForResult(entry);
+        if (call) resultByCall.set(call, m);
+      }
       if (m?.role === 'tool_activity' && m.message?.role === 'tool_result') {
         activityResults.set(activityKey(entry, m.message.tool_call_id), m.message);
       }
@@ -151,10 +222,9 @@
     return html + renderSpawnedRuns(entry) + '</div>';
   }
 
-  function hasInlineRun(toolCallId, result) {
+  function hasInlineRun(call, result) {
     const agentId = result && result.details && result.details.agent_id;
     const spawn = agentId != null ? spawnByAgentId.get(agentId) : null;
-    const call = toolCallId ? toolCallById.get(toolCallId) : null;
     const childEntries = agentId != null ? subThread.get(agentId) : null;
     return !!(spawn && call && spawnHostId(spawn) === call.entry_id && childEntries &&
       childEntries.some((e) => e.type === 'message' && e.message && e.message.role === 'assistant'));
@@ -496,13 +566,14 @@
     return html + '</div>';
   }
 
-  function renderToolCall(call) {
-    const result = resultByCallId.get(call.id);
+  function renderToolCall(entry, call) {
+    const indexed = toolCallById.get(callKey(entry, call.id));
+    const result = resultByCall.get(indexed);
     if (call.name === 'agent') {
       // A persisted spawn renders the successful report in its inline box.
       // Legacy or incomplete logs have only the tool result, so keep that
       // result visible unless a matching run has renderable child content.
-      return result && (result.is_error || !hasInlineRun(call.id, result)) ? renderToolExecution(call, result) : '';
+      return result && (result.is_error || !hasInlineRun(indexed, result)) ? renderToolExecution(call, result) : '';
     }
     return renderToolExecution(call, result);
   }
@@ -554,7 +625,7 @@
 
     if (fragment) return html;
     for (const block of msg.content || []) {
-      if (block.type === 'tool_call') html += renderToolCall(block);
+      if (block.type === 'tool_call') html += renderToolCall(entry, block);
     }
 
     return html + renderSpawnedRuns(entry);
@@ -873,8 +944,8 @@
           const calls = (m.content || []).filter((b) => b.type === 'tool_call');
           if (calls.length || spawnsByParent.has(entry.id)) {
             activity(entry, () => (anchor ? '<span id="entry-' + escapeHtml(entry.id) + '"></span>' : '') +
-              calls.map(renderToolCall).join('') + renderSpawnedRuns(entry), calls.map((c) => c.name),
-              calls.filter((c) => resultByCallId.get(c.id)?.is_error).length);
+              calls.map((c) => renderToolCall(entry, c)).join('') + renderSpawnedRuns(entry), calls.map((c) => c.name),
+              calls.filter((c) => resultByCall.get(toolCallById.get(callKey(entry, c.id)))?.is_error).length);
           }
         } else if (m && m.role === 'tool_activity') {
           const inner = m.message;
@@ -971,7 +1042,7 @@
           return role('outline-role-assistant', 'assistant:') + ' ' + outlineMuted('(tool calls)');
         }
         if (m.role === 'tool_result') {
-          const call = m.tool_call_id ? toolCallById.get(m.tool_call_id) : null;
+          const call = m.tool_call_id ? callForResult(entry) : null;
           const label = call ? formatToolCall(call.name, call.arguments) : '[' + (m.tool_name || 'tool') + ']';
           return '<span class="outline-role-tool">' + escapeHtml(label) + '</span>';
         }
@@ -1009,7 +1080,7 @@
       }
       if (m.role === 'tool_result') {
         parts.push(m.tool_name || '');
-        const call = m.tool_call_id ? toolCallById.get(m.tool_call_id) : null;
+        const call = m.tool_call_id ? callForResult(entry) : null;
         if (call) parts.push(call.name, JSON.stringify(call.arguments || {}));
       }
     } else if (entry.type === 'sub_agent_spawn') {
@@ -1060,31 +1131,6 @@
       if (hasToolCalls && !hasText && !errored) return false;
     }
     return true;
-  }
-
-  // A fork can have the same head as its parent. Index only the entries
-  // written after its fork point, never the inherited prefix.
-  const threads = data.threads;
-  const byThread = new Map(threads.map((t) => [t.id, t]));
-  const owner = new Map();
-  for (const t of threads) {
-    let entry = byId.get(t.head_id);
-    while (entry && entry.id !== t.fork_entry_id && !owner.has(entry.id)) {
-      owner.set(entry.id, t);
-      entry = byId.get(entry.parent_id);
-    }
-  }
-  // A deleted parent can leave a retained prefix shared by survivors.
-  // Route its search results to the first thread still showing it.
-  for (const t of threads) {
-    let entry = byId.get(t.fork_entry_id);
-    while (entry && !owner.has(entry.id)) {
-      owner.set(entry.id, t);
-      entry = byId.get(entry.parent_id);
-    }
-  }
-  for (const e of entries) {
-    if (e.thread === 'subagent') owner.set(e.id, owner.get(mainThreadHost(e.id)) || threads[0]);
   }
 
   const sessionLabel = (data.session_id || 'Session').replace(/^\d{4}-\d\d-\d\d-(\d\d-\d\d-\d\d)-\d{3}$/, '$1');
@@ -1210,7 +1256,7 @@
     const entry = byId.get(entryId);
     if (entry && entry.type === 'message' && entry.message && entry.message.role === 'tool_result') {
       const det = entry.message.details;
-      if (det && det.kind === 'sub_agent_report' && hasInlineRun(entry.message.tool_call_id, entry.message)) {
+      if (det && det.kind === 'sub_agent_report' && hasInlineRun(callForResult(entry), entry.message)) {
         return 'subagent-' + det.agent_id;
       }
       if (entry.message.tool_call_id) return 'tool-call-' + entry.message.tool_call_id;
@@ -1238,7 +1284,7 @@
     }
     const m = entry.message;
     let host = entry.id;
-    if (m?.role === 'tool_result') host = toolCallById.get(m.tool_call_id)?.entry_id;
+    if (m?.role === 'tool_result') host = callForResult(entry)?.entry_id;
     if (m?.role === 'tool_activity' && m.message?.role === 'tool_result') {
       host = activityCalls.get(activityKey(entry, m.message.tool_call_id))?.entry.id || host;
     }
@@ -1257,10 +1303,8 @@
     deferred.clear();
     groupForEntry.clear();
     const path = pathTo(thread.head_id);
-    const ids = new Set(path.map((entry) => entry.id));
-    conversation = entries.filter((e) => ids.has(e.id) ||
-      (e.thread === 'subagent' && ids.has(mainThreadHost(e.id))));
-    indexResults();
+    conversation = entries.filter(visibleIn(thread, path));
+    indexConversation();
     document.getElementById('header-container').innerHTML = renderHeader();
     attachHeaderHandlers();
 
@@ -1321,8 +1365,7 @@
     const leaf = params.get('leafId');
     let t = byThread.get(params.get('thread')) || owner.get(leaf) ||
       byThread.get(data.selected_thread) || threads[0];
-    const host = mainThreadHost(target);
-    if (target && owner.has(target) && !pathTo(t.head_id).some((e) => e.id === host)) {
+    if (target && owner.has(target) && !visibleIn(t, pathTo(t.head_id))(byId.get(target))) {
       t = owner.get(target);
     }
     navigateTo(t, byId.has(target) ? target : null, false);

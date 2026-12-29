@@ -3272,6 +3272,7 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
             })
             .unwrap();
         assert_eq!(journal.allocate_task().unwrap(), 2, "sub-agent reserved #1");
+        let fork_at = append(&mut log, "after the spawn");
         let original_tip = append(&mut log, "original later message");
         assert!(log.owns_sub_agent(1));
         let input = aj_agent::queue::Waiting::Input(

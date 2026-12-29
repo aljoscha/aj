@@ -49,16 +49,15 @@ pub(crate) enum Request {
     Wake {
         reply: oneshot::Sender<Result<CommandOutcome, HostError>>,
     },
-    /// Stop this runtime's turns and task drivers. The session owner alone
-    /// closes the shared writer and controls its advisory lock.
+    /// Stop this runtime's turns and task drivers. The supervisor
+    /// keeps the writer lock through cleanup.
     Shutdown,
     /// An idle driver waits behind this fence until the owner commits
     /// deletion (send) or abandons the request (drop).
     FenceDeletion {
         reply: oneshot::Sender<Result<oneshot::Sender<()>, HostError>>,
     },
-    /// Fence commands already queued before session shutdown. The owner waits
-    /// for every runtime's fence before closing their shared writer.
+    /// Fence queued commands before closing the thread's writer.
     Drain {
         reply: oneshot::Sender<()>,
         closed: tokio_util::sync::CancellationToken,
@@ -363,8 +362,7 @@ impl ThreadRuntime {
 /// Pending inputs and task notifications hold a session live: they are
 /// stored, but only a host of the session delivers them, and the next one
 /// starts no turn for them by itself. Attachment is the retention signal, so a
-/// client that keeps a thread attached retains that runtime and its session
-/// writer. Unresolved attachments conservatively retain the session's runtimes.
+/// client that keeps a thread attached retains that runtime and its writer.
 ///
 /// Read off the published status, the session's store and its registries, so the
 /// host's sweeper and the session's driver can both ask it. The driver's
@@ -397,5 +395,5 @@ pub(crate) fn releasable(session: &ThreadRuntime, fanout: &Fanout) -> bool {
         .snapshot()
         .into_iter()
         .any(|task| task.status == aj_agent::tool::TaskStatus::Running);
-    !running && !fanout.attached_runtime(session.id(), &session.status().epoch)
+    !running && !fanout.attached_runtime(session.id(), session.thread(), &session.status().epoch)
 }

@@ -1002,12 +1002,10 @@ mod tests {
             )
             .await
             .unwrap();
-        // A live inherited result advances a cursor, never the fork's
-        // own activity. A read planned before that commit stays frozen.
+        // Late results never enter the frozen prefix, even on a fresh read.
         let after = fork.lock().await.client_read();
         let delta = after.block(Some(cursor)).unwrap();
-        assert_eq!(delta.entries.entries.len(), 1);
-        assert!(delta.entries.entries[0].seq > cursor);
+        assert!(delta.entries.entries.is_empty());
         assert_eq!(fork.activity_at(delta.last_seq), activity);
         assert!(
             before
@@ -1021,8 +1019,8 @@ mod tests {
             .await
             .unwrap();
         let tail = fork.lock().await.client_read().block(Some(cursor)).unwrap();
-        assert_eq!(tail.entries.entries.len(), 2);
-        assert_eq!(tail.entries.entries[0].seq, delta.entries.entries[0].seq);
+        assert_eq!(tail.entries.entries.len(), 1);
+        assert!(tail.entries.entries[0].seq > cursor);
         assert_eq!(fork.activity_at(tail.last_seq), activity + 1);
         assert_eq!(original.waiting(AgentId::Main).notifications(), 1);
         assert!(fork.waiting(AgentId::Main).is_empty());
@@ -1038,13 +1036,12 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !fork
-                .lock()
+            fork.lock()
                 .await
                 .visible_entries(&entries)
                 .entries
                 .is_empty(),
-            "inherited child history stays visible without transferring its notification"
+            "the fork never receives the late child conclusion"
         );
     }
 

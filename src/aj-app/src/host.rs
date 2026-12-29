@@ -150,15 +150,13 @@ pub enum HostError {
     /// names work the host has no mechanism to mutate.
     #[error("{reason}")]
     Conflict { reason: String },
-    /// Another writer holds the session's advisory lock, so this host
-    /// refuses to materialize it rather than grow a sibling thread in a
-    /// shared log.
+    /// Another writer holds the requested thread's advisory lock.
     ///
     /// The message names the holder when its lock file recorded one, because a
     /// user told "session in use" needs to know which process to go quit or
     /// detach. `None` when the record is missing or illegible,
     /// which an older build's lock file is.
-    #[error("session {session} is held by {}", holder_name(holder))]
+    #[error("thread {session} is held by {}", holder_name(holder))]
     Locked {
         session: String,
         holder: Option<LockHolder>,
@@ -604,8 +602,32 @@ impl Reservation {
         action(&mut slots.get_mut(&self.id).expect("reserved slot").live)
     }
 
-    fn resources(&self) -> Option<Arc<SessionResources>> {
-        self.update(|entry| entry.as_ref().map(|e| Arc::clone(&e.resources)))
+    fn resources(&self, thread: Option<aj_session::ThreadId>) -> Option<Arc<ThreadResources>> {
+        self.update(|entry| {
+            entry
+                .as_ref()?
+                .threads
+                .iter()
+                .find(|t| t.session.thread() == thread)
+                .map(|t| Arc::clone(&t.resources))
+        })
+    }
+
+    fn remove(&self, thread: Option<aj_session::ThreadId>) -> Option<LiveEntry> {
+        self.update(|slot| {
+            let entry = slot.as_mut()?;
+            let at = entry
+                .threads
+                .iter()
+                .position(|t| t.session.thread() == thread)?;
+            let removed = entry.threads.remove(at);
+            if entry.threads.is_empty() {
+                *slot = None;
+            }
+            Some(LiveEntry {
+                threads: vec![removed],
+            })
+        })
     }
 
     fn runtime(&self, id: Option<aj_session::ThreadId>) -> Option<Arc<ThreadRuntime>> {
@@ -648,6 +670,7 @@ impl SessionHost {
 
 /// One thread runtime and its supervised driver.
 struct ThreadEntry {
+    resources: Arc<ThreadResources>,
     session: Arc<ThreadRuntime>,
     /// Joined before removing the runtime. Its supervisor retains the shared
     /// session resources until the driver and its task cleanup have ended.
@@ -657,11 +680,10 @@ struct ThreadEntry {
     abort: AbortHandle,
 }
 
-/// Shared resources outlive every thread runtime, including Main.
-struct SessionResources {
+/// Keep one writer and its lock alive through recovery and driver cleanup.
+struct ThreadResources {
     journal: aj_session::Journal,
     log: Arc<TokioMutex<SessionLog>>,
-    sub_agent_ids: aj_agent::SubAgentIds,
     // Blocking recovery and driver owners retain this same resource owner.
     owner: ProjectSessions,
     _lock: Arc<SessionLock>,
@@ -669,7 +691,7 @@ struct SessionResources {
     failure: std::sync::Once,
 }
 
-impl SessionResources {
+impl ThreadResources {
     /// Every driver can observe a fused writer. Only its first report should
     /// detach clients: later reports could catch an attempt to reopen instead.
     /// The owner holds the advisory lock through this transition.
@@ -687,15 +709,14 @@ impl SessionResources {
     }
 }
 
-impl Drop for SessionResources {
+impl Drop for ThreadResources {
     fn drop(&mut self) {
         self.journal.close();
     }
 }
 
-/// One session owner with independently retained thread runtimes.
+/// Directory grouping only. Each installed thread owns its writer.
 struct LiveEntry {
-    resources: Arc<SessionResources>,
     threads: Vec<ThreadEntry>,
 }
 
@@ -719,31 +740,29 @@ impl LiveEntry {
     }
 
     fn shutdown(&self) {
-        self.resources.shutdown();
         for thread in self.runtimes() {
+            thread.resources.shutdown();
             thread.session.request_shutdown();
         }
     }
 
     async fn join(mut self) {
-        // Commands already in flight must finish before the shared writer is
-        // sealed. Mark every runtime draining first, so queued notifications
-        // cannot start new turns while the owner awaits these queue fences.
-        if !self.resources.journal.is_closed() {
-            let mut fences = Vec::new();
-            for thread in self.runtimes() {
-                thread.session.start_draining();
-                let (reply, ready) = oneshot::channel();
-                if thread.session.send(Request::Drain {
-                    reply,
-                    closed: self.resources.stopped.clone(),
-                }) {
-                    fences.push(ready);
-                }
+        let mut fences = Vec::new();
+        for thread in self.runtimes() {
+            if thread.resources.journal.is_closed() {
+                continue;
             }
-            for ready in fences {
-                let _ = ready.await;
+            thread.session.start_draining();
+            let (reply, ready) = oneshot::channel();
+            if thread.session.send(Request::Drain {
+                reply,
+                closed: thread.resources.stopped.clone(),
+            }) {
+                fences.push(ready);
             }
+        }
+        for ready in fences {
+            let _ = ready.await;
         }
         self.shutdown();
         for thread in self.threads.drain(..) {
@@ -1302,7 +1321,7 @@ impl SessionHost {
         let live = tokio::spawn(async move {
             let _mint = mint;
             host.alive()?;
-            host.materialize(None, None, create).await
+            host.materialize(None, None, None, create).await
         })
         .await
         .map_err(internal)??;
@@ -1548,24 +1567,43 @@ impl SessionHost {
     ) -> Result<aj_wire::Deletion, HostError> {
         validate_session_id(session)?;
         let permit = self.reserve(session).await?;
-        let resources = permit.resources();
+        let live = permit.update(|slot| slot.is_some());
         if self
-            .validate_target(session, thread, resources.is_some(), false)?
+            .validate_target(session, thread, live, false)?
             .is_none()
         {
             return Err(HostError::Conflict {
                 reason: "Only stored sessions can be deleted.".into(),
             });
         }
-        let (store, lock) = match &resources {
-            Some(owner) => (owner.owner.clone(), Arc::clone(&owner._lock)),
-            None => self.claim(session)?,
+        let store = self.store_for(session)?;
+        let targets = match thread {
+            Some(id) => vec![id],
+            None => store
+                .user_threads(session)
+                .map_err(internal)?
+                .ok_or_else(|| HostError::UnknownSession(session.into()))?,
         };
+        let mut resources = Vec::new();
+        let mut locks = Vec::new();
+        for id in targets {
+            if let Some(owner) = permit.resources(Some(id)) {
+                if owner.owner.project_id() != store.project_id() {
+                    return Err(HostError::UnknownSession(session.into()));
+                }
+                resources.push(owner);
+            } else {
+                locks.push(self.acquire(&store, &id.to_string())?);
+            }
+        }
         // Reservation excludes new commands, not ones already queued.
         // Fence the drivers after those commands. Dropping the decisions
         // (preview, failure, cancellation) lets each driver continue.
         let mut decisions = Vec::new();
         for runtime in self.inner.sessions.runtimes(session) {
+            if thread.is_some() && runtime.thread() != thread {
+                continue;
+            }
             let (reply, ready) = oneshot::channel();
             runtime.send(Request::FenceDeletion { reply });
             decisions.push(ready.await.map_err(internal)??);
@@ -1581,14 +1619,19 @@ impl SessionHost {
         // A disconnected client must not abandon the reservation or wake
         // stale runtimes while SQLite is committing in a blocking task.
         tokio::spawn(async move {
-            let _lock = lock;
+            let _locks = locks;
             let session = permit.id.clone();
             let commit = confirm.is_some();
             let plan = tokio::task::spawn_blocking(move || {
-                let _log = resources.as_ref().map(|owner| owner.log.blocking_lock());
+                let _logs: Vec<_> = resources
+                    .iter()
+                    .map(|owner| owner.log.blocking_lock())
+                    .collect();
                 let plan = store.delete(&session, thread, confirm.as_ref())?;
-                if commit && let Some(owner) = &resources {
-                    owner.journal.close();
+                if commit {
+                    for owner in &resources {
+                        owner.journal.close();
+                    }
                 }
                 Ok::<_, aj_session::SessionError>(plan)
             })
@@ -1604,7 +1647,12 @@ impl SessionHost {
                 for decision in decisions {
                     let _ = decision.send(());
                 }
-                if let Some(entry) = permit.update(Option::take) {
+                let removed = if thread.is_some() {
+                    permit.remove(thread)
+                } else {
+                    permit.update(Option::take)
+                };
+                if let Some(entry) = removed {
                     entry.join().await;
                 }
                 let session = permit.id.clone();
@@ -1619,10 +1667,7 @@ impl SessionHost {
                             message: "This session was deleted.".into(),
                         }
                     } else {
-                        Frame::Reset {
-                            session,
-                            thread: None,
-                        }
+                        Frame::Reset { session, thread }
                     });
                 if let Err(error) = host.enumerate().await {
                     tracing::warn!("could not refresh the directory after deletion: {error}");
@@ -1657,12 +1702,9 @@ impl SessionHost {
         };
         validate_session_id(session)?;
         let permit = self.reserve(session).await?;
-        let resources = permit.resources();
-        let target = self.validate_target(session, thread, resources.is_some(), false)?;
-        if let Some(owner) = resources {
-            // Metadata uses the shared writer, not a branch binding: binding
-            // an unopened sibling can settle its interrupted turn. The same
-            // log lock also makes the draft check atomic with its first commit.
+        let live = permit.update(|slot| slot.is_some());
+        let target = self.validate_target(session, thread, live, false)?;
+        if let Some(owner) = permit.resources(target) {
             let mut log = owner.log.lock().await;
             if thread.is_none() && matches!(command, Command::Tag { .. }) && log.is_durable() {
                 return Err(HostError::Conflict {
@@ -1696,7 +1738,7 @@ impl SessionHost {
             if thread.is_none() && matches!(command, Command::Tag { .. }) {
                 return Err(HostError::Conflict { reason: "there is no live draft to name; open the draft or address its stored thread explicitly".into() });
             }
-            let (store, lock) = self.claim(session)?;
+            let (store, lock) = self.claim(session, target)?;
             let session = session.to_owned();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1736,31 +1778,54 @@ impl SessionHost {
     ) -> Result<aj_wire::ThreadCreated, HostError> {
         use aj_agent::queue::{PendingInput, PendingKind, Waiting};
         use aj_wire::ForkStart;
-        let (permit, original) = self.live_branch_locked(source).await?;
-        let journal = original.core.journal.clone();
-        let (at, read) = {
-            let log = original.core.log.lock().await;
-            let at = head::resolve_target(&log, &request.at)?;
-            let read = log
+        self.alive()?;
+        let (project, _) = self
+            .project_context(&source.session, Some(source.thread))
+            .await?;
+        let config = project
+            .config
+            .lock()
+            .expect("config mutex poisoned")
+            .clone();
+        let run = self.resolve_creator_settings(None, &config, &project)?;
+        let store = self.store_for(&source.session)?;
+        let origin = source.clone();
+        let point = request.at;
+        let (mut log, at, snapshot, source_settings) = tokio::task::spawn_blocking(move || {
+            let log = SessionLog::fork_source(&store, &origin.session, origin.thread)
+                .map_err(internal)?;
+            let at = head::resolve_target(&log, &point)?;
+            let snapshot = log
                 .branch_read_at(&at)
                 .map_err(internal)?
-                .ok_or_else(|| HostError::Invalid("a fork needs a committed entry".into()))?;
-            (at, read)
-        };
-        let snapshot = tokio::task::spawn_blocking(move || read.read())
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
+                .ok_or_else(|| HostError::Invalid("a fork needs a committed entry".into()))?
+                .read()
+                .map_err(internal)?;
+            // Older histories can omit settings. Reconstruct the source's
+            // fallback from storage rather than asking a running owner.
+            let source_settings = log
+                .branch_read(AgentId::Main)
+                .state_only()
+                .read()
+                .map_err(internal)?
+                .agent_branch(AgentId::Main)
+                .map(|t| t.settings())
+                .unwrap_or_default();
+            Ok::<_, HostError>((log, at, snapshot, source_settings))
+        })
+        .await
+        .map_err(internal)??;
         let settings = snapshot
             .agent_branch(AgentId::Main)
             .map(|thread| thread.settings())
             .unwrap_or_default();
-        let run = original
-            .core
-            .run_config
-            .lock()
-            .expect("run config mutex poisoned")
-            .clone();
+        let run = head::prepare(
+            run,
+            &source_settings,
+            &self.inner.shared,
+            &Default::default(),
+        )
+        .await?;
         let prepared = head::prepare(run, &settings, &self.inner.shared, &request.changes).await?;
         let mut entries = head::entries(&request.changes, &prepared);
         let mut goal_to_resume = None;
@@ -1795,51 +1860,63 @@ impl SessionHost {
                 None
             }
         };
-        let fork = journal
-            .fork_branch(&at, entries, input)
-            .await
-            .map_err(internal)?;
-        let address = aj_wire::ThreadAddress {
-            session: source.session.clone(),
-            thread: fork.id().expect("fork commits its thread"),
-        };
-        // The thread and its first action exist from here on. Startup can
-        // fail, but a caller must retain this address rather than fork again.
-        // A disconnect after acceptance must not strand the first action.
+        // A client leaving during the blocking commit must not strand a
+        // durable first input without a driver to receive it.
         let host = self.clone();
-        let target = address.clone();
-        let startup = tokio::spawn(async move {
-            host.enumerate().await?;
-            let live = host
-                .materialize_branch(&permit, &target, Some(prepared))
-                .await?;
-            let (reply, outcome) = oneshot::channel();
-            let request = match goal_to_resume {
-                Some(id) => Request::Command {
-                    command: Command::Goal(aj_agent::goal::GoalRequest::for_goal(
-                        id,
-                        aj_agent::goal::GoalAction::Resume,
-                    )),
-                    reply,
-                },
-                None => Request::Wake { reply },
-            };
-            if !live.send(request) {
-                return Err(HostError::Internal("thread driver is gone".into()));
-            }
-            drop(permit);
-            outcome.await.map_err(|_| {
-                HostError::Internal("thread driver dropped its first action".into())
-            })??;
-            Ok(())
+        let session = source.session.clone();
+        tokio::spawn(async move {
+            let thread = tokio::task::spawn_blocking(move || log.fork_branch(&at, entries, input))
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+            let address = aj_wire::ThreadAddress { session, thread };
+            let fanout = Arc::clone(&host.inner.shared.fanout);
+            let target = address.clone();
+            let startup = tokio::spawn(async move {
+                let permit = host.reserve(&target.session).await?;
+                host.enumerate().await?;
+                let live = match permit.runtime(Some(thread)) {
+                    Some(live) => live,
+                    None => {
+                        host.materialize(
+                            Some(&permit),
+                            Some(thread),
+                            Some(prepared),
+                            (None, None, None),
+                        )
+                        .await?
+                    }
+                };
+                let (reply, outcome) = oneshot::channel();
+                let request = match goal_to_resume {
+                    Some(id) => Request::Command {
+                        command: Command::Goal(aj_agent::goal::GoalRequest::for_goal(
+                            id,
+                            aj_agent::goal::GoalAction::Resume,
+                        )),
+                        reply,
+                    },
+                    None => Request::Wake { reply },
+                };
+                if !live.send(request) {
+                    return Err(HostError::Internal("thread driver is gone".into()));
+                }
+                drop(permit);
+                outcome.await.map_err(|_| {
+                    HostError::Internal("thread driver dropped its first action".into())
+                })??;
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|err| Err(internal(err)));
+            fanout.request_list_publish();
+            Ok(aj_wire::ThreadCreated {
+                address,
+                incomplete: startup.err().map(|error| error.to_string()),
+            })
         })
         .await
-        .unwrap_or_else(|err| Err(internal(err)));
-        self.inner.shared.fanout.request_list_publish();
-        Ok(aj_wire::ThreadCreated {
-            address,
-            incomplete: startup.err().map(|error| error.to_string()),
-        })
+        .map_err(internal)?
     }
 
     pub async fn thread_history(
@@ -2705,7 +2782,7 @@ impl SessionHost {
 
     async fn retire(&self, permit: Reservation, runtime: Arc<ThreadRuntime>, worked: Instant) {
         let session = &permit.id;
-        let Some(resources) = permit.resources() else {
+        let Some(resources) = permit.resources(runtime.thread()) else {
             return;
         };
         let failed = resources.stopped.is_cancelled() || resources.journal.is_closed();
@@ -2722,28 +2799,7 @@ impl SessionHost {
         if let Err(err) = self.enumerate().await {
             tracing::warn!(session, "could not re-read the store for a release: {err}");
         }
-        let (retired, last) = permit.update(|live| {
-            if failed {
-                return (None, live.take());
-            }
-            let entry = live.as_mut().expect("reserved live session");
-            let index = entry
-                .threads
-                .iter()
-                .position(|t| Arc::ptr_eq(&t.session, &runtime))
-                .expect("reserved runtime");
-            let retired = entry.threads.remove(index);
-            let last = if entry.threads.is_empty() {
-                live.take()
-            } else {
-                None
-            };
-            (Some(retired), last)
-        });
-        if let Some(runtime) = retired {
-            let _ = runtime.driver.await;
-        }
-        if let Some(entry) = last {
+        if let Some(entry) = permit.remove(runtime.thread()) {
             entry.join().await;
         }
         self.inner.shared.fanout.request_list_publish();
@@ -2841,17 +2897,20 @@ impl SessionHost {
     ) -> Result<(Reservation, Arc<ThreadRuntime>), HostError> {
         validate_session_id(session)?;
         let permit = self.reserve(session).await?;
-        let resources = permit.resources();
-        let healthy = resources
-            .as_ref()
-            .is_some_and(|owner| !owner.stopped.is_cancelled() && !owner.journal.is_closed());
-        if healthy && let Some(runtime) = permit.runtime(thread) {
-            return Ok((permit, runtime));
-        }
-        let target = self.validate_target(session, thread, resources.is_some(), require_single)?;
-        drop(resources);
-        if healthy && let Some(runtime) = permit.runtime(target) {
-            return Ok((permit, runtime));
+        let live = permit.update(|slot| slot.is_some());
+        let target = if thread.is_some() && permit.runtime(thread).is_some() {
+            thread
+        } else {
+            self.validate_target(session, thread, live, require_single)?
+        };
+        if let Some(owner) = permit.resources(target) {
+            if !owner.stopped.is_cancelled() && !owner.journal.is_closed() {
+                if let Some(runtime) = permit.runtime(target) {
+                    return Ok((permit, runtime));
+                }
+            } else if let Some(entry) = permit.remove(target) {
+                entry.join().await;
+            }
         }
         // Transfer the reservation to the host before recovery. Dropping
         // the request detaches the waiter, not the build. A second opener
@@ -2859,7 +2918,7 @@ impl SessionHost {
         let host = self.clone();
         tokio::spawn(async move {
             let live = host
-                .materialize(Some(&permit), target, (None, None, None))
+                .materialize(Some(&permit), target, None, (None, None, None))
                 .await?;
             Ok((permit, live))
         })
@@ -2867,123 +2926,12 @@ impl SessionHost {
         .map_err(internal)?
     }
 
-    async fn materialize_branch(
-        &self,
-        permit: &Reservation,
-        address: &aj_wire::ThreadAddress,
-        prepared: Option<RunConfigSnapshot>,
-    ) -> Result<Arc<ThreadRuntime>, HostError> {
-        let resources = permit
-            .resources()
-            .ok_or_else(|| HostError::UnknownSession(address.session.clone()))?;
-        let (project, _) = self
-            .project_context(&address.session, Some(address.thread))
-            .await?;
-        let journal = resources.journal.clone();
-        let thread = address.thread;
-        let guard = Arc::clone(&resources);
-        let handle = tokio::runtime::Handle::current();
-        let journal = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            handle.block_on(journal.branch(thread))
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-        // A first commit can install the draft's durable binding while this
-        // open waits for the writer. It is still the original runtime, not a
-        // second owner to construct for the newly visible database address.
-        if let Some(runtime) = permit.runtime(Some(thread)) {
-            return Ok(runtime);
-        }
-        let config = project
-            .config
-            .lock()
-            .expect("config mutex poisoned")
-            .clone();
-        let mut run = match prepared {
-            Some(run) => run,
-            None => {
-                let read = journal.lock().await.branch_read(AgentId::Main).state_only();
-                let snapshot = tokio::task::spawn_blocking(move || read.read())
-                    .await
-                    .map_err(internal)?
-                    .map_err(internal)?;
-                let settings = snapshot
-                    .agent_branch(AgentId::Main)
-                    .map(|thread| thread.settings())
-                    .unwrap_or_default();
-                let defaults = self.resolve_creator_settings(None, &config, &project)?;
-                head::prepare(defaults, &settings, &self.inner.shared, &Default::default()).await?
-            }
-        };
-        run.tasks_dir = Some(self.inner.persistence.tasks_dir());
-        let log = Arc::clone(&resources.log);
-        let ids = resources.sub_agent_ids.clone();
-        let restore = self.inner.shared.restore.clone();
-        let guard = Arc::clone(&resources);
-        let handle = tokio::runtime::Handle::current();
-        let core = tokio::task::spawn_blocking(move || {
-            // Blocking recovery cannot be cancelled. Keep writer ownership until it ends.
-            let _guard = guard;
-            handle.block_on(SessionCore::build_branch(
-                &config,
-                run,
-                log,
-                journal,
-                ids,
-                restore.as_ref(),
-            ))
-        })
-        .await
-        .map_err(internal)?
-        .map_err(|error| HostError::Internal(error.into()))?;
-        let store = resources.owner.clone();
-        let summary = store
-            .branches(&address.session)
-            .map_err(internal)?
-            .into_iter()
-            .find(|thread| thread.id == address.thread)
-            .ok_or_else(|| HostError::UnknownThread(address.thread))?;
-        let runtime = self
-            .drive_branch(
-                core,
-                summary.tag,
-                summary.archived,
-                (
-                    summary.last_seq,
-                    summary.last_activity,
-                    store
-                        .session_metadata(&address.session)
-                        .map_err(internal)?
-                        .ok_or_else(|| {
-                            HostError::Internal("stored session has no metadata".into())
-                        })?
-                        .modified_at,
-                ),
-                resources,
-                project,
-                store.project_id() != self.inner.persistence.project_id(),
-            )
-            .await;
-        let live = Arc::clone(&runtime.session);
-        permit.update(|entry| {
-            entry
-                .as_mut()
-                .expect("reserved session")
-                .threads
-                .push(runtime)
-        });
-        self.inner.shared.fanout.request_list_publish();
-        Ok(live)
-    }
-
     /// The live session for `session`, or `None` when the store knows it but
     /// this host has not materialized it.
     ///
     /// The read path. A read must not materialize, because doing
     /// so resumes the log, rebuilds the agent environment and takes the
-    /// session's advisory lock, all to answer a question the store answers
+    /// thread's advisory lock, all to answer a question the store answers
     /// (see [`Self::read`]) or whose answer for a cold session is
     /// "nothing".
     async fn live_or_cold(&self, session: &str) -> Result<Option<Arc<ThreadRuntime>>, HostError> {
@@ -3100,8 +3048,7 @@ impl SessionHost {
             .unwrap_or_else(|| self.inner.persistence.clone()))
     }
 
-    /// Take a session's advisory lock, refusing when another writer holds
-    /// it.
+    /// Refuse a writer that another process owns.
     fn acquire(&self, store: &ProjectSessions, id: &str) -> Result<SessionLock, HostError> {
         let taken = SessionLock::try_acquire(store, id, &self.inner.host_id)
             .map_err(|err| HostError::Internal(Box::new(err)))?;
@@ -3115,11 +3062,24 @@ impl SessionHost {
 
     /// Recheck ownership under the lock: deletion and reimport can move the
     /// same UUID between projects while we are acquiring its old lock.
-    fn claim(&self, id: &str) -> Result<(ProjectSessions, Arc<SessionLock>), HostError> {
+    fn claim(
+        &self,
+        id: &str,
+        thread: Option<aj_session::ThreadId>,
+    ) -> Result<(ProjectSessions, Arc<SessionLock>), HostError> {
         let store = self.store_for(id)?;
-        let lock = self.acquire(&store, id)?;
+        let key = thread.map(|id| id.to_string());
+        let lock = self.acquire(&store, key.as_deref().unwrap_or(id))?;
         if !store.in_database(id).map_err(internal)? {
             return Err(HostError::UnknownSession(id.into()));
+        }
+        if let Some(thread) = thread
+            && !store
+                .user_threads(id)
+                .map_err(internal)?
+                .is_some_and(|ids| ids.contains(&thread))
+        {
+            return Err(HostError::UnknownThread(thread));
         }
         Ok((store, Arc::new(lock)))
     }
@@ -3162,6 +3122,7 @@ impl SessionHost {
         &self,
         permit: Option<&Reservation>,
         requested_branch: Option<aj_session::ThreadId>,
+        prepared: Option<RunConfigSnapshot>,
         (create_settings, create_session_env, create_tag): (
             Option<SessionSettings>,
             Option<BTreeMap<String, String>>,
@@ -3171,25 +3132,6 @@ impl SessionHost {
         let id = permit.map(|p| p.id.as_str());
         if let Some(permit) = permit {
             let id = &permit.id;
-            if let Some(resources) = permit.resources() {
-                if !resources.stopped.is_cancelled() && !resources.journal.is_closed() {
-                    let thread = requested_branch
-                        .ok_or_else(|| HostError::Internal("missing stored thread".into()))?;
-                    return self
-                        .materialize_branch(
-                            permit,
-                            &aj_wire::ThreadAddress {
-                                session: id.clone(),
-                                thread,
-                            },
-                            None,
-                        )
-                        .await;
-                }
-                drop(resources);
-                let entry = permit.update(Option::take).expect("reserved session");
-                entry.join().await;
-            }
             if !self.on_disk(id)? {
                 return Err(HostError::UnknownSession(id.to_string()));
             }
@@ -3200,7 +3142,7 @@ impl SessionHost {
         // so no other writer can be holding the lock it takes below.
         let (store, claimed) = match id {
             Some(id) => {
-                let (store, lock) = self.claim(id)?;
+                let (store, lock) = self.claim(id, requested_branch)?;
                 (store, Some(lock))
             }
             None => (self.inner.persistence.clone(), None),
@@ -3227,8 +3169,10 @@ impl SessionHost {
             .lock()
             .expect("config mutex poisoned")
             .clone();
-        let run_config =
-            self.resolve_creator_settings(create_settings.as_ref(), &config, &project)?;
+        let run_config = match prepared {
+            Some(run) => run,
+            None => self.resolve_creator_settings(create_settings.as_ref(), &config, &project)?,
+        };
         if let Some(selection) = create_settings
             .as_ref()
             .and_then(|settings| settings.account.as_ref())
@@ -3347,7 +3291,7 @@ impl SessionHost {
                 self.inner.cold.archived(&session_id)
             }
         };
-        let activity = match core.journal.id() {
+        let (tag, archived, activity) = match core.journal.id() {
             Some(thread) => {
                 let row = store
                     .branches(&session_id)
@@ -3358,20 +3302,24 @@ impl SessionHost {
                         HostError::Internal("stored thread has no directory metadata".into())
                     })?;
                 (
-                    row.last_seq,
-                    row.last_activity,
-                    store
-                        .session_metadata(&session_id)
-                        .map_err(internal)?
-                        .ok_or_else(|| {
-                            HostError::Internal("stored session has no metadata".into())
-                        })?
-                        .modified_at,
+                    row.tag,
+                    row.archived,
+                    (
+                        row.last_seq,
+                        row.last_activity,
+                        store
+                            .session_metadata(&session_id)
+                            .map_err(internal)?
+                            .ok_or_else(|| {
+                                HostError::Internal("stored session has no metadata".into())
+                            })?
+                            .modified_at,
+                    ),
                 )
             }
             None => {
                 let now = Utc::now();
-                (0, now, now)
+                (tag, archived, (0, now, now))
             }
         };
         let minted;
@@ -3383,10 +3331,9 @@ impl SessionHost {
             }
         };
         self.alive()?;
-        let resources = Arc::new(SessionResources {
+        let resources = Arc::new(ThreadResources {
             journal: core.journal.clone(),
             log: Arc::clone(&core.log),
-            sub_agent_ids: core.sub_agent_ids.clone(),
             owner: store.clone(),
             _lock: lock,
             stopped: CancellationToken::new(),
@@ -3405,11 +3352,12 @@ impl SessionHost {
             .await;
         let session = Arc::clone(&runtime.session);
         permit.update(|entry| {
-            assert!(entry.is_none());
-            *entry = Some(LiveEntry {
-                resources,
-                threads: vec![runtime],
-            });
+            entry
+                .get_or_insert_with(|| LiveEntry {
+                    threads: Vec::new(),
+                })
+                .threads
+                .push(runtime);
         });
         // Here rather than at the callers: a session goes live through
         // create, attach and command alike, and until a `list` frame says
@@ -3426,7 +3374,7 @@ impl SessionHost {
         tag: Option<String>,
         archived: bool,
         (last_seq, branch_activity, last_activity): (u64, DateTime<Utc>, DateTime<Utc>),
-        resources: Arc<SessionResources>,
+        resources: Arc<ThreadResources>,
         project: Arc<ProjectContext>,
         other_project: bool,
     ) -> ThreadEntry {
@@ -3527,6 +3475,7 @@ impl SessionHost {
         let driver_abort = inner.abort_handle();
         let owner_session = session_id.clone();
         let owner = Arc::clone(&session);
+        let retained = Arc::clone(&resources);
         let handle = tokio::spawn(async move {
             let joined = tokio::select! {
                 result = &mut inner => result,
@@ -3546,7 +3495,7 @@ impl SessionHost {
                     &fanout,
                     Frame::Error {
                         session: owner_session.clone(),
-                        thread: None,
+                        thread: owner.thread(),
                         code: PERSISTENCE_FAILED_CODE.into(),
                         message: persistence_failure_message(&failure),
                     },
@@ -3560,7 +3509,7 @@ impl SessionHost {
                         &fanout,
                         Frame::Reset {
                             session: owner_session.clone(),
-                            thread: None,
+                            thread: owner.thread(),
                         },
                     );
                     tracing::warn!(
@@ -3574,6 +3523,7 @@ impl SessionHost {
             drop(resources);
         });
         ThreadEntry {
+            resources: retained,
             session,
             driver: handle,
             abort: driver_abort,
@@ -4526,30 +4476,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_waiting_on_draft_commit_reuses_its_runtime() {
+    async fn an_open_after_draft_commit_reuses_its_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let host = test_host(dir.path());
         let id = host.create().await.unwrap();
         let original = host.live(&id).await.unwrap();
         let mut log = original.core.journal.lock().await;
-        let permit = host.reserve(&id).await.unwrap();
         assert!(original.thread().is_none());
         log.record(|log| log.append(AgentId::Main, message("first durable action")))
             .unwrap();
-        // The commit has made its UUID visible, but materialization must
-        // still wait for the writer before rechecking the draft's binding.
-        let address = aj_wire::ThreadAddress {
-            session: id.clone(),
-            thread: log.id().unwrap(),
-        };
-        let mut opening = Box::pin(host.materialize_branch(&permit, &address, None));
-        let polled = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(opening.as_mut(), cx))
-        })
-        .await;
-        assert!(polled.is_pending());
+        let thread = log.id().unwrap();
         drop(log);
-        let opened = opening.await.unwrap();
+        let (permit, opened) = host.open_locked(&id, Some(thread), false).await.unwrap();
         assert!(
             Arc::ptr_eq(&original, &opened),
             "a draft gaining its address is still the same runtime"
@@ -4623,7 +4561,7 @@ mod tests {
         assert_eq!(host.open_target(&session, None).await.unwrap(), fork.id());
 
         // Deleting a cold session must respect the same advisory lock as opening it.
-        let rival = host.claim(&session).unwrap();
+        let rival = host.claim(&session, None).unwrap();
         assert!(matches!(
             host.delete(&session, None, None).await,
             Err(HostError::Locked { .. })
@@ -4928,7 +4866,7 @@ mod tests {
         );
         assert!(
             !host.inner.shared.fanout.attached(&id),
-            "a refused thread must not retain the shared session lock"
+            "a refused thread must not retain the writer lock"
         );
         host.inner.shared.fanout.deregister(subscriber);
         host.shutdown().await;

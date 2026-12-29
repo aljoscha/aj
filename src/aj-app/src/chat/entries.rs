@@ -177,7 +177,7 @@ impl ClientView {
         Ok(Redraw(out.redraw || settled))
     }
 
-    /// State every run without an end record whose box `chat` shows:
+    /// State every local run without an end record whose box `chat` shows:
     /// running when `live_subs` names its sub-agent, and else as its last
     /// response left it. `live_subs` is the sub-agents the host's latest
     /// `state` frame said run or are assigned. Returns whether a box
@@ -386,6 +386,11 @@ impl Fold {
             let Some(b) = chat.sub_box_mut(*n) else {
                 continue;
             };
+            // The fork did not inherit this run's execution. Neither a live
+            // update nor a partial reply can tell us how the run ended.
+            if b.status == SubAgentStatus::AtFork {
+                continue;
+            }
             if live_subs.contains(n) {
                 changed |= b.status != SubAgentStatus::Running;
                 b.status = SubAgentStatus::Running;
@@ -508,7 +513,7 @@ impl Fold {
         });
         run.start_delivered = keep;
         if out.shows(keep, AgentId::Main) {
-            start_sub(out.chat, n, start.clone());
+            start_sub(out.chat, n, start.clone(), self.inherited_from.is_some());
         }
         self.spawned.insert(n, start);
     }
@@ -527,7 +532,7 @@ impl Fold {
         if let Some(start) = self.spawned.get(&n)
             && out.shows(keep, AgentId::Main)
         {
-            start_sub(out.chat, n, start.clone());
+            start_sub(out.chat, n, start.clone(), self.inherited_from.is_some());
         }
     }
 
@@ -1015,7 +1020,7 @@ fn show_usage(
 /// box in the main agent's transcript.
 ///
 /// A box the model holds for `n` already is left as it is.
-fn start_sub(state: &mut ChatState, n: usize, start: SubStart) {
+fn start_sub(state: &mut ChatState, n: usize, start: SubStart, inherited: bool) {
     let (parent, child) = (AgentId::Main, AgentId::Sub(n));
     state.transcripts.entry(child).or_default();
     if !state.sub_boxes.contains_key(&n) {
@@ -1024,7 +1029,11 @@ fn start_sub(state: &mut ChatState, n: usize, start: SubStart) {
             task: start.task,
             description: start.description,
             tool_name: start.tool_name,
-            status: SubAgentStatus::Running,
+            status: if inherited {
+                SubAgentStatus::AtFork
+            } else {
+                SubAgentStatus::Running
+            },
             report: None,
             started_at: Instant::now(),
             finished_at: None,

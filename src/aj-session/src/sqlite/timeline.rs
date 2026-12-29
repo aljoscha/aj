@@ -1,8 +1,8 @@
 //! Client cursors live for an epoch, not for the lifetime of the database.
 //! On open, concatenate each Main's sequence in creation order (parents
 //! precede forks). Thereafter append runs of consecutive commits from the
-//! same Main. A late response from an inherited agent can then advance a
-//! fork's cursor without advancing its clock. Mapping a range in either
+//! same user thread. Inherited history never advances past a fork point.
+//! Mapping a range in either
 //! direction takes two binary searches, even for interleaved streams.
 
 use super::{Connection, SqliteError, ThreadId, unsigned_column};
@@ -16,6 +16,7 @@ pub(crate) struct Timeline(Arc<RwLock<Layout>>);
 struct Layout {
     loaded: HashSet<uuid::Uuid>,
     owners: HashMap<ThreadId, ThreadId>,
+    first: HashMap<ThreadId, u64>,
     streams: HashMap<ThreadId, Vec<Run>>,
     by_cursor: BTreeMap<(uuid::Uuid, u64), ThreadId>,
 }
@@ -69,7 +70,11 @@ impl Timeline {
             return Ok(());
         }
         let mut stmt = db.prepare_cached(
-            "SELECT id,kind,parent,clock FROM threads WHERE session=?1 ORDER BY ordinal",
+            "SELECT id,kind,parent,clock,
+                    CASE WHEN kind='sub' THEN
+                      (SELECT seq FROM entries WHERE thread=threads.id ORDER BY seq LIMIT 1)
+                    END
+             FROM threads WHERE session=?1 ORDER BY ordinal",
         )?;
         let mut rows = stmt.query([session])?;
         let mut layout = self.0.write().unwrap();
@@ -90,6 +95,10 @@ impl Timeline {
                     .ok_or_else(|| SqliteError::Invalid("missing spawning thread".into()))?
             };
             layout.owners.insert(id, owner);
+            if row.get::<_, Option<i64>>(4)?.is_some() {
+                let seq = unsigned_column(row, 4)?;
+                layout.first.insert(id, seq);
+            }
             let n = unsigned_column(row, 3)?;
             if n > 0 {
                 layout.append(session, owner, 1, n, cursor + 1);
@@ -123,8 +132,17 @@ impl Timeline {
         }
         for (thread, local, cursor) in changes.entries {
             let owner = layout.owners[&thread];
+            if owner != thread {
+                layout.first.entry(thread).or_insert(local);
+            }
             layout.append(session, owner, local, local, cursor);
         }
+    }
+
+    /// A run can be spawned well after the entry it continues from.
+    pub(crate) fn first_run_entry(&self, thread: ThreadId) -> Option<u64> {
+        let local = *self.0.read().unwrap().first.get(&thread)?;
+        Some(self.cursor(thread, local))
     }
 
     pub(super) fn cursor(&self, thread: ThreadId, seq: u64) -> u64 {
