@@ -1402,12 +1402,20 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<Vec<ThreadId>>, SqliteError> {
+        self.user_threads_up_to(session_id, -1)
+    }
+
+    pub(crate) fn user_threads_up_to(
+        &self,
+        session_id: &str,
+        limit: i64,
+    ) -> Result<Option<Vec<ThreadId>>, SqliteError> {
         let mut stmt = self.connection.prepare_cached(
             "SELECT th.id FROM sessions s
              LEFT JOIN threads th ON th.session = s.id AND th.kind = 'main' AND NOT th.history_only
-             WHERE s.project = ?1 AND s.id = ?2 ORDER BY th.ordinal",
+             WHERE s.project = ?1 AND s.id = ?2 ORDER BY th.ordinal LIMIT ?3",
         )?;
-        let mut rows = stmt.query(params![self.project_id, canonical_uuid(session_id)])?;
+        let mut rows = stmt.query(params![self.project_id, canonical_uuid(session_id), limit])?;
         let mut threads: Option<Vec<ThreadId>> = None;
         while let Some(row) = rows.next()? {
             let ids = threads.get_or_insert_default();

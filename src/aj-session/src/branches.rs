@@ -84,6 +84,17 @@ impl crate::ProjectSessions {
         }
     }
 
+    /// The first two user threads suffice to detect an ambiguous shortcut.
+    pub fn user_thread_candidates(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<ThreadId>>, crate::SessionError> {
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.user_threads_up_to(session, 2)?),
+            None => Ok(None),
+        }
+    }
+
     /// Stored user thread IDs in creation order, including archived and empty
     /// threads. One snapshot distinguishes an absent session (`None`, including
     /// drafts and legacy files) from a stored session missing its user thread

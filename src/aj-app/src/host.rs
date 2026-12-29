@@ -578,12 +578,20 @@ impl Registry {
             .map(|e| Arc::clone(&e.session))
             .collect()
     }
-    fn draft(&self, session: &str) -> Option<ThreadId> {
+    fn draft(&self, session: &str) -> Option<(ThreadId, Arc<ThreadRuntime>)> {
         self.slots().iter().find_map(|(&key, slot)| {
             let runtime = &slot.live.as_ref()?.session;
-            (runtime.id() == session && runtime.thread().is_none()).then_some(key)
+            (runtime.id() == session && runtime.thread().is_none())
+                .then(|| (key, Arc::clone(runtime)))
         })
     }
+}
+
+/// A read may use an existing runtime, but never starts one. A draft
+/// exists only in memory. A cold read names exactly one stored thread.
+enum ReadTarget {
+    Live(Arc<ThreadRuntime>),
+    Stored(ThreadId),
 }
 
 /// Held through command enqueue, not through its reply.
@@ -661,7 +669,7 @@ impl SessionHost {
         let key = match thread {
             Some(id) => id,
             None => match self.inner.registry.draft(session) {
-                Some(key) => key,
+                Some((key, _)) => key,
                 None => self
                     .validate_target(session, None, false, false)?
                     .ok_or_else(|| HostError::UnknownSession(session.into()))?,
@@ -1004,31 +1012,20 @@ impl SessionHost {
         session: &str,
         thread: Option<aj_session::ThreadId>,
     ) -> Result<(Arc<ProjectContext>, PathBuf), HostError> {
-        self.alive()?;
-        validate_session_id(session)?;
-        let runtimes = self.inner.registry.runtimes(session);
-        let host = self.clone();
-        let id = session.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let target =
-                host.validate_target(&id, thread, !runtimes.is_empty(), thread.is_none())?;
-            if let Some(live) = runtimes.iter().find(|r| r.thread() == target) {
-                return Ok((
-                    Arc::clone(&live.project),
-                    live.core.env.working_directory.clone(),
-                ));
-            }
-            host.load_context(&id, target)
-        })
-        .await
-        .map_err(internal)?
+        match self.lookup(session, thread, true).await? {
+            ReadTarget::Live(live) => Ok((
+                Arc::clone(&live.project),
+                live.core.env.working_directory.clone(),
+            )),
+            ReadTarget::Stored(id) => self.project_context(session, Some(id)).await,
+        }
     }
 
     /// Model choices with configured host credentials, without validating or
     /// refreshing them. Reads current auth state without config or skill discovery.
     /// The session supplies routing only and is not materialized.
     pub async fn models(&self, session: &str) -> Result<Vec<ModelInfo>, HostError> {
-        let _ = self.live_or_cold(session).await?;
+        self.check_session(session)?;
         self.authenticated_models().await
     }
 
@@ -1555,7 +1552,7 @@ impl SessionHost {
             .validate_target(
                 session,
                 thread,
-                self.inner.registry.draft(session).is_some(),
+                thread.is_none() && self.inner.registry.draft(session).is_some(),
                 false,
             )?
             .is_none()
@@ -1893,65 +1890,22 @@ impl SessionHost {
         before: u64,
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, HostError> {
-        let (page, epoch) = self
-            .read_thread(thread, move |read| {
-                read.for_client()
-                    .page(agent, before, limit.min(MAX_HISTORY_PAGE))
-            })
-            .await?;
-        Ok(aj_wire::HistoryPage {
-            epoch,
-            page: page.sent(),
-        })
+        self.history_for(self.target(thread), agent, before, limit)
+            .await
     }
 
-    async fn read_thread<T: Send + 'static>(
-        &self,
-        thread: ThreadId,
-        answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
-    ) -> Result<(T, String), HostError> {
-        self.alive()?;
-        let planned = match self.inner.registry.runtime(thread) {
-            Some(live) => {
-                let log = live.core.journal.lock().await;
-                Some((log.branch_read(AgentId::Main), live.status().epoch.clone()))
-            }
-            None => None,
-        };
-        let host = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (read, epoch) = match planned {
-                Some(pair) => pair,
-                None => {
-                    let session = host.session_of(thread)?;
-                    let store = host.store_for(&session)?;
-                    (
-                        ThreadRead::of_stored_branch(&store, &session, thread).map_err(internal)?,
-                        String::new(),
-                    )
-                }
-            };
-            Ok((answer(read).map_err(internal)?, epoch))
-        })
-        .await
-        .map_err(internal)?
+    fn target(&self, thread: ThreadId) -> ReadTarget {
+        self.inner
+            .registry
+            .runtime(thread)
+            .map_or(ReadTarget::Stored(thread), ReadTarget::Live)
     }
 
     pub async fn thread_environment(
         &self,
         thread: ThreadId,
     ) -> Result<BTreeMap<String, String>, HostError> {
-        let (env, _) = self
-            .read_thread(thread, |read| {
-                Ok(read
-                    .state_only()
-                    .read()?
-                    .session_env()
-                    .cloned()
-                    .unwrap_or_default())
-            })
-            .await?;
-        Ok(env)
+        self.environment_for(self.target(thread)).await
     }
 
     pub async fn thread_accounts(
@@ -1959,18 +1913,25 @@ impl SessionHost {
         thread: ThreadId,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, HostError> {
+        self.accounts_for(self.target(thread), provider).await
+    }
+
+    async fn accounts_for(
+        &self,
+        target: ReadTarget,
+        provider: Option<&str>,
+    ) -> Result<aj_wire::AccountList, HostError> {
         self.alive()?;
-        let live = self.inner.registry.runtime(thread);
-        let run = match live {
-            Some(live) => Arc::clone(&live.core.run_config),
-            None => {
+        let run = match target {
+            ReadTarget::Live(live) => Arc::clone(&live.core.run_config),
+            ReadTarget::Stored(thread) => {
                 let (settings, _) = self
-                    .read_thread(thread, |read| {
+                    .read(ReadTarget::Stored(thread), |read| {
                         Ok(read
                             .state_only()
                             .read()?
                             .agent_branch(AgentId::Main)
-                            .map(|thread| thread.settings())
+                            .map(|t| t.settings())
                             .unwrap_or_default())
                     })
                     .await?;
@@ -2168,33 +2129,8 @@ impl SessionHost {
         task: TaskId,
         offset: u64,
     ) -> Result<aj_wire::TaskOutput, HostError> {
-        self.alive()?;
-        validate_session_id(session)?;
-        // An explicitly addressed live reader polls without touching the store.
-        // Never open a cold thread or scan siblings for a matching task number.
-        let runtime = thread.and_then(|id| {
-            self.inner
-                .registry
-                .runtime(id)
-                .filter(|live| live.id() == session)
-        });
-        let runtime = match runtime {
-            Some(runtime) => runtime,
-            None => {
-                let runtimes = self.inner.registry.runtimes(session);
-                let live = !runtimes.is_empty();
-                let host = self.clone();
-                let session = session.to_owned();
-                let target = tokio::task::spawn_blocking(move || {
-                    host.validate_target(&session, thread, live, thread.is_none())
-                })
-                .await
-                .map_err(internal)??;
-                runtimes
-                    .into_iter()
-                    .find(|r| r.thread() == target)
-                    .ok_or(HostError::UnknownTask(task))?
-            }
+        let ReadTarget::Live(runtime) = self.lookup(session, thread, true).await? else {
+            return Err(HostError::UnknownTask(task));
         };
         let registry = &runtime.core.task_registry;
         if registry.summary(task).is_some_and(|summary| {
@@ -2317,10 +2253,7 @@ impl SessionHost {
         }
         // A newly created live session can have no log file yet. It still
         // identifies this workspace and may recall prompts from older logs.
-        let live = match session {
-            Some(session) => !self.inner.registry.runtimes(session).is_empty(),
-            None => false,
-        };
+        let live = session.is_some_and(|id| self.inner.registry.draft(id).is_some());
         let persistence = match session {
             Some(id) => self.store_for(id)?,
             None => self.inner.persistence.clone(),
@@ -2382,7 +2315,7 @@ impl SessionHost {
         &self,
         session: &str,
     ) -> Result<aj_wire::ProviderUsageReport, HostError> {
-        self.live_or_cold(session).await?;
+        self.check_session(session)?;
         Ok(self
             .inner
             .usage_sources
@@ -2397,7 +2330,7 @@ impl SessionHost {
         session: &str,
         request: &aj_wire::UsageResetRequest,
     ) -> Result<aj_wire::UsageResetResponse, HostError> {
-        self.live_or_cold(session).await?;
+        self.check_session(session)?;
         Ok(self
             .inner
             .usage_sources
@@ -2416,7 +2349,7 @@ impl SessionHost {
         &self,
         thread: ThreadId,
     ) -> Result<aj_session::SessionStats, HostError> {
-        self.read_thread(thread, |read| read.stats())
+        self.read(self.target(thread), |read| read.stats())
             .await
             .map(|(stats, _)| stats)
     }
@@ -2435,9 +2368,20 @@ impl SessionHost {
         before: u64,
         limit: u64,
     ) -> Result<aj_wire::HistoryPage, HostError> {
+        let target = self.lookup(session, None, false).await?;
+        self.history_for(target, agent, before, limit).await
+    }
+
+    async fn history_for(
+        &self,
+        target: ReadTarget,
+        agent: AgentId,
+        before: u64,
+        limit: u64,
+    ) -> Result<aj_wire::HistoryPage, HostError> {
         let limit = limit.min(MAX_HISTORY_PAGE);
         let page = move |read: ThreadRead| read.for_client().page(agent, before, limit);
-        let (page, epoch) = self.read(session, page).await?;
+        let (page, epoch) = self.read(target, page).await?;
         let page = page.sent();
         Ok(aj_wire::HistoryPage { epoch, page })
     }
@@ -2465,11 +2409,19 @@ impl SessionHost {
     /// The selected thread's environment overlay, read from the store
     /// without opening the session (see [`Self::read`]).
     pub async fn environment(&self, session: &str) -> Result<BTreeMap<String, String>, HostError> {
+        let target = self.lookup(session, None, false).await?;
+        self.environment_for(target).await
+    }
+
+    async fn environment_for(
+        &self,
+        target: ReadTarget,
+    ) -> Result<BTreeMap<String, String>, HostError> {
         let environment = |read: ThreadRead| {
             let state = read.state_only().read()?;
             Ok(state.session_env().cloned().unwrap_or_default())
         };
-        let (environment, _) = self.read(session, environment).await?;
+        let (environment, _) = self.read(target, environment).await?;
         Ok(environment)
     }
 
@@ -2486,11 +2438,8 @@ impl SessionHost {
         session: &str,
         provider: Option<&str>,
     ) -> Result<aj_wire::AccountList, HostError> {
-        let run_config = match self.live_or_cold(session).await? {
-            Some(live) => Arc::clone(&live.core.run_config),
-            None => self.stored_run_config(session).await?,
-        };
-        self.accounts_for_run(run_config, provider).await
+        let target = self.lookup(session, None, false).await?;
+        self.accounts_for(target, provider).await
     }
 
     async fn accounts_for_run(
@@ -2526,40 +2475,6 @@ impl SessionHost {
             override_active: auth.has_runtime_override(provider).await,
             source: status.summary,
         })
-    }
-
-    /// The run config an open of the stored `session` would give it,
-    /// without opening it: the host's defaults with the settings stored on
-    /// the thread an open would land on, restored by the open's own
-    /// restore. Nothing holds it afterwards.
-    async fn stored_run_config(
-        &self,
-        session: &str,
-    ) -> Result<Arc<StdMutex<RunConfigSnapshot>>, HostError> {
-        let settings = |read: ThreadRead| {
-            let thread = read.state_only().read()?.agent_branch(AgentId::Main);
-            Ok(thread.map(|thread| thread.settings()))
-        };
-        let (settings, _) = self.read(session, settings).await?;
-        let (project, _) = self.project_context(session, None).await?;
-        let config = project
-            .config
-            .lock()
-            .expect("config mutex poisoned")
-            .clone();
-        let run = self.resolve_creator_settings(None, &config, &project)?;
-        let run = Arc::new(StdMutex::new(run));
-        match (settings, &self.inner.shared.restore) {
-            (Some(settings), Some(restore)) => {
-                crate::session_setup::restore_session_settings(&run, &settings, restore);
-            }
-            (Some(settings), None) => {
-                let run = run.lock().expect("run config mutex poisoned");
-                run.accounts.replace(settings.accounts);
-            }
-            (None, _) => {}
-        }
-        Ok(run)
     }
 
     /// Direct handles into a live session, for an in-process client. See
@@ -2811,7 +2726,7 @@ impl SessionHost {
         }
         let threads = self
             .store_for(session)?
-            .user_threads(session)
+            .user_thread_candidates(session)
             .map_err(internal)?;
         if threads.as_ref().is_some_and(Vec::is_empty) {
             return Err(HostError::Internal(
@@ -2872,104 +2787,92 @@ impl SessionHost {
         .map_err(internal)?
     }
 
-    /// The live session for `session`, or `None` when the store knows it but
-    /// this host has not materialized it.
-    ///
-    /// The read path. A read must not materialize, because doing
-    /// so resumes the log, rebuilds the agent environment and takes the
-    /// thread's advisory lock, all to answer a question the store answers
-    /// (see [`Self::read`]) or whose answer for a cold session is
-    /// "nothing".
-    async fn live_or_cold(&self, session: &str) -> Result<Option<Arc<ThreadRuntime>>, HostError> {
-        self.alive()?;
-        validate_session_id(session)?;
-        let runtimes = self.inner.registry.runtimes(session);
-        if !runtimes.is_empty() {
-            if let Some(draft) = runtimes.iter().find(|r| r.thread().is_none()) {
-                return Ok(Some(Arc::clone(draft)));
-            }
-            let host = self.clone();
-            let id = session.to_owned();
-            let target =
-                tokio::task::spawn_blocking(move || host.validate_target(&id, None, true, false))
-                    .await
-                    .map_err(internal)??;
-            return Ok(runtimes.into_iter().find(|r| r.thread() == target));
-        }
-        if !self.on_disk(session)? {
-            return Err(HostError::UnknownSession(session.to_string()));
-        }
-        Ok(None)
-    }
-
-    /// Answer a request that only reads `session`: run `answer` over the
-    /// read of the main agent's thread, off the async threads, and return
-    /// it with the session's epoch.
-    ///
-    /// A read never opens a session. An open settles what an earlier host
-    /// left, takes the session's lock and watches its tasks, none of which
-    /// looking at a session may cause.
-    ///
-    /// - A session this host runs has its read planned by its log, under
-    ///   the log lock and together with its fixed runtime epoch. That read
-    ///   is of the initial/default thread, and
-    ///   ends with the entries of a draft the main agent is on, which
-    ///   only this host's memory holds. A history page leaves them out.
-    /// - Any other session is read as the store holds it, on the thread an
-    ///   open would land on, with an empty epoch. Nothing is repaired: an
-    ///   interrupted turn shows its tool calls without results. Whoever
-    ///   holds the session's lock, the read answers.
-    ///
-    /// Both run the same read of the store on a connection of its own,
-    /// with no lock of this host held.
-    async fn read<T: Send + 'static>(
+    /// Resolve session shortcuts once, at the edge. A live, explicitly
+    /// addressed thread needs neither a directory scan nor SQLite.
+    async fn lookup(
         &self,
         session: &str,
+        thread: Option<ThreadId>,
+        single: bool,
+    ) -> Result<ReadTarget, HostError> {
+        self.alive()?;
+        validate_session_id(session)?;
+        if let Some(id) = thread {
+            if let Some(runtime) = self.inner.registry.runtime(id)
+                && runtime.id() == session
+            {
+                return Ok(ReadTarget::Live(runtime));
+            }
+        } else if let Some((_, draft)) = self.inner.registry.draft(session) {
+            return Ok(ReadTarget::Live(draft));
+        }
+        let host = self.clone();
+        let session = session.to_owned();
+        let id = tokio::task::spawn_blocking(move || {
+            host.validate_target(&session, thread, false, single && thread.is_none())?
+                .ok_or(HostError::UnknownSession(session))
+        })
+        .await
+        .map_err(internal)??;
+        Ok(self.target(id))
+    }
+
+    fn check_session(&self, session: &str) -> Result<(), HostError> {
+        self.alive()?;
+        validate_session_id(session)?;
+        if !self.on_disk(session)? && self.inner.registry.draft(session).is_none() {
+            return Err(HostError::UnknownSession(session.into()));
+        }
+        Ok(())
+    }
+
+    /// Take the history plan together with its live epoch. Reads against
+    /// storage never acquire a writer lock or settle interrupted work.
+    async fn read<T: Send + 'static>(
+        &self,
+        target: ReadTarget,
         answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<(T, String), HostError> {
-        let planned = match self.live_or_cold(session).await? {
-            Some(live) => {
-                let log = live.core.journal.lock().await;
-                Some((log.branch_read(AgentId::Main), live.status().epoch.clone()))
+        self.alive()?;
+        match target {
+            ReadTarget::Live(live) => {
+                let (plan, epoch) = {
+                    let log = live.core.journal.lock().await;
+                    (log.branch_read(AgentId::Main), live.status().epoch.clone())
+                };
+                let value = tokio::task::spawn_blocking(move || answer(plan))
+                    .await
+                    .map_err(internal)?
+                    .map_err(internal)?;
+                Ok((value, epoch))
             }
-            None => None,
-        };
-        let (persistence, session) = (self.store_for(session)?, session.to_string());
-        let answered = tokio::task::spawn_blocking(move || {
-            let (read, epoch) = match planned {
-                Some(planned) => planned,
-                None => (
-                    ThreadRead::of_stored(&persistence, &session)?,
-                    String::new(),
-                ),
-            };
-            Ok((answer(read)?, epoch))
-        });
-        match answered
-            .await
-            .map_err(|err| HostError::Internal(Box::new(err)))?
-        {
-            Ok(answered) => Ok(answered),
-            Err(err @ aj_session::SessionError::NotStored(_)) => {
-                Err(HostError::Unsupported(err.to_string()))
+            ReadTarget::Stored(thread) => {
+                let host = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let session = host.session_of(thread)?;
+                    let store = host.store_for(&session)?;
+                    let plan =
+                        ThreadRead::of_stored_branch(&store, &session, thread).map_err(internal)?;
+                    Ok((answer(plan).map_err(internal)?, String::new()))
+                })
+                .await
+                .map_err(internal)?
             }
-            Err(err) => Err(HostError::Internal(Box::new(err))),
         }
     }
 
-    /// Whole-session reads have no client-selected thread. Their default
-    /// leaf comes from the store, identically for live and cold sessions.
+    /// A group snapshot is independent of which sibling the client shows.
     async fn read_group<T: Send + 'static>(
         &self,
         session: &str,
         answer: impl FnOnce(ThreadRead) -> Result<T, aj_session::SessionError> + Send + 'static,
     ) -> Result<T, HostError> {
-        let draft = match self.live_or_cold(session).await? {
-            Some(live) => !live.core.journal.lock().await.is_durable(),
-            None => false,
-        };
-        if draft {
-            return self.read(session, answer).await.map(|(value, _)| value);
+        self.check_session(session)?;
+        if let Some((_, draft)) = self.inner.registry.draft(session) {
+            return self
+                .read(ReadTarget::Live(draft), answer)
+                .await
+                .map(|(value, _)| value);
         }
         let store = self.store_for(session)?;
         let session = session.to_owned();
@@ -2980,7 +2883,7 @@ impl SessionHost {
                 error @ aj_session::SessionError::NotStored(_) => {
                     HostError::Unsupported(error.to_string())
                 }
-                error => internal(error),
+                other => internal(other),
             })
     }
 

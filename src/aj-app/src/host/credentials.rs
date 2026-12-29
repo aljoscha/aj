@@ -11,7 +11,7 @@ impl SessionHost {
         &self,
         session: &str,
     ) -> Result<CredentialOverview, HostError> {
-        self.validate_credential_session(session).await?;
+        self.check_session(session)?;
         let auth = &self.inner.shared.auth;
         let mut stored = std::collections::BTreeMap::new();
         for provider in auth.list().await.map_err(|_| credential_read_error())? {
@@ -40,19 +40,12 @@ impl SessionHost {
         })
     }
 
-    /// Validate routing identity before touching credentials. The session is
-    /// only an address: this neither resumes it nor takes its writer lock.
-    async fn validate_credential_session(&self, session: &str) -> Result<(), HostError> {
-        self.live_or_cold(session).await?;
-        Ok(())
-    }
-
     pub async fn mutate_credentials(
         &self,
         session: &str,
         mutation: CredentialMutation,
     ) -> Result<CredentialOutcome, HostError> {
-        self.validate_credential_session(session).await?;
+        self.check_session(session)?;
         let auth = &self.inner.shared.auth;
         let result = match mutation {
             CredentialMutation::Store {
