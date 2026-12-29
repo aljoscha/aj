@@ -620,9 +620,11 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
     assert_ne!(created.address.thread, source.thread);
     assert_eq!(h.persistence.branches(&session).unwrap().len(), 2);
     h.host.shutdown().await;
-    let mut stored = aj_session::SessionLog::resume(&h.persistence, &session).unwrap();
+    let stored = aj_session::SessionLog::resume(&h.persistence, &session).unwrap();
     assert_eq!(stored.current_branch_id(), Some(source.thread));
-    let stored = stored.bind_branch(created.address.thread).unwrap();
+    let stored =
+        aj_session::SessionLog::resume_branch(&h.persistence, &session, created.address.thread)
+            .unwrap();
     assert_eq!(
         stored.waiting(AgentId::Main).input().unwrap().1.text(),
         "accepted fork input"

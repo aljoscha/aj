@@ -954,10 +954,7 @@ impl SessionHost {
         let foreign = store.project_id() != self.inner.persistence.project_id();
         let target = match thread {
             Some(thread) => Some(thread),
-            None => store
-                .user_threads(session)
-                .map_err(internal)?
-                .and_then(|ids| ids.into_iter().next()),
+            None => store.first_user_thread(session).map_err(internal)?,
         };
         let recorded = match target {
             Some(thread) => store.thread_directory(session, thread).map_err(internal)?,
@@ -2828,6 +2825,23 @@ impl SessionHost {
         if !live && !self.on_disk(session)? {
             return Err(HostError::UnknownSession(session.into()));
         }
+        if let Some(id) = thread {
+            return if self
+                .store_for(session)?
+                .has_user_thread(session, id)
+                .map_err(internal)?
+            {
+                Ok(Some(id))
+            } else {
+                Err(HostError::UnknownThread(id))
+            };
+        }
+        if !require_single {
+            return self
+                .store_for(session)?
+                .first_user_thread(session)
+                .map_err(internal);
+        }
         let threads = self
             .store_for(session)?
             .user_threads(session)
@@ -2843,11 +2857,7 @@ impl SessionHost {
                 "This session has multiple threads. Address the thread explicitly.".into(),
             ));
         }
-        match thread {
-            Some(id) if !threads.contains(&id) => Err(HostError::UnknownThread(id)),
-            Some(id) => Ok(Some(id)),
-            None => Ok(threads.first().copied()),
-        }
+        Ok(threads.first().copied())
     }
 
     /// The live session for `session`, materializing it when it is only on
@@ -3057,10 +3067,7 @@ impl SessionHost {
             return Err(HostError::UnknownSession(id.into()));
         }
         if let Some(thread) = thread
-            && !store
-                .user_threads(id)
-                .map_err(internal)?
-                .is_some_and(|ids| ids.contains(&thread))
+            && !store.has_user_thread(id, thread).map_err(internal)?
         {
             return Err(HostError::UnknownThread(thread));
         }
@@ -3224,76 +3231,24 @@ impl SessionHost {
             None => Arc::new(self.acquire(&store, &session_id)?),
         };
 
-        // One small read, on a path that has just opened the session. From
-        // here the session answers its own label out of memory, so no
-        // directory refresh ever asks the store for it. A
-        // label we cannot read is not worth failing a materialization over.
-        let tag = match store.read_tag(&session_id) {
-            // A created session's label waits in its draft and is stored
-            // with its first input, so the store has nothing to say yet.
-            Ok(None) if id.is_none() && create_tag.is_some() => {
-                let set = core
-                    .journal
-                    .record(|log| log.set_tag(create_tag.as_deref()));
-                let set = set.await;
-                set.map_err(|err| HostError::Internal(Box::new(err)))?;
-                create_tag
-            }
-            Ok(tag) => tag,
-            Err(err) => {
-                tracing::warn!(
-                    session = session_id,
-                    "could not read the session's tag: {err}"
-                );
-                // A read that failed says nothing about the label, so the
-                // session goes live with what the host last knew rather than
-                // with "untagged". Recording the failure as untagged would
-                // outlive the blip: the row answers from memory for the whole
-                // live period.
-                self.inner.cold.label(&session_id)
-            }
-        };
-        // One more beside it, and the same reasoning about a read that
-        // failed: the session goes live with the bit the host last knew.
-        let archived = match store.read_archived(&session_id) {
-            Ok(archived) => archived,
-            Err(err) => {
-                tracing::warn!(
-                    session = session_id,
-                    "could not read whether the session is archived: {err}"
-                );
-                self.inner.cold.archived(&session_id)
-            }
-        };
         let (tag, archived, activity) = match core.journal.id() {
             Some(thread) => {
-                let row = store
-                    .branches(&session_id)
-                    .map_err(internal)?
-                    .into_iter()
-                    .find(|row| row.id == thread)
-                    .ok_or_else(|| {
-                        HostError::Internal("stored thread has no directory metadata".into())
-                    })?;
+                let info = store.writer_info(&session_id, thread).map_err(internal)?;
                 (
-                    row.tag,
-                    row.archived,
-                    (
-                        row.last_seq,
-                        row.last_activity,
-                        store
-                            .session_metadata(&session_id)
-                            .map_err(internal)?
-                            .ok_or_else(|| {
-                                HostError::Internal("stored session has no metadata".into())
-                            })?
-                            .modified_at,
-                    ),
+                    info.tag,
+                    info.archived,
+                    (info.clock, info.last_activity, info.updated_at),
                 )
             }
             None => {
+                if create_tag.is_some() {
+                    core.journal
+                        .record(|log| log.set_tag(create_tag.as_deref()))
+                        .await
+                        .map_err(internal)?;
+                }
                 let now = Utc::now();
-                (tag, archived, (0, now, now))
+                (create_tag, false, (0, now, now))
             }
         };
         let minted;
@@ -4497,10 +4452,11 @@ mod tests {
         let stale = host.delete(&session, Some(original), None).await.unwrap();
         assert!(stale.session_deleted);
         let point = journal.lock().await.head().cloned().unwrap();
-        let fork = journal
-            .fork_branch(&point, vec![message("fork")], None)
-            .await
-            .unwrap();
+        let fork =
+            SessionLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
+                .unwrap()
+                .fork_branch(&point, vec![message("fork")], None)
+                .unwrap();
         let mut attached = host
             .attach_with(
                 &[AttachRequest {
@@ -4525,17 +4481,13 @@ mod tests {
             .await
             .unwrap();
         assert!(journal.is_closed());
-        assert!(
-            !fork.is_closed(),
-            "deletion does not close an independent writer"
-        );
         while !matches!(attached.recv().await.unwrap(), Frame::Reset { .. }) {}
         assert!(!host.inner.shared.fanout.attached(&session));
         assert!(matches!(
             host.open_target(&session, Some(original)).await,
             Err(HostError::UnknownThread(_))
         ));
-        assert_eq!(host.open_target(&session, None).await.unwrap(), fork.id());
+        assert_eq!(host.open_target(&session, None).await.unwrap(), Some(fork));
 
         // Deleting a cold session must respect the same advisory lock as opening it.
         let rival = host.claim(&session, None).unwrap();
@@ -4600,13 +4552,14 @@ mod tests {
             .await
             .unwrap();
         let point = journal.lock().await.head().cloned().unwrap();
-        let fork = journal
-            .fork_branch(&point, vec![message("fork")], None)
-            .await
-            .unwrap();
+        let fork =
+            SessionLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
+                .unwrap()
+                .fork_branch(&point, vec![message("fork")], None)
+                .unwrap();
         let address = aj_wire::ThreadAddress {
             session,
-            thread: fork.id().unwrap(),
+            thread: fork,
         };
         let other_id = host.create().await.unwrap();
         let other = host.live(&other_id).await.unwrap();

@@ -23,6 +23,7 @@
 //! recognizes. It has changed nothing and can be tried again.
 
 mod binary;
+mod export;
 mod timeline;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -762,6 +763,8 @@ impl SqliteStore {
         // against one fresh projection without changing a live writer.
         let timeline = Timeline::default();
         let rows = self.thread_rows(session, &timeline)?;
+        let mut ordered = self.project_entries(session, &timeline)?;
+        export::order_for_export(&rows, &mut ordered)?;
         for row in rows {
             let (kind, agent) = thread_kind(row.owner);
             threads.push(ExportThread {
@@ -783,8 +786,6 @@ impl SqliteStore {
             .filter_map(|thread| thread.parent.map(|(_, at)| (at, None)))
             .collect();
         let mut entries = Vec::new();
-        let mut ordered = self.project_entries(session, &timeline)?;
-        timeline.order_for_export(&mut ordered)?;
         for (cursor, thread, entry) in ordered {
             entries.push(OwnedEntry {
                 thread: ExportId::Thread(thread),
@@ -1110,7 +1111,7 @@ impl SqliteStore {
         self.timeline.load(&tx, session)?;
         let metadata = SessionMetadata {
             id: session_id.to_owned(),
-            last_seq: self.timeline.end(session),
+            last_seq: self.timeline.end(),
             updated_at,
         };
         Ok(Write {
@@ -1202,7 +1203,7 @@ impl SqliteStore {
                 "SELECT s.id, ?3, COALESCE(t.updated_at, s.created_at)
                  FROM sessions s JOIN threads t ON t.session=s.id
                  WHERE s.id=?1 AND t.id=?2 AND t.kind='main' AND NOT t.history_only AND s.project=?4",
-                params![session, thread, bound(self.timeline.end(session)), self.project_id],
+                params![session, thread, bound(self.timeline.end()), self.project_id],
                 metadata_row,
             ).optional()?;
             return Ok(metadata.map(|(_, metadata)| metadata));
@@ -1342,6 +1343,45 @@ impl SqliteStore {
             return Err(SqliteError::SessionNotFound(session_id.to_owned()));
         }
         Ok(())
+    }
+
+    /// One writer's directory facts. Use its clock and owned runs rather
+    /// than aggregating every session sibling on an explicit open.
+    pub(crate) fn writer_info(
+        &self,
+        session: &str,
+        id: ThreadId,
+    ) -> Result<crate::branches::WriterInfo, SqliteError> {
+        self.connection.query_row(
+            "SELECT t.label,t.archived,t.clock,COALESCE(t.updated_at,s.created_at),
+              COALESCE((SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
+                  FROM entries e WHERE e.seq=CASE WHEN t.clock=0 THEN t.forked_at ELSE t.clock END
+                  AND e.thread=CASE WHEN t.clock=0 THEN t.parent WHEN t.last_seq=t.clock THEN t.id
+                      ELSE (SELECT id FROM threads INDEXED BY threads_runs WHERE parent=t.id AND kind='sub' AND last_seq=t.clock) END),
+                  (SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
+                    FROM entries e WHERE e.thread=(SELECT id FROM threads WHERE session=t.session ORDER BY ordinal LIMIT 1) AND e.seq=1),
+                  CASE WHEN t.clock=0 AND t.parent IS NULL THEN s.created_at ELSE '1970-01-01T00:00:00Z' END)
+              FROM threads t JOIN sessions s ON t.session=s.id
+              WHERE t.session=?1 AND s.project=?2 AND t.id=?3 AND t.kind='main' AND NOT t.history_only",
+            params![key(session)?,self.project_id,id],|row|Ok(crate::branches::WriterInfo{
+                tag:row.get(0)?,archived:row.get(1)?,clock:unsigned_column(row,2)?,updated_at:time_column(row,3)?,last_activity:time_column(row,4)?,
+            })).map_err(Into::into)
+    }
+
+    pub(crate) fn first_user_thread(&self, session: &str) -> Result<Option<ThreadId>, SqliteError> {
+        Ok(self.connection.query_row("SELECT t.id FROM threads t JOIN sessions s ON s.id=t.session
+            WHERE t.session=?1 AND s.project=?2 AND t.kind='main' AND NOT t.history_only ORDER BY t.ordinal LIMIT 1",
+            params![key(session)?,self.project_id],|row|row.get(0)).optional()?)
+    }
+
+    pub(crate) fn has_user_thread(
+        &self,
+        session: &str,
+        thread: ThreadId,
+    ) -> Result<bool, SqliteError> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN sessions s ON s.id=t.session
+            WHERE t.id=?1 AND t.session=?2 AND s.project=?3 AND t.kind='main' AND NOT t.history_only)",
+            params![thread,key(session)?,self.project_id],|row|row.get(0))?)
     }
 
     pub(crate) fn user_threads(
@@ -1491,9 +1531,10 @@ impl SqliteStore {
         branch: ThreadId,
         tag: Option<&str>,
     ) -> Result<(), SqliteError> {
-        let write = self.begin(session, Utc::now())?;
-        write.set_branch_tag(branch, tag)?;
-        write.commit()?;
+        validate_tag(tag)?;
+        let (tx, id) = self.write(session)?;
+        annotate_branch(&tx, id, branch, "label", &tag)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1503,9 +1544,9 @@ impl SqliteStore {
         branch: ThreadId,
         archived: bool,
     ) -> Result<(), SqliteError> {
-        let write = self.begin(session, Utc::now())?;
-        write.set_branch_archived(branch, archived)?;
-        write.commit()?;
+        let (tx, id) = self.write(session)?;
+        annotate_branch(&tx, id, branch, "archived", &archived)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1821,7 +1862,7 @@ impl SqliteStore {
             return Ok(None);
         };
         self.timeline.load(&self.connection, session)?;
-        let Some((owner, local)) = self.timeline.address(session, seq) else {
+        let Some((owner, local)) = self.timeline.address(seq) else {
             return Ok(None);
         };
         let text: Option<Option<String>> = self
@@ -1880,7 +1921,7 @@ impl SqliteStore {
         let mut stmt = self.connection.prepare_cached(&point_query("entry"))?;
         let mut entries = Vec::new();
         for &cursor in positions {
-            if let Some((owner, seq)) = self.timeline.address(session, cursor)
+            if let Some((owner, seq)) = self.timeline.address(cursor)
                 && let Some(text) = stmt
                     .query_row(params![owner, bound(seq)], |r| r.get::<_, String>(0))
                     .optional()?
@@ -3102,46 +3143,49 @@ fn serialize(entries: &[&LogEntry]) -> Result<Vec<String>, SqliteError> {
     Ok(entries.collect::<Result<_, _>>()?)
 }
 
+fn annotate_branch(
+    tx: &Connection,
+    session: Uuid,
+    branch: ThreadId,
+    column: &str,
+    value: &dyn rusqlite::ToSql,
+) -> Result<(), SqliteError> {
+    let changed = tx.execute(
+        &format!(
+            "UPDATE threads SET {column} = ?3
+                      WHERE session = ?1 AND id = ?2 AND kind = 'main' AND NOT history_only"
+        ),
+        params![session, branch, value],
+    )?;
+    if changed == 0 {
+        return Err(SqliteError::Invalid(format!(
+            "session {:?} has no branch {branch}",
+            session
+        )));
+    }
+    Ok(())
+}
+
 impl Write<'_> {
     /// Name a Main thread, including one created by this transaction.
+    #[cfg(test)]
     pub(crate) fn set_branch_tag(
         &self,
         branch: ThreadId,
         tag: Option<&str>,
     ) -> Result<(), SqliteError> {
         validate_tag(tag)?;
-        self.annotate_branch(branch, "label", &tag)
+        annotate_branch(&self.tx, self.session, branch, "label", &tag)
     }
 
     /// Archive a Main thread, including one created by this transaction.
+    #[cfg(test)]
     pub(crate) fn set_branch_archived(
         &self,
         branch: ThreadId,
         archived: bool,
     ) -> Result<(), SqliteError> {
-        self.annotate_branch(branch, "archived", &archived)
-    }
-
-    fn annotate_branch(
-        &self,
-        branch: ThreadId,
-        column: &str,
-        value: &dyn rusqlite::ToSql,
-    ) -> Result<(), SqliteError> {
-        let changed = self.tx.execute(
-            &format!(
-                "UPDATE threads SET {column} = ?3
-                      WHERE session = ?1 AND id = ?2 AND kind = 'main' AND NOT history_only"
-            ),
-            params![self.session, branch, value],
-        )?;
-        if changed == 0 {
-            return Err(SqliteError::Invalid(format!(
-                "session {:?} has no branch {branch}",
-                self.metadata.id
-            )));
-        }
-        Ok(())
+        annotate_branch(&self.tx, self.session, branch, "archived", &archived)
     }
 
     /// Create a main thread that continues from no entry: the first
@@ -3158,7 +3202,7 @@ impl Write<'_> {
             "INSERT INTO threads (id, ordinal, session, kind, last_seq, label, working_directory) VALUES (?3, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?1), ?1, 'main', 0, ?2, ?4)",
             params![self.session, self.initial_tag,id,path.as_os_str().as_bytes()],
         )?;
-        self.changes.borrow_mut().threads.push((id, None));
+        self.changes.borrow_mut().root = Some(id);
         Ok(id)
     }
 
@@ -3226,10 +3270,9 @@ impl Write<'_> {
                 self.metadata.id
             )));
         }
-        self.changes
-            .borrow_mut()
-            .threads
-            .push((id, (owner != AgentId::Main).then_some(thread)));
+        if owner != AgentId::Main {
+            self.changes.borrow_mut().children.push(id);
+        }
         Ok(id)
     }
 
@@ -3348,8 +3391,7 @@ impl Write<'_> {
             )?;
         }
         self.tx.commit()?;
-        self.timeline
-            .commit(self.session, self.changes.into_inner());
+        self.timeline.commit(self.changes.into_inner());
         Ok(self.metadata)
     }
 }

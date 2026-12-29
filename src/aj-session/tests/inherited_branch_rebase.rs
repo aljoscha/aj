@@ -64,10 +64,14 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     let selected_a = initial.current_branch_id().unwrap();
     let log = Arc::new(Mutex::new(initial));
     let a = Journal::new(Arc::clone(&log));
-    let b = a
-        .fork_branch(&fork_at, vec![user("B-only retained request")], None)
+    let branch_b = log
+        .lock()
         .await
+        .fork_branch(&fork_at, vec![user("B-only retained request")], None)
         .unwrap();
+    let b = Journal::new(Arc::new(Mutex::new(
+        SessionLog::resume_branch(&source, &session_id, branch_b).unwrap(),
+    )));
     let retained = b.lock().await.head().unwrap().clone();
     let response = LogEntryKind::Message {
         message: AgentMessage::wire(Message::Assistant(AssistantMessage {
@@ -155,13 +159,10 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         assert!(!text.contains(excluded), "leaked {excluded}: {text}");
     }
     assert_eq!(log.lock().await.current_branch_id(), Some(selected_a));
-    let branch_b = b.id().unwrap();
     let b_head = b.lock().await.head().cloned();
     drop((a, b, log));
 
-    let mut reopened = SessionLog::resume(&source, &session_id).unwrap();
-    let snapshot = reopened
-        .bind_branch(branch_b)
+    let snapshot = SessionLog::resume_branch(&source, &session_id, branch_b)
         .unwrap()
         .branch(AgentId::Sub(1))
         .unwrap();
@@ -171,7 +172,6 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         .export_jsonl(&session_id, &root.path().join("export"))
         .unwrap();
     assert_eq!(target.import_jsonl(&exported).unwrap(), session_id);
-    let mut imported = SessionLog::resume(&target, &session_id).unwrap();
     let imported_b = target
         .branches(&session_id)
         .unwrap()
@@ -179,8 +179,7 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         .find(|branch| branch.head == b_head)
         .unwrap()
         .id;
-    let snapshot = imported
-        .bind_branch(imported_b)
+    let snapshot = SessionLog::resume_branch(&target, &session_id, imported_b)
         .unwrap()
         .branch(AgentId::Sub(1))
         .unwrap();

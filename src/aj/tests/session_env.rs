@@ -242,10 +242,7 @@ fn cli_deletion_requires_the_previewed_revision() {
     let session_revision = preview(&["delete-session", &id]);
     let fork = fork.to_string();
     let thread_revision = preview(&["delete-thread", &fork[28..]]);
-    assert_eq!(
-        SessionLog::resume(&store, &id).unwrap().branch_ids().len(),
-        2
-    );
+    assert_eq!(store.user_threads(&id).unwrap().unwrap().len(), 2);
 
     run(&["delete-thread", &fork, "--confirm", &thread_revision]);
     let stale = run_aj(
@@ -254,10 +251,7 @@ fn cli_deletion_requires_the_previewed_revision() {
         &["delete-session", &id, "--confirm", &session_revision],
     );
     assert!(!stale.status.success());
-    assert_eq!(
-        SessionLog::resume(&store, &id).unwrap().branch_ids(),
-        [main]
-    );
+    assert_eq!(store.user_threads(&id).unwrap().unwrap(), [main]);
 
     let revision = preview(&["delete-session", &id]);
     run(&["delete-session", &id, "--confirm", &revision]);

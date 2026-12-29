@@ -1646,16 +1646,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let sibling = SessionCore::build_branch(
-            &config,
-            run,
-            Arc::clone(&main.log),
-            main.journal.branch(fork).await.unwrap(),
-            main.sub_agent_ids.clone(),
-            None,
-        )
-        .await
-        .unwrap();
+        let log = SessionLog::resume_branch(&launch, &main.session_id, fork).unwrap();
+        let ids = aj_agent::SubAgentIds::new(log.max_agent_id().unwrap_or_default());
+        let log = Arc::new(tokio::sync::Mutex::new(log));
+        let journal = aj_session::Journal::new(Arc::clone(&log));
+        let sibling = SessionCore::build_branch(&config, run, log, journal, ids, None)
+            .await
+            .unwrap();
         for core in [&main, &sibling] {
             assert_eq!(core.env.working_directory, project);
             assert!(

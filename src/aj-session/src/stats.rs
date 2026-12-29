@@ -719,7 +719,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = log.bind_branch(branch).unwrap();
+        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
         branch
             .append(
                 AgentId::Main,

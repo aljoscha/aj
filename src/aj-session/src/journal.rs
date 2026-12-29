@@ -139,32 +139,6 @@ impl Journal {
         self.inner.id.get().copied()
     }
 
-    /// Fixtures open siblings with independent journals, just like the host.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn branch(&self, id: ThreadId) -> Result<Self, SessionError> {
-        if self.id() == Some(id) {
-            return Ok(self.clone());
-        }
-        let log = self.inner.log.lock().await.reopen_thread(id)?;
-        Ok(Self::new(Arc::new(TokioMutex::new(log))))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn fork_branch(
-        &self,
-        at: &crate::EntryId,
-        entries: Vec<LogEntryKind>,
-        input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<Self, SessionError> {
-        let id = {
-            let mut log = self.inner.log.lock().await;
-            let id = log.fork_branch(at, entries, input)?;
-            log.take_committed();
-            id
-        };
-        self.branch(id).await
-    }
-
     pub fn store(&self) -> Arc<dyn SessionStore> {
         Arc::new(self.clone())
     }
@@ -223,60 +197,50 @@ impl Journal {
 
     /// Whether this branch owns the child's execution, not merely its history.
     pub fn owns_sub_agent(&self, n: usize) -> bool {
-        self.id()
-            .is_some_and(|id| self.held().bound_owner(id, AgentId::Sub(n)).is_ok())
+        self.held().thread(AgentId::Sub(n)).is_some()
     }
-    /// This runtime's turn state for an owned agent. An initial draft or
-    /// an unowned child reports idle, even if its history is visible.
     pub fn turn(&self, agent: AgentId) -> TurnState {
-        self.id()
-            .map(|id| self.held().bound_turn(id, agent))
-            .unwrap_or_default()
+        self.held().turn_of(agent)
     }
     pub fn waiting(&self, agent: AgentId) -> WaitingList {
-        self.id()
-            .map(|id| self.held().bound_waiting(id, agent))
-            .unwrap_or_default()
+        self.held().waiting(agent)
     }
     pub fn all_waiting(&self) -> Vec<(AgentId, WaitingList)> {
-        let Some(id) = self.id() else {
+        let Some(_) = self.id() else {
             return Vec::new();
         };
         let held = self.held();
-        held.bound_agents(id)
+        held.agents()
             .into_iter()
-            .map(|agent| (agent, held.bound_waiting(id, agent)))
+            .map(|agent| (agent, held.waiting(agent)))
             .filter(|(_, waiting)| !waiting.is_empty())
             .collect()
     }
     pub fn working_subs(&self) -> Vec<usize> {
-        let Some(id) = self.id() else {
+        let Some(_) = self.id() else {
             return Vec::new();
         };
         let held = self.held();
-        held.bound_agents(id)
+        held.agents()
             .into_iter()
             .filter_map(|agent| match agent {
-                AgentId::Sub(n) if held.bound_turn(id, agent) == TurnState::Working => Some(n),
+                AgentId::Sub(n) if held.turn_of(agent) == TurnState::Working => Some(n),
                 _ => None,
             })
             .collect()
     }
     pub fn interrupted(&self) -> Vec<AgentId> {
-        let Some(id) = self.id() else {
+        let Some(_) = self.id() else {
             return Vec::new();
         };
         let held = self.held();
-        held.bound_agents(id)
+        held.agents()
             .into_iter()
-            .filter(|&agent| held.bound_turn(id, agent) == TurnState::Interrupted)
+            .filter(|&agent| held.turn_of(agent) == TurnState::Interrupted)
             .collect()
     }
     fn owner(&self, agent: AgentId) -> Result<(AgentId, ThreadId), SessionError> {
-        let id = self.id().ok_or_else(|| {
-            crate::sqlite::SqliteError::NoThread("an unsaved initial draft".into())
-        })?;
-        Ok(self.held().bound_owner(id, agent)?)
+        Ok(self.held().owner(agent)?)
     }
     /// Store the owned agent's turn state without taking the log lock.
     /// An unsaved draft or an unowned child is refused.
@@ -362,14 +326,8 @@ impl Journal {
 
 impl JournalGuard<'_> {
     /// Read this branch without permitting an unpublished write.
-    pub fn branch(&self) -> crate::log::ThreadReadLog<'_> {
-        self.view()
-    }
-    fn view(&self) -> crate::log::ThreadReadLog<'_> {
-        crate::log::ThreadAccess {
-            log: &*self.log,
-            id: self.journal.id(),
-        }
+    pub fn branch(&self) -> &SessionLog {
+        &self.log
     }
     pub fn record<T>(
         &mut self,
@@ -390,10 +348,7 @@ impl JournalGuard<'_> {
                 SessionError::InvalidAppend("the initial draft was abandoned".into()).into(),
             );
         }
-        let result = write(&mut crate::log::ThreadAccess {
-            log: &mut *self.log,
-            id: self.journal.id(),
-        });
+        let result = write(&mut crate::log::ThreadLog(&mut self.log));
         self.journal.publish(&mut self.log);
         result
     }
@@ -401,31 +356,31 @@ impl JournalGuard<'_> {
         self.journal.id()
     }
     pub fn head(&self) -> Option<&crate::EntryId> {
-        self.log.bound_head(self.journal.id())
+        self.log.head()
     }
     pub fn branch_read(&self, agent: AgentId) -> crate::ThreadRead {
-        self.view().branch_read(agent)
+        self.log.branch_read(agent)
     }
     pub fn client_read(&self) -> crate::ThreadRead {
-        self.view().client_read()
+        self.log.client_read()
     }
     pub fn state(&self) -> Result<crate::LogSnapshot, SessionError> {
-        self.view().state()
+        self.log.state()
     }
     pub fn goal_usage(&self) -> Result<crate::GoalUsage, SessionError> {
-        self.view().goal_usage()
+        self.log.goal_usage()
     }
     pub fn latest_leaf(&self, agent: AgentId) -> Option<crate::EntryId> {
-        self.view().latest_leaf(agent)
+        self.log.latest_leaf(agent)
     }
     pub fn owns_sub_agent(&self, n: usize) -> bool {
-        self.view().owns_sub_agent(n)
+        self.log.owns_sub_agent(n)
     }
     pub fn find(&self, id: &crate::EntryId) -> Result<Option<crate::log::Found>, SessionError> {
         self.log.find(id)
     }
     pub fn whole(&self) -> crate::ThreadRead {
-        self.view().whole()
+        self.log.whole()
     }
     pub fn last_seq(&self) -> u64 {
         self.log.last_seq()
@@ -474,7 +429,7 @@ impl JournalGuard<'_> {
         self.log.max_agent_id()
     }
     pub fn sub_agents_with_work(&self) -> Result<Vec<crate::log::LeftSubAgent>, SessionError> {
-        self.view().sub_agents_with_work()
+        self.log.sub_agents_with_work()
     }
 }
 
@@ -750,40 +705,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_branches_interleave_without_moving_ownership() {
+    async fn independent_writers_publish_and_queue_only_their_own_work() {
         use aj_agent::message::{TaskNotificationKind, TaskOutcome};
         use aj_agent::queue::{PendingKind, QueueEdit, WaitingKind};
         use aj_models::types::UserContent;
-        let (_dir, log) = fresh_log();
-        let journal = Journal::new(Arc::clone(&log));
-        journal
+        let (dir, log) = fresh_log();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let original = Journal::new(Arc::clone(&log));
+        original
             .message(AgentId::Main, &user_msg("shared history"))
             .await
             .unwrap();
-        let (original_id, fork_point) = {
-            let log = log.lock().await;
-            (
-                log.current_branch_id().unwrap(),
-                log.head().cloned().unwrap(),
-            )
+        let original_id = original.id().unwrap();
+        let fork = {
+            let mut log = log.lock().await;
+            let at = log.head().unwrap().clone();
+            let id = log
+                .fork_branch(&at, vec![message_entry(user_msg("fork prompt"))], None)
+                .unwrap();
+            let writer = SessionLog::resume_branch(&store, log.session_id(), id).unwrap();
+            Journal::new(Arc::new(TokioMutex::new(writer)))
         };
-        let original = journal.branch(original_id).await.unwrap();
-        let fork = journal
-            .fork_branch(
-                &fork_point,
-                vec![LogEntryKind::Message {
-                    message: user_msg("fork prompt"),
-                }],
-                None,
-            )
-            .await
-            .unwrap();
         assert_ne!(
             original.id(),
             fork.id(),
             "forking at the tip creates a new owner"
         );
-        let stream = journal.stream();
+        let stream = original.stream();
         let fork_stream = fork.stream();
         let original_message = user_msg("only original");
         let fork_message = user_msg("only fork");
@@ -853,22 +801,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_child_reports_reach_only_the_spawning_branch() {
+    async fn child_reports_reach_only_the_spawning_thread() {
         use aj_agent::message::{TaskNotificationKind, TaskOutcome};
-        let (_dir, log) = fresh_log();
-        let journal = Journal::new(Arc::clone(&log));
-        journal
+        let (dir, log) = fresh_log();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
+        let original = Journal::new(Arc::clone(&log));
+        original
             .message(AgentId::Main, &user_msg("original"))
             .await
             .unwrap();
-        let (id, point) = {
-            let log = log.lock().await;
-            (
-                log.current_branch_id().unwrap(),
-                log.head().cloned().unwrap(),
-            )
-        };
-        let original = journal.branch(id).await.unwrap();
         original
             .sub_agent_start(&SubAgentStart {
                 parent_context: None,
@@ -881,16 +822,24 @@ mod tests {
             })
             .await
             .unwrap();
-        let fork = journal
-            .fork_branch(
-                &point,
-                vec![LogEntryKind::Message {
-                    message: user_msg("independent fork"),
-                }],
-                None,
-            )
+        // Include the spawn but not its later conclusion in the fork.
+        original
+            .message(AgentId::Main, &user_msg("after spawn"))
             .await
             .unwrap();
+        let fork = {
+            let mut log = log.lock().await;
+            let point = log.head().unwrap().clone();
+            let id = log
+                .fork_branch(
+                    &point,
+                    vec![message_entry(user_msg("independent fork"))],
+                    None,
+                )
+                .unwrap();
+            let writer = SessionLog::resume_branch(&store, log.session_id(), id).unwrap();
+            Journal::new(Arc::new(TokioMutex::new(writer)))
+        };
         assert!(
             fork.message(AgentId::Sub(1), &user_msg("not my child"))
                 .await
@@ -905,7 +854,7 @@ mod tests {
         let before = fork.lock().await.client_read();
         let cursor = before.last_seq();
         let activity = fork.activity_at(cursor);
-        let mut stream = journal.stream();
+        let mut stream = original.stream();
         original
             .sub_agent_end(
                 1,
@@ -1017,9 +966,10 @@ mod tests {
             .await
             .unwrap();
         let at = journal.lock().await.head().cloned().unwrap();
-        let fork = journal
-            .fork_branch(&at, vec![], fork_prompt())
+        let fork = log
+            .lock()
             .await
+            .fork_branch(&at, vec![], fork_prompt())
             .unwrap();
         journal
             .message(AgentId::Main, &user_msg("source only"))
@@ -1027,7 +977,7 @@ mod tests {
             .unwrap();
         journal.close();
         let before = persistence.committed_writes();
-        let read = crate::ThreadRead::of_stored_branch(&persistence, &session, fork.id().unwrap())
+        let read = crate::ThreadRead::of_stored_branch(&persistence, &session, fork)
             .unwrap()
             .read()
             .unwrap();
@@ -1051,7 +1001,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_fork_requires_an_action_and_can_be_named_after_creation() {
-        let (_dir, log) = fresh_log();
+        let (dir, log) = fresh_log();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
         let journal = Journal::new(Arc::clone(&log));
         journal
             .message(AgentId::Main, &user_msg("original"))
@@ -1061,13 +1012,17 @@ mod tests {
             let log = log.lock().await;
             (log.head().cloned().unwrap(), log.last_seq())
         };
-        let branches = log.lock().await.branch_ids();
-        assert!(journal.fork_branch(&point, vec![], None).await.is_err());
-        assert_eq!(log.lock().await.branch_ids(), branches);
-        let fork = journal
-            .fork_branch(&point, vec![], fork_prompt())
+        let session = journal.lock().await.session_id().to_owned();
+        let branches = store.user_threads(&session).unwrap();
+        assert!(log.lock().await.fork_branch(&point, vec![], None).is_err());
+        assert_eq!(store.user_threads(&session).unwrap(), branches);
+        let id = log
+            .lock()
             .await
+            .fork_branch(&point, vec![], fork_prompt())
             .unwrap();
+        let writer = SessionLog::resume_branch(&store, &session, id).unwrap();
+        let fork = Journal::new(Arc::new(TokioMutex::new(writer)));
         fork.record(|branch| branch.set_tag(Some("alternative")))
             .await
             .unwrap();
@@ -1085,18 +1040,23 @@ mod tests {
             .await
             .unwrap();
         assert!(fork.turn(AgentId::Main) == crate::TurnState::Working);
-        let before = log.lock().await.branch_ids();
+        let before = store.branches(&session).unwrap();
         assert!(
             fork.record(|branch| branch.set_tag(Some("bad\nname")))
                 .await
                 .is_err()
         );
-        assert_eq!(log.lock().await.branch_ids(), before);
+        assert_eq!(store.branches(&session).unwrap(), before);
+        assert_eq!(
+            store.read_branch_tag(&session, id).unwrap().as_deref(),
+            Some("alternative")
+        );
     }
 
     #[tokio::test]
     async fn branch_subscribers_receive_only_their_commits_before_writes_return() {
-        let (_dir, log) = fresh_log();
+        let (dir, log) = fresh_log();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
         let original = Journal::new(Arc::clone(&log));
         let mut a = original.stream();
         let mut another_a = original.subscribe();
@@ -1113,10 +1073,14 @@ mod tests {
         };
         assert_eq!(first.last_seq(), copy.last_seq());
         let point = original.lock().await.head().cloned().unwrap();
-        let fork = original
-            .fork_branch(&point, vec![], fork_prompt())
+        let session = original.lock().await.session_id().to_owned();
+        let id = log
+            .lock()
             .await
+            .fork_branch(&point, vec![], fork_prompt())
             .unwrap();
+        let writer = SessionLog::resume_branch(&store, &session, id).unwrap();
+        let fork = Journal::new(Arc::new(TokioMutex::new(writer)));
         let mut b = fork.stream();
         let notice = || AgentEvent::Notice {
             agent_id: AgentId::Main,
@@ -1146,7 +1110,8 @@ mod tests {
 
     #[tokio::test]
     async fn refused_fork_first_action_leaves_no_thread_or_publication() {
-        let (_dir, log) = fresh_log();
+        let (dir, log) = fresh_log();
+        let store = ProjectSessions::new(dir.path().join("sessions"));
         let journal = Journal::new(Arc::clone(&log));
         let prompt = user_msg("source");
         journal.message(AgentId::Main, &prompt).await.unwrap();
@@ -1155,7 +1120,7 @@ mod tests {
             (
                 log.head().cloned().unwrap(),
                 log.last_seq(),
-                log.branch_ids(),
+                store.user_threads(log.session_id()).unwrap(),
                 log.session_id().to_owned(),
             )
         };
@@ -1167,13 +1132,14 @@ mod tests {
             LogEntryKind::Message { message: prompt },
         ] {
             assert!(matches!(
-                journal.fork_branch(&at, vec![entry], None).await,
+                log.lock().await.fork_branch(&at, vec![entry], None),
                 Err(crate::SessionError::InvalidAppend(_))
             ));
         }
         crate::log::test_support::fail_sqlite_commits(&mut *log.lock().await);
         assert!(
-            journal
+            log.lock()
+                .await
                 .fork_branch(
                     &at,
                     vec![LogEntryKind::Message {
@@ -1181,21 +1147,10 @@ mod tests {
                     }],
                     None,
                 )
-                .await
                 .is_err()
         );
         assert_eq!(log.lock().await.last_seq(), count);
-        assert_eq!(log.lock().await.branch_ids(), branches);
-        assert_eq!(
-            journal
-                .writer()
-                .writable()
-                .unwrap()
-                .branches(&session)
-                .unwrap()
-                .len(),
-            branches.len()
-        );
+        assert_eq!(store.user_threads(&session).unwrap(), branches);
         assert!(stream.try_recv().is_err());
         assert!(
             !journal.is_closed(),
@@ -2639,7 +2594,7 @@ mod tests {
                         log.append(AgentId::Main, message_entry(user_msg(text)))?;
                     }
                     if fail {
-                        crate::log::test_support::fail_sqlite_commits(&mut *log.log);
+                        crate::log::test_support::fail_sqlite_commits(log);
                         log.append(AgentId::Main, message_entry(user_msg("refused")))?;
                     }
                     Ok(())

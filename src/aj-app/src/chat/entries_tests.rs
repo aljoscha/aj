@@ -468,7 +468,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(fork_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
     branch
         .append(
             AgentId::Main,
@@ -513,7 +513,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
             Some("low"),
         ),
     ] {
-        // Settings are read off any thread. Selecting one takes holding it.
+        let log = if head == &selected.id { &branch } else { &log };
         let settings = log.all().linearize(head, AgentId::Main).settings();
         let historical = log.branch_read_at(head).unwrap().unwrap().read().unwrap();
         assert_eq!(
@@ -744,7 +744,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(fork_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
     let checkpoint = branch.last_seq();
     let sibling = branch
         .append(
@@ -754,7 +754,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             },
         )
         .unwrap();
-    for cursor in [None, Some(first.seq), Some(abandoned.seq), Some(checkpoint)] {
+    for cursor in [None, Some(first.seq), Some(checkpoint)] {
         let projected = collect_read(
             branch.session_id(),
             branch.client_read(),
@@ -798,12 +798,12 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             None,
         )
         .unwrap();
-    let branch = log.bind_branch(fork_id).unwrap();
+    let branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
     let fresh = branch.head().cloned().unwrap();
     let projected = collect_read(
         branch.session_id(),
         branch.client_read(),
-        Some(sibling.seq),
+        Some(root.seq),
         &BTreeSet::new(),
     );
     assert_eq!(
@@ -959,7 +959,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
             None,
         )
         .unwrap();
-    let branch = resumed.bind_branch(branch).unwrap();
+    let branch = SessionLog::resume_branch(&persistence, &session_id, branch).unwrap();
     let branched = collect_read(
         branch.session_id(),
         branch.client_read(),
@@ -2071,7 +2071,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(branch_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
     let first = EntryRef {
         id: branch.head().cloned().unwrap(),
         seq: branch.last_seq(),
@@ -2100,15 +2100,19 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             },
         )
         .expect("message");
-    // Every fork entry has its final position immediately.
-    let stored = branch.all();
-    let stored = stored.entries_in_order();
+    // The writer's positions are the ones published to the fork's clients.
+    let stored = branch.client_read().block(None).unwrap();
     for (at, _) in &expected {
-        let index = stored.iter().position(|entry| entry.id == at.id).unwrap();
-        assert_eq!(at.seq, u64::try_from(index).unwrap() + 1);
+        let placed = stored
+            .entries
+            .entries
+            .iter()
+            .find(|row| row.entry.id == at.id)
+            .unwrap();
+        assert_eq!(at.seq, placed.seq);
     }
-    let mut resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
-    let branch = resumed.bind_branch(branch_id).unwrap();
+    let branch =
+        SessionLog::resume_branch(&persistence, log.session_id(), branch_id).expect("resume");
     let all = whole(&branch.all());
     assert!(all.notice_of(&seed.id).is_none());
     assert!(all.notice_of(&abandoned.id).is_none());
@@ -2730,7 +2734,11 @@ fn a_sibling_branch_does_not_show() {
         user_texts(&events),
         vec!["common".to_string(), "alpha".to_string()]
     );
-    let events = whole(&log.bind_branch(beta).unwrap().all());
+    let events = whole(
+        &SessionLog::resume_branch(&persistence, log.session_id(), beta)
+            .unwrap()
+            .all(),
+    );
     assert_eq!(
         user_texts(&events),
         vec!["common".to_string(), "beta".to_string()]
@@ -2795,7 +2803,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(branch_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
     let a_b = branch.head().cloned().unwrap();
     let _spawn_b = branch
         .append_subagent_spawn(
@@ -2914,7 +2922,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(branch_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
     let a_b = branch.head().cloned().unwrap();
     let _spawn_b = branch
         .append_subagent_spawn(
@@ -3989,7 +3997,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
             None,
         )
         .unwrap();
-    let mut branch = log.bind_branch(branch_id).unwrap();
+    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
     let abandoned = branch.head().cloned().unwrap();
     let _spawn_abandoned = branch
         .append_subagent_spawn(
@@ -4014,11 +4022,8 @@ fn a_view_reports_only_the_runs_on_its_branch() {
         .unwrap();
     assert_eq!(log.head(), Some(&active));
 
-    assert_eq!(
-        log.sub_agent_ids(),
-        live([1, 2]),
-        "the log names both runs, on either thread",
-    );
+    assert_eq!(branch.sub_agent_ids(), live([2]));
+    assert_eq!(log.sub_agent_ids(), live([1]));
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
     assert_eq!(
         backfill.subs,
@@ -4364,19 +4369,16 @@ fn a_tool_batch_has_one_cell_per_call_in_call_order() {
     assert_eq!(backfill.results(AgentId::Main), [call(1), call(2), call(3)]);
 }
 
-/// An abandoned thread's entries occupy interior positions that
-/// project nothing, so a client cannot do gap detection on seq at
-/// all, not even "the gaps are all at the front".
+/// Creating a sibling doesn't advance the original's cursor.
 #[test]
 fn an_abandoned_branchs_entries_do_not_show() {
     let (_dir, log) = log_with_abandoned_sibling_branch();
-    let snapshot = log.all();
+    let snapshot = log.branch(AgentId::Main).unwrap();
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
-
-    // Positions 4 and 5 are the abandoned thread.
+    assert_eq!(log.last_seq(), 5);
     assert_eq!(
         backfill.entry_ids(AgentId::Main),
-        ids_at(&snapshot, &[2, 3, 6, 7])
+        ids_at(&snapshot, &[2, 3, 4, 5])
     );
     assert_eq!(
         user_texts(&backfill),

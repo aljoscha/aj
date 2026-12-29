@@ -521,7 +521,8 @@ mod tests {
 
     #[test]
     fn named_empty_forks_keep_their_own_identity_at_a_shared_tip() {
-        let (_dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
+        let (dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
+        let store = ProjectSessions::new(dir.path().to_path_buf());
         let main = log.current_branch_id().unwrap();
         let fork = log.head().cloned().unwrap();
         let pending = aj_agent::queue::Waiting::Input(
@@ -530,8 +531,12 @@ mod tests {
         );
         let other = log.fork_branch(&fork, vec![], Some(pending)).unwrap();
         log.set_tag(Some("Storage")).unwrap();
-        log.set_branch_tag(other, Some("SQLite")).unwrap();
-        log.set_branch_archived(other, true).unwrap();
+        store
+            .write_branch_tag(log.session_id(), other, Some("SQLite"))
+            .unwrap();
+        store
+            .write_branch_archived(log.session_id(), other, true)
+            .unwrap();
         let snapshot = log.all();
         let html = render_session_html_at(&snapshot, Some(other));
         let data: serde_json::Value = serde_json::from_str(&decoded_island(&html)).unwrap();
@@ -555,7 +560,8 @@ mod tests {
 
     #[test]
     fn export_preserves_account_choices_and_branch_framing() {
-        let (_dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
+        let (dir, mut log) = log_from_jsonl(&[SYSTEM, USER]);
+        let store = ProjectSessions::new(dir.path().to_path_buf());
         let fork = log.head().cloned().expect("user head");
         let named = log
             .append(
@@ -576,7 +582,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = log.bind_branch(branch).unwrap();
+        let mut branch = SessionLog::resume_branch(&store, log.session_id(), branch).unwrap();
         let unnamed_id = branch.head().cloned().unwrap();
         let unnamed = aj_session::EntryRef {
             id: unnamed_id,

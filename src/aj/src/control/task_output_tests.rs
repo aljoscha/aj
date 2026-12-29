@@ -139,10 +139,13 @@ async fn sibling_task_numbers_never_redirect_reads_or_kills() {
         );
         let session = host.create().await.unwrap();
         let original = task_registry(&host, &session).await;
-        let journal = host.local_handles(&session).await.unwrap().journal;
-        let main = journal.id().unwrap();
-        let point = journal.lock().await.head().cloned().unwrap();
-        let fork = journal
+        let handles = host.local_handles(&session).await.unwrap();
+        let main = handles.journal.id().unwrap();
+        let point = handles.journal.lock().await.head().cloned().unwrap();
+        let fork = handles
+            .log
+            .lock()
+            .await
             .fork_branch(
                 &point,
                 vec![aj_session::LogEntryKind::EnvChange {
@@ -150,9 +153,6 @@ async fn sibling_task_numbers_never_redirect_reads_or_kills() {
                 }],
                 None,
             )
-            .await
-            .unwrap()
-            .id()
             .unwrap();
         let other = host
             .thread_local_handles(&aj_wire::ThreadAddress {

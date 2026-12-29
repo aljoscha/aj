@@ -275,7 +275,15 @@ fn a_partly_held_session_shows_like_the_whole_one() {
         let held = SessionLog::resume(&store, &id).unwrap();
         compare(seed, &held, held.head().unwrap());
         if let Some(head) = left.last() {
-            compare(seed, &held, head);
+            let thread = store
+                .branches(&id)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.head.as_ref() == Some(head))
+                .expect("the generated tip")
+                .id;
+            let sibling = SessionLog::resume_branch(&store, &id, thread).unwrap();
+            compare(seed, &sibling, head);
         }
     }
 }

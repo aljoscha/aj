@@ -24,7 +24,7 @@ async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
         .unwrap();
     log.set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();
-    log.bind_branch(fork)
+    SessionLog::resume_branch(&h.persistence, log.session_id(), fork)
         .unwrap()
         .set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();
@@ -89,8 +89,8 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
         )
         .unwrap();
     // A real crash can leave a Working marker after the final response.
-    // Binding would settle this completed transcript to Idle.
-    log.bind_branch(fork)
+    // Opening the fork would settle this completed transcript to Idle.
+    SessionLog::resume_branch(&h.persistence, log.session_id(), fork)
         .unwrap()
         .set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();

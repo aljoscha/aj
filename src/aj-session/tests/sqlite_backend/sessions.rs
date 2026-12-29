@@ -195,33 +195,20 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let append = |log: &mut aj_session::ThreadLog<'_>, text: &str| {
-        log.append(AgentId::Main, message(text)).unwrap().id
-    };
-    let add = |log: &mut aj_session::ThreadLog<'_>, message: Message| {
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(message),
-            },
-        )
-        .unwrap()
-        .id
-    };
-    let tool_turn = |log: &mut aj_session::ThreadLog<'_>, n: usize| {
-        let prompt = append(log, &format!("prompt {n}"));
-        add(log, call(&format!("call-{n}")));
-        add(log, result(&format!("call-{n}"), &format!("output {n}")));
-        prompt
-    };
-    let sub = |log: &mut aj_session::ThreadLog<'_>, n: usize, message: Message| {
+    let sub = |log: &mut SessionLog, n: usize, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(n), entry).unwrap();
     };
 
-    let first = self::tool_turn(session, 0);
-    let mut branch_id = session.current_branch_id().unwrap();
+    let first = tool_turn(session, 0);
+    let store = ProjectSessions::for_project(
+        session.path().into(),
+        session.path().parent().unwrap().into(),
+        session.project_id().into(),
+    );
+    let id = session.session_id().to_owned();
+    let mut branch = None;
     let (mut prompts, mut left) = (vec![first], Vec::new());
     // The running sub-agents, each with the call it has not answered yet.
     let mut running: Vec<(usize, Option<String>)> = Vec::new();
@@ -232,8 +219,7 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
     // sub-agents write.
     let mut calling: Option<String> = None;
     for step in 1..900 {
-        let mut branch = session.bind_branch(branch_id).unwrap();
-        let log = &mut branch;
+        let log = branch.as_mut().unwrap_or(&mut *session);
         let action = match (roll(20), &calling) {
             (action @ (9..=15 | 18 | 19), _) | (action, None) => action,
             _ => continue,
@@ -351,24 +337,25 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
                 let back = if roll(3) == 0 { 50 } else { 3 };
                 prompts.truncate(prompts.len() - back);
                 compacted_at = compacted_at.min(prompts.len());
-                branch_id = session
+                let branch_id = log
                     .fork_branch(
                         prompts.last().unwrap(),
                         vec![message(&format!("branch {step}"))],
                         None,
                     )
                     .unwrap();
+                branch = Some(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
                 running.clear();
                 finished.clear();
             }
             _ => {}
         }
     }
-    let mut branch = session.bind_branch(branch_id).unwrap();
+    let branch = branch.as_mut().unwrap_or(session);
     if let Some(id) = calling {
-        add(&mut branch, result(&id, "more"));
+        add(branch, result(&id, "more"));
     }
-    prompts.push(tool_turn(&mut branch, 900));
+    prompts.push(tool_turn(branch, 900));
     left.push(branch.head().cloned().unwrap());
     left
 }

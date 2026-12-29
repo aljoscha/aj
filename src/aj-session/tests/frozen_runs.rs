@@ -81,3 +81,36 @@ fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
     assert_eq!(reopened.max_agent_id(), Some(2));
     check(&reopened);
 }
+
+#[test]
+fn a_planned_snapshot_cannot_admit_a_fork_without_its_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ProjectSessions::new(root.path().join("sessions"));
+    let mut origin = SessionLog::create(&store).unwrap();
+    let first = origin.append(AgentId::Main, message("first")).unwrap().id;
+    let planned = origin.whole();
+    let at = origin.append(AgentId::Main, message("later")).unwrap().id;
+    let fork = origin
+        .fork_branch(&at, vec![message("child")], None)
+        .unwrap();
+    let snap = planned.read().unwrap();
+    assert!(snap.contains(&first));
+    assert!(!snap.contains(&at));
+    assert_eq!(snap.entries_in_order().len(), 1);
+    let mut child = SessionLog::resume_branch(&store, origin.session_id(), fork).unwrap();
+    assert!(
+        child
+            .append(
+                AgentId::Main,
+                LogEntryKind::Context {
+                    context: aj_session::SessionContext {
+                        system_prompt: None,
+                        files: vec![],
+                        skills: vec![],
+                    }
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(store.read_entries(origin.session_id()).unwrap().len(), 3);
+}

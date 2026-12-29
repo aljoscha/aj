@@ -408,7 +408,9 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
     .await
     .unwrap();
     let sibling = log.lock().await.head().unwrap().clone();
-    let branch = journal
+    let branch = log
+        .lock()
+        .await
         .fork_branch(
             &fork,
             vec![aj_session::LogEntryKind::Message {
@@ -416,8 +418,10 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
             }],
             None,
         )
-        .await
         .unwrap();
+    let session = log.lock().await.session_id().to_owned();
+    let fork_log = SessionLog::resume_branch(&persistence, &session, branch).unwrap();
+    let branch = Journal::new(Arc::new(Mutex::new(fork_log)));
     let tail = branch.lock().await.head().unwrap().clone();
     branch
         .record(|log| {

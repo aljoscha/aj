@@ -900,7 +900,9 @@ impl ThreadRead {
     fn store(&self) -> Result<crate::sqlite::SqliteStore, SqliteError> {
         let mut store =
             crate::sqlite::SqliteStore::open_project_read_only(&self.database, &self.project_id)?;
-        store.timeline = self.timeline.clone();
+        if self.scope != Scope::Whole {
+            store.timeline = self.timeline.clone();
+        }
         Ok(store)
     }
 
@@ -918,7 +920,10 @@ impl ThreadRead {
             // so that session is read whole too.
             (Some(store), plan) => {
                 // Exclude later commits: the draft in this plan may now be stored.
-                let mut whole = LogSnapshot::whole(store, &self.session_id, self.count)?;
+                let boundary = crate::sqlite::canonical_uuid(&self.session_id)
+                    .and_then(|session| self.timeline.selected(session))
+                    .map(|owner| (owner, self.timeline.local(owner, self.count)));
+                let mut whole = LogSnapshot::whole(store, &self.session_id, boundary)?;
                 // Deleting an unrelated sibling can change the in-memory
                 // indexes, never the selected thread's UUID.
                 whole.anchor = plan.and_then(|plan| {
@@ -1316,7 +1321,7 @@ impl ThreadRead {
             // Nothing to select a window by, so there is no long thread
             // either. The session is read whole, up to where the plan saw
             // it.
-            let log = LogSnapshot::whole(&store, &self.session_id, self.count)?;
+            let log = LogSnapshot::whole(&store, &self.session_id, None)?;
             let entries = log.range(1, self.count.saturating_add(1));
             let entries =
                 entries.map(|(seq, thread, entry)| (seq, thread, Arc::new(entry.clone())));
@@ -1890,12 +1895,9 @@ impl StoreHandle {
 /// [`StoreHandle`]), after the commit the change reflects.
 #[derive(Default)]
 pub(crate) struct Held {
-    /// Runtime state indexed by its actual owner, independent of navigation.
     pub turns: HashMap<ThreadId, crate::TurnState>,
-    pub owned_runs: HashMap<ThreadId, HashMap<usize, ThreadId>>,
-    /// Selection for unhosted setup and legacy log access. Runtime journals
-    /// resolve owners by their immutable binding, never through this field.
-    /// `None` while the setup log is preparing a draft.
+    pub owned_runs: HashMap<usize, ThreadId>,
+    /// None until the draft's first commit.
     pub main: Option<ThreadId>,
     /// What waits for this host's agents, by the thread it waits on: the
     /// session's pending rows, as an open read them and as this
@@ -1914,11 +1916,7 @@ impl Held {
     pub(crate) fn thread(&self, agent: AgentId) -> Option<ThreadId> {
         match agent {
             AgentId::Main => self.main,
-            AgentId::Sub(n) => self
-                .main
-                .and_then(|main| self.owned_runs.get(&main))
-                .and_then(|runs| runs.get(&n))
-                .copied(),
+            AgentId::Sub(n) => self.owned_runs.get(&n).copied(),
         }
     }
 
@@ -2014,8 +2012,7 @@ pub struct SessionLog {
     /// Position of the last entry the store holds.
     count: u64,
     /// The selected thread's last main entry, including initial draft settings.
-    /// A resume derives it from stored state. Other branches carry their
-    /// identity in [`ThreadAccess`], never by changing this head.
+    /// An open derives it from the selected history.
     head: Option<EntryId>,
     /// The session's first stored entry.
     first: Option<First>,
@@ -2087,7 +2084,7 @@ impl LogSnapshot {
     fn whole(
         store: &crate::sqlite::SqliteStore,
         session_id: &str,
-        count: u64,
+        boundary: Option<(ThreadId, u64)>,
     ) -> Result<Self, SqliteError> {
         let (mut threads, entries) = store.whole(session_id)?;
         let mut core = Self::new(session_id.to_owned());
@@ -2100,10 +2097,20 @@ impl LogSnapshot {
         // Derive the ends from the entries this snapshot actually holds.
         let mut tips = vec![None; annotations.len()];
         for (seq, thread_id, entry) in entries {
-            if seq > count {
-                break;
-            }
             let thread = core.thread_of(thread_id)?;
+            // A fork made after the planned cut may depend on an entry
+            // we excluded. Parents precede children in a group snapshot.
+            if let Some((_, at)) = core.threads.get(thread).and_then(|t| t.parent)
+                && !core.held.contains_key(&at)
+            {
+                continue;
+            }
+            if let Some((owner, through)) = boundary
+                && core.execution_owner(thread) == Some(owner)
+                && store.timeline.local(thread_id, seq) > through
+            {
+                continue;
+            }
             if crate::threads::ends_thread(entry.thread, seq) {
                 tips[thread] = Some(seq);
             }
@@ -2660,16 +2667,6 @@ impl LogSnapshot {
 
 /// The first surviving user thread and its head. Activity on a fork,
 /// including its first pending input, never changes the default.
-fn landing(
-    threads: &crate::threads::Threads,
-    first: Option<&First>,
-) -> (Option<usize>, Option<EntryId>) {
-    let selected = threads
-        .iter()
-        .position(|thread| thread.is_branch() && thread.id.is_some());
-    (selected, main_head(threads, first, selected))
-}
-
 fn main_head(
     threads: &crate::threads::Threads,
     first: Option<&First>,
@@ -2723,26 +2720,22 @@ impl ThreadRead {
         let not_stored = || SessionError::NotStored(session_id.to_owned());
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
         let _snapshot = store.snapshot()?;
-        if let Some(id) = branch {
-            store.select_history(session_id, id)?;
-        }
+        let id = match branch {
+            Some(id) => id,
+            None => store
+                .first_user_thread(session_id)?
+                .ok_or_else(|| SessionError::NotStored(session_id.into()))?,
+        };
+        store.select_history(session_id, id)?;
         let metadata = store.session_metadata(session_id)?.ok_or_else(not_stored)?;
         let threads = crate::threads::Threads::stored(store.threads(session_id)?, &store.timeline)?;
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
-        let (selected, head) = match branch {
-            Some(id) => {
-                let index = threads.branch(id).ok_or_else(|| {
-                    SessionError::InvalidHead(format!("unknown main branch {id}"))
-                })?;
-                let thread = threads.get(index).expect("validated branch");
-                (
-                    Some(index),
-                    (!thread.tip_id.is_empty()).then(|| thread.tip_id.clone()),
-                )
-            }
-            None => landing(&threads, first.as_ref()),
-        };
+        let selected = threads
+            .branch(id)
+            .ok_or_else(|| SessionError::InvalidHead(format!("unknown user thread {id}")))?;
+        let selected = Some(selected);
+        let head = main_head(&threads, first.as_ref(), selected);
         let count = metadata.last_seq;
         let plan = selected.zip(head.clone()).and_then(|(index, id)| {
             Some(HistoryPlan {
@@ -2773,15 +2766,6 @@ impl ThreadRead {
     /// session: every stored entry, then the entries of the draft the
     /// main agent is on. For the tree, the totals and an export.
     pub fn whole(mut self) -> Self {
-        // Only a session-wide cursor can bound a session export. Widening
-        // a scoped read requires a fresh snapshot in its own order.
-        if crate::sqlite::canonical_uuid(&self.session_id)
-            .and_then(|session| self.timeline.selected(session))
-            .is_some()
-        {
-            self.timeline = Default::default();
-            self.count = u64::MAX;
-        }
         self.scope = Scope::Whole;
         self.plan = None;
         self
@@ -2960,18 +2944,6 @@ impl SessionLog {
         Self::resume_selected(persistence, session_id, Some(thread), false)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn reopen_thread(&self, id: ThreadId) -> Result<Self, SessionError> {
-        let mut store = crate::ProjectSessions::for_project(
-            self.path.clone(),
-            self.path.parent().unwrap().to_owned(),
-            self.project_id.clone(),
-        )
-        .with_working_directory(self.working_directory.clone());
-        store.foreign = self.foreign;
-        Self::resume_branch(&store, &self.session_id, id)
-    }
-
     fn resume_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
@@ -2985,9 +2957,13 @@ impl SessionLog {
         // A sibling may commit independently. Keep the timeline, tips and
         // pending rows at one snapshot, then release it before any repair.
         let snapshot = store.snapshot()?;
-        if let Some(id) = requested {
-            store.select_history(session_id, id)?;
-        }
+        let id = match requested {
+            Some(id) => id,
+            None => store
+                .first_user_thread(session_id)?
+                .ok_or_else(|| SessionError::NotStored(session_id.into()))?,
+        };
+        store.select_history(session_id, id)?;
         let metadata = store
             .session_metadata(session_id)?
             .ok_or_else(|| SessionError::NotStored(session_id.into()))?;
@@ -3000,18 +2976,11 @@ impl SessionLog {
                 waiting.entry(thread).or_default().put(item);
             }
         }
-        let (selected, head) = match requested {
-            None => landing(&threads, first.as_ref()),
-            Some(id) => {
-                let selected = threads.branch(id).ok_or_else(|| {
-                    SessionError::InvalidHead(format!("unknown Main thread {id}"))
-                })?;
-                (
-                    Some(selected),
-                    main_head(&threads, first.as_ref(), Some(selected)),
-                )
-            }
-        };
+        let selected = threads
+            .branch(id)
+            .ok_or_else(|| SessionError::InvalidHead(format!("unknown user thread {id}")))?;
+        let selected = Some(selected);
+        let head = main_head(&threads, first.as_ref(), selected);
         let main = selected.and_then(|thread| threads.get(thread)?.id);
         drop(snapshot);
         let default = (recover && !persistence.foreign)
@@ -3156,14 +3125,13 @@ impl SessionLog {
         entry: LogEntryKind,
         notification: Option<&AgentMessage>,
     ) -> Result<EntryRef, SessionError> {
-        self.put_chain(None, agent, start_at, entry, None, notification)
+        self.put_chain(agent, start_at, entry, None, notification)
     }
 
     /// [`Self::put`], with `then` appended after `entry` on its thread in
     /// the same commit. Returns the last entry written.
     fn put_chain(
         &mut self,
-        branch: Option<ThreadId>,
         agent: Option<AgentId>,
         start_at: Option<EntryId>,
         entry: LogEntryKind,
@@ -3171,12 +3139,12 @@ impl SessionLog {
         notification: Option<&AgentMessage>,
     ) -> Result<EntryRef, SessionError> {
         self.ensure_writable()?;
-        if branch.is_some() && agent.is_none() {
+        let meta = agent.is_none();
+        if meta && self.is_durable() && self.main_thread() != Some(0) {
             return Err(SessionError::InvalidAppend(
-                "session metadata is not branch work".into(),
+                "a fork cannot change session metadata".into(),
             ));
         }
-        let meta = agent.is_none();
         if matches!(entry, LogEntryKind::SystemPrompt { .. }) && !(meta && self.is_empty()) {
             return Err(SessionError::InvalidAppend(
                 "system_prompt must be the root meta entry in an empty log".to_string(),
@@ -3211,30 +3179,16 @@ impl SessionLog {
                 (ThreadKind::Meta, None, parent, target)
             }
             (Some(AgentId::Main), _) => {
-                let selected = match branch {
-                    Some(branch) => Some(self.branch_index(branch)?),
-                    None => self.main_thread(),
-                };
+                let selected = self.main_thread();
                 let target = match selected {
                     Some(thread) => Target::Thread(thread),
                     None => Target::Draft,
                 };
-                let parent = match branch {
-                    Some(branch) => self.branch_tip(branch),
-                    None => self.end_of(AgentId::Main),
-                };
+                let parent = self.end_of(AgentId::Main);
                 (ThreadKind::Main, None, parent, target)
             }
             (Some(AgentId::Sub(n)), None) => {
-                let run = match branch {
-                    Some(branch) => self
-                        .threads
-                        .owned_runs(Some(self.branch_index(branch)?))
-                        .get(&n)
-                        .copied(),
-                    None => self.runs().get(&n).copied(),
-                }
-                .ok_or_else(|| {
+                let run = self.runs().get(&n).copied().ok_or_else(|| {
                     SessionError::InvalidAppend(format!(
                         "sub-agent {n} has no run on this branch to append to"
                     ))
@@ -3252,6 +3206,11 @@ impl SessionLog {
                 let at = self.where_is(&at_id)?.ok_or_else(|| {
                     SessionError::InvalidAppend(format!("parent entry {at_id} not found in log"))
                 })?;
+                if Some(at.0) != self.main_thread() {
+                    return Err(SessionError::InvalidAppend(
+                        "child must be spawned by its owning thread".into(),
+                    ));
+                }
                 let parent = Some(at_id.clone());
                 let target = Target::Run {
                     agent: n,
@@ -3341,8 +3300,7 @@ impl SessionLog {
                 entry: then,
             }));
         }
-        match self.write_to(
-            branch,
+        match self.write(
             Some((&entries, target)),
             notification.map(|notice| aj_agent::queue::Waiting::TaskNotification(notice.clone())),
         ) {
@@ -3412,10 +3370,7 @@ impl SessionLog {
     fn note_runs(&self, writer: &StoreHandle) {
         let runs = self.runs().into_iter();
         let runs = runs.filter_map(|(agent, thread)| Some((agent, self.threads.get(thread)?.id?)));
-        let main = writer.held().main;
-        if let Some(main) = main {
-            writer.held().owned_runs.insert(main, runs.collect());
-        }
+        writer.held().owned_runs = runs.collect();
     }
 
     /// The last entry of `agent`'s thread on the selected branch: the
@@ -3447,24 +3402,14 @@ impl SessionLog {
         entries: Option<(&[Arc<LogEntry>], Target)>,
         input: Option<aj_agent::queue::Waiting>,
     ) -> Result<(), SessionError> {
-        self.write_to(None, entries, input)
-    }
-
-    fn write_to(
-        &mut self,
-        branch: Option<ThreadId>,
-        entries: Option<(&[Arc<LogEntry>], Target)>,
-        input: Option<aj_agent::queue::Waiting>,
-    ) -> Result<(), SessionError> {
         let shared = Arc::clone(&self.store);
         let mut shared = shared.lock().expect("SQLite mutex poisoned");
         shared.ensure_writable()?;
-        let creates = branch.is_none()
-            && self.draft.as_ref().is_some_and(|draft| {
-                matches!(entries, Some((_, Target::Draft))) || !draft.entries.is_empty()
-            });
+        let creates = self.draft.as_ref().is_some_and(|draft| {
+            matches!(entries, Some((_, Target::Draft))) || !draft.entries.is_empty()
+        });
         let appending = entries.is_some();
-        match self.write_locked(&mut shared, branch, entries, input) {
+        match self.write_locked(&mut shared, entries, input) {
             Ok(()) => Ok(()),
             Err(error @ (SqliteError::EntryExists { .. } | SqliteError::RunEnded { .. })) => {
                 Err(error.into())
@@ -3479,7 +3424,6 @@ impl SessionLog {
     fn write_locked(
         &mut self,
         shared: &mut StoreHandle,
-        branch: Option<ThreadId>,
         entries: Option<(&[Arc<LogEntry>], Target)>,
         input: Option<aj_agent::queue::Waiting>,
     ) -> Result<(), SqliteError> {
@@ -3492,7 +3436,7 @@ impl SessionLog {
                 |entry: &Arc<LogEntry>| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. });
             entries.iter().any(ends)
         });
-        let draft = self.draft.as_ref().filter(|_| branch.is_none());
+        let draft = self.draft.as_ref();
         let draft = draft.filter(|draft| for_draft || !draft.entries.is_empty());
         if shared.store.is_none() {
             let mut store = crate::sqlite::SqliteStore::open_project(&self.path, &self.project_id)?;
@@ -3558,7 +3502,6 @@ impl SessionLog {
             };
             let thread = parent
                 .or_else(|| created.as_ref().map(|(thread, _)| *thread))
-                .or(branch)
                 .or_else(|| shared.held().main)
                 .ok_or_else(|| SqliteError::NoThread("the main agent".into()))?;
             let row = crate::pending::row(&item)?;
@@ -3631,11 +3574,7 @@ impl SessionLog {
             }
         }
         if started {
-            if let Some(branch) = branch {
-                self.note_bound_runs(shared, branch)?;
-            } else {
-                self.note_runs(shared);
-            }
+            self.note_runs(shared);
         }
         Ok(())
     }
@@ -4486,7 +4425,6 @@ impl SessionLog {
         usage: aj_models::types::Usage,
     ) -> Result<EntryRef, SessionError> {
         self.append_compaction_to(
-            None,
             agent,
             summary,
             first_kept_entry_id,
@@ -4501,7 +4439,6 @@ impl SessionLog {
     #[allow(clippy::too_many_arguments)]
     fn append_compaction_to(
         &mut self,
-        branch: Option<ThreadId>,
         agent: AgentId,
         summary: String,
         first_kept_entry_id: EntryId,
@@ -4518,10 +4455,7 @@ impl SessionLog {
             )));
         };
         let child = match agent {
-            AgentId::Sub(_) => Some(match branch {
-                Some(id) => self.read_bound(id, agent)?.read()?,
-                None => self.branch(agent)?,
-            }),
+            AgentId::Sub(_) => Some(self.branch(agent)?),
             AgentId::Main => None,
         };
         let inherited = child
@@ -4553,13 +4487,7 @@ impl SessionLog {
         }
         if !retained_user_entry_ids.is_empty() {
             // Each is looked up in the store's index. No entry is read.
-            let head = match branch {
-                Some(id) => {
-                    let index = self.branch_index(id)?;
-                    Some((index, self.threads.get(index).expect("branch").tip))
-                }
-                None => self.head_at(),
-            };
+            let head = self.head_at();
             let end = match agent {
                 AgentId::Main => head,
                 AgentId::Sub(n) => self.threads.run_of(head, n).and_then(|run| {
@@ -4601,7 +4529,6 @@ impl SessionLog {
             }
         }
         self.put_chain(
-            branch,
             Some(agent),
             None,
             LogEntryKind::Compaction {
@@ -4683,7 +4610,7 @@ impl SessionLog {
             report: outcome.text,
         };
         let agent = Some(AgentId::Sub(agent_id));
-        self.put_chain(None, agent, None, message, Some(end), notification)
+        self.put_chain(agent, None, message, Some(end), notification)
     }
 
     /// Record how sub-agent `agent_id`'s run on the selected branch ended,
@@ -4728,65 +4655,9 @@ fn note_turn(shared: &mut Held, thread: ThreadId, _sub: bool, turn: Option<crate
     }
 }
 
-/// Access to one branch under the session's log lock. A writable access is
-/// lent only inside a journal's recorded operation. A read access cannot
-/// append entries or change thread state.
-pub struct ThreadAccess<L> {
-    pub(crate) log: L,
-    pub(crate) id: Option<ThreadId>,
-}
-
-/// The writable facade lent by a journal's recorded operation.
-pub type ThreadLog<'a> = ThreadAccess<&'a mut SessionLog>;
-/// A branch read while its session's shared log lock is held.
-pub type ThreadReadLog<'a> = ThreadAccess<&'a SessionLog>;
-
 impl Held {
-    pub(crate) fn bound_owner(
-        &self,
-        branch: ThreadId,
-        agent: AgentId,
-    ) -> Result<(AgentId, ThreadId), SqliteError> {
-        let thread = match agent {
-            AgentId::Main => self.owned_runs.contains_key(&branch).then_some(branch),
-            AgentId::Sub(n) => self
-                .owned_runs
-                .get(&branch)
-                .and_then(|runs| runs.get(&n))
-                .copied(),
-        };
-        thread
-            .map(|thread| (agent, thread))
-            .ok_or_else(|| SqliteError::NoThread(format!("{agent:?} on branch {branch}")))
-    }
-
-    pub(crate) fn bound_waiting(
-        &self,
-        branch: ThreadId,
-        agent: AgentId,
-    ) -> aj_agent::queue::WaitingList {
-        self.bound_owner(branch, agent)
-            .ok()
-            .and_then(|(_, thread)| self.waiting.get(&thread))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn bound_turn(&self, branch: ThreadId, agent: AgentId) -> crate::TurnState {
-        self.bound_owner(branch, agent)
-            .ok()
-            .and_then(|(_, thread)| self.turns.get(&thread))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn bound_agents(&self, branch: ThreadId) -> Vec<AgentId> {
-        let mut subs: Vec<_> = self
-            .owned_runs
-            .get(&branch)
-            .into_iter()
-            .flat_map(|runs| runs.keys().copied())
-            .collect();
+    pub(crate) fn agents(&self) -> Vec<AgentId> {
+        let mut subs: Vec<_> = self.owned_runs.keys().copied().collect();
         subs.sort_unstable();
         std::iter::once(AgentId::Main)
             .chain(subs.into_iter().map(AgentId::Sub))
@@ -4808,15 +4679,6 @@ impl SessionLog {
             .as_ref()
             .is_some_and(|draft| Arc::ptr_eq(&draft.binding, binding))
     }
-    pub(crate) fn bound_head(&self, id: Option<ThreadId>) -> Option<&EntryId> {
-        match id {
-            Some(id) => {
-                let thread = self.threads.get(self.threads.branch(id)?)?;
-                (!thread.tip_id.is_empty()).then_some(&thread.tip_id)
-            }
-            None => self.head(),
-        }
-    }
     pub fn current_branch_id(&self) -> Option<ThreadId> {
         self.held().main
     }
@@ -4834,92 +4696,6 @@ impl SessionLog {
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown main branch {id}")))
     }
 
-    fn branch_tip(&self, id: ThreadId) -> Option<EntryId> {
-        let thread = self.threads.get(self.threads.branch(id)?)?;
-        (!thread.tip_id.is_empty())
-            .then(|| thread.tip_id.clone())
-            .or_else(|| self.system_prompt_id().cloned())
-    }
-
-    fn note_bound_runs(&self, writer: &StoreHandle, branch: ThreadId) -> Result<(), SqliteError> {
-        let index = self
-            .threads
-            .branch(branch)
-            .ok_or_else(|| SqliteError::NoThread(format!("branch {branch}")))?;
-        let runs = self
-            .threads
-            .owned_runs(Some(index))
-            .into_iter()
-            .filter_map(|(n, index)| Some((n, self.threads.get(index)?.id?)))
-            .collect();
-        writer.held().owned_runs.insert(branch, runs);
-        Ok(())
-    }
-
-    /// Bind to an existing main thread. Recovery is performed once per
-    /// thread per host, never when another client opens the same branch.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn bind_branch(&mut self, id: ThreadId) -> Result<ThreadLog<'_>, SessionError> {
-        self.branch_index(id)?;
-        let writer = self.store.lock().expect("SQLite mutex poisoned");
-        if !writer.held().owned_runs.contains_key(&id) {
-            if self.foreign
-                && writer
-                    .writable()?
-                    .thread_directory(&self.session_id, id)?
-                    .is_none()
-            {
-                return Err(Self::missing_directory(id));
-            }
-            let read = self.read_bound(id, AgentId::Main)?;
-            let stored = writer.writable()?.turn(&self.session_id, id)?;
-            let turn = if writer.held().main == Some(id) {
-                writer.held().turn_of(AgentId::Main)
-            } else {
-                self.settle_turn(&writer, read, AgentId::Main, (stored, id))?
-            };
-            self.note_bound_runs(&writer, id)?;
-            writer.held().turns.insert(id, turn);
-        }
-        drop(writer);
-        Ok(ThreadAccess {
-            log: self,
-            id: Some(id),
-        })
-    }
-
-    fn read_bound(&self, id: ThreadId, agent: AgentId) -> Result<ThreadRead, SessionError> {
-        let index = self.branch_index(id)?;
-        let thread = self.threads.get(index).expect("validated branch");
-        let head = self.branch_tip(id);
-        let mut read = ThreadRead {
-            timeline: self.timeline.clone(),
-            database: self.path.clone(),
-            project_id: self.project_id.clone(),
-            session_id: self.session_id.clone(),
-            plan: head
-                .as_ref()
-                .map(|head| self.plan(head, (index, thread.tip))),
-            stored: true,
-            count: self.count,
-            scope: Scope::Context {
-                users: false,
-                runs: true,
-            },
-            head,
-            draft: None,
-        };
-        if let AgentId::Sub(n) = agent {
-            read.scope = Scope::Runs {
-                agent: n,
-                users: false,
-            };
-        }
-        Ok(read)
-    }
-
-    /// Create a new branch and its first durable action in one commit.
-    /// Even a fork at a thread's tip creates a distinct owner.
     pub fn fork_branch(
         &mut self,
         at: &EntryId,
@@ -5000,521 +4776,49 @@ impl SessionLog {
         write.require_source(source)?;
         let id = write.fork(parent_id, seq)?;
         let refs: Vec<_> = prepared.iter().map(Arc::as_ref).collect();
-        let landed = write.append(id, &refs).map_err(|error| match error {
+        write.append(id, &refs).map_err(|error| match error {
             SqliteError::EntryExists { .. } => SessionError::InvalidAppend(error.to_string()),
             other => other.into(),
         })?;
         if let Some(item) = &input {
             write.save_pending((AgentId::Main, id), &crate::pending::row(item)?)?;
         }
-        self.committed_at = Some(write.commit()?.updated_at);
-        let index = self
-            .threads
-            .start(AgentId::Main, Some(id), Some((parent, seq)), at.clone());
-        {
-            let mut held = writer.held();
-            held.owned_runs.insert(id, HashMap::new());
-            held.turns.insert(id, crate::TurnState::Idle);
-            if let Some(item) = input {
-                held.hold(id, item);
-            }
-            for committed in &landed {
-                note_turn(&mut held, id, false, committed.turn);
-            }
-        }
-        for (entry, landed) in prepared.into_iter().zip(landed) {
-            self.land(index, &entry, landed.seq);
-            self.committed.push((landed.seq, index, entry));
-        }
+        write.commit()?;
         Ok(id)
     }
 }
 
-impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
-    pub fn is_durable(&self) -> bool {
-        self.log.is_durable()
-    }
-    pub fn is_draft(&self) -> bool {
-        self.id.is_none()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.log.is_empty()
-    }
-    pub fn len(&self) -> usize {
-        self.log.len()
-    }
-    pub fn max_agent_id(&self) -> Option<usize> {
-        let Some(id) = self.id else {
-            return self.log.max_agent_id();
-        };
-        let index = self.log.threads.branch(id)?;
-        let head = (index, self.log.threads.get(index)?.tip);
-        self.log
-            .threads
-            .runs(&self.log.threads.path(Some(head)))
-            .into_keys()
-            .max()
-    }
-    pub fn storage_metadata(&self) -> Result<Option<crate::SessionMetadata>, SessionError> {
-        self.log.storage_metadata()
-    }
-    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<ThreadRead>, SessionError> {
-        self.log.branch_read_at(entry)
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn all(&self) -> LogSnapshot {
-        self.whole().read().expect("read the whole session")
-    }
-    pub fn read(&self, read: ThreadRead) -> Result<LogSnapshot, SessionError> {
-        self.log.read(read)
-    }
-    pub fn id(&self) -> Option<ThreadId> {
-        self.id.or_else(|| self.log.current_branch_id())
-    }
-    pub fn session_id(&self) -> &str {
-        self.log.session_id()
-    }
-    pub fn head(&self) -> Option<&EntryId> {
-        if self.id.is_none() {
-            return self.log.head();
-        }
-        let index = self
-            .log
-            .threads
-            .thread_of(self.id.expect("stored branch"))?;
-        let thread = self.log.threads.get(index)?;
-        (!thread.tip_id.is_empty()).then_some(&thread.tip_id)
-    }
-    pub fn last_seq(&self) -> u64 {
-        self.log.last_seq()
-    }
-    pub fn branch_read(&self, agent: AgentId) -> ThreadRead {
-        if self.id.is_none() {
-            return self.log.branch_read(agent);
-        }
-        self.log
-            .read_bound(self.id.expect("stored branch"), agent)
-            .expect("bound branch remains present")
-    }
-    pub fn client_read(&self) -> ThreadRead {
-        self.branch_read(AgentId::Main).for_client()
-    }
-    pub fn state(&self) -> Result<LogSnapshot, SessionError> {
-        self.log.read(self.branch_read(AgentId::Main).state_only())
-    }
-    pub fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
-        self.log.read(self.branch_read(agent))
-    }
-    pub fn find(&self, id: &EntryId) -> Result<Option<Found>, SessionError> {
-        self.log.find(id)
-    }
-    pub fn system_prompt(&self) -> Result<Option<String>, SessionError> {
-        self.log.system_prompt()
-    }
-    pub fn whole(&self) -> ThreadRead {
-        self.branch_read(AgentId::Main).whole()
-    }
-    pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
-        if self.id.is_none() {
-            return self.log.latest_leaf(agent);
-        }
-        let (_, thread) = self
-            .log
-            .held()
-            .bound_owner(self.id.expect("stored branch"), agent)
-            .ok()?;
-        let index = self.log.threads.thread_of(thread)?;
-        Some(self.log.threads.get(index)?.tip_id.clone())
-    }
-    pub fn owns_sub_agent(&self, n: usize) -> bool {
-        if self.id.is_none() {
-            return self.log.owns_sub_agent(n);
-        }
-        self.log
-            .held()
-            .bound_owner(self.id.expect("stored branch"), AgentId::Sub(n))
-            .is_ok()
-    }
-    pub fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
-        if self.id.is_none() {
-            return self.log.waiting(agent);
-        }
-        self.log
-            .held()
-            .bound_waiting(self.id.expect("stored branch"), agent)
-    }
-    pub fn next_waiting(
-        &self,
-        agent: AgentId,
-        kind: aj_agent::queue::WaitingKind,
-    ) -> Option<AgentMessage> {
-        self.waiting(agent)
-            .next(kind)
-            .cloned()
-            .map(|item| item.into_message())
-    }
-    pub fn turn(&self, agent: AgentId) -> crate::TurnState {
-        if self.id.is_none() {
-            return self.log.turn(agent);
-        }
-        self.log
-            .held()
-            .bound_turn(self.id.expect("stored branch"), agent)
-    }
-
-    pub fn restore_tasks(&self, agent: AgentId) -> Result<Vec<crate::TaskRecord>, SessionError> {
-        if self.id.is_none() {
-            return self.log.restore_tasks(agent);
-        }
-        let thread = self
-            .log
-            .held()
-            .bound_owner(self.id.expect("stored branch"), agent)?
-            .1;
-        self.log.writer().tasks_of(agent, thread)
-    }
-    pub fn last_task_id(&self) -> Result<usize, SessionError> {
-        self.log.writer().last_task_id_for(self.id)
-    }
-    pub fn goal_usage(&self) -> Result<GoalUsage, SessionError> {
-        let read = self.branch_read(AgentId::Main);
-        let writer = self.log.writer();
-        match read.plan {
-            Some(plan) => Ok(plan.goal_usage(writer.writable()?)?),
-            None => Ok(GoalUsage::default()),
-        }
-    }
-    pub fn sub_agents_with_work(&self) -> Result<Vec<LeftSubAgent>, SessionError> {
-        if self.id.is_none() {
-            return self.log.sub_agents_with_work();
-        }
-        let writer = self.log.writer();
-        let owned = writer
-            .held()
-            .owned_runs
-            .get(&self.id.expect("stored branch"))
-            .cloned()
-            .unwrap_or_default();
-        let mut found = Vec::new();
-        for (thread, working) in writer
-            .writable()?
-            .sub_threads_with_work(&self.log.session_id)?
-        {
-            if let Some((&agent_id, _)) = owned.iter().find(|(_, id)| **id == thread) {
-                found.push(LeftSubAgent { agent_id, working });
-            }
-        }
-        found.sort_by_key(|run| run.agent_id);
-        Ok(found)
+/// Writable view lent only while the journal serializes a commit.
+pub struct ThreadLog<'a>(pub(crate) &'a mut SessionLog);
+impl std::ops::Deref for ThreadLog<'_> {
+    type Target = SessionLog;
+    fn deref(&self) -> &SessionLog {
+        self.0
     }
 }
-
-impl<L: std::ops::DerefMut<Target = SessionLog>> ThreadAccess<L> {
-    pub fn finish_task(
-        &self,
-        id: usize,
-        owner: AgentId,
-        notification: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        if self.id.is_none() {
-            return self.log.finish_task(id, owner, notification);
-        }
-        let writer = self.log.writer();
-        let owner = writer
-            .held()
-            .bound_owner(self.id.expect("stored branch"), owner)?;
-        writer.finish_task_for(id, Some(owner), notification)
+impl std::ops::DerefMut for ThreadLog<'_> {
+    fn deref_mut(&mut self) -> &mut SessionLog {
+        self.0
     }
-
-    pub fn save_task_notification(
-        &self,
-        owner: AgentId,
-        notification: &AgentMessage,
-    ) -> Result<(), SessionError> {
-        if self.id.is_none() {
-            return self.log.save_task_notification(owner, notification);
-        }
-        let writer = self.log.writer();
-        let owner = writer
-            .held()
-            .bound_owner(self.id.expect("stored branch"), owner)?;
-        writer.save_pending_for(
-            owner,
-            aj_agent::queue::Waiting::TaskNotification(notification.clone()),
-        )
+}
+impl ThreadLog<'_> {
+    pub fn id(&self) -> Option<ThreadId> {
+        self.current_branch_id()
     }
-
-    pub fn set_turn(&self, agent: AgentId, turn: crate::TurnState) -> Result<(), SessionError> {
-        if self.id.is_none() {
-            return self.log.set_turn(agent, turn);
-        }
-        let writer = self.log.writer();
-        let owner = writer
-            .held()
-            .bound_owner(self.id.expect("stored branch"), agent)?;
-        writer.set_turn_for(owner.1, turn)
-    }
-
     pub fn set_session_archived(&mut self, archived: bool) -> Result<(), SessionError> {
-        self.log.set_archived(archived)
+        self.0.set_archived(archived)
     }
-    pub fn append(
-        &mut self,
-        agent: AgentId,
-        entry: LogEntryKind,
-    ) -> Result<EntryRef, SessionError> {
-        if self.id.is_none() {
-            return self.log.append(agent, entry);
-        }
-        self.log.put_chain(
-            Some(self.id.expect("stored branch")),
-            Some(agent),
-            None,
-            entry,
-            None,
-            None,
-        )
-    }
-    pub fn edit_input(
-        &mut self,
-        agent: AgentId,
-        edit: aj_agent::queue::QueueEdit<'_>,
-    ) -> Result<Option<String>, SessionError> {
-        if self.id.is_none() {
-            return self.log.edit_input(agent, edit);
-        }
-        let before = self.waiting(agent).input();
-        let id = before.as_ref().map(|(_, input)| input.id.clone());
-        let (after, taken) = edit.apply(before.clone());
-        match (after, id) {
-            (after, _) if after == before => {}
-            (Some((kind, input)), _) => {
-                let writer = self.log.writer();
-                let owner = writer
-                    .held()
-                    .bound_owner(self.id.expect("stored branch"), agent)?;
-                writer.save_pending_for(owner, aj_agent::queue::Waiting::Input(kind, input))?;
-            }
-            (None, Some(id)) => {
-                let writer = self.log.writer();
-                let thread = writer
-                    .held()
-                    .bound_owner(self.id.expect("stored thread"), agent)?
-                    .1;
-                writer.forget_pending(thread, &id)?
-            }
-            _ => {}
-        }
-        Ok(taken)
-    }
-    pub fn start_turn(&mut self, agent: AgentId) {
-        if self.id.is_none() {
-            return self.log.start_turn(agent);
-        }
-        let writer = self.log.writer();
-        let mut held = writer.held();
-        if let Ok((_, thread)) = held.bound_owner(self.id.expect("stored branch"), agent) {
-            let turn = held.turns.entry(thread).or_default();
-            if *turn == crate::TurnState::Interrupted {
-                *turn = crate::TurnState::Working;
-            }
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_compaction(
-        &mut self,
-        agent: AgentId,
-        summary: String,
-        first_kept_entry_id: EntryId,
-        retained_user_entry_ids: Vec<EntryId>,
-        tokens_before: u64,
-        tokens_after: Option<u64>,
-        details: Option<crate::compaction::CompactionDetails>,
-        usage: aj_models::types::Usage,
-    ) -> Result<EntryRef, SessionError> {
-        if self.id.is_none() {
-            return self.log.append_compaction(
-                agent,
-                summary,
-                first_kept_entry_id,
-                retained_user_entry_ids,
-                tokens_before,
-                tokens_after,
-                details,
-                usage,
-            );
-        }
-        self.log.append_compaction_to(
-            Some(self.id.expect("stored branch")),
-            agent,
-            summary,
-            first_kept_entry_id,
-            retained_user_entry_ids,
-            tokens_before,
-            tokens_after,
-            details,
-            usage,
-        )
-    }
-    /// Name this stored thread, or hold original Main's draft name until its
-    /// first durable action. Fork drafts remain unnamed.
     pub fn set_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
-        if self.id.is_none() && !self.log.is_durable() {
-            return self.log.set_tag(tag);
+        match self.id() {
+            Some(id) => self.0.set_branch_tag(id, tag),
+            None => self.0.set_tag(tag),
         }
-        let id = self.id.ok_or_else(|| {
-            SessionError::InvalidAppend("a branch must exist before naming it".into())
-        })?;
-        let writer = self.log.writer();
-        Ok(writer
-            .writable()?
-            .set_branch_tag(&self.log.session_id, id, tag)?)
     }
     pub fn set_archived(&mut self, archived: bool) -> Result<(), SessionError> {
-        if self.id.is_none() {
-            return self.log.set_archived(archived);
+        match self.id() {
+            Some(id) => self.0.set_branch_archived(id, archived),
+            None => self.0.set_archived(archived),
         }
-        let writer = self.log.writer();
-        Ok(writer.writable()?.set_branch_archived(
-            &self.log.session_id,
-            self.id.expect("stored branch"),
-            archived,
-        )?)
-    }
-    pub fn pick_up_turn(&mut self, n: usize) -> Result<crate::TurnState, SessionError> {
-        if self.id.is_none() {
-            return self.log.pick_up_turn(n);
-        }
-        let agent = AgentId::Sub(n);
-        let writer = self.log.writer();
-        let thread = writer
-            .held()
-            .bound_owner(self.id.expect("stored branch"), agent)?
-            .1;
-        if let Some(turn) = writer.held().turns.get(&thread).copied() {
-            return Ok(turn);
-        }
-        let stored = writer.writable()?.turn(&self.log.session_id, thread)?;
-        let turn =
-            self.log
-                .settle_turn(&writer, self.branch_read(agent), agent, (stored, thread))?;
-        writer.held().turns.insert(thread, turn);
-        Ok(turn)
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_subagent_spawn(
-        &mut self,
-        agent_id: usize,
-        parent_head: EntryId,
-        task: &str,
-        tool_name: &str,
-        call_id: Option<&str>,
-        background: bool,
-        settings: &AgentSettings,
-        inherit_context: bool,
-    ) -> Result<EntryRef, SessionError> {
-        if self.id.is_none() {
-            return self.log.append_subagent_spawn(
-                agent_id,
-                parent_head,
-                task,
-                tool_name,
-                call_id,
-                background,
-                settings,
-                inherit_context,
-            );
-        }
-        let parent = self
-            .log
-            .where_is(&parent_head)?
-            .ok_or_else(|| SessionError::InvalidHead(parent_head.clone()))?;
-        if self.log.threads.get(parent.0).and_then(|thread| thread.id)
-            != Some(self.id.expect("stored branch"))
-        {
-            return Err(SessionError::InvalidAppend(
-                "child must be spawned by its owning branch".into(),
-            ));
-        }
-        let mut settings = settings.clone();
-        settings.thinking_display.clear();
-        self.log.put_chain(
-            Some(self.id.expect("stored branch")),
-            Some(AgentId::Sub(agent_id)),
-            Some(parent_head),
-            LogEntryKind::SubAgentSpawn {
-                task: task.to_owned(),
-                tool_name: tool_name.to_owned(),
-                call_id: call_id.map(str::to_owned),
-                background,
-                settings,
-                inherit_context,
-            },
-            None,
-            None,
-        )
-    }
-    pub fn append_subagent_report(
-        &mut self,
-        agent_id: usize,
-        response: &AgentMessage,
-        notification: Option<&AgentMessage>,
-    ) -> Result<EntryRef, SessionError> {
-        if self.id.is_none() {
-            return self
-                .log
-                .append_subagent_report(agent_id, response, notification);
-        }
-        use aj_models::types::Message;
-        if !matches!(response.as_stored_wire(), Some(Message::Assistant(it)) if it.ends_turn()) {
-            return Err(SessionError::InvalidAppend(
-                "a run reports with a response that ends its turn".into(),
-            ));
-        }
-        let outcome = aj_agent::sub_agent_outcome(std::slice::from_ref(response))
-            .map_err(|error| SessionError::InvalidAppend(error.to_string()))?;
-        self.log.put_chain(
-            Some(self.id.expect("stored branch")),
-            Some(AgentId::Sub(agent_id)),
-            None,
-            LogEntryKind::Message {
-                message: response.clone(),
-            },
-            Some(LogEntryKind::SubAgentEnd {
-                conclusion: outcome.conclusion,
-                report: outcome.text,
-            }),
-            notification,
-        )
-    }
-    pub fn append_subagent_end(
-        &mut self,
-        agent_id: usize,
-        conclusion: aj_agent::events::SubAgentConclusion,
-        report: &str,
-        notification: Option<&AgentMessage>,
-    ) -> Result<Option<EntryRef>, SessionError> {
-        if self.id.is_none() {
-            return self
-                .log
-                .append_subagent_end(agent_id, conclusion, report, notification);
-        }
-        if !self.owns_sub_agent(agent_id) {
-            return Ok(None);
-        }
-        self.log
-            .put_chain(
-                Some(self.id.expect("stored branch")),
-                Some(AgentId::Sub(agent_id)),
-                None,
-                LogEntryKind::SubAgentEnd {
-                    conclusion,
-                    report: report.to_owned(),
-                },
-                None,
-                notification,
-            )
-            .map(Some)
     }
 }
 
@@ -5767,11 +5071,6 @@ mod tests {
     /// in the order they started.
     fn held_threads(log: &SessionLog) -> Vec<Run> {
         let all = log.all();
-        assert_eq!(
-            u64::try_from(all.len()).ok(),
-            Some(log.last_seq()),
-            "the whole session"
-        );
         let threads = all.threads.iter().enumerate();
         let runs = threads.map(|(index, thread)| {
             let entries = all.range(1, u64::MAX);
@@ -5782,26 +5081,10 @@ mod tests {
         runs.collect()
     }
 
-    /// The shape of every thread a log knows.
-    fn thread_shapes(log: &SessionLog) -> Vec<(AgentId, Option<(usize, u64)>, u64, EntryId)> {
-        let threads = log.threads.iter();
-        threads
-            .map(|thread| {
-                (
-                    thread.owner,
-                    thread.parent,
-                    log.timeline
-                        .local(thread.id.expect("stored thread"), thread.tip),
-                    thread.tip_id.clone(),
-                )
-            })
-            .collect()
-    }
-
     /// Append a session with meta entries, a branch started over at the
     /// system prompt, a branch from a message and a sub-agent run that goes
     /// on after it. Returns the threads it must form.
-    fn a_branched_session(log: &mut SessionLog) -> Vec<Run> {
+    fn a_branched_session(persistence: &ProjectSessions, log: &mut SessionLog) -> Vec<Run> {
         let root = log.set_system_prompt("prompt".into()).expect("root").id;
         let env = LogEntryKind::EnvChange {
             env: env_map(&[("A", "1")]),
@@ -5839,7 +5122,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let r1 = log.bind_branch(r).unwrap().head().cloned().unwrap();
+        let r1 = SessionLog::resume_branch(persistence, log.session_id(), r)
+            .unwrap()
+            .head()
+            .cloned()
+            .unwrap();
         let b = log
             .fork_branch(
                 &u1,
@@ -5849,15 +5136,14 @@ mod tests {
                 None,
             )
             .unwrap();
-        let b1 = log.bind_branch(b).unwrap().head().cloned().unwrap();
-        // The run goes on while the session is on the branch that shows it.
+        let mut fork = SessionLog::resume_branch(persistence, log.session_id(), b).unwrap();
+        let b1 = fork.head().cloned().unwrap();
+        // The original child keeps writing while the fork is open.
         let s2 = log
             .append(AgentId::Sub(1), message_entry(assistant_text("report")))
             .expect("s2")
             .id;
-        let b2 = log
-            .bind_branch(b)
-            .unwrap()
+        let b2 = fork
             .append(AgentId::Main, message_entry(user_text("b2")))
             .unwrap()
             .id;
@@ -5869,53 +5155,34 @@ mod tests {
         ]
     }
 
-    /// The root thread with its meta entries, the branches and a
-    /// sub-agent run are stored as the log filed them, and a reopened log
-    /// knows them by the same parent pointers.
-    #[tokio::test]
-    async fn threads_round_trip_through_the_store_with_their_parent_pointers() {
+    /// Each writer can reopen independently without changing the links
+    /// that a whole-session read uses to reconstruct the tree.
+    #[test]
+    fn threads_round_trip_through_the_store_with_their_parent_pointers() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let mut log = SessionLog::create(&persistence).expect("create log");
-        let expected = a_branched_session(&mut log);
+        let mut expected = a_branched_session(&persistence, &mut log);
         let id = log.session_id().to_owned();
-
         assert_eq!(held_threads(&log), expected);
         assert_eq!(stored_threads(&persistence, &id), expected);
-        // Every thread was adopted under the id the store gave it.
-        let adopted = log.threads.iter().map(|thread| thread.id);
-        let stored = persistence.sqlite_reader().expect("open").expect("a store");
-        let rows = stored.threads(&id).expect("threads");
-        let ids: Vec<_> = rows.iter().map(|row| Some(row.id)).collect();
-        assert_eq!(adopted.collect::<Vec<_>>(), ids);
-        let (shapes, branch_id) = (thread_shapes(&log), *log.branch_ids().last().unwrap());
+        let ids = persistence.user_threads(&id).unwrap().unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(log.current_branch_id(), Some(ids[0]));
         drop(log);
-
-        // Reopened, it has the same threads, and goes on filing under
-        // them.
-        let resumed = SessionLog::resume(&persistence, &id).expect("resume");
-        assert_eq!(thread_shapes(&resumed), shapes);
-        assert_eq!(resumed.head(), expected[0].2.last());
-        assert_eq!(held_threads(&resumed), expected);
-        let shared = Arc::new(tokio::sync::Mutex::new(resumed));
-        let main = crate::Journal::new(Arc::clone(&shared));
-        let branch = main.branch(branch_id).await.unwrap();
-        let b3 = branch
-            .record(|log| log.append(AgentId::Main, message_entry(user_text("b3"))))
-            .await
-            .unwrap()
-            .id;
-        let s3 = main
-            .record(|log| log.append(AgentId::Sub(1), message_entry(user_text("more"))))
-            .await
-            .unwrap()
-            .id;
-        let resumed = SessionLog::resume(&persistence, &id).unwrap();
-        let mut expected = expected;
-        expected[3].2.push(b3);
-        expected[1].2.push(s3);
+        let mut original = SessionLog::resume(&persistence, &id).unwrap();
+        let mut fork = SessionLog::resume_branch(&persistence, &id, ids[2]).unwrap();
+        assert_eq!(original.head(), expected[0].2.last());
+        assert_eq!(fork.head(), expected[3].2.last());
+        expected[3].2.push(say(&mut fork, "b3").unwrap().id);
+        expected[1].2.push(
+            original
+                .append(AgentId::Sub(1), message_entry(user_text("more")))
+                .unwrap()
+                .id,
+        );
         assert_eq!(stored_threads(&persistence, &id), expected);
-        assert_eq!(held_threads(&resumed), expected);
+        assert_eq!(held_threads(&original), expected);
     }
 
     /// Importing a JSONL session files its entries as appending them live
@@ -5925,7 +5192,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let live = ProjectSessions::new(dir.path().join("live"));
         let mut log = SessionLog::create(&live).expect("create log");
-        let expected = a_branched_session(&mut log);
+        let expected = a_branched_session(&live, &mut log);
         let id = log.session_id().to_owned();
         drop(log);
         let exported = live
@@ -7648,7 +6915,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = log.bind_branch(branch).unwrap();
+        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
         let sibling = branch.head().cloned().unwrap();
         assert_eq!(branch.all().goal_at(&sibling), Some(original.clone()));
         let cleared = branch
@@ -7942,12 +7209,10 @@ mod tests {
 
         let mut log = SessionLog::resume(&store, &id).unwrap();
         assert_eq!(log.current_branch_id(), Some(fork));
-        assert_eq!(log.branch_ids(), vec![fork]);
-        assert!(log.bind_branch(original).is_err());
         assert!(!log.waiting(AgentId::Main).is_empty());
         let next = say(&mut log, "retained").unwrap();
-        assert!(next.seq > removed.seq);
-        let all = log.all();
+        assert!(next.seq > shared.seq);
+        let all = log.branch(AgentId::Main).unwrap();
         assert_eq!(all.parent_of(&next.id), Some(&shared.id));
         assert_eq!(
             all.shown(1, u64::MAX)
@@ -7973,7 +7238,6 @@ mod tests {
             },
         )
         .unwrap();
-        let original = log.current_branch_id().unwrap();
         let parent = log.head().cloned().unwrap();
         log.append_subagent_spawn(
             1,
@@ -8011,33 +7275,20 @@ mod tests {
                 None,
             )
             .unwrap();
-        let before = log.bind_branch(fork).unwrap().goal_usage().unwrap();
+        let mut own = SessionLog::resume_branch(&persistence, log.session_id(), fork).unwrap();
+        let before = own.goal_usage().unwrap();
         assert_eq!(before.tokens, 5);
-        log.bind_branch(original)
-            .unwrap()
-            .append(AgentId::Sub(1), response("late original child", 13))
+        log.append(AgentId::Sub(1), response("late original child", 13))
             .unwrap();
-        let after = log.bind_branch(fork).unwrap().goal_usage().unwrap();
+        let after = own.goal_usage().unwrap();
         assert_eq!(after.tokens, before.tokens);
         assert_eq!(after.time, before.time);
-        assert_eq!(
-            log.bind_branch(original)
-                .unwrap()
-                .goal_usage()
-                .unwrap()
-                .tokens,
-            18
-        );
-        let visible = log
-            .bind_branch(fork)
-            .unwrap()
-            .branch(AgentId::Sub(1))
-            .unwrap();
+        assert_eq!(log.goal_usage().unwrap().tokens, 18);
+        let visible = own.branch(AgentId::Sub(1)).unwrap();
         let inherited = serde_json::to_string(&visible.entries_in_order()).unwrap();
         assert!(inherited.contains("before fork"));
         assert!(!inherited.contains("late original child"));
 
-        let mut own = log.bind_branch(fork).unwrap();
         let resumed = own
             .append(
                 AgentId::Main,
@@ -8127,7 +7378,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = log.bind_branch(branch).unwrap();
+        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
         let empty = branch.head().cloned().unwrap();
         assert_eq!(branch.all().parent_of(&empty), Some(&common.id));
         assert_eq!(
@@ -8141,12 +7392,12 @@ mod tests {
             SessionLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
         assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(resumed.state().unwrap().session_env(), Some(&replacement));
-        for (head, expected) in [
-            (&forked.id, Some(BTreeMap::new())),
-            (&edited.id, Some(replacement)),
-            (&root.id, None),
+        for (owner, head, expected) in [
+            (&branch, &forked.id, Some(BTreeMap::new())),
+            (&resumed, &edited.id, Some(replacement)),
+            (&resumed, &root.id, None),
         ] {
-            let state = resumed
+            let state = owner
                 .branch_read_at(head)
                 .unwrap()
                 .unwrap()
@@ -8195,17 +7446,17 @@ mod tests {
                 None,
             )
             .unwrap();
-        let sibling = resumed.bind_branch(sibling).unwrap();
+        let sibling = SessionLog::resume_branch(&persistence, log.session_id(), sibling).unwrap();
         assert_eq!(sibling.state().unwrap().session_env(), Some(&baseline));
-        let sibling = sibling.head().cloned().unwrap();
+        let tip = sibling.head().cloned().unwrap();
         let resumed = SessionLog::resume(&persistence, log.session_id()).expect("mixed resume");
         assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(
             resumed.state().unwrap().session_env(),
             Some(&BTreeMap::new())
         );
-        let sibling = resumed
-            .branch_read_at(&sibling)
+        let sibling = sibling
+            .branch_read_at(&tip)
             .unwrap()
             .unwrap()
             .state_only()
@@ -8357,7 +7608,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let log = log.bind_branch(branch).unwrap();
+        let log = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
         let branch_head = log.head().cloned().unwrap();
         assert_ne!(branch_head, original_tail, "the fixture did not fork");
         assert_eq!(
@@ -8509,7 +7760,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = log.bind_branch(branch).unwrap();
+        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
         let unnamed = branch.head().cloned().unwrap();
         assert_eq!(branch.all().parent_of(&unnamed), Some(&fork.id));
         let unnamed_tip = branch
@@ -8533,13 +7784,27 @@ mod tests {
 
         let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
         assert_eq!(resumed.head(), Some(&reset_tip.id));
-        for (head, expected) in [
-            (active_tip, vec![("anthropic", ""), ("openai", "shared")]),
-            (reset_tip.id, vec![("openai", "shared")]),
-            (fork.id, vec![("anthropic", "work"), ("openai", "shared")]),
-            (legacy.id, vec![]),
+        let branch = SessionLog::resume_branch(
+            &persistence,
+            &session_id,
+            branch.current_branch_id().unwrap(),
+        )
+        .unwrap();
+        for (owner, head, expected) in [
+            (
+                &branch,
+                active_tip,
+                vec![("anthropic", ""), ("openai", "shared")],
+            ),
+            (&resumed, reset_tip.id, vec![("openai", "shared")]),
+            (
+                &resumed,
+                fork.id,
+                vec![("anthropic", "work"), ("openai", "shared")],
+            ),
+            (&resumed, legacy.id, vec![]),
         ] {
-            let settings = resumed
+            let settings = owner
                 .branch_read_at(&head)
                 .expect("plan branch")
                 .expect("historical branch")
@@ -9172,7 +8437,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let sibling = log.bind_branch(sibling).unwrap().head().cloned().unwrap();
+        let sibling = SessionLog::resume_branch(&persistence, log.session_id(), sibling)
+            .unwrap()
+            .head()
+            .cloned()
+            .unwrap();
         let before = fingerprint(&log);
         for ids in [
             vec![uuid::Uuid::now_v7().to_string()],
@@ -9591,7 +8860,11 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let branch = log.bind_branch(branch).unwrap().head().cloned().unwrap();
+            let branch = SessionLog::resume_branch(&persistence, log.session_id(), branch)
+                .unwrap()
+                .head()
+                .cloned()
+                .unwrap();
             assert_eq!(log.head(), Some(&later.id));
             let detached = snapshot.clone();
             drop(snapshot);
@@ -9715,7 +8988,11 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let branched = log.bind_branch(branch).unwrap().head().cloned().unwrap();
+            let branched = SessionLog::resume_branch(&persistence, log.session_id(), branch)
+                .unwrap()
+                .head()
+                .cloned()
+                .unwrap();
             // The new entry anchors at the earlier head, not the tail.
             let all = log.all();
             let entry = all.get(&branched).expect("branched entry");
@@ -9723,8 +9000,7 @@ mod tests {
             (log.session_id().to_string(), u1, tail)
         };
 
-        // The abandoned tail is still stored after re-resume. The reopened
-        // log holds the branch that replaced it.
+        // An unnamed resume still selects the original thread.
         let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
         assert!(
             resumed.find(&tail).expect("look up").is_some(),

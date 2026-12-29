@@ -101,8 +101,13 @@ fn user_threads_number_work_independently_even_when_interleaved() {
             &[&owned("start", Some("root"), ThreadKind::Sub, Some(1))],
         )
         .unwrap();
+    write.commit().unwrap();
+    let mut write = store.begin(SESSION, time()).unwrap();
     let fork = write.fork(main, 1).unwrap();
     write.append(fork, &[&plain("fork", Some("root"))]).unwrap();
+    write.commit().unwrap();
+    store.select_history(SESSION, main).unwrap();
+    let mut write = store.begin(SESSION, time()).unwrap();
     write
         .append(
             sub,
@@ -126,8 +131,8 @@ fn user_threads_number_work_independently_even_when_interleaved() {
         addresses,
         [(main, 1), (sub, 2), (fork, 1), (sub, 3), (main, 4)]
     );
-    // The writer's publication order and a standalone reader's projection
-    // both preserve each owner's order. Only the former crosses streams.
+    // The running writer sees only its own stream. A session read
+    // concatenates each owner once, regardless of commit order.
     assert_eq!(
         store
             .ordered_entries(key(SESSION).unwrap())
@@ -135,7 +140,7 @@ fn user_threads_number_work_independently_even_when_interleaved() {
             .into_iter()
             .map(|(_, _, entry)| entry.id)
             .collect::<Vec<_>>(),
-        ["root", "start", "fork", "result", "answer"].map(eid)
+        ["root", "start", "result", "answer"].map(eid)
     );
     assert_eq!(
         ids(&store, SESSION),
@@ -156,8 +161,8 @@ fn independent_writers_keep_local_clocks_and_read_complete_session_snapshots() {
     let b = right.fork(root, 1).unwrap();
     right.commit().unwrap();
 
-    // Both connections stay open. Only one saw the creation of b, and
-    // neither saw its sibling's first append when it loaded the timeline.
+    parent.select_history(SESSION, a).unwrap();
+    fork.select_history(SESSION, b).unwrap();
     let write = |store: &SqliteStore, main, name, child| {
         let mut tx = store.begin(SESSION, time()).unwrap();
         let first = tx.append(main, &[&plain(name, Some("root"))]).unwrap()[0].seq;
@@ -1147,28 +1152,38 @@ fn the_store_appends_where_its_writer_says_and_an_import_files_the_same() {
     let sub = write.start_run(1, main, 2).unwrap();
     let mut landed = write.append(sub, &[&entries[2]]).unwrap();
     landed.extend(write.append(main, &[&entries[3]]).unwrap());
-    let branch = write.fork(main, 2).unwrap();
-    landed.extend(write.append(branch, &[&entries[4]]).unwrap());
     landed.extend(write.append(main, &[&entries[5]]).unwrap());
-    let restart = write.fork(main, 1).unwrap();
-    landed.extend(write.append(restart, &[&entries[6]]).unwrap());
-    assert_eq!(
-        store
-            .threads(SESSION)
-            .unwrap()
-            .iter()
-            .map(|t| t.id)
-            .collect::<Vec<_>>(),
-        [main, sub, branch, restart]
-    );
-    // An appended entry leaves its thread's turn in the state it
-    // implies, and these are input a model has to answer. A meta
-    // entry says nothing of a turn.
     let working = Some(crate::TurnState::Working);
-    let turns: Vec<_> = landed.iter().map(|landed| landed.turn).collect();
-    assert_eq!(turns, [working, working, working, None, working]);
-    assert_eq!(seqs(landed), [3, 4, 5, 6, 7]);
-    assert_eq!(write.commit().unwrap().last_seq, 7);
+    assert_eq!(
+        landed.iter().map(|r| r.turn).collect::<Vec<_>>(),
+        [working, working, None]
+    );
+    assert_eq!(seqs(landed), [3, 4, 5]);
+    assert_eq!(write.commit().unwrap().last_seq, 5);
+    let mut write = store.begin(SESSION, time()).unwrap();
+    let branch = write.fork(main, 2).unwrap();
+    assert_eq!(
+        write.append(branch, &[&entries[4]]).unwrap()[0].turn,
+        working
+    );
+    write.commit().unwrap();
+    let mut write = store.begin(SESSION, time()).unwrap();
+    let restart = write.fork(main, 1).unwrap();
+    assert_eq!(
+        write.append(restart, &[&entries[6]]).unwrap()[0].turn,
+        working
+    );
+    write.commit().unwrap();
+    // Fork creation did not append to the runtime's sequence.
+    assert_eq!(
+        store.session_metadata(SESSION).unwrap().unwrap().last_seq,
+        5
+    );
+    let store = open(dir.path(), "p");
+    assert_eq!(
+        store.session_metadata(SESSION).unwrap().unwrap().last_seq,
+        7
+    );
     for thread in [main, sub, branch, restart] {
         assert_eq!(
             store.turn(SESSION, thread).unwrap(),
@@ -1179,13 +1194,13 @@ fn the_store_appends_where_its_writer_says_and_an_import_files_the_same() {
     let expected = vec![
         (main, AgentId::Main, None, 4, eid("u2")),
         (sub, AgentId::Sub(1), Some((main, 2)), 3, eid("s1")),
-        (branch, AgentId::Main, Some((main, 2)), 5, eid("b1")),
+        (branch, AgentId::Main, Some((main, 2)), 6, eid("b1")),
         (restart, AgentId::Main, Some((main, 1)), 7, eid("r1")),
     ];
     assert_eq!(threads(&store, SESSION), expected);
     assert_eq!(
         filed_under(&store, SESSION),
-        [main, main, sub, main, branch, main, restart]
+        [main, main, sub, main, main, branch, restart]
     );
     assert_eq!(
         ids(&store, SESSION),
@@ -1207,10 +1222,7 @@ fn the_store_appends_where_its_writer_says_and_an_import_files_the_same() {
     let reopened =
         SqliteStore::open_project_read_only(&dir.path().join("sessions.sqlite3"), "p").unwrap();
     assert_eq!(filed_in_store(&reopened, SESSION), imported);
-    // The metadata beside the original thread now precedes the fork.
-    let mut projected = expected;
-    projected[2].3 = 6;
-    assert_eq!(threads(&reopened, SESSION), projected);
+    assert_eq!(threads(&reopened, SESSION), expected);
     assert_eq!(
         check_database(&dir.path().join("sessions.sqlite3")).unwrap(),
         [""; 0]

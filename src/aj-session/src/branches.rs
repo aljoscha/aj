@@ -29,7 +29,47 @@ pub struct ThreadSummary {
     pub last_activity: DateTime<Utc>,
 }
 
+pub struct WriterInfo {
+    pub tag: Option<String>,
+    pub archived: bool,
+    pub clock: u64,
+    pub updated_at: DateTime<Utc>,
+    pub last_activity: DateTime<Utc>,
+}
+
 impl crate::ProjectSessions {
+    pub fn writer_info(
+        &self,
+        session: &str,
+        id: ThreadId,
+    ) -> Result<WriterInfo, crate::SessionError> {
+        Ok(self
+            .sqlite_reader()?
+            .ok_or_else(|| crate::SessionError::NotStored(session.into()))?
+            .writer_info(session, id)?)
+    }
+
+    pub fn first_user_thread(
+        &self,
+        session: &str,
+    ) -> Result<Option<ThreadId>, crate::SessionError> {
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.first_user_thread(session)?),
+            None => Ok(None),
+        }
+    }
+
+    pub fn has_user_thread(
+        &self,
+        session: &str,
+        thread: ThreadId,
+    ) -> Result<bool, crate::SessionError> {
+        match self.sqlite_reader()? {
+            Some(store) => Ok(store.has_user_thread(session, thread)?),
+            None => Ok(false),
+        }
+    }
+
     /// Stored user thread IDs in creation order, including archived and empty
     /// threads. One snapshot distinguishes an absent session (`None`, including
     /// drafts and legacy files) from a stored session missing its user thread

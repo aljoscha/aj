@@ -13417,9 +13417,9 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
         .unwrap()
         .id;
     harness.host.shutdown().await;
-    let mut reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
+    let reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
     assert_eq!(reopened.head(), Some(&original));
-    let reopened = reopened.bind_branch(fork.thread).unwrap();
+    let reopened = SessionLog::resume_branch(&harness.persistence, &session, fork.thread).unwrap();
     assert_eq!(reopened.head(), Some(&first));
     assert_eq!(reopened.all().parent_of(&first), Some(&new_head));
     let replayed = reopened
@@ -13655,10 +13655,9 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
 #[tokio::test]
 async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
     let (harness, session, historical, _original) = branch_restore_harness().await;
-    let handles = harness.host.local_handles(&session).await.unwrap();
     let source = branch_address(&harness.host, &session).await;
-    let unavailable = handles
-        .journal
+    let thread = SessionLog::fork_source(&harness.persistence, &session, source.thread)
+        .unwrap()
         .fork_branch(
             &historical,
             vec![
@@ -13677,13 +13676,12 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
             ],
             None,
         )
-        .await
         .unwrap();
-    let point = unavailable.lock().await.head().unwrap().clone();
+    let mut unavailable =
+        SessionLog::resume_branch(&harness.persistence, &session, thread).unwrap();
+    let point = unavailable.head().unwrap().clone();
     // A sibling entry is not a valid target, even if its parent is shared.
     let first = unavailable
-        .lock()
-        .await
         .find(&point)
         .unwrap()
         .unwrap()
@@ -13706,24 +13704,20 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
     }
     let source = ThreadAddress {
         session: session.clone(),
-        thread: unavailable.id().unwrap(),
+        thread,
     };
     unavailable
-        .record(|log| {
-            log.append(
-                AgentId::Main,
-                aj_session::LogEntryKind::ModelChange {
-                    provider: "openai".into(),
-                    model_id: "active".into(),
-                    context_window: 0,
-                },
-            )
-        })
-        .await
+        .append(
+            AgentId::Main,
+            aj_session::LogEntryKind::ModelChange {
+                provider: "openai".into(),
+                model_id: "active".into(),
+                context_window: 0,
+            },
+        )
         .unwrap();
-    let count = non_message_entries(
-        &SessionLog::resume_branch(&harness.persistence, &session, source.thread).unwrap(),
-    );
+    let count = non_message_entries(&unavailable);
+    drop(unavailable);
     let fork = fork_with_prompt(
         &harness.host,
         &source,
@@ -14184,8 +14178,7 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
             log.append(AgentId::Sub(1), entry).unwrap();
         }
     }
-    // A second thread forks off turn 20 and is written last but one, so its
-    // tip sits at the end of the log, far from the turns before it.
+    // The second thread inherits a short prefix ending at turn 20.
     let fork = log
         .fork_branch(
             &early_head,
@@ -14195,7 +14188,11 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
             None,
         )
         .unwrap();
-    let branch_tip = log.bind_branch(fork).unwrap().head().cloned().unwrap();
+    let branch_tip = SessionLog::resume_branch(&harness.persistence, log.session_id(), fork)
+        .unwrap()
+        .head()
+        .cloned()
+        .unwrap();
     log.append(
         AgentId::Main,
         aj_session::LogEntryKind::Message {
@@ -14537,11 +14534,10 @@ fn recovery_answers_only_unfinished_executions_and_is_idempotent() {
             assert_eq!(result.tool_name, "read");
             assert!(result.is_error);
         }
-        // Both the raw initial-resume path and the thread-bound path converge.
+        // Reopening the explicit thread converges with initial resume.
         let main = log.current_branch_id().unwrap();
-        aj_app::recovery::recover(&mut log.bind_branch(main).unwrap()).unwrap();
         drop(log);
-        let mut log = SessionLog::resume(&persistence, &id).unwrap();
+        let mut log = SessionLog::resume_branch(&persistence, &id, main).unwrap();
         aj_app::recovery::recover(&mut log).unwrap();
         assert_eq!(
             serde_json::to_value(persistence.read_entries(&id).unwrap()).unwrap(),

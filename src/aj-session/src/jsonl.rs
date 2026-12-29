@@ -998,7 +998,10 @@ mod tests {
         log.fork_branch(&shared, vec![change()], None).unwrap();
         let branches = source.branches(&id).unwrap();
         let at = branches[1].head.as_ref().unwrap();
-        log.fork_branch(at, vec![change()], None).unwrap();
+        SessionLog::fork_source(&source, &id, branches[1].id)
+            .unwrap()
+            .fork_branch(at, vec![change()], None)
+            .unwrap();
         drop(log);
         let _lock = SessionLock::try_acquire(&source, &id, "test")
             .unwrap()

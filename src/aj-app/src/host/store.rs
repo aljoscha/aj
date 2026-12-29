@@ -105,6 +105,7 @@ impl ColdSessions {
     /// cannot read the stored label: a read that failed says nothing about
     /// the label, and what the last enumeration or release recorded is the
     /// best answer left.
+    #[cfg(test)]
     pub(crate) fn label(&self, id: &str) -> Option<String> {
         self.cache().get(id).and_then(|row| row.tag.clone())
     }
@@ -113,6 +114,7 @@ impl ColdSessions {
     ///
     /// Touches no filesystem. What a materialization falls back to when it
     /// cannot read the stored bit, on the reasoning [`Self::label`] gives.
+    #[cfg(test)]
     pub(crate) fn archived(&self, id: &str) -> bool {
         self.cache().get(id).is_some_and(|row| row.archived)
     }

@@ -1147,7 +1147,9 @@ mod tests {
             guard.head().cloned().expect("active head")
         };
 
-        let abandoned = journal
+        let abandoned = log
+            .lock()
+            .await
             .fork_branch(
                 &common,
                 vec![
@@ -1167,16 +1169,18 @@ mod tests {
                 ],
                 None,
             )
-            .await
             .expect("independent sibling");
-        let abandoned_head = abandoned.lock().await.head().cloned().unwrap();
+        let session_id = log.lock().await.session_id().to_owned();
+        let abandoned =
+            aj_session::SessionLog::resume_branch(&persistence, &session_id, abandoned).unwrap();
+        let abandoned_head = abandoned.head().cloned().unwrap();
         assert_ne!(active_head, abandoned_head, "branches must diverge");
         assert_eq!(journal.lock().await.head(), Some(&active_head));
 
         let (active_ids, abandoned_ids) = {
             let guard = log.lock().await;
             assert_eq!(
-                guard.latest_leaf(AgentId::Main),
+                guard.all().latest_leaf(AgentId::Main),
                 Some(abandoned_head.clone()),
                 "the newest branch differs from the compaction target"
             );
@@ -1187,7 +1191,7 @@ mod tests {
                 .iter()
                 .map(|e| e.id.clone())
                 .collect();
-            let abandoned_ids: HashSet<String> = guard
+            let abandoned_ids: HashSet<String> = abandoned
                 .all()
                 .linearize(&abandoned_head, AgentId::Main)
                 .entries()

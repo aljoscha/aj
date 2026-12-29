@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn an_inherited_result_and_spawn_do_not_answer_a_new_call() {
-        let (_dir, mut log) = fresh_log();
+        let (dir, mut log) = fresh_log();
         let main = AgentId::Main;
         log.append(main, message_entry(user("first"))).unwrap();
         let request = || message_entry(assistant_tool_call("same", "agent"));
@@ -198,7 +198,12 @@ mod tests {
         let fork = log
             .fork_branch(&point, vec![message_entry(user("second")), request()], None)
             .unwrap();
-        let mut writer = log.bind_branch(fork).unwrap();
+        let mut writer = SessionLog::resume_branch(
+            &ProjectSessions::new(dir.path().join("sessions")),
+            log.session_id(),
+            fork,
+        )
+        .unwrap();
         let read = writer.branch(main).unwrap();
         let history = read.agent_branch(main).unwrap();
         assert_eq!(
