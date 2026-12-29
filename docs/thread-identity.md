@@ -69,3 +69,7 @@ conversation. Users can still group related conversations in a session.
 15. **Sub-agent numbers.** Each user thread allocates numbers independently,
     starting above the highest number in its inherited history. Siblings
     may reuse numbers. UUIDs identify the sub-agent threads.
+16. **Fork settings.** Start from the destination project's effective defaults,
+    apply the settings recorded through the selected point, then explicit
+    fork overrides. Never borrow later settings from the source. Both an
+    entry and a "before" target must belong to the source history.

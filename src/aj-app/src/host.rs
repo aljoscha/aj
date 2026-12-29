@@ -1791,41 +1791,24 @@ impl SessionHost {
         let store = self.store_for(&source.session)?;
         let origin = source.clone();
         let point = request.at;
-        let (mut log, at, snapshot, source_settings) = tokio::task::spawn_blocking(move || {
+        let (mut log, at, settings) = tokio::task::spawn_blocking(move || {
             let log = SessionLog::fork_source(&store, &origin.session, origin.thread)
                 .map_err(internal)?;
             let at = head::resolve_target(&log, &point)?;
-            let snapshot = log
+            let settings = log
                 .branch_read_at(&at)
                 .map_err(internal)?
                 .ok_or_else(|| HostError::Invalid("a fork needs a committed entry".into()))?
-                .read()
-                .map_err(internal)?;
-            // Older histories can omit settings. Reconstruct the source's
-            // fallback from storage rather than asking a running owner.
-            let source_settings = log
-                .branch_read(AgentId::Main)
                 .state_only()
                 .read()
                 .map_err(internal)?
                 .agent_branch(AgentId::Main)
-                .map(|t| t.settings())
+                .map(|thread| thread.settings())
                 .unwrap_or_default();
-            Ok::<_, HostError>((log, at, snapshot, source_settings))
+            Ok::<_, HostError>((log, at, settings))
         })
         .await
         .map_err(internal)??;
-        let settings = snapshot
-            .agent_branch(AgentId::Main)
-            .map(|thread| thread.settings())
-            .unwrap_or_default();
-        let run = head::prepare(
-            run,
-            &source_settings,
-            &self.inner.shared,
-            &Default::default(),
-        )
-        .await?;
         let prepared = head::prepare(run, &settings, &self.inner.shared, &request.changes).await?;
         let mut entries = head::entries(&request.changes, &prepared);
         let mut goal_to_resume = None;

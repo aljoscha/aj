@@ -1738,8 +1738,11 @@ The next inference validates that model/effort combination.
 
 Oracle settings are stored on the addressed branch and restored when the
 session is opened. A new or opened session starts from Oracle's effective
-configuration, then stored axes replace those defaults. Opening a branch restores recorded axes over
-the current runtime choices, just as for main. Unrecorded historical axes remain
+configuration, then stored axes replace those defaults. A fork restores only
+settings recorded through the fork point over the project's defaults, then
+applies explicit overrides. Neither model uses later source settings. The
+named entry must belong to the source history, even for a before request.
+Unrecorded historical axes remain
 unknown in session-info and branch metadata. Live selectors use `oracle_settings`
 from state frames, while armed branch selectors use only historical metadata.
 Each main turn captures its Oracle bundle at turn start. Edits during that turn

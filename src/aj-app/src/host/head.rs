@@ -108,41 +108,25 @@ pub(super) fn resolve_target(
     log: &aj_session::SessionLog,
     target: &ForkPoint,
 ) -> Result<String, HostError> {
-    let known = |id: &String| Ok::<_, HostError>(log.find(id).map_err(internal)?.is_some());
+    let (ForkPoint::Entry(id) | ForkPoint::Before(id)) = target;
+    let found = log
+        .find_on_path(id)
+        .map_err(internal)?
+        .ok_or_else(|| HostError::UnknownEntry(id.clone()))?;
     let entry = match target {
-        ForkPoint::Entry(entry) => Ok(entry.clone()),
-        // Each lookup is a point read of the store.
-        ForkPoint::Before(entry) => match log.find(entry).map_err(internal)? {
-            Some(found) => match found.parent_id {
-                Some(parent) if known(&parent)? => Ok(parent),
-                // The client named a real entry, so a parent id the session does
-                // not hold is a torn log rather than a bad request.
-                Some(parent) => Err(HostError::Internal(
-                    format!("entry {entry} names parent {parent}, which the log does not hold")
-                        .into(),
-                )),
-                None => Err(HostError::Invalid(format!(
-                    "entry {entry} starts the session, so there is nothing before it"
-                ))),
-            },
-            None => Err(HostError::UnknownEntry(entry.clone())),
-        },
-    }?;
-    let named = known(&entry)?;
+        ForkPoint::Entry(_) => id.clone(),
+        ForkPoint::Before(_) => found.parent_id.ok_or_else(|| {
+            HostError::Invalid(format!(
+                "entry {id} starts the session, so there is nothing before it"
+            ))
+        })?,
+    };
     log.validate_head(&entry).map_err(|err| match err {
-        aj_session::SessionError::InvalidHead(_) if named => {
-            // A before request names the child, not the rejected parent.
-            HostError::Invalid(match target {
-                ForkPoint::Entry(entry) => {
-                    format!("entry {entry} is not on the main thread and cannot be a head")
-                }
-                ForkPoint::Before(entry) => format!(
-                    "cannot fork before entry {entry}: its parent is not on the main thread"
-                ),
-            })
-        }
-        aj_session::SessionError::InvalidHead(_) => HostError::UnknownEntry(match target {
-            ForkPoint::Entry(id) | ForkPoint::Before(id) => id.clone(),
+        aj_session::SessionError::InvalidHead(_) => HostError::Invalid(match target {
+            ForkPoint::Entry(_) => format!("entry {id} cannot anchor a user thread"),
+            ForkPoint::Before(_) => {
+                format!("cannot fork before entry {id}: its parent cannot anchor a user thread")
+            }
         }),
         other => internal(other),
     })?;

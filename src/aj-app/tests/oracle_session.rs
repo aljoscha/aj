@@ -1075,7 +1075,7 @@ async fn unavailable_recorded_oracle_keeps_fallback_and_restores_request_speed()
 }
 
 #[tokio::test]
-async fn branch_model_restore_preserves_unrecorded_verbosity() {
+async fn fork_uses_configured_verbosity_when_the_fork_point_records_none() {
     let store = Store::new();
     let mut log = SessionLog::create(&store.persistence()).unwrap();
     log.set_system_prompt("Shared engineering instructions".into())
@@ -1128,8 +1128,8 @@ async fn branch_model_restore_preserves_unrecorded_verbosity() {
         let run = handles.run_config.lock().unwrap();
         assert_eq!(run.main.model_key.1, "main-b");
         assert_eq!(run.oracle.model_key.1, "oracle-b");
-        assert_eq!(run.main.stream_options.verbosity, Some(Verbosity::High));
-        assert_eq!(run.oracle.stream_options.verbosity, Some(Verbosity::Medium));
+        assert_eq!(run.main.stream_options.verbosity, Some(Verbosity::Low));
+        assert_eq!(run.oracle.stream_options.verbosity, Some(Verbosity::High));
     }
     let recorded = handles
         .journal

@@ -13653,7 +13653,7 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
 }
 
 #[tokio::test]
-async fn fork_with_unavailable_recorded_model_keeps_prepared_fallback() {
+async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
     let (harness, session, historical, _original) = branch_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     let source = branch_address(&harness.host, &session).await;
@@ -13680,6 +13680,47 @@ async fn fork_with_unavailable_recorded_model_keeps_prepared_fallback() {
         .await
         .unwrap();
     let point = unavailable.lock().await.head().unwrap().clone();
+    // A sibling entry is not a valid target, even if its parent is shared.
+    let first = unavailable
+        .lock()
+        .await
+        .find(&point)
+        .unwrap()
+        .unwrap()
+        .parent_id
+        .unwrap();
+    for at in [ForkPoint::Entry(point.clone()), ForkPoint::Before(first)] {
+        let request = ForkRequest {
+            at,
+            changes: Default::default(),
+            start: aj_wire::ForkStart::Prompt {
+                input: aj_wire::PromptInput::Text {
+                    text: "wrong source".into(),
+                },
+            },
+        };
+        assert!(matches!(
+            harness.host.fork(&source, request).await,
+            Err(HostError::UnknownEntry(_))
+        ));
+    }
+    let source = ThreadAddress {
+        session: session.clone(),
+        thread: unavailable.id().unwrap(),
+    };
+    unavailable
+        .record(|log| {
+            log.append(
+                AgentId::Main,
+                aj_session::LogEntryKind::ModelChange {
+                    provider: "openai".into(),
+                    model_id: "active".into(),
+                    context_window: 0,
+                },
+            )
+        })
+        .await
+        .unwrap();
     let count = non_message_entries(&*handles.log.lock().await);
     let fork = fork_with_prompt(
         &harness.host,
@@ -13693,8 +13734,8 @@ async fn fork_with_unavailable_recorded_model_keeps_prepared_fallback() {
     let run = handles.run_config.lock().unwrap().clone();
     assert_eq!(
         run.settings().model_id,
-        "active",
-        "unavailable recorded model keeps the prepared source bundle"
+        "historical",
+        "an unavailable model falls back to defaults, not a later change"
     );
     assert_eq!(run.settings().thinking, "high");
     assert_eq!(run.accounts.get("openai").as_deref(), Some("historical"));

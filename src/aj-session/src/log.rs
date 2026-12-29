@@ -4262,6 +4262,20 @@ impl SessionLog {
         Ok(turn)
     }
 
+    /// Look up the named entry on the source path before resolving a
+    /// "before" gesture. Its parent alone could be shared by two siblings.
+    pub fn find_on_path(&self, id: &EntryId) -> Result<Option<Found>, SessionError> {
+        let Some(found) = self.find(id)? else {
+            return Ok(None);
+        };
+        if let Some((thread, seq)) = found.at
+            && !self.threads.path(self.head_at()).holds(thread, seq)
+        {
+            return Ok(None);
+        }
+        Ok(Some(found))
+    }
+
     /// Validate a fork point without creating a branch or
     /// requiring a writable log. Preview and mutation share the same rules
     /// for which entries can anchor the main thread.
