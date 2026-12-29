@@ -4166,7 +4166,6 @@ async fn apply_command_action(
             } else if world.chat.borrow().active_view() != AgentId::Main {
                 shell.show_toast("Return to the main conversation to fork this thread.");
             } else if let Some((id, settings)) = world.client().last_reply() {
-                replace_editor_preserving_draft(&shell.view().editor, "");
                 *shell.view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
                     ForkPoint::Entry(id),
                     Some(settings),
@@ -21455,6 +21454,8 @@ mod tests {
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         let folded = main_notices(&world);
         arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
+        let editor = Rc::clone(&shell.borrow().view().editor);
+        editor.borrow_mut().set_text("edited draft");
 
         let mut theme_watch = inert_theme_watch();
         let mut prompt_history_rx: Option<UnboundedReceiver<Vec<String>>> = None;
@@ -21473,6 +21474,7 @@ mod tests {
         .expect("drive exits without a fatal error");
         assert!(matches!(exit, SessionExit::Quit), "EOF quit the loop");
 
+        assert_eq!(editor.borrow().text(), "edited draft");
         assert!(
             shell.borrow().view().branch_anchor.borrow().is_none(),
             "the typed Esc disarmed the thread",
@@ -23488,7 +23490,7 @@ mod tests {
             })
             .unwrap();
         apply_command(&mut world, &shell, CommandAction::ForkThread).await;
-        assert_eq!(editor.borrow().text(), "");
+        assert_eq!(editor.borrow().text(), "unfinished");
         assert_eq!(world.client().thread(), Some(source));
 
         // Another client can advance the source while the fork is a draft.
