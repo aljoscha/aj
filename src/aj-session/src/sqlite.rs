@@ -3192,12 +3192,11 @@ impl Write<'_> {
     /// thread of a session. It holds no entry yet.
     #[cfg(test)]
     pub(crate) fn root(&self) -> Result<ThreadId, SqliteError> {
-        self.root_in(&std::env::current_dir()?)
+        self.root_in(&std::env::current_dir()?, ThreadId::now_v7())
     }
 
-    pub(crate) fn root_in(&self, path: &Path) -> Result<ThreadId, SqliteError> {
+    pub(crate) fn root_in(&self, path: &Path, id: ThreadId) -> Result<ThreadId, SqliteError> {
         check_directory(path)?;
-        let id = ThreadId::now_v7();
         self.tx.execute(
             "INSERT INTO threads (id, ordinal, session, kind, last_seq, label, working_directory) VALUES (?3, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?1), ?1, 'main', 0, ?2, ?4)",
             params![self.session, self.initial_tag,id,path.as_os_str().as_bytes()],

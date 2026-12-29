@@ -1961,6 +1961,7 @@ impl Held {
 /// entries have no position.
 #[derive(Default)]
 struct Draft {
+    id: ThreadId,
     /// Runtime handles bind to this exact draft. Its first committed action
     /// publishes the thread ID once, even when setup writes through the log.
     binding: Arc<std::sync::OnceLock<ThreadId>>,
@@ -2835,7 +2836,10 @@ impl SessionLog {
         writer: StoreHandle,
         working_directory: PathBuf,
     ) -> Self {
-        let draft = writer.held().main.is_none().then(Draft::default);
+        let draft = writer.held().main.is_none().then(|| Draft {
+            id: ThreadId::now_v7(),
+            ..Default::default()
+        });
         Self {
             timeline: writer
                 .store
@@ -3462,7 +3466,7 @@ impl SessionLog {
         };
         let created = match draft {
             Some(draft) => {
-                let thread = write.root_in(&self.working_directory)?;
+                let thread = write.root_in(&self.working_directory, draft.id)?;
                 let entries: Vec<&LogEntry> = draft.entries.iter().map(Arc::as_ref).collect();
                 Some((thread, write.append(thread, &entries)?))
             }
@@ -4679,6 +4683,16 @@ impl SessionLog {
             .as_ref()
             .is_some_and(|draft| Arc::ptr_eq(&draft.binding, binding))
     }
+    /// Stable host key. A draft's ID becomes addressable only when its
+    /// first durable action commits.
+    pub fn runtime_id(&self) -> ThreadId {
+        self.draft
+            .as_ref()
+            .map(|d| d.id)
+            .or_else(|| self.current_branch_id())
+            .expect("draft or stored thread")
+    }
+
     pub fn current_branch_id(&self) -> Option<ThreadId> {
         self.held().main
     }

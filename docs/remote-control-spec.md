@@ -82,8 +82,9 @@ interface and the same commands.
   ends only that runtime's epoch. Siblings keep their runtimes and epochs.
   The next attach or command rebuilds the released thread from storage with
   a fresh epoch and a block that starts afresh. Only stored state survives.
-  The session owns the shared writer and advisory lock until its last runtime
-  ends. An opening attachment counts as use while its target is resolved.
+  Each runtime holds its own writer lock through cleanup. Opening or retiring
+  one thread does not block a sibling. An opening attachment counts as use
+  while its target is resolved.
   Attachment is the retention signal (section 8.2). An unsaved original-session
   draft cannot be reconstructed from storage and stays live for the host's
   lifetime. Shutdown drains commands already queued on every thread, then
