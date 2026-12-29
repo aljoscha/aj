@@ -32378,13 +32378,10 @@ mod tests {
         );
         let target = world.directory.focused_address().unwrap();
         let handles = world.host().thread_local_handles(&target).await.unwrap();
-        let snapshot = handles
-            .journal
-            .lock()
-            .await
-            .branch_read(AgentId::Main)
-            .read()
-            .unwrap();
+        // Observe the queue and transcript under the same lock. Delivery
+        // moves the prompt from one to the other in one commit.
+        let guard = handles.journal.lock().await;
+        let snapshot = guard.branch_read(AgentId::Main).read().unwrap();
         let recorded = serde_json::to_string(
             &snapshot
                 .agent_branch(AgentId::Main)
@@ -32397,6 +32394,7 @@ mod tests {
             .waiting(AgentId::Main)
             .input()
             .map(|(_, input)| input.text());
+        drop(guard);
         assert!(
             recorded.contains(prompt) || waiting.as_deref() == Some(prompt),
             "the fork accepted its first prompt durably"

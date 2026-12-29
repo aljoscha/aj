@@ -1,11 +1,9 @@
-//! Client cursors live for an epoch, not for the lifetime of the database.
-//! On open, concatenate each Main's sequence in creation order (parents
-//! precede forks). Thereafter append runs of consecutive commits from the
-//! same user thread. Inherited history never advances past a fork point.
-//! Mapping a range in either
-//! direction takes two binary searches, even for interleaved streams.
+//! Runtime cursors concatenate the immutable prefixes of a user thread's
+//! ancestors, then its own sequence. A child shares its owner's positions.
+//! Whole-session tools instead project every sequence in creation order.
 
 use super::{Connection, SqliteError, ThreadId, unsigned_column};
+use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -15,6 +13,7 @@ pub(crate) struct Timeline(Arc<RwLock<Layout>>);
 #[derive(Default)]
 struct Layout {
     loaded: HashSet<uuid::Uuid>,
+    selected: Option<(uuid::Uuid, ThreadId)>,
     owners: HashMap<ThreadId, ThreadId>,
     first: HashMap<ThreadId, u64>,
     streams: HashMap<ThreadId, Vec<Run>>,
@@ -64,7 +63,60 @@ pub(super) struct Changes {
     pub entries: Vec<(ThreadId, u64, u64)>,
 }
 
+/// Follow only parent links to find the frozen user prefixes. Descend
+/// from each prefix only through sub-agent edges, never through forks.
+/// A run can start later than its anchor, so use its first actual entry
+/// to decide whether it was already present at the cut.
+pub(super) const HISTORY: &str = "
+    WITH RECURSIVE path(id,parent,forked_at,upto) AS (
+        SELECT id,parent,forked_at,clock FROM threads
+         WHERE id=?2 AND session=?1 AND kind='main' AND NOT history_only
+        UNION
+        SELECT t.id,t.parent,t.forked_at,p.forked_at
+          FROM path p JOIN threads t ON t.id=p.parent
+         WHERE t.session=?1 AND t.kind='main'
+    ), history(id,upto) AS (
+        SELECT id,upto FROM path
+        UNION ALL
+        SELECT t.id,h.upto FROM history h
+          JOIN threads t INDEXED BY threads_runs ON t.parent=h.id
+         WHERE t.kind='sub' AND t.session=?1 AND t.forked_at<=h.upto
+           AND EXISTS(SELECT 1 FROM entries WHERE thread=t.id AND seq<=h.upto)
+    )";
+
 impl Timeline {
+    pub(crate) fn selected(&self, session: uuid::Uuid) -> Option<ThreadId> {
+        self.0
+            .read()
+            .unwrap()
+            .selected
+            .filter(|(s, _)| *s == session)
+            .map(|(_, thread)| thread)
+    }
+
+    pub(super) fn select(
+        &self,
+        db: &Connection,
+        session: uuid::Uuid,
+        thread: ThreadId,
+    ) -> Result<(), SqliteError> {
+        let mut layout = Layout {
+            selected: Some((session, thread)),
+            ..Default::default()
+        };
+        let mut stmt = db.prepare_cached(&format!(
+            "{HISTORY}
+            SELECT t.id,t.kind,t.parent,CASE WHEN t.kind='main' THEN h.upto ELSE 0 END,
+                   CASE WHEN t.kind='sub' THEN
+                     (SELECT seq FROM entries WHERE thread=t.id ORDER BY seq LIMIT 1)
+                   END
+              FROM history h CROSS JOIN threads t ON t.id=h.id ORDER BY t.ordinal"
+        ))?;
+        Self::project(&mut layout, session, stmt.query(params![session, thread])?)?;
+        *self.0.write().unwrap() = layout;
+        Ok(())
+    }
+
     pub(super) fn load(&self, db: &Connection, session: uuid::Uuid) -> Result<(), SqliteError> {
         if self.0.read().unwrap().loaded.contains(&session) {
             return Ok(());
@@ -76,11 +128,18 @@ impl Timeline {
                     END
              FROM threads WHERE session=?1 ORDER BY ordinal",
         )?;
-        let mut rows = stmt.query([session])?;
         let mut layout = self.0.write().unwrap();
         if layout.loaded.contains(&session) {
             return Ok(());
         }
+        Self::project(&mut layout, session, stmt.query([session])?)
+    }
+
+    fn project(
+        layout: &mut Layout,
+        session: uuid::Uuid,
+        mut rows: rusqlite::Rows<'_>,
+    ) -> Result<(), SqliteError> {
         let mut cursor = 0;
         while let Some(row) = rows.next()? {
             let id: ThreadId = row.get(0)?;

@@ -13721,7 +13721,9 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
         })
         .await
         .unwrap();
-    let count = non_message_entries(&*handles.log.lock().await);
+    let count = non_message_entries(
+        &SessionLog::resume_branch(&harness.persistence, &session, source.thread).unwrap(),
+    );
     let fork = fork_with_prompt(
         &harness.host,
         &source,

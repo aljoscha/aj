@@ -3189,15 +3189,6 @@ impl SessionHost {
             let ids = aj_agent::SubAgentIds::new(log.max_agent_id().unwrap_or_default());
             let log = Arc::new(TokioMutex::new(log));
             let journal = aj_session::Journal::new(Arc::clone(&log));
-            let guard = claimed.clone();
-            let handle = tokio::runtime::Handle::current();
-            let journal = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                handle.block_on(journal.branch(thread))
-            })
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
             let mut run = run_config;
             run.tasks_dir = Some(persistence.tasks_dir());
             let guard = claimed.clone();
@@ -4534,7 +4525,10 @@ mod tests {
             .await
             .unwrap();
         assert!(journal.is_closed());
-        assert!(fork.is_closed());
+        assert!(
+            !fork.is_closed(),
+            "deletion does not close an independent writer"
+        );
         while !matches!(attached.recv().await.unwrap(), Frame::Reset { .. }) {}
         assert!(!host.inner.shared.fanout.attached(&session));
         assert!(matches!(

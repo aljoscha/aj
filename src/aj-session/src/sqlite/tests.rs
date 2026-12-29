@@ -2055,6 +2055,7 @@ fn released_migrations_keep_their_fingerprints() {
         ("013-session-uuid", 648966443),
         ("014-binary-identities", 115470263),
         ("015-thread-directory", 2008694803),
+        ("016-sub-agent-edges", 1776263465),
     ];
     let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
         .map(|applied| {
@@ -2124,4 +2125,79 @@ fn a_database_this_build_cannot_read_is_refused_untouched() {
         .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
         .unwrap();
     assert_eq!(tables, 1, "nothing was added to it");
+}
+
+#[test]
+fn selected_cursors_ignore_siblings_and_future_ancestor_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), "p");
+    let root = create(&mut store, &plain("root", None));
+    let mut tx = store.begin(SESSION, time()).unwrap();
+    let child = tx.start_run(1, root, 1).unwrap();
+    tx.append(
+        child,
+        &[&owned("child", Some("root"), ThreadKind::Sub, Some(1))],
+    )
+    .unwrap();
+    tx.append(root, &[&plain("anchor", Some("root"))]).unwrap();
+    let sibling = tx.fork(root, 1).unwrap();
+    tx.append(sibling, &[&plain("sibling", Some("root"))])
+        .unwrap();
+    let fork = tx.fork(root, 3).unwrap();
+    tx.append(fork, &[&plain("fork", Some("anchor"))]).unwrap();
+    tx.commit().unwrap();
+    let selected = open(dir.path(), "p");
+    let check = |reader: &SqliteStore| {
+        let _snapshot = reader.snapshot().unwrap();
+        reader.select_history(SESSION, fork).unwrap();
+        assert_eq!(
+            reader.session_metadata(SESSION).unwrap().unwrap().last_seq,
+            4
+        );
+        let rows = reader.threads(SESSION).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|t| (t.id, t.last_seq, t.last_entry_id.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (root, 3, eid("anchor")),
+                (child, 2, eid("child")),
+                (fork, 4, eid("fork"))
+            ]
+        );
+        assert_eq!(
+            reader.locate(SESSION, &eid("fork")).unwrap().unwrap().seq,
+            4
+        );
+        for name in ["sibling", "late", "tail"] {
+            assert!(reader.locate(SESSION, &eid(name)).unwrap().is_none());
+        }
+    };
+    check(&selected);
+    append(
+        &store,
+        child,
+        &[&owned("late", Some("child"), ThreadKind::Sub, Some(1))],
+    )
+    .unwrap();
+    append(&store, root, &[&plain("tail", Some("anchor"))]).unwrap();
+    check(&open(dir.path(), "p"));
+    assert_eq!(
+        selected.export_interchange(SESSION).unwrap().entries.len(),
+        7
+    );
+    assert_eq!(
+        append(&selected, fork, &[&plain("next", Some("fork"))]).unwrap()[0].seq,
+        5
+    );
+}
+
+#[test]
+fn scoped_reads_follow_sub_agent_edges_without_scanning_sibling_forks() {
+    let store = SqliteStore::in_memory("p").unwrap();
+    for sql in [&*HISTORY_TIPS, &*HISTORY_ENTRIES, &point_query("entry")] {
+        let steps = plan(&store, sql);
+        assert!(steps.contains("threads_runs (parent=?)"), "{steps}");
+        assert!(!steps.contains("threads_session"), "{steps}");
+    }
 }

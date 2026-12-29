@@ -157,12 +157,16 @@ address. A thread with no entries has a zero tip, even if it has a parent.
 The index and fork anchors use these native sequences, not wire cursors.
 The session directory derives activity from the threads.
 
-Each writer projects stored streams into an epoch-local timeline for its readers.
-On open, it reads streams in Main creation order. It then projects new
-commits in arrival order. Inherited transcripts stop at the fork point. A new
-epoch may interleave the same streams differently. No export or reader
-can rely on the relative order of independent forks. Export keeps parents
-before children and translates anchors to file positions. Entry IDs are unique across the store.
+An addressed thread's timeline contains the frozen ancestor prefixes and
+the thread's own growing sequence. Opening it does not load sibling history
+or pending work. Schema 016 indexes sub-agent edges for this lookup. Each
+journal publishes only its own writer's commits. All subscribers receive
+the same entries and announcements.
+
+A session export reads a separate snapshot of all threads. No export or
+reader can rely on the relative order of independent forks. Export keeps
+parents before children and translates anchors to file positions. Entry
+IDs are unique across the store.
 
 Schema 008 moves task allocation to the owning Main and records commands
 on their originating threads. Migration seeds existing Main threads from

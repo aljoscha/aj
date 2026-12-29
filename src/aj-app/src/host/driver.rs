@@ -274,14 +274,6 @@ impl Driver {
         match committed {
             Committed::Entries(entries, at) => self.on_entries(entries, at),
             Committed::Event { event } => self.on_event(event),
-            Committed::ThreadEvent {
-                branch: thread,
-                event,
-            } => {
-                if self.session.thread() == Some(thread) {
-                    self.on_event(event);
-                }
-            }
         }
     }
 

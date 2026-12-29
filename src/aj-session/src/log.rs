@@ -2723,6 +2723,9 @@ impl ThreadRead {
         let not_stored = || SessionError::NotStored(session_id.to_owned());
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
         let _snapshot = store.snapshot()?;
+        if let Some(id) = branch {
+            store.select_history(session_id, id)?;
+        }
         let metadata = store.session_metadata(session_id)?.ok_or_else(not_stored)?;
         let threads = crate::threads::Threads::stored(store.threads(session_id)?, &store.timeline)?;
         let first = store.entries_at(session_id, &[1])?.pop();
@@ -2769,12 +2772,19 @@ impl ThreadRead {
     /// This read of the main agent's branch, widened to the whole
     /// session: every stored entry, then the entries of the draft the
     /// main agent is on. For the tree, the totals and an export.
-    pub fn whole(self) -> Self {
-        Self {
-            scope: Scope::Whole,
-            plan: None,
-            ..self
+    pub fn whole(mut self) -> Self {
+        // Only a session-wide cursor can bound a session export. Widening
+        // a scoped read requires a fresh snapshot in its own order.
+        if crate::sqlite::canonical_uuid(&self.session_id)
+            .and_then(|session| self.timeline.selected(session))
+            .is_some()
+        {
+            self.timeline = Default::default();
+            self.count = u64::MAX;
         }
+        self.scope = Scope::Whole;
+        self.plan = None;
+        self
     }
 
     /// The session's aggregate facts, from this read widened to the whole
@@ -2784,12 +2794,13 @@ impl ThreadRead {
     /// a connection of its own.
     pub fn stats(self) -> Result<crate::SessionStats, SessionError> {
         let (database, project) = (self.database.clone(), self.project_id.clone());
-        let store = match self.stored {
-            true => Some(self.store()?),
+        let read = self.whole();
+        let store = match read.stored {
+            true => Some(read.store()?),
             false => None,
         };
-        let session = self.session_id.clone();
-        let whole = self.whole().read_on(store.as_ref())?;
+        let session = read.session_id.clone();
+        let whole = read.read_on(store.as_ref())?;
         // A size that cannot be read leaves the facts without one.
         let size = store.and_then(|store| store.entry_bytes(&session).ok());
         Ok(crate::SessionStats::over(&whole, database, project, size))
@@ -2931,9 +2942,7 @@ impl SessionLog {
         Self::resume_selected(persistence, session_id, None, true)
     }
 
-    /// Open the shared writer on one explicit user thread, settling only that
-    /// thread. Unselected siblings retain their stored turn state. The caller
-    /// holds the session writer lock.
+    /// Open one user thread and its history under its writer lock.
     pub fn resume_branch(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
@@ -2951,6 +2960,18 @@ impl SessionLog {
         Self::resume_selected(persistence, session_id, Some(thread), false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reopen_thread(&self, id: ThreadId) -> Result<Self, SessionError> {
+        let mut store = crate::ProjectSessions::for_project(
+            self.path.clone(),
+            self.path.parent().unwrap().to_owned(),
+            self.project_id.clone(),
+        )
+        .with_working_directory(self.working_directory.clone());
+        store.foreign = self.foreign;
+        Self::resume_branch(&store, &self.session_id, id)
+    }
+
     fn resume_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
@@ -2964,6 +2985,9 @@ impl SessionLog {
         // A sibling may commit independently. Keep the timeline, tips and
         // pending rows at one snapshot, then release it before any repair.
         let snapshot = store.snapshot()?;
+        if let Some(id) = requested {
+            store.select_history(session_id, id)?;
+        }
         let metadata = store
             .session_metadata(session_id)?
             .ok_or_else(|| SessionError::NotStored(session_id.into()))?;
@@ -4834,6 +4858,7 @@ impl SessionLog {
 
     /// Bind to an existing main thread. Recovery is performed once per
     /// thread per host, never when another client opens the same branch.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bind_branch(&mut self, id: ThreadId) -> Result<ThreadLog<'_>, SessionError> {
         self.branch_index(id)?;
         let writer = self.store.lock().expect("SQLite mutex poisoned");
@@ -5006,34 +5031,6 @@ impl SessionLog {
 }
 
 impl<L: std::ops::Deref<Target = SessionLog>> ThreadAccess<L> {
-    /// The entries of a committed batch visible on this branch. Filtering
-    /// uses the shared thread index, never a transcript read.
-    pub fn visible_entries(&self, entries: &Entries) -> Entries {
-        let head = self
-            .id
-            .and_then(|id| {
-                let index = self.log.threads.thread_of(id)?;
-                Some((index, self.log.threads.get(index)?.tip))
-            })
-            .or_else(|| {
-                if self.id.is_none() {
-                    self.log.head_at()
-                } else {
-                    None
-                }
-            });
-        let path = self.log.threads.path(head);
-        let kept = entries
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let index = self.log.threads.thread_of(entry.thread)?;
-                (entry.entry.thread == ThreadKind::Meta || path.holds(index, entry.seq))
-                    .then(|| (entry.seq, index, Arc::clone(&entry.entry)))
-            })
-            .collect();
-        entries_of(&self.log.threads, kept)
-    }
     pub fn is_durable(&self) -> bool {
         self.log.is_durable()
     }
@@ -5913,7 +5910,7 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let resumed = shared.lock().await;
+        let resumed = SessionLog::resume(&persistence, &id).unwrap();
         let mut expected = expected;
         expected[3].2.push(b3);
         expected[1].2.push(s3);

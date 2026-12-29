@@ -969,8 +969,7 @@ mod tests {
                             )
                         })
                     }
-                    aj_session::Committed::Event { .. }
-                    | aj_session::Committed::ThreadEvent { .. } => false,
+                    aj_session::Committed::Event { .. } => false,
                 });
                 assert_eq!(failures.count(), 1);
                 assert!(!items.iter().any(|item| matches!(
@@ -1384,7 +1383,7 @@ mod tests {
                             .map(|_| true),
                     );
                 }
-                Committed::Event { event, .. } | Committed::ThreadEvent { event, .. } => {
+                Committed::Event { event, .. } => {
                     if matches!(event, AgentEvent::CompactionEnd { .. }) {
                         published.push(false);
                     }

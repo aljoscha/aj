@@ -1,12 +1,9 @@
-//! Branch-bound handles to a session's shared writer: its entries, pending
-//! inputs, task records, turn state and labels. Runtime ownership never
-//! follows a client's selection.
+//! One journal per user thread, shared with its sub-agents.
 //!
 //! A write of the log goes through [`JournalGuard::record`], under the log
 //! lock: it appends, then sends the entries it committed to the journal's
 //! [`Journal::stream`], still under that lock. The stream's order is
-//! therefore the order of commits. Each branch subscriber is given the
-//! entries its branch displays, with their epoch-local cursors and threads.
+//! therefore the order of commits. Every subscriber receives the same stream.
 //!
 //! Two kinds of write do not take the log lock, because their callers
 //! cannot wait for whoever holds it. A task record
@@ -81,36 +78,23 @@ pub enum Committed {
     /// Something announced and not stored. It names no entry: what an
     /// entry shows, a client shows from the entry.
     Event { event: AgentEvent },
-    /// An announcement from a permanently bound branch runtime.
-    ThreadEvent { branch: ThreadId, event: AgentEvent },
 }
 
-/// A permanently bound runtime store over the session's one writer.
-/// Clones share both ownership identity and the session's commit stream.
+/// A journal never changes its owning thread. A draft receives its ID on
+/// the first durable action.
 #[derive(Clone)]
 pub struct Journal {
     inner: Arc<JournalInner>,
-    binding: Arc<Binding>,
-}
-
-struct Binding {
-    /// Empty only until an initial draft's first durable action creates its
-    /// thread. It is set once, never changed by navigation or a sibling write.
-    id: Arc<std::sync::OnceLock<ThreadId>>,
-    forwarding: StdMutex<Option<SubscriptionHandle>>,
 }
 
 struct JournalInner {
+    id: Arc<std::sync::OnceLock<ThreadId>>,
+    forwarding: StdMutex<Option<SubscriptionHandle>>,
     timeline: crate::sqlite::Timeline,
     log: Arc<TokioMutex<SessionLog>>,
-    stream: StdMutex<Vec<Subscription>>,
+    stream: StdMutex<Vec<UnboundedSender<Committed>>>,
     writer: crate::log::SharedStore,
     held: crate::log::SharedHeld,
-}
-
-struct Subscription {
-    branch: Arc<std::sync::OnceLock<ThreadId>>,
-    sink: UnboundedSender<Committed>,
 }
 
 pub struct JournalGuard<'a> {
@@ -123,11 +107,6 @@ impl Journal {
         let (writer, held, binding, timeline) = {
             let mut log = log.try_lock().expect("a new journal's log is not held");
             log.take_committed();
-            let id = log.current_branch_id();
-            if let Some(id) = id {
-                log.bind_branch(id)
-                    .expect("the current branch is already open");
-            }
             (
                 log.share_writer(),
                 log.share_held(),
@@ -142,8 +121,6 @@ impl Journal {
                 stream: StdMutex::new(Vec::new()),
                 writer,
                 held,
-            }),
-            binding: Arc::new(Binding {
                 id: binding,
                 forwarding: StdMutex::new(None),
             }),
@@ -159,85 +136,66 @@ impl Journal {
 
     /// The owning Main thread, absent only before an initial draft is saved.
     pub fn id(&self) -> Option<ThreadId> {
-        self.binding.id.get().copied()
+        self.inner.id.get().copied()
     }
 
+    /// Fixtures open siblings with independent journals, just like the host.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn branch(&self, id: ThreadId) -> Result<Self, SessionError> {
-        self.inner.log.lock().await.bind_branch(id)?;
-        Ok(Self {
-            inner: Arc::clone(&self.inner),
-            binding: Arc::new(Binding {
-                id: Arc::new(std::sync::OnceLock::from(id)),
-                forwarding: StdMutex::new(None),
-            }),
-        })
+        if self.id() == Some(id) {
+            return Ok(self.clone());
+        }
+        let log = self.inner.log.lock().await.reopen_thread(id)?;
+        Ok(Self::new(Arc::new(TokioMutex::new(log))))
     }
 
-    /// Fork and its first durable action commit together. A fork at a tip is
-    /// still a new owner, not an alias for the source runtime.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn fork_branch(
         &self,
         at: &crate::EntryId,
         entries: Vec<LogEntryKind>,
         input: Option<aj_agent::queue::Waiting>,
     ) -> Result<Self, SessionError> {
-        let mut log = self.inner.log.lock().await;
-        let result = log.fork_branch(at, entries, input);
-        self.publish(&mut log);
-        let id = result?;
-        // Creation installed the new thread and ownership caches in the same
-        // critical section. Returning its binding cannot fail after acceptance.
-        Ok(Self {
-            inner: Arc::clone(&self.inner),
-            binding: Arc::new(Binding {
-                id: Arc::new(std::sync::OnceLock::from(id)),
-                forwarding: StdMutex::new(None),
-            }),
-        })
+        let id = {
+            let mut log = self.inner.log.lock().await;
+            let id = log.fork_branch(at, entries, input)?;
+            log.take_committed();
+            id
+        };
+        self.branch(id).await
     }
 
     pub fn store(&self) -> Arc<dyn SessionStore> {
         Arc::new(self.clone())
     }
 
-    /// Keep this branch's bus subscribed for this binding's lifetime.
+    /// The listener must not keep its own journal alive.
     pub fn forward(&self, bus: &EventSubscriptions) {
-        // The listener must not retain its own subscription through Binding.
         let inner = Arc::downgrade(&self.inner);
-        let binding = Arc::downgrade(&self.binding);
         let listener = bus.subscribe(listener_from_sync(move |event| {
-            if let (Some(inner), Some(binding)) = (inner.upgrade(), binding.upgrade()) {
-                Journal { inner, binding }.announce(event.clone());
+            if let Some(inner) = inner.upgrade() {
+                Journal { inner }.announce(event.clone());
             }
         }));
         *self
-            .binding
+            .inner
             .forwarding
             .lock()
             .expect("journal subscription mutex poisoned") = Some(listener);
     }
 
     pub fn announce(&self, event: AgentEvent) {
-        self.send(match self.id() {
-            Some(branch) => Committed::ThreadEvent { branch, event },
-            None => Committed::Event { event },
-        });
+        self.send(Committed::Event { event });
     }
 
-    /// Subscribe to this branch's commits and announcements in publication
-    /// order. Commits contain only entries visible on this branch, retaining
-    /// their epoch-local cursor positions. Sibling announcements are not delivered.
-    /// Opening another branch never steals an existing receiver.
+    /// Subscribe to this writer's commits and announcements in publication order.
     pub fn subscribe(&self) -> UnboundedReceiver<Committed> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.inner
             .stream
             .lock()
             .expect("journal stream mutex poisoned")
-            .push(Subscription {
-                branch: Arc::clone(&self.binding.id),
-                sink: tx,
-            });
+            .push(tx);
         rx
     }
 
@@ -245,10 +203,7 @@ impl Journal {
         self.subscribe()
     }
 
-    /// Close the whole session for writing before releasing its host lock.
-    /// Ending or hiding one branch must not call this. This takes the writer
-    /// lock, not the log lock, and neither stores a turn end nor closes readers
-    /// or announcement streams. Later writes through any sibling are refused.
+    /// Seal this writer before releasing its lock. Reads remain available.
     pub fn close(&self) {
         self.writer().close();
     }
@@ -392,45 +347,16 @@ impl Journal {
     }
     fn publish(&self, log: &mut SessionLog) {
         if let Some((committed, at)) = log.take_committed() {
-            let mut subscriptions = self
-                .inner
-                .stream
-                .lock()
-                .expect("journal stream mutex poisoned");
-            subscriptions.retain(|subscription| {
-                if subscription.sink.is_closed() {
-                    return false;
-                }
-                let view = crate::log::ThreadAccess {
-                    log: &*log,
-                    id: subscription.branch.get().copied(),
-                };
-                let visible = view.visible_entries(&committed);
-                visible.entries.is_empty()
-                    || subscription
-                        .sink
-                        .send(Committed::Entries(visible, at))
-                        .is_ok()
-            });
+            self.send(Committed::Entries(committed, at));
         }
     }
+
     fn send(&self, item: Committed) {
-        let mut subscriptions = self
-            .inner
+        self.inner
             .stream
             .lock()
-            .expect("journal stream mutex poisoned");
-        subscriptions.retain(|subscription| {
-            if subscription.sink.is_closed() {
-                return false;
-            }
-            let matches = match &item {
-                Committed::ThreadEvent { branch, .. } => subscription.branch.get() == Some(branch),
-                Committed::Event { .. } => Arc::ptr_eq(&subscription.branch, &self.binding.id),
-                Committed::Entries(..) => unreachable!("commits are filtered under the log lock"),
-            };
-            !matches || subscription.sink.send(item.clone()).is_ok()
-        });
+            .expect("journal stream mutex poisoned")
+            .retain(|sink| !sink.is_closed() && sink.send(item.clone()).is_ok());
     }
 }
 
@@ -459,7 +385,7 @@ impl JournalGuard<'_> {
         write: impl FnOnce(&mut crate::log::ThreadLog<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         self.journal.writer().ensure_writable()?;
-        if self.journal.id().is_none() && !self.log.owns_draft_binding(&self.journal.binding.id) {
+        if self.journal.id().is_none() && !self.log.owns_draft_binding(&self.journal.inner.id) {
             return Err(
                 SessionError::InvalidAppend("the initial draft was abandoned".into()).into(),
             );
@@ -470,9 +396,6 @@ impl JournalGuard<'_> {
         });
         self.journal.publish(&mut self.log);
         result
-    }
-    pub fn visible_entries(&self, entries: &Entries) -> Entries {
-        self.view().visible_entries(entries)
     }
     pub fn id(&self) -> Option<ThreadId> {
         self.journal.id()
@@ -860,8 +783,8 @@ mod tests {
             fork.id(),
             "forking at the tip creates a new owner"
         );
-        let mut stream = journal.stream();
-        let mut fork_stream = fork.stream();
+        let stream = journal.stream();
+        let fork_stream = fork.stream();
         let original_message = user_msg("only original");
         let fork_message = user_msg("only fork");
         let (a, b) = tokio::join!(
@@ -870,30 +793,19 @@ mod tests {
         );
         let a = a.unwrap();
         let b = b.unwrap();
-        assert_ne!(a, b);
-        let published = [
-            stream.recv().await.unwrap(),
-            fork_stream.recv().await.unwrap(),
-        ];
-        for (expected, item) in [a, b].into_iter().zip(published) {
-            let Committed::Entries(entries, _) = item else {
+        for (mut stream, expected, thread) in
+            [(stream, a, original.id()), (fork_stream, b, fork.id())]
+        {
+            let Committed::Entries(entries, _) = stream.recv().await.unwrap() else {
                 panic!("stored entries")
             };
-            let original_visible = original.lock().await.visible_entries(&entries);
-            let fork_visible = fork.lock().await.visible_entries(&entries);
-            assert_eq!(
-                original_visible.entries.len() + fork_visible.entries.len(),
-                entries.entries.len()
-            );
-            for visible in original_visible.entries {
-                assert_eq!(visible.thread, original_id);
-            }
-            for visible in fork_visible.entries {
-                assert_eq!(Some(visible.thread), fork.id());
-            }
             assert_eq!(entries.last_seq(), Some(expected));
+            assert!(entries.entries.iter().all(|e| Some(e.thread) == thread));
+            assert!(stream.try_recv().is_err());
         }
-        assert_eq!(log.lock().await.last_seq(), a.max(b));
+        assert_eq!(log.lock().await.last_seq(), a);
+        fork.set_turn(AgentId::Main, crate::TurnState::Working)
+            .unwrap();
         original
             .set_turn(AgentId::Main, crate::TurnState::Stopped)
             .unwrap();
@@ -1027,22 +939,7 @@ mod tests {
         let Committed::Entries(entries, _) = stream.recv().await.unwrap() else {
             panic!("child conclusion is committed");
         };
-        assert!(
-            !original
-                .lock()
-                .await
-                .visible_entries(&entries)
-                .entries
-                .is_empty()
-        );
-        assert!(
-            fork.lock()
-                .await
-                .visible_entries(&entries)
-                .entries
-                .is_empty(),
-            "the fork never receives the late child conclusion"
-        );
+        assert!(!entries.entries.is_empty());
     }
 
     #[tokio::test]
@@ -1226,17 +1123,14 @@ mod tests {
             text: "notice".into(),
         };
         original.announce(notice());
-        assert!(
-            matches!(a.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == original.id())
-        );
-        assert!(
-            matches!(another_a.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == original.id())
-        );
+        assert!(matches!(a.try_recv().unwrap(), Committed::Event { .. }));
+        assert!(matches!(
+            another_a.try_recv().unwrap(),
+            Committed::Event { .. }
+        ));
         assert!(b.try_recv().is_err());
         fork.announce(notice());
-        assert!(
-            matches!(b.try_recv().unwrap(), Committed::ThreadEvent { branch, .. } if Some(branch) == fork.id())
-        );
+        assert!(matches!(b.try_recv().unwrap(), Committed::Event { .. }));
         assert!(a.try_recv().is_err());
         assert!(another_a.try_recv().is_err());
         let seq = fork
@@ -2094,9 +1988,7 @@ mod tests {
                     let entries = entries.entries.into_iter();
                     out.extend(entries.map(|placed| Sent::Entry(placed.seq, placed.entry)));
                 }
-                Committed::Event { event, .. } | Committed::ThreadEvent { event, .. } => {
-                    out.push(Sent::Event(event))
-                }
+                Committed::Event { event, .. } => out.push(Sent::Event(event)),
             }
         }
         out
@@ -2133,7 +2025,7 @@ mod tests {
                     let ids = ids.collect();
                     (entries.entries.iter().map(|e| e.seq).collect(), ids)
                 }
-                Committed::Event { .. } | Committed::ThreadEvent { .. } => (Vec::new(), Vec::new()),
+                Committed::Event { .. } => (Vec::new(), Vec::new()),
             });
         }
         out
@@ -2693,7 +2585,7 @@ mod tests {
                 Committed::Entries(entries, _) => {
                     ("entries", entries.entries.iter().map(|e| e.seq).collect())
                 }
-                Committed::Event { .. } | Committed::ThreadEvent { .. } => ("event", Vec::new()),
+                Committed::Event { .. } => ("event", Vec::new()),
             });
         }
         assert_eq!(entry.seq, 3);

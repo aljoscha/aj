@@ -716,14 +716,12 @@ pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Fra
             start: None,
             entries: entries.sent(),
         },
-        Committed::Event { event } | Committed::ThreadEvent { event, .. } => {
-            aj_wire::Frame::Event {
-                thread: None,
-                session: session.to_string(),
-                epoch: epoch.to_string(),
-                event: event.into(),
-            }
-        }
+        Committed::Event { event } => aj_wire::Frame::Event {
+            thread: None,
+            session: session.to_string(),
+            epoch: epoch.to_string(),
+            event: event.into(),
+        },
     }
 }
 

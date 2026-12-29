@@ -14,7 +14,7 @@
 //! append's transaction files it (see [`place`]), assigns its seq and
 //! answers where it landed. An import files a whole session by the same rule.
 //!
-//! One host writes a session at a time, which the session lock enforces. The
+//! One host writes a user thread at a time, which its lock enforces. The
 //! store does not acquire that lock, repair history, or decide when a session
 //! becomes durable. Callers own those policies.
 //!
@@ -72,7 +72,7 @@ static STATE: LazyLock<String> =
 // Recurse for legacy nested runs, never into another Main.
 fn point_query(column: &str) -> String {
     format!("WITH RECURSIVE owned(id) AS (
-        SELECT ?1 UNION ALL SELECT t.id FROM threads t JOIN owned o ON t.parent=o.id WHERE t.kind='sub'
+        SELECT ?1 UNION ALL SELECT t.id FROM owned o JOIN threads t INDEXED BY threads_runs ON t.parent=o.id WHERE t.kind='sub'
     ) SELECT {column} FROM entries WHERE thread IN owned AND seq=?2")
 }
 
@@ -117,6 +117,32 @@ const USAGE_SQL: &str = "SELECT seq, json_extract(entry, '$.message.usage'),
      WHERE thread = ?1 AND seq > ?2 AND seq <= ?3 AND type = 'assistant'
      ORDER BY seq";
 
+// Ancestors end at their fork points. A child can be active beyond
+// that point, so find its historical tip with a bounded index seek.
+static HISTORY_TIPS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+    "{}, tips AS MATERIALIZED (
+        SELECT t.id, t.kind, t.agent, t.parent, t.forked_at, t.ordinal, t.history_only,
+               t.label, t.archived, CASE WHEN t.last_seq <= h.upto THEN t.last_seq ELSE
+               (SELECT seq FROM entries WHERE thread=t.id AND seq<=h.upto ORDER BY seq DESC LIMIT 1)
+               END AS tip
+        FROM history h CROSS JOIN threads t ON t.id=h.id
+    )
+    SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.tip, e.entry_id, th.history_only, th.label, th.archived
+    FROM tips th LEFT JOIN entries e ON e.thread=CASE WHEN th.tip=0 THEN th.parent ELSE th.id END
+        AND e.seq=CASE WHEN th.tip=0 THEN th.forked_at ELSE th.tip END
+    ORDER BY th.ordinal", timeline::HISTORY
+)
+});
+
+static HISTORY_ENTRIES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} SELECT e.thread, e.entry, e.seq FROM history h
+        CROSS JOIN entries e ON e.thread=h.id AND e.seq<=h.upto",
+        timeline::HISTORY
+    )
+});
+
 /// Recovery candidates, including a run whose turn ended before its report committed.
 const SUB_THREADS_WITH_WORK_SQL: &str = "SELECT th.id, th.turn = 'working' FROM threads th
              INDEXED BY threads_session
@@ -152,6 +178,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("013-session-uuid", include_str!("sqlite/013.sql")),
     ("014-binary-identities", include_str!("sqlite/014.sql")),
     ("015-thread-directory", include_str!("sqlite/015.sql")),
+    (
+        "016-sub-agent-edges",
+        "CREATE INDEX threads_runs ON threads(parent) WHERE kind='sub';",
+    ),
 ];
 
 // Only running commands still have records. Seed every existing Main
@@ -588,7 +618,8 @@ impl SqliteError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMetadata {
     pub id: String,
-    /// Sum of Main clocks. Not a stored position or an entry count.
+    /// Last cursor in a selected history or sum of all user clocks for a
+    /// session-wide read. Not a stored entry address.
     pub last_seq: u64,
     /// Most recent thread activity, falling back to session creation time.
     pub updated_at: DateTime<Utc>,
@@ -1145,12 +1176,37 @@ impl SqliteStore {
         Ok(self.session(session_id)?.is_some())
     }
 
+    /// Prime a single user thread's cursor mapping within the caller's
+    /// SQLite snapshot, before reading its metadata, threads and pending work.
+    pub(crate) fn select_history(
+        &self,
+        session_id: &str,
+        thread: ThreadId,
+    ) -> Result<(), SqliteError> {
+        let Some(session) = self.session(session_id)? else {
+            return Ok(());
+        };
+        self.timeline.select(&self.connection, session, thread)
+    }
+
     /// Return metadata without decoding any entries. Missing sessions yield None.
     pub fn session_metadata(
         &self,
         session_id: &str,
     ) -> Result<Option<SessionMetadata>, SqliteError> {
         validate_session_id(session_id)?;
+        if let Some(session) = canonical_uuid(session_id)
+            && let Some(thread) = self.timeline.selected(session)
+        {
+            let metadata = self.connection.query_row(
+                "SELECT s.id, ?3, COALESCE(t.updated_at, s.created_at)
+                 FROM sessions s JOIN threads t ON t.session=s.id
+                 WHERE s.id=?1 AND t.id=?2 AND t.kind='main' AND NOT t.history_only AND s.project=?4",
+                params![session, thread, bound(self.timeline.end(session)), self.project_id],
+                metadata_row,
+            ).optional()?;
+            return Ok(metadata.map(|(_, metadata)| metadata));
+        }
         Ok(stored_session(&self.connection, &self.project_id, session_id)?.map(|(_, m)| m))
     }
 
@@ -1505,10 +1561,16 @@ impl SqliteStore {
         timeline: &Timeline,
     ) -> Result<Vec<(u64, ThreadId, LogEntry)>, SqliteError> {
         timeline.load(&self.connection, session)?;
-        let mut stmt = self.connection.prepare_cached(
+        let selected = timeline.selected(session);
+        let mut stmt = self.connection.prepare_cached(if selected.is_some() {
+            &HISTORY_ENTRIES
+        } else {
             "SELECT e.thread, e.entry, e.seq FROM threads t JOIN entries e ON e.thread=t.id WHERE t.session = ?1"
-        )?;
-        let mut rows = stmt.query([session])?;
+        })?;
+        let mut rows = match selected {
+            Some(thread) => stmt.query(params![session, thread])?,
+            None => stmt.query([session])?,
+        };
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             let thread = row.get(0)?;
@@ -1552,13 +1614,19 @@ impl SqliteStore {
         timeline: &Timeline,
     ) -> Result<Vec<ThreadRow>, SqliteError> {
         timeline.load(&self.connection, session)?;
-        let mut stmt = self.connection.prepare_cached(
+        let selected = timeline.selected(session);
+        let mut stmt = self.connection.prepare_cached(if selected.is_some() {
+            &HISTORY_TIPS
+        } else {
             "SELECT th.id, th.kind, th.agent, th.parent, th.forked_at, th.last_seq, e.entry_id, th.history_only, th.label, th.archived
              FROM threads th INDEXED BY threads_session
              LEFT JOIN entries e ON e.thread = CASE WHEN th.last_seq = 0 THEN th.parent ELSE th.id END AND e.seq = CASE WHEN th.last_seq = 0 THEN th.forked_at ELSE th.last_seq END
-             WHERE th.session = ?1 ORDER BY th.ordinal",
-        )?;
-        let mut rows = stmt.query(params![session])?;
+             WHERE th.session = ?1 ORDER BY th.ordinal"
+        })?;
+        let mut rows = match selected {
+            Some(thread) => stmt.query(params![session, thread])?,
+            None => stmt.query([session])?,
+        };
         let mut threads = Vec::new();
         while let Some(row) = rows.next()? {
             let kind = row.get_ref(1)?.as_str().unwrap_or_default();
@@ -1781,7 +1849,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT seq, thread, json_extract(entry, '$.parent_id'), type,
                         json_extract(entry, '$.thread') = 'meta'
-                 FROM entries WHERE entry_id = ?2 AND thread IN (SELECT id FROM threads WHERE session = ?1)",
+                 FROM entries e WHERE entry_id = ?2 AND EXISTS (SELECT 1 FROM threads WHERE id=e.thread AND session=?1)",
                 params![session, canonical_uuid(id)],
                 |row| {
                     Ok(Located {
@@ -1999,17 +2067,27 @@ impl SqliteStore {
         let Some(session) = self.session(session_id)? else {
             return Ok(Vec::new());
         };
-        let mut statement = self.connection.prepare_cached(
-            "SELECT thread, id, kind, body FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY rowid",
-        )?;
-        let rows = statement.query_map(params![session], |row| {
+        let selected = self.timeline.selected(session);
+        let mut statement = self.connection.prepare_cached(if selected.is_some() {
+            "SELECT thread,id,kind,body FROM pending WHERE thread IN (
+                SELECT id FROM threads WHERE id=?2 AND session=?1
+                UNION ALL SELECT id FROM threads INDEXED BY threads_runs
+                WHERE parent=?2 AND kind='sub' AND session=?1) ORDER BY rowid"
+        } else {
+            "SELECT thread, id, kind, body FROM pending WHERE thread IN (SELECT id FROM threads WHERE session = ?1) ORDER BY rowid"
+        })?;
+        let rows = match selected {
+            Some(thread) => statement.query(params![session, thread])?,
+            None => statement.query([session])?,
+        };
+        let rows = rows.mapped(|row| {
             let pending = PendingRow {
                 id: row.get::<_, Uuid>(1)?.to_string(),
                 kind: row.get(2)?,
                 body: row.get(3)?,
             };
             Ok((row.get(0)?, pending))
-        })?;
+        });
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -2190,8 +2268,21 @@ impl SqliteStore {
         let Some(session) = self.session(session_id)? else {
             return Ok(Vec::new());
         };
-        let mut statement = self.connection.prepare_cached(SUB_THREADS_WITH_WORK_SQL)?;
-        let rows = statement.query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let selected = self.timeline.selected(session);
+        let mut statement = self.connection.prepare_cached(if selected.is_some() {
+            "SELECT th.id, th.turn='working' FROM threads th INDEXED BY threads_runs
+              WHERE th.session=?1 AND th.parent=?2 AND th.kind='sub' AND (
+                th.turn<>'idle' OR EXISTS (SELECT 1 FROM tasks t WHERE t.thread=th.id)
+                OR EXISTS (SELECT 1 FROM pending p WHERE p.thread=th.id))
+              ORDER BY th.ordinal"
+        } else {
+            SUB_THREADS_WITH_WORK_SQL
+        })?;
+        let rows = match selected {
+            Some(thread) => statement.query(params![session, thread])?,
+            None => statement.query([session])?,
+        };
+        let rows = rows.mapped(|row| Ok((row.get(0)?, row.get(1)?)));
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

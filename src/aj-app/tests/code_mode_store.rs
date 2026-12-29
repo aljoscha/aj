@@ -452,8 +452,10 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         current.code_mode_store(),
         writes(json!({"common": 1, "value": null}))
     );
+    assert!(resumed.branch_read_at(&sibling).unwrap().is_none());
+    let original = SessionLog::resume(&persistence, guard.session_id()).unwrap();
     let store_at = |entry: &String| {
-        let read = resumed.branch_read_at(entry).unwrap();
+        let read = original.branch_read_at(entry).unwrap();
         let read = read.expect("a stored entry").read().unwrap();
         read.linearize(entry, AgentId::Main).code_mode_store()
     };
@@ -470,7 +472,6 @@ async fn code_mode_store_follows_branch_and_thread_ancestry_across_compaction() 
         resumed.branch(child).unwrap().agent_branch(child).is_none(),
         "the child spawned after the fork point"
     );
-    let original = SessionLog::resume(&persistence, guard.session_id()).unwrap();
     let run = original.branch(child).unwrap().agent_branch(child);
     assert_eq!(
         run.expect("a run").code_mode_store(),
