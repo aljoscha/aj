@@ -19383,6 +19383,7 @@ mod tests {
         let image_entry = |content: Vec<UserContent>| {
             let mut t = Transcript::default();
             let id = t.append(EntryKind::Tool(ToolEntry {
+                inherited_from: None,
                 call_id: "c1".into(),
                 tool: "read_file".into(),
                 args: serde_json::json!({}),

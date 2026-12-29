@@ -817,6 +817,7 @@ mod tests {
     /// A running tool entry with the given name and args.
     fn entry(tool: &str, args: Value) -> ToolEntry {
         ToolEntry {
+            inherited_from: None,
             call_id: "tu-1".into(),
             tool: tool.into(),
             args,

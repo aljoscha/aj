@@ -1712,7 +1712,12 @@ impl CanonicalState {
                 cell: chat
                     .render
                     .get(&info.owner)
-                    .and_then(|render| render.tool_index.get(&info.call_id).copied())
+                    .and_then(|render| {
+                        render
+                            .tool_index
+                            .get(&(None, info.call_id.clone()))
+                            .copied()
+                    })
                     .and_then(|entry| position_of(chat, info.owner, entry)),
             })
             .collect();
@@ -1868,7 +1873,7 @@ pub fn dangling_entry_ids(chat: &ChatState) -> Vec<String> {
         {
             problems.push(format!("current_assistant for {agent:?} dangles"));
         }
-        for (call_id, &entry) in &render.tool_index {
+        for ((_, call_id), &entry) in &render.tool_index {
             if !resolves(entry) {
                 problems.push(format!("tool_index[{call_id}] for {agent:?} dangles"));
             }

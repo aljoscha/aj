@@ -79,7 +79,7 @@ use aj_session::{
 use serde_json::Value;
 
 use crate::chat::model::{
-    AssistantEntry, ChatState, CompactionEntry, EntryKind, NoticeEntry, NoticeLevel,
+    AssistantEntry, CallKey, ChatState, CompactionEntry, EntryKind, NoticeEntry, NoticeLevel,
     RoundUsageEntry, SubAgentEntry, SubAgentStatus, TaskNotificationEntry, UserEntry,
     joined_user_text,
 };
@@ -265,7 +265,7 @@ struct SubStart {
     tool_name: String,
     /// The parent's tool call that spawned the run, whose place the box
     /// takes. `None` for a run that names none.
-    call_id: Option<String>,
+    call_id: Option<CallKey>,
     background: bool,
     settings: AgentSettings,
 }
@@ -296,9 +296,10 @@ struct Fold {
     branch_settings: SessionSettings,
     /// Keep the last complete reply and its settings after releasing messages.
     last_reply: Option<(String, aj_wire::ThreadSettings)>,
+    inherited_from: Option<aj_session::ThreadId>,
     /// Name and arguments of each tool call whose result the walk has not
     /// met, by call id.
-    tool_calls: HashMap<String, (String, Value)>,
+    tool_calls: HashMap<(AgentId, CallKey), (String, Value)>,
     /// What each agent's accounted operations reported so far. A usage
     /// row shows the total before its own operation.
     usage: HashMap<AgentId, Usage>,
@@ -345,7 +346,11 @@ impl Fold {
         shown_after: u64,
         out: &mut Out,
     ) {
-        for (seq, entry) in log.shown(range.start, range.end) {
+        for (seq, owner, entry) in log.shown_with_owner(range.start, range.end) {
+            self.inherited_from = out
+                .chat
+                .bound_thread
+                .and_then(|bound| owner.filter(|owner| *owner != bound));
             let keep = seq > shown_after;
             self.bracket(entry, keep, out);
             self.entry(entry, seq, keep, out);
@@ -446,11 +451,14 @@ impl Fold {
                 task: task.clone(),
                 description: call_id
                     .as_ref()
-                    .and_then(|id| self.tool_calls.get(id))
+                    .and_then(|id| {
+                        self.tool_calls
+                            .get(&(AgentId::Main, (self.inherited_from, id.clone())))
+                    })
                     .and_then(|(_, args)| aj_tools::call_description(args))
                     .map(str::to_owned),
                 tool_name: tool_name.clone(),
-                call_id: call_id.clone(),
+                call_id: call_id.clone().map(|id| (self.inherited_from, id)),
                 background: *background,
                 settings: settings.clone(),
             }),
@@ -743,10 +751,17 @@ impl Fold {
                 continue;
             };
             let known = (call.name.clone(), call.arguments.clone());
-            self.tool_calls.insert(call.id.clone(), known);
+            self.tool_calls
+                .insert((agent, (self.inherited_from, call.id.clone())), known);
             if open {
                 let (id, name) = (call.id.clone(), call.name.clone());
-                start_tool(out.chat, agent, id, name, call.arguments.clone());
+                start_tool(
+                    out.chat,
+                    agent,
+                    (self.inherited_from, id),
+                    name,
+                    call.arguments.clone(),
+                );
             }
         }
     }
@@ -761,13 +776,14 @@ impl Fold {
         keep: bool,
         out: &mut Out,
     ) {
-        let id = &result.tool_call_id;
+        let id = (self.inherited_from, result.tool_call_id.clone());
+        let key = (agent, id.clone());
         // A call is answered once, so its result takes what was kept of
         // it. An empty id names no call: calls that share it are told
         // apart by nothing, and the last one's stays.
-        let call = match id.is_empty() {
-            true => self.tool_calls.get(id).cloned(),
-            false => self.tool_calls.remove(id),
+        let call = match id.1.is_empty() {
+            true => self.tool_calls.get(&key).cloned(),
+            false => self.tool_calls.remove(&key),
         };
         if !out.shows(keep, agent) {
             return;
@@ -783,15 +799,7 @@ impl Fold {
             start_tool(out.chat, agent, id.clone(), name, args);
         }
         let content = Arc::from(result.content.clone().into_boxed_slice());
-        end_tool(
-            out.chat,
-            agent,
-            id.clone(),
-            tool,
-            details,
-            content,
-            result.is_error,
-        );
+        end_tool(out.chat, agent, id, tool, details, content, result.is_error);
     }
 
     /// A spawned sub-agent's model and thinking changes show with its

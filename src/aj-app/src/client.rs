@@ -986,6 +986,7 @@ impl SessionClient {
         // its footer and usage state describe the past and go with that
         // model. Only its transcripts are kept.
         let mut older = ChatState::new(settings);
+        older.bound_thread = self.thread;
         let view = self.view.as_mut();
         let Some(view) = view else {
             return false;
@@ -2571,6 +2572,146 @@ mod tests {
                 shown_from,
             }),
             entries: all,
+        }
+    }
+
+    #[test]
+    fn a_fork_can_reuse_a_provider_call_and_task_number_without_claiming_the_inherited_launch() {
+        use crate::test_support::message_entry;
+        use aj_agent::tool::ToolDetails;
+        use aj_models::types::ToolResultMessage;
+
+        let fork = aj_session::ThreadId::from_u128(2);
+        let block = |shown_from| {
+            let mut frames = Vec::new();
+            for (seq, command) in [(1, "original"), (3, "fork")] {
+                let call = crate::test_support::calling(
+                    "",
+                    "call-1",
+                    "bash",
+                    serde_json::json!({"command": command}),
+                );
+                let mut result = ToolResultMessage::text("call-1", "bash", command, false);
+                result.details = Some(serde_json::json!({
+                    "kind": "bash", "command": command, "stdout": command, "stderr": "", "task_id": 7,
+                }));
+                for (at, message) in [
+                    (seq, Message::Assistant(call)),
+                    (seq + 1, Message::ToolResult(result)),
+                ] {
+                    frames.push(message_entry(
+                        SESSION,
+                        EPOCH,
+                        at,
+                        AgentMessage::wire(message),
+                    ));
+                }
+            }
+            let mut frame = block_of(frames, Some(shown_from));
+            let Frame::Entries { entries, .. } = &mut frame else {
+                unreachable!()
+            };
+            entries.threads.push(aj_wire::ThreadInfo {
+                id: fork,
+                sub_agent: None,
+                parent: Some((entries.threads[0].id, 2)),
+            });
+            for placed in &mut entries.entries[2..] {
+                placed.thread = fork;
+            }
+            frame
+        };
+
+        // Full replay and a page on either side of the fork point must
+        // agree, including when a call and its result straddle the page.
+        for shown_from in 1..=4 {
+            let mut client = SessionClient::for_thread(aj_wire::ThreadAddress {
+                session: SESSION.into(),
+                thread: fork,
+            });
+            let mut chat = chat();
+            let apply = |client: &mut SessionClient, chat: &mut ChatState, mut frame: Frame| {
+                frame.set_thread(fork);
+                let _ = client.apply(chat, frame);
+            };
+            apply(&mut client, &mut chat, opening(EPOCH, false));
+            let frame = block(shown_from);
+            apply(&mut client, &mut chat, frame.clone());
+            let task = task_summary(7);
+            let table = TaskTable {
+                tasks: vec![task.clone()],
+            };
+            apply(
+                &mut client,
+                &mut chat,
+                caught_up_with(EPOCH, 4, table, QueueState::default()),
+            );
+            if shown_from > 1 {
+                let Frame::Entries { mut entries, .. } = frame else {
+                    unreachable!()
+                };
+                entries.entries.retain(|p| p.seq < shown_from);
+                assert!(client.apply_history(
+                    &mut chat,
+                    aj_wire::HistoryPage {
+                        epoch: EPOCH.into(),
+                        page: aj_wire::Page {
+                            agent: AgentId::Main,
+                            start: 1,
+                            end: shown_from,
+                            usage: Some(Usage::default()),
+                            sub_usage: Default::default(),
+                            entries,
+                        },
+                    }
+                ));
+            }
+
+            let check = |chat: &ChatState| {
+                let cells: Vec<_> = chat
+                    .transcript(AgentId::Main)
+                    .unwrap()
+                    .entries()
+                    .iter()
+                    .filter_map(|row| match &row.kind {
+                        EntryKind::Tool(cell) => Some(cell),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(cells.len(), 2, "shown from {shown_from}");
+                for (cell, command) in cells.into_iter().zip(["original", "fork"]) {
+                    assert_eq!(cell.args["command"], command);
+                    assert!(
+                        matches!(&cell.details, Some(ToolDetails::Bash { stdout, task_id: Some(7), .. }) if stdout == command)
+                    );
+                    assert_eq!(
+                        cell.launched_task(chat.tasks()).is_some(),
+                        command == "fork",
+                        "{command}, shown from {shown_from}"
+                    );
+                }
+            };
+            check(&chat);
+            // Drop all task links on a delta reattach. A delayed start
+            // must find the fork's launch even after prepending the page.
+            apply(&mut client, &mut chat, opening(EPOCH, false));
+            apply(&mut client, &mut chat, caught_up(EPOCH, 4));
+            assert!(chat.tasks().is_empty());
+            apply(
+                &mut client,
+                &mut chat,
+                live(
+                    EPOCH,
+                    AgentEvent::TaskStart {
+                        agent_id: task.owner,
+                        task_id: task.id,
+                        call_id: task.call_id,
+                        kind: task.kind,
+                        label: task.label,
+                    },
+                ),
+            );
+            check(&chat);
         }
     }
 

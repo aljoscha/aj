@@ -2311,12 +2311,33 @@ impl LogSnapshot {
         entries.map(|(seq, (thread, entry))| (*seq, *thread, entry.as_ref()))
     }
 
+    /// The user thread that owns the work at this position. A sub-agent
+    /// belongs to the user thread it spawned from, even in a fork's view.
+    fn execution_owner(&self, index: usize) -> Option<ThreadId> {
+        let mut thread = self.threads.get(index)?;
+        while thread.owner != AgentId::Main {
+            thread = self.threads.get(thread.parent?.0)?;
+        }
+        thread.id
+    }
+
     /// The held entries a view of the selected branch shows, with their
     /// position, in append order, from position `from` up to but not
     /// including `before`: the entries on the branch's path (see
     /// [`crate::threads::Threads::path`]) and every meta entry. A
     /// snapshot without a head shows all it holds.
     pub fn shown(&self, from: u64, before: u64) -> impl Iterator<Item = (u64, &LogEntry)> {
+        self.shown_with_owner(from, before)
+            .map(|(seq, _, entry)| (seq, entry))
+    }
+
+    /// As [`Self::shown`], also identifying the user thread that owns the
+    /// work. An uncommitted draft has no stored identity yet.
+    pub fn shown_with_owner(
+        &self,
+        from: u64,
+        before: u64,
+    ) -> impl Iterator<Item = (u64, Option<ThreadId>, &LogEntry)> {
         let path = self.head.as_ref().map(|head| self.path(Some(head)));
         let entries = self
             .range(from, before)
@@ -2324,7 +2345,7 @@ impl LogSnapshot {
                 let on_path = path.as_ref().is_none_or(|path| path.holds(*thread, *seq));
                 entry.thread == ThreadKind::Meta || on_path
             });
-        entries.map(|(seq, _, entry)| (seq, entry))
+        entries.map(|(seq, thread, entry)| (seq, self.execution_owner(thread), entry))
     }
 
     /// The held entries of the branch ending at `head`, last to first:

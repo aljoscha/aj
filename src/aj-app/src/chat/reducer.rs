@@ -21,8 +21,8 @@ use aj_models::types::UserContent;
 use serde_json::Value;
 
 use crate::chat::model::{
-    AssistantEntry, ChatState, EntryId, EntryKind, NoticeEntry, NoticeLevel, TaskInfo, ToolEntry,
-    ToolStatus,
+    AssistantEntry, CallKey, ChatState, EntryId, EntryKind, NoticeEntry, NoticeLevel, TaskInfo,
+    ToolEntry, ToolStatus,
 };
 use crate::session::AgentLifecycle;
 
@@ -84,7 +84,7 @@ pub fn reduce(state: &mut ChatState, lifecycle: &mut AgentLifecycle, event: Agen
             tool,
             args,
         } => {
-            start_tool(state, agent_id, call_id, tool, args);
+            start_tool(state, agent_id, (None, call_id), tool, args);
             Redraw(true)
         }
         AgentEvent::ToolExecutionUpdate {
@@ -98,7 +98,7 @@ pub fn reduce(state: &mut ChatState, lifecycle: &mut AgentLifecycle, event: Agen
             if tool == "agent" || tool == "oracle" {
                 return Redraw(false);
             }
-            let Some(id) = indexed_tool(state, agent_id, &call_id) else {
+            let Some(id) = indexed_tool(state, agent_id, &(None, call_id)) else {
                 // No cell for this call in this transcript: a snapshot
                 // for a call this client never saw open. The result's
                 // entry builds the cell, so only this partial view of it
@@ -202,7 +202,7 @@ pub fn reduce(state: &mut ChatState, lifecycle: &mut AgentLifecycle, event: Agen
             // turn, so one lookup covers both. An agent-kind task has no
             // cell at all (its `agent` tool renders as a sub-agent box),
             // so it misses and stays unbadged.
-            if let Some(id) = indexed_tool(state, agent_id, &call_id)
+            if let Some(id) = indexed_tool(state, agent_id, &(None, call_id.clone()))
                 && let Some(cell) = state.tool_entry_mut(agent_id, id)
             {
                 cell.task = Some(task_id);
@@ -328,8 +328,8 @@ fn reduce_message_update(
 ///
 /// A non-empty `call_id` is the call's identity and resolves through the
 /// index, which outlives the turn, so an event and an entry of one call
-/// meet in one cell. The id is assumed unique for the session, which
-/// holds because providers mint one per call.
+/// meet in one cell. The same provider ID in inherited history
+/// belongs to another execution owner and cannot receive live updates.
 ///
 /// An empty `call_id` is not an identity: the OpenAI adapter builds a
 /// `ToolCall` with an empty id and fills it in only when the wire delta
@@ -337,9 +337,9 @@ fn reduce_message_update(
 /// session onto a single cell. Such a call is instead correlated only
 /// while it runs, which is enough for live flow (its update and its
 /// result arrive before it concludes) and is all that can be done.
-fn indexed_tool(state: &ChatState, agent_id: AgentId, call_id: &str) -> Option<EntryId> {
-    if call_id.is_empty() {
-        return running_unidentified_cell(state, agent_id);
+fn indexed_tool(state: &ChatState, agent_id: AgentId, call_id: &CallKey) -> Option<EntryId> {
+    if call_id.1.is_empty() {
+        return running_unidentified_cell(state, agent_id, call_id.0);
     }
     state
         .render
@@ -350,7 +350,11 @@ fn indexed_tool(state: &ChatState, agent_id: AgentId, call_id: &str) -> Option<E
 }
 
 /// The most recent still-running cell with no `call_id`.
-fn running_unidentified_cell(state: &ChatState, agent_id: AgentId) -> Option<EntryId> {
+fn running_unidentified_cell(
+    state: &ChatState,
+    agent_id: AgentId,
+    inherited_from: Option<aj_session::ThreadId>,
+) -> Option<EntryId> {
     state
         .transcript(agent_id)?
         .entries()
@@ -358,7 +362,9 @@ fn running_unidentified_cell(state: &ChatState, agent_id: AgentId) -> Option<Ent
         .rev()
         .find_map(|entry| match &entry.kind {
             EntryKind::Tool(cell)
-                if cell.call_id.is_empty() && cell.status == ToolStatus::Running =>
+                if cell.inherited_from == inherited_from
+                    && cell.call_id.is_empty()
+                    && cell.status == ToolStatus::Running =>
             {
                 Some(entry.id)
             }
@@ -381,8 +387,8 @@ pub(super) fn entry_kind_mut(
 
 /// Keep a place in `agent_id`'s transcript for what delegation call
 /// `call_id` shows, unless it has one.
-fn reserve_slot(state: &mut ChatState, agent_id: AgentId, call_id: String) {
-    if call_id.is_empty() {
+fn reserve_slot(state: &mut ChatState, agent_id: AgentId, call_id: CallKey) {
+    if call_id.1.is_empty() {
         return;
     }
     let slots = &mut state.render.entry(agent_id).or_default().slots;
@@ -398,7 +404,7 @@ fn reserve_slot(state: &mut ChatState, agent_id: AgentId, call_id: String) {
 pub(super) fn take_slot(
     state: &mut ChatState,
     agent_id: AgentId,
-    call_id: &str,
+    call_id: &CallKey,
 ) -> Option<EntryId> {
     state.render.get_mut(&agent_id)?.slots.remove(call_id)
 }
@@ -410,12 +416,13 @@ pub(super) fn take_slot(
 fn append_tool_entry(
     state: &mut ChatState,
     agent_id: AgentId,
-    call_id: String,
+    call_id: CallKey,
     tool: String,
     args: Value,
 ) -> EntryId {
     let kind = EntryKind::Tool(ToolEntry {
-        call_id: call_id.clone(),
+        inherited_from: call_id.0,
+        call_id: call_id.1.clone(),
         tool,
         args,
         status: ToolStatus::Running,
@@ -433,7 +440,7 @@ fn append_tool_entry(
         None => transcript.append(kind),
     };
     let render = state.render.entry(agent_id).or_default();
-    if !call_id.is_empty() {
+    if !call_id.1.is_empty() {
         render.tool_index.insert(call_id, id);
     }
     // A tool call that arrives mid-round means the assistant message
@@ -470,7 +477,7 @@ pub(super) fn record_notice(
 pub(super) fn start_tool(
     state: &mut ChatState,
     agent_id: AgentId,
-    call_id: String,
+    call_id: CallKey,
     tool: String,
     args: Value,
 ) {
@@ -505,7 +512,7 @@ pub(super) fn start_tool(
 pub(super) fn end_tool(
     state: &mut ChatState,
     agent_id: AgentId,
-    call_id: String,
+    call_id: CallKey,
     tool: String,
     result: ToolDetails,
     content: Arc<[UserContent]>,
@@ -2939,12 +2946,12 @@ mod tests {
         let sub_cell = s
             .render
             .get(&AgentId::Sub(1))
-            .and_then(|r| r.tool_index.get("dup").copied())
+            .and_then(|r| r.tool_index.get(&(None, "dup".into())).copied())
             .expect("the sub's launch cell");
         let main_read = s
             .render
             .get(&AgentId::Main)
-            .and_then(|r| r.tool_index.get("c-read").copied())
+            .and_then(|r| r.tool_index.get(&(None, "c-read".into())).copied())
             .expect("main's read cell");
         assert_eq!(
             sub_cell, main_read,
@@ -3387,10 +3394,10 @@ mod tests {
         );
         let render = s.render.get(&AgentId::Main).expect("main render");
         assert!(
-            render.tool_index.contains_key("c-running"),
+            render.tool_index.contains_key(&(None, "c-running".into())),
             "the surviving cell keeps its index entry",
         );
-        assert!(render.tool_index.contains_key("c-done"));
+        assert!(render.tool_index.contains_key(&(None, "c-done".into())));
         assert_no_dangling(&s);
 
         // The call's result is stored, and finishes the cell that was kept.
@@ -3576,7 +3583,11 @@ mod tests {
             }),
         );
         let launch_cell = |s: &ChatState| {
-            let cell = s.render.get(&AgentId::Main)?.tool_index.get("c-bash")?;
+            let cell = s
+                .render
+                .get(&AgentId::Main)?
+                .tool_index
+                .get(&(None, "c-bash".into()))?;
             Some((*cell, only_tool(s, AgentId::Main).task))
         };
         let cell = launch_cell(&s).expect("the launch cell");
@@ -3647,7 +3658,7 @@ mod tests {
             .entry(AgentId::Main)
             .or_default()
             .tool_index
-            .insert("c-stale".to_string(), streaming);
+            .insert((None, "c-stale".to_string()), streaming);
         assert!(
             dangling_entry_ids(&s).is_empty(),
             "the index resolves before the entry goes"

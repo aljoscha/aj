@@ -149,10 +149,16 @@ pub enum ToolStatus {
     },
 }
 
+/// Provider IDs only identify calls within one agent and execution owner.
+/// None denotes the current thread, including events before a draft binds.
+pub(crate) type CallKey = (Option<aj_session::ThreadId>, String);
+
 /// One tool call's transcript cell, from the message that makes the call
 /// through its finalized result. A call has one cell, found by call id.
 #[derive(Debug)]
 pub struct ToolEntry {
+    /// An inherited call cannot link to the current thread's task table.
+    pub inherited_from: Option<aj_session::ThreadId>,
     /// `tool_use_id` correlating the streaming tool events.
     pub call_id: String,
     pub tool: String,
@@ -441,12 +447,12 @@ pub struct AgentRender {
     pub(crate) current_assistant: Option<EntryId>,
     /// `tool_use_id` -> the tool entry it maps to, in this agent's
     /// transcript.
-    pub(crate) tool_index: HashMap<String, EntryId>,
+    pub(crate) tool_index: HashMap<CallKey, EntryId>,
     /// `tool_use_id` -> the place kept for what a delegation call shows.
     /// Such a call has no cell: its sub-agent's box stands for it, and
     /// takes this place when the run starts, so the box sits in the order
     /// of the calls and not where the run happened to start.
-    pub(crate) slots: HashMap<String, EntryId>,
+    pub(crate) slots: HashMap<CallKey, EntryId>,
 }
 
 /// One background task tracked from `TaskStart` / `TaskEnd`. Drives a
@@ -552,6 +558,24 @@ pub struct ChatState {
     log_end: u64,
 }
 
+/// The table belongs only to the addressed user thread and its own agents.
+/// A task number in inherited history is display data, never a live link.
+fn launch_badges(
+    tasks: &BTreeMap<TaskId, TaskInfo>,
+) -> impl Fn(AgentId, &ToolEntry) -> Option<TaskId> + '_ {
+    let by_call: HashMap<_, _> = tasks
+        .iter()
+        .filter(|(_, info)| !info.call_id.is_empty())
+        .map(|(&id, info)| ((info.owner, info.call_id.as_str()), id))
+        .collect();
+    move |agent, cell| {
+        if cell.inherited_from.is_some() {
+            return None;
+        }
+        by_call.get(&(agent, cell.call_id.as_str())).copied()
+    }
+}
+
 /// Source of [`ChatState::generation`] values.
 ///
 /// Process-global and never reused, which is the whole point: a fresh model in
@@ -634,17 +658,13 @@ impl ChatState {
             let base = shown.first_id - (older.next_id - FIRST_ENTRY_ID);
             shown.first_id = base;
             let renumber = |id: EntryId| EntryId(base + (id.0 - FIRST_ENTRY_ID));
+            // History may arrive after the task table. Resolve it the same
+            // way as an initial window, including launches without a stored ID.
+            let badges = launch_badges(&self.tasks);
             for entry in &mut entries {
                 entry.id = renumber(entry.id);
-                // This page arrived after the task table. Resolve a stored
-                // launch as we do for the initial window on attach.
-                if let EntryKind::Tool(cell) = &mut entry.kind
-                    && let Some(id) = cell.task_id()
-                    && let Some(task) = self.tasks.get(&id)
-                    && task.owner == agent
-                    && task.call_id == cell.call_id
-                {
-                    cell.task = Some(id);
+                if let EntryKind::Tool(cell) = &mut entry.kind {
+                    cell.task = badges(agent, cell);
                 }
             }
             let mut answered = Vec::new();
@@ -653,12 +673,13 @@ impl ChatState {
                     continue;
                 };
                 let index = self.render.get(&agent).map(|render| &render.tool_index);
-                let Some(id) = index.and_then(|index| index.get(&cell.call_id)) else {
+                let key = (cell.inherited_from, cell.call_id.clone());
+                let Some(id) = index.and_then(|index| index.get(&key)) else {
                     continue;
                 };
                 let shown = self.transcripts.entry(agent).or_default();
                 if let Ok(at) = shown.entries.binary_search_by_key(id, |e| e.id) {
-                    answered.push((cell.call_id.clone(), entry.id));
+                    answered.push((key, entry.id));
                     entry.kind = shown.entries.remove(at).kind;
                 }
             }
@@ -921,15 +942,11 @@ impl ChatState {
     /// exists. The table is authoritative for this main thread, so a badge
     /// naming a task it does not list is stale and goes.
     fn rebadge_launch_cells(&mut self) {
-        let badges: HashMap<(AgentId, &str), TaskId> = self
-            .tasks
-            .iter()
-            .map(|(&id, info)| ((info.owner, info.call_id.as_str()), id))
-            .collect();
+        let badges = launch_badges(&self.tasks);
         for (&agent, transcript) in &mut self.transcripts {
             for entry in &mut transcript.entries {
                 if let EntryKind::Tool(cell) = &mut entry.kind {
-                    cell.task = badges.get(&(agent, cell.call_id.as_str())).copied();
+                    cell.task = badges(agent, cell);
                 }
             }
         }
@@ -1271,6 +1288,7 @@ mod tests {
             .entry(agent)
             .or_default()
             .append(EntryKind::Tool(ToolEntry {
+                inherited_from: None,
                 call_id: call_id.to_string(),
                 tool: "bash".into(),
                 args: Value::Null,

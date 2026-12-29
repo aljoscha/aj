@@ -414,9 +414,12 @@ internally tagged with `kind`:
   attach block (section 5.5). `last_seq` is the position of the
   session's last entry when the block was read. A client must not take
   a cursor, or the tables, from a `caught_up` it did not ask for.
-  `tasks` is the addressed Main thread's background task table, `[{id, owner, call_id,
+  `tasks` is the addressed user thread's background task table, `[{id, owner, call_id,
   kind, label, status, started_at}]` with wall-clock `started_at`,
-  running and retained finished tasks alike. `queues` is the pending
+  running and retained finished tasks alike. Match a launch by execution
+  thread, agent and provider call ID. An inherited result keeps its recorded
+  task number but cannot take a status from this table, even when both
+  numbers and provider call IDs coincide. `queues` is the pending
   messages per agent, `[{agent_id, steering, follow_up}]`, main first,
   listing only agents that have an input. Neither is an entry, so
   the block carries them here. The client replaces its task table and
