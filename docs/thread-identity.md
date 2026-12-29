@@ -53,3 +53,19 @@ conversation. Users can still group related conversations in a session.
     Legacy files and their sidecars are read only by explicit file commands.
     Remember migrated sources permanently by project and original filename
     stem, even after deletion. These records are not session aliases.
+12. **Execution ownership.** A session groups related threads for discovery
+    and navigation. Each user thread owns its writer, journal, runtime,
+    recovery, tasks and sub-agents. Different processes may run siblings.
+    Failure or shutdown of one thread does not stop another.
+13. **Frozen inheritance.** Fork from committed history without opening or
+    locking the source runtime. Inherit entries by reference up to the
+    selected historical position, not the time of creation. This includes
+    read-only sub-agent transcripts. Show unfinished inherited runs as
+    historical, without inventing a conclusion. Later work, notifications
+    and costs stay with the owner. Preserve the model context at the fork.
+14. **Deletion.** Require exclusive ownership of the thread being deleted,
+    not its siblings. Retain all history surviving threads need. Deleting a
+    session requires every surviving user thread and is all or nothing.
+15. **Sub-agent numbers.** Each user thread allocates numbers independently,
+    starting above the highest number in its inherited history. Siblings
+    may reuse numbers. UUIDs identify the sub-agent threads.
