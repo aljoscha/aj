@@ -2309,6 +2309,11 @@ impl LogSnapshot {
         entries.map(|(seq, (thread, entry))| (*seq, *thread, entry.as_ref()))
     }
 
+    pub(crate) fn execution_position(&self, id: &str) -> Option<(u64, Option<ThreadId>)> {
+        let seq = *self.positions.get(id)?;
+        Some((seq, self.execution_owner(self.held.get(&seq)?.0)))
+    }
+
     /// The user thread that owns the work at this position. A sub-agent
     /// belongs to the user thread it spawned from, even in a fork's view.
     fn execution_owner(&self, index: usize) -> Option<ThreadId> {

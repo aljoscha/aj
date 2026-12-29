@@ -4,8 +4,6 @@
 //! context. The application owns recovery writes. Calls abandoned by a
 //! provider error or summarized away by compaction need no result.
 
-use std::collections::HashSet;
-
 use aj_models::types::{AssistantContent, Message, StopReason};
 
 use crate::log::{LogEntryKind, LogSnapshot, ThreadHistory};
@@ -19,8 +17,16 @@ use crate::log::{LogEntryKind, LogSnapshot, ThreadHistory};
 /// does a call the last compaction summarized away: it is not in the
 /// model's context, and a result would have nothing to answer there.
 pub fn unanswered_tool_calls(branch: &ThreadHistory) -> Vec<(String, String)> {
-    let mut used: Vec<(String, String)> = Vec::new();
-    let mut resolved: HashSet<String> = HashSet::new();
+    open_calls(branch)
+        .into_iter()
+        .map(|(_, call)| (call.id.clone(), call.name.clone()))
+        .collect()
+}
+
+// A result answers an earlier call, never a later reuse of the same
+// provider ID. Keep the issuing entry so delegation lookup has a boundary.
+fn open_calls(branch: &ThreadHistory) -> Vec<(&str, &aj_models::types::ToolCall)> {
+    let mut open: Vec<(&str, &aj_models::types::ToolCall)> = Vec::new();
     for entry in branch.context_entries() {
         let msg = match &entry.entry {
             LogEntryKind::Message { message } => message,
@@ -32,20 +38,19 @@ pub fn unanswered_tool_calls(branch: &ThreadHistory) -> Vec<(String, String)> {
             Some(Message::Assistant(a)) => {
                 for c in &a.content {
                     if let AssistantContent::ToolCall(tc) = c
-                        && !used.iter().any(|(id, _)| *id == tc.id)
+                        && !open.iter().any(|(_, call)| call.id == tc.id)
                     {
-                        used.push((tc.id.clone(), tc.name.clone()));
+                        open.push((&entry.id, tc));
                     }
                 }
             }
             Some(Message::ToolResult(tr)) => {
-                resolved.insert(tr.tool_call_id.clone());
+                open.retain(|(_, call)| call.id != tr.tool_call_id);
             }
             _ => {}
         }
     }
-    used.retain(|(id, _)| !resolved.contains(id));
-    used
+    open
 }
 
 /// The unanswered tool calls of `branch` that spawned a sub-agent,
@@ -61,25 +66,25 @@ pub fn unanswered_spawns(
     log: &LogSnapshot,
     branch: &ThreadHistory,
 ) -> Vec<(String, String, usize)> {
-    let entries = log.entries_in_order();
-    let spawned = |call: &str| {
-        entries
-            .iter()
-            .find_map(|entry| match (&entry.entry, entry.agent_id) {
-                (LogEntryKind::SubAgentSpawn { call_id, .. }, agent)
-                    if call_id.as_deref() == Some(call) =>
-                {
-                    agent
-                }
-                _ => None,
-            })
-    };
-    let open = unanswered_tool_calls(branch).into_iter();
-    open.filter_map(|(call, tool)| {
-        let agent = spawned(&call)?;
-        Some((call, tool, agent))
-    })
-    .collect()
+    open_calls(branch)
+        .into_iter()
+        .filter_map(|(entry, call)| {
+            let (position, owner) = log.execution_position(entry)?;
+            log.shown_with_owner(position + 1, u64::MAX)
+                .find_map(|(_, origin, e)| {
+                    let LogEntryKind::SubAgentSpawn {
+                        call_id: Some(id), ..
+                    } = &e.entry
+                    else {
+                        return None;
+                    };
+                    if origin != owner || *id != call.id {
+                        return None;
+                    }
+                    Some((call.id.clone(), call.name.clone(), e.agent_id?))
+                })
+        })
+        .collect()
 }
 
 /// Whether the branch ends on input the model never answered: its last
@@ -154,6 +159,71 @@ mod tests {
         AgentMessage::wire(Message::ToolResult(ToolResultMessage::text(
             id, name, body, is_error,
         )))
+    }
+
+    #[test]
+    fn an_inherited_result_and_spawn_do_not_answer_a_new_call() {
+        let (_dir, mut log) = fresh_log();
+        let main = AgentId::Main;
+        log.append(main, message_entry(user("first"))).unwrap();
+        let request = || message_entry(assistant_tool_call("same", "agent"));
+        let call = log.append(main, request()).unwrap().id;
+        let settings = aj_agent::events::AgentSettings {
+            context_window: 0,
+            provider: "test".into(),
+            model_id: "test".into(),
+            thinking: "off".into(),
+            thinking_display: String::new(),
+            speed: "default".into(),
+            verbosity: "default".into(),
+        };
+        log.append_subagent_spawn(
+            1,
+            call,
+            "first",
+            "agent",
+            Some("same"),
+            false,
+            &settings,
+            false,
+        )
+        .unwrap();
+        let point = log
+            .append(
+                main,
+                message_entry(tool_result_msg("same", "agent", "done", false)),
+            )
+            .unwrap()
+            .id;
+        let fork = log
+            .fork_branch(&point, vec![message_entry(user("second")), request()], None)
+            .unwrap();
+        let mut writer = log.bind_branch(fork).unwrap();
+        let read = writer.branch(main).unwrap();
+        let history = read.agent_branch(main).unwrap();
+        assert_eq!(
+            unanswered_tool_calls(&history),
+            vec![("same".into(), "agent".into())]
+        );
+        assert!(unanswered_spawns(&read, &history).is_empty());
+        let next = writer.head().unwrap().clone();
+        writer
+            .append_subagent_spawn(
+                2,
+                next,
+                "second",
+                "agent",
+                Some("same"),
+                false,
+                &settings,
+                false,
+            )
+            .unwrap();
+        let read = writer.branch(main).unwrap();
+        assert_eq!(
+            unanswered_spawns(&read, &history),
+            vec![("same".into(), "agent".into(), 2)]
+        );
     }
 
     #[test]
