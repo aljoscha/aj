@@ -4520,13 +4520,10 @@ async fn apply_pending_picker_outcome(
     }
 }
 
-/// Recall a prompt-history pick into the editor, replacing whatever is
-/// typed. Recall does not submit, so the user can edit before sending.
+/// Load a prompt-history pick without submitting it. Keep the displaced
+/// draft in this editor’s recall history.
 fn recall_into_editor(shell: &Rc<RefCell<Shell>>, text: &str) {
-    let shell = shell.borrow();
-    // `set_text` replaces the whole document and leaves the cursor at the end,
-    // so the recalled prompt is ready to edit before sending.
-    shell.view().editor.borrow_mut().set_text(text);
+    replace_editor_preserving_draft(&shell.borrow().view().editor, text);
 }
 
 /// The viewed agent's current thinking level, from its footer entry, falling
@@ -21616,6 +21613,8 @@ mod tests {
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
 
+        let editor = Rc::clone(&shell.borrow().view().editor);
+        editor.borrow_mut().set_text("unfinished");
         let effect = apply_command(&mut world, &shell, CommandAction::OpenPromptHistory).await;
         assert!(matches!(effect, ActionEffect::OpenedOverlay));
         focus_overlay(&mut app, &root);
@@ -21666,11 +21665,17 @@ mod tests {
         // Recall drops the full text into the editor (what the drive loop
         // does with the parked recall).
         recall_into_editor(&shell, &text);
+        assert_eq!(editor.borrow().text(), text);
         assert_eq!(
             shell.borrow().view().editor.borrow().cursor(),
             (0, "add a test".chars().count()),
             "the recalled prompt is in the editor"
         );
+        editor.borrow_mut().clear();
+        writer.write_all(b"\x1b[A").expect("up");
+        let event = app.next_input().await.expect("up event");
+        app.handle_input(event);
+        assert_eq!(editor.borrow().text(), "unfinished");
     }
 
     /// Ctrl+T in the prompt-history overlay reparks a scan for the other
