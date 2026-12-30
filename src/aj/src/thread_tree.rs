@@ -415,6 +415,7 @@ impl Widget for ThreadTree {
             return;
         };
         let pressed = |cp| key.matches(cp, Modifiers::empty());
+        let ctrl = |ch: char| key.matches(u32::from(ch), Modifiers::CTRL);
         if pressed(Key::ESCAPE) {
             (self.action)(ctx, Action::Close);
         } else if let Some(row) = self.rows.get(self.selected) {
@@ -431,13 +432,13 @@ impl Widget for ThreadTree {
                 {
                     (self.action)(ctx, Action::Jump(parent, preview.fork_message.clone()));
                 }
-            } else if pressed(Key::UP) {
+            } else if pressed(Key::UP) || ctrl('p') {
                 self.selected = self.selected.saturating_sub(1);
-            } else if pressed(Key::DOWN) {
+            } else if pressed(Key::DOWN) || ctrl('n') {
                 self.selected = (self.selected + 1).min(end);
-            } else if pressed(Key::LEFT) {
+            } else if pressed(Key::LEFT) || ctrl('b') {
                 self.selected = row.parent.unwrap_or(self.selected);
-            } else if pressed(Key::RIGHT)
+            } else if (pressed(Key::RIGHT) || ctrl('f'))
                 && self
                     .rows
                     .get(self.selected + 1)
@@ -573,6 +574,30 @@ mod tests {
         press(&mut tree, Key::ESCAPE);
         assert!(matches!(events.borrow().as_slice(),
               [Action::Jump(parent,Some(anchor)),Action::Info(info),Action::Open(thread),Action::Close] if *parent==id(1) && anchor=="anchor" && info.id==Some(id(2)) && *thread==id(2)));
+    }
+
+    #[test]
+    fn control_keys_navigate_rows_and_branches_without_opening_them() {
+        let data = listing(vec![
+            thread(1, None, "root"),
+            thread(2, Some((1, 10)), "first"),
+            thread(3, Some((1, 20)), "second"),
+        ]);
+        let theme = Theme::bundled_dark_with_mode(ColorMode::Truecolor);
+        let mut tree = ThreadTree::new("here".into(), id(2), data, &theme, |_, _| {
+            panic!("navigation must not open a thread")
+        });
+        for (ch, target) in [('n', 3), ('b', 1), ('f', 2), ('p', 1)] {
+            tree.capture_event(
+                &mut EventContext::new(),
+                &Event::KeyPress(Key {
+                    codepoint: u32::from(ch),
+                    mods: Modifiers::CTRL,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(tree.rows[tree.selected].thread.id, id(target), "Ctrl+{ch}");
+        }
     }
 
     #[test]
