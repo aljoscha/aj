@@ -52,7 +52,7 @@ pub(crate) enum OverlayPlacement {
     /// stretch uncomfortably wide on large monitors, at a fixed height of
     /// 22 inner rows plus chrome.
     Small,
-    /// The content-heavy overlays (help and session info): centered, ~85% of
+    /// The content-heavy overlays (help and thread info): centered, ~85% of
     /// the terminal width clamped to [72, 120] columns, with inner rows at
     /// ~80% of the terminal height minus chrome, clamped to [14, 32].
     Large,

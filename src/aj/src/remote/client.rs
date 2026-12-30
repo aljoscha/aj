@@ -735,12 +735,12 @@ impl RemoteClient {
         decode(refusal(response).await?).await
     }
 
-    pub(crate) async fn thread_session_info(
+    pub(crate) async fn thread_info(
         &self,
         address: &aj_wire::ThreadAddress,
     ) -> Result<aj_wire::SessionInfo, RemoteError> {
         self.get(&format!(
-            "/v1/sessions/{}/threads/{}/info",
+            "/v1/sessions/{}/threads/{}/stats",
             address.session, address.thread
         ))
         .await

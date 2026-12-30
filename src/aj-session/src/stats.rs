@@ -1,14 +1,6 @@
-//! Aggregate summary of a session.
-//!
-//! [`SessionStats`] is the read-only digest behind a "session info" view:
-//! identity (id, project, the database that stores it), timing, message
-//! counts broken out by kind, a per-tool call breakdown, aggregate token
-//! usage and dollar cost, a usage breakdown per provider, model, account,
-//! and served speed, and the settings the session is running with. It is
-//! computed in one pass over every entry of the session, so the message,
-//! tool-call, and usage totals include sub-agent activity and threads the
-//! user moved off. A log that holds only part of its session reads the
-//! rest from the database for this.
+//! Recorded activity of a whole session or one user thread and its runs.
+//! Both count work even after compaction. Only settings and environment
+//! depend on the head's inherited history.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -18,8 +10,9 @@ use aj_agent::events::AgentId;
 use aj_models::types::{AssistantContent, Message, Usage};
 use chrono::{DateTime, Utc};
 
-use crate::log::{LogEntryKind, RecordedSettings, ThreadLog};
+use crate::log::{LogEntry, LogEntryKind, RecordedSettings, ThreadKind, ThreadLog};
 use crate::persistence::parse_session_id_created_at;
+use crate::sqlite::{SqliteError, SqliteStore};
 
 /// Usage and response counts for one provider, model, account, and served speed.
 #[derive(Debug, Clone)]
@@ -53,15 +46,7 @@ fn compare_usage_buckets(a: &UsageBucket, b: &UsageBucket) -> Ordering {
 
 /// A read-only digest of a [`ThreadLog`].
 ///
-/// All counts span every thread of the session (the user thread plus
-/// any sub-agent threads), so they describe the whole session rather than
-/// a single thread. `settings` is the exception: it reflects the user
-/// thread's current values.
-///
-/// Counts are session-level. They include entries the projected
-/// thread no longer shows, such as messages a compaction summarized
-/// away or a thread the user moved off. They describe what the store
-/// holds, not what is currently in the model's context.
+/// Counts span the requested scope, not the current model context.
 #[derive(Debug, Clone)]
 pub struct SessionStats {
     /// The id the session is listed under (`aj list-threads --full`).
@@ -70,19 +55,14 @@ pub struct SessionStats {
     pub path: PathBuf,
     /// The project the session is stored under.
     pub project: String,
-    /// Creation time parsed from the `session_id` stem. `None` when the
-    /// id is not a minted timestamp.
+    /// Session creation time for the original thread, fork time for a fork.
     pub created_at: Option<DateTime<Utc>>,
-    /// Timestamp of the most recent message entry, i.e. the last time the
-    /// session saw activity. `None` for a log with no timestamped messages.
+    /// Last owned activity for a thread, latest message time for a session.
     pub last_activity: Option<DateTime<Utc>>,
-    /// Summed length of the session's stored entries. `None` when the
-    /// session is not stored yet (a fresh log whose only entries are still
-    /// in memory).
+    /// Summed length of stored entries. A draft has no stored size.
     pub size_bytes: Option<u64>,
-    /// Every entry in the session: messages, state entries, the system
-    /// prompt, sub-agent roots, and compaction checkpoints.
     pub total_entries: usize,
+    /// Direct prompts for a thread. Whole-session totals also count agent instructions.
     pub user_messages: usize,
     pub assistant_messages: usize,
     pub tool_results: usize,
@@ -92,23 +72,13 @@ pub struct SessionStats {
     /// Per-tool call counts, sorted most-used first and ties broken by
     /// name so the order is stable across runs.
     pub tool_call_counts: Vec<(String, usize)>,
-    /// Sub-agents spawned in this session.
     pub subagents: usize,
-    /// Compaction checkpoints recorded in this session.
     pub compactions: usize,
-    /// Aggregate token usage and dollar cost for the session: every
-    /// assistant message in the file, plus the summarizer spend recorded
-    /// on its compaction entries. Like the other counts this spans all
-    /// threads and threads, so it reflects total spend on the session
-    /// rather than the cost of the currently projected thread. The
-    /// cost figures are the per-response amounts recorded when each
-    /// response arrived, so a model whose pricing was unknown
-    /// contributes zero and a non-trivial token count can still report a
-    /// zero cost.
+    /// Assistant messages plus compaction summaries, including delegated work.
+    /// Costs are recorded at response time. Unknown pricing contributes zero.
     pub usage: Usage,
     /// Assistant-response usage grouped by provider, model, optional account,
-    /// and served speed recorded on each response. Buckets span every thread and
-    /// thread, including sub-agent threads. Compaction spend is excluded
+    /// and served speed recorded on each response. Compaction spend is excluded
     /// because its entries identify no provider or model. Responses without
     /// an account label or served speed remain in distinct `None` buckets.
     /// Buckets are sorted by cost descending, then tokens descending, then the
@@ -138,22 +108,24 @@ impl ThreadLog {
     }
 }
 
+pub(crate) enum Source<'a> {
+    Session(Option<u64>),
+    Thread {
+        store: &'a SqliteStore,
+        owner: crate::ThreadId,
+        fork: bool,
+        upto: u64,
+    },
+    Draft,
+}
+
 impl SessionStats {
-    /// The stats of the session `whole` holds all of, which `database`
-    /// stores under `project` in entries of `size_bytes` together.
-    ///
-    /// One pass over every entry in every thread, so message and
-    /// tool-call totals include sub-agent activity. `settings` is read
-    /// at the snapshot's head via [`ThreadHistory::settings`], so it
-    /// reflects the selected thread.
-    ///
-    /// [`ThreadHistory::settings`]: crate::log::ThreadHistory::settings
     pub(crate) fn over(
-        whole: &crate::log::LogSnapshot,
+        state: &crate::log::LogSnapshot,
         database: PathBuf,
         project: String,
-        size_bytes: Option<u64>,
-    ) -> Self {
+        source: Source<'_>,
+    ) -> Result<Self, SqliteError> {
         let mut user_messages = 0;
         let mut assistant_messages = 0;
         let mut tool_results = 0;
@@ -167,15 +139,19 @@ impl SessionStats {
         let mut last_activity: Option<DateTime<Utc>> = None;
         let mut per_tool: HashMap<String, usize> = HashMap::new();
 
-        for entry in whole.entries_in_order() {
+        let session = matches!(source, Source::Session(_));
+        let mut count = |entry: &LogEntry| {
             total_entries += 1;
             match &entry.entry {
                 LogEntryKind::Message { message } => {
-                    if let Some(ts) = entry.timestamp {
+                    if session && let Some(ts) = entry.timestamp {
                         last_activity = Some(last_activity.map_or(ts, |cur| cur.max(ts)));
                     }
                     match message.as_stored_wire() {
-                        Some(Message::User(_)) => user_messages += 1,
+                        Some(Message::User(_)) => {
+                            user_messages +=
+                                usize::from(session || entry.thread == ThreadKind::Main)
+                        }
                         Some(Message::Assistant(a)) => {
                             assistant_messages += 1;
                             usage.accumulate(&a.usage);
@@ -223,7 +199,41 @@ impl SessionStats {
                 }
                 _ => {}
             }
-        }
+        };
+
+        let mut created_at = parse_session_id_created_at(state.session_id());
+        let size_bytes = match source {
+            Source::Session(size) => {
+                for entry in state.entries_in_order() {
+                    count(entry);
+                }
+                size
+            }
+            Source::Thread {
+                store,
+                owner,
+                upto,
+                fork,
+            } => {
+                if fork {
+                    created_at = parse_session_id_created_at(&owner.to_string());
+                }
+                let mut first = None;
+                let mut last = None;
+                let size = store.visit_owned(owner, upto, |seq, entry| {
+                    count(entry);
+                    if seq == 1 {
+                        first = entry.timestamp;
+                    }
+                    if seq == upto {
+                        last = entry.timestamp;
+                    }
+                })?;
+                last_activity = last.or(first).or(created_at);
+                Some(size)
+            }
+            Source::Draft => None,
+        };
 
         let mut tool_call_counts: Vec<(String, usize)> = per_tool.into_iter().collect();
         tool_call_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -231,16 +241,16 @@ impl SessionStats {
         let mut usage_breakdown: Vec<UsageBucket> = usage_buckets.into_values().collect();
         usage_breakdown.sort_by(compare_usage_buckets);
 
-        let settings = whole
+        let settings = state
             .head()
-            .map(|head| whole.linearize(head, AgentId::Main).settings())
+            .map(|head| state.linearize(head, AgentId::Main).settings())
             .unwrap_or_default();
 
-        SessionStats {
-            session_id: whole.session_id().to_string(),
+        Ok(SessionStats {
+            session_id: state.session_id().to_string(),
             path: database,
             project,
-            created_at: parse_session_id_created_at(whole.session_id()),
+            created_at,
             last_activity,
             size_bytes,
             total_entries,
@@ -255,8 +265,8 @@ impl SessionStats {
             usage_breakdown,
             compaction_usage,
             settings,
-            session_env: whole.session_env().cloned(),
-        }
+            session_env: state.session_env().cloned(),
+        })
     }
 }
 
@@ -448,6 +458,95 @@ mod tests {
                 .unwrap()
                 .session_env,
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn thread_stats_include_owned_work_but_inherit_only_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ProjectSessions::new(dir.path().to_path_buf());
+        let mut main = ThreadLog::create(&db).unwrap();
+        let env = BTreeMap::from([("MODE".to_string(), "dev".to_string())]);
+        main.append(AgentId::Main, LogEntryKind::EnvChange { env: env.clone() })
+            .unwrap();
+        main.append(
+            AgentId::Main,
+            LogEntryKind::SpeedChange {
+                speed: "fast".into(),
+            },
+        )
+        .unwrap();
+        let prompt = |s| message_entry(AgentMessage::wire(user(s)));
+        let reply =
+            |tokens| message_entry(AgentMessage::wire(assistant_with_usage(tokens, 0, 1.0)));
+        main.append(AgentId::Main, prompt("main")).unwrap();
+        let at = main.append(AgentId::Main, reply(100)).unwrap().id;
+        let id = main.fork(&at, vec![prompt("fork")], None).unwrap();
+        main.append(AgentId::Main, reply(200)).unwrap();
+        let mut fork = ThreadLog::open_thread(&db, main.session_id(), id).unwrap();
+        let first = fork.append(AgentId::Main, reply(10)).unwrap().id;
+        fork.append_subagent_spawn(
+            1,
+            first.clone(),
+            "task",
+            "agent",
+            None,
+            true,
+            &spawn_settings(),
+            false,
+        )
+        .unwrap();
+        fork.append(AgentId::Sub(1), prompt("task")).unwrap();
+        let last = fork.append(AgentId::Sub(1), reply(20)).unwrap();
+        let before = fork.read_history(AgentId::Main);
+        fork.append_compaction(
+            AgentId::Main,
+            "summary".into(),
+            first,
+            vec![],
+            10,
+            None,
+            None,
+            Usage {
+                total_tokens: 5,
+                ..Usage::default()
+            },
+        )
+        .unwrap();
+        let before = before.thread_stats().unwrap();
+        assert_eq!(
+            before.created_at,
+            crate::session_created_at(&id.to_string())
+        );
+        assert_eq!(
+            before.last_activity,
+            fork.whole()
+                .read()
+                .unwrap()
+                .get(&last.id)
+                .unwrap()
+                .timestamp
+        );
+        assert_eq!(before.usage.total_tokens, 30);
+        assert_eq!(before.user_messages, 1);
+        assert_eq!(before.usage_breakdown[0].responses, 2);
+        assert_eq!(before.settings.speed.as_deref(), Some("fast"));
+        assert_eq!(before.session_env, Some(env));
+
+        let now = crate::ThreadRead::of_stored_thread(&db, main.session_id(), id)
+            .unwrap()
+            .thread_stats()
+            .unwrap();
+        assert_eq!(now.usage.total_tokens, 35);
+        assert_eq!(now.compaction_usage.total_tokens, 5);
+        let original = main.read_history(AgentId::Main).thread_stats().unwrap();
+        assert_eq!(original.usage.total_tokens, 300);
+        let session = main.stats().unwrap();
+        assert_eq!(session.user_messages, 3);
+        assert_eq!(session.usage.total_tokens, 335);
+        assert_eq!(
+            session.size_bytes.unwrap(),
+            original.size_bytes.unwrap() + now.size_bytes.unwrap()
         );
     }
 

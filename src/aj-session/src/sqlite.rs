@@ -67,10 +67,12 @@ static STATE: LazyLock<String> =
 
 // A cursor identifies a sequence within one Main and its sub-agents.
 // Recurse for legacy nested runs, never into another Main.
+const OWNED: &str = "WITH RECURSIVE owned(id) AS (
+    SELECT ?1 UNION ALL SELECT t.id FROM owned o JOIN threads t INDEXED BY threads_runs ON t.parent=o.id WHERE t.kind='sub'
+)";
+
 fn point_query(column: &str) -> String {
-    format!("WITH RECURSIVE owned(id) AS (
-        SELECT ?1 UNION ALL SELECT t.id FROM owned o JOIN threads t INDEXED BY threads_runs ON t.parent=o.id WHERE t.kind='sub'
-    ) SELECT {column} FROM entries WHERE thread IN owned AND seq=?2")
+    format!("{OWNED} SELECT {column} FROM entries WHERE thread IN owned AND seq=?2")
 }
 
 /// The next row of a span for [`SqliteStore::walk`]: seq and type,
@@ -1650,6 +1652,27 @@ impl SqliteStore {
         }
         entries.sort_unstable_by_key(|r| r.0);
         Ok(entries)
+    }
+
+    /// Stream one owner's entries through its local clock, including its runs.
+    /// No order is promised. Returns the bytes of those same stored entries.
+    pub(crate) fn visit_owned(
+        &self,
+        owner: ThreadId,
+        upto: u64,
+        mut visit: impl FnMut(u64, &LogEntry),
+    ) -> Result<u64, SqliteError> {
+        let mut stmt = self.connection.prepare_cached(&format!(
+            "{OWNED} SELECT seq, entry FROM entries WHERE thread IN owned AND seq<=?2"
+        ))?;
+        let mut rows = stmt.query(params![owner, bound(upto)])?;
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let text = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            bytes += u64::try_from(text.len()).expect("entry length fits in u64");
+            visit(unsigned_column(row, 0)?, &parse_entry(text)?);
+        }
+        Ok(bytes)
     }
 
     /// The summed length of the session's entries as stored, in bytes. Read

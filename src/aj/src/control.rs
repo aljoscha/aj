@@ -545,7 +545,7 @@ impl Control {
         }
     }
 
-    pub(crate) async fn session_info_at(
+    pub(crate) async fn thread_info_at(
         &self,
         session: &str,
         thread: Option<ThreadId>,
@@ -557,12 +557,12 @@ impl Control {
             Self::Local(local) => Ok(aj_app::session_info::to_wire(
                 &local
                     .host
-                    .thread_session_info(local.host.checked_thread(session, thread)?)
+                    .thread_info(local.host.checked_thread(session, thread)?)
                     .await?,
             )),
             Self::Remote(remote) => Ok(remote
                 .client
-                .thread_session_info(&aj_wire::ThreadAddress {
+                .thread_info(&aj_wire::ThreadAddress {
                     session: session.to_owned(),
                     thread,
                 })

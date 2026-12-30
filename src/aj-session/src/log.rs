@@ -912,20 +912,12 @@ impl ThreadRead {
             }
             // Without a thread to select there is no long thread either,
             // so that session is read whole too.
-            (Some(store), plan) => {
+            (Some(store), _) => {
                 // Exclude later commits: the draft in this plan may now be stored.
                 let boundary = crate::sqlite::canonical_uuid(&self.session_id)
                     .and_then(|session| self.timeline.selected(session))
                     .map(|owner| (owner, self.timeline.local(owner, self.count)));
-                let mut whole = LogSnapshot::whole(store, &self.session_id, boundary)?;
-                // Deleting an unrelated sibling can change the in-memory
-                // indexes, never the selected thread's UUID.
-                whole.anchor = plan.and_then(|plan| {
-                    let (head, index, at) = plan.head;
-                    let id = plan.threads.get(index)?.id?;
-                    Some((head, whole.threads.thread_of(id)?, at))
-                });
-                whole
+                LogSnapshot::whole(store, &self.session_id, boundary)?
             }
             (None, _) => LogSnapshot::new(self.session_id),
         };
@@ -2762,8 +2754,45 @@ impl ThreadRead {
     /// main agent is on. For the tree, the totals and an export.
     pub fn whole(mut self) -> Self {
         self.scope = Scope::Whole;
-        self.plan = None;
         self
+    }
+
+    /// Committed activity of the selected user thread and its own runs through
+    /// the planned clock. Inherited history contributes settings and environment,
+    /// never usage. Blocking database I/O on a connection of its own.
+    pub fn thread_stats(self) -> Result<crate::SessionStats, SessionError> {
+        use crate::stats::Source;
+        let (database, project) = (self.database.clone(), self.project_id.clone());
+        let read = self.state_only();
+        let store = read.stored.then(|| read.store()).transpose()?;
+        let _snapshot = store.as_ref().map(|store| store.snapshot()).transpose()?;
+        let source = match &store {
+            Some(store) => {
+                let owner = crate::sqlite::canonical_uuid(&read.session_id)
+                    .and_then(|session| read.timeline.selected(session))
+                    .ok_or_else(|| SessionError::InvalidHead("no selected user thread".into()))?;
+                let fork = read.plan.as_ref().is_some_and(|plan| {
+                    plan.threads
+                        .user_thread(owner)
+                        .and_then(|i| plan.threads.get(i))
+                        .is_some_and(|thread| thread.parent.is_some())
+                });
+                Source::Thread {
+                    store,
+                    owner,
+                    fork,
+                    upto: read.timeline.local(owner, read.count),
+                }
+            }
+            None => Source::Draft,
+        };
+        // A stored thread with only pending input has no head to read.
+        // Do not fall back to a whole-session snapshot for that case.
+        let state_store = store.as_ref().filter(|_| read.plan.is_some());
+        let state = read.read_on(state_store)?;
+        Ok(crate::SessionStats::over(
+            &state, database, project, source,
+        )?)
     }
 
     /// The session's aggregate facts, from this read widened to the whole
@@ -2782,7 +2811,12 @@ impl ThreadRead {
         let whole = read.read_on(store.as_ref())?;
         // A size that cannot be read leaves the facts without one.
         let size = store.and_then(|store| store.entry_bytes(&session).ok());
-        Ok(crate::SessionStats::over(&whole, database, project, size))
+        Ok(crate::SessionStats::over(
+            &whole,
+            database,
+            project,
+            crate::stats::Source::Session(size),
+        )?)
     }
 
     /// This read of the main agent's thread, as the read that gives a

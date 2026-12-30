@@ -2335,12 +2335,12 @@ impl Host {
         self.read_group(session, |read| read.stats()).await
     }
 
-    /// Session totals with the settings and environment of the addressed thread.
-    pub async fn thread_session_info(
+    /// Recorded work owned by this thread, with its effective recorded settings.
+    pub async fn thread_info(
         &self,
         thread: ThreadId,
     ) -> Result<aj_session::SessionStats, HostError> {
-        self.read(self.target(thread), |read| read.stats())
+        self.read(self.target(thread), ThreadRead::thread_stats)
             .await
             .map(|(stats, _)| stats)
     }

@@ -166,12 +166,12 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::NewSession,
     },
     Command {
-        name: "session-info",
+        name: "thread-info",
         title: "info",
-        category: "session",
-        description: "Show details and statistics for the current session.",
+        category: "thread",
+        description: "Show activity, token usage, cost and settings for this thread.",
         action_id: None,
-        action: CommandAction::OpenSessionInfo,
+        action: CommandAction::OpenThreadInfo,
     },
     Command {
         name: "thread-fork",
@@ -391,10 +391,10 @@ pub enum CommandAction {
     /// usage and rate-limit windows. The reports load asynchronously
     /// after the overlay opens.
     OpenUsageStatus,
-    /// Open the read-only session-info overlay: the current session's
+    /// Open the read-only thread-info overlay: the current thread's
     /// id, on-disk path, message and tool-call counts, and recorded
     /// settings. Read-only, so it's safe mid-turn.
-    OpenSessionInfo,
+    OpenThreadInfo,
     /// Open the thread selector with the current thread preselected.
     /// Enter changes the viewed thread.
     /// Esc cancels.

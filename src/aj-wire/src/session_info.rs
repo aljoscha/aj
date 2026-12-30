@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::RecordedSettings;
 
-/// Raw session facts returned by `GET /v1/sessions/{id}/info`.
-/// Counts and usage span all recorded threads and their ancestry.
+/// Recorded facts for a session (/info) or one user thread (/threads/{thread}/stats).
+/// Thread totals include delegated work but not inherited history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
@@ -18,14 +18,14 @@ pub struct SessionInfo {
     /// not send it.
     #[serde(default)]
     pub project: String,
-    /// Creation time parsed from the session id, if available.
+    /// Creation time of the subject, if available.
     pub created_at: Option<DateTime<Utc>>,
     /// Most recent timestamped message, if any.
     pub last_activity: Option<DateTime<Utc>>,
-    /// Summed size of the session's stored entries, absent when it is not
-    /// stored.
+    /// Summed size of stored entries, when available.
     pub size_bytes: Option<u64>,
     pub total_entries: usize,
+    /// On thread reads, counts only prompts from the user.
     pub user_messages: usize,
     pub assistant_messages: usize,
     pub tool_results: usize,

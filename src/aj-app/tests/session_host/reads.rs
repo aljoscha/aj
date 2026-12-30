@@ -45,7 +45,7 @@ async fn branch_answers(
         Ok::<_, HostError>(value)
     };
     Ok(serde_json::json!({
-        "info": aj_app::session_info::to_wire(&host.thread_session_info(address.thread).await?),
+        "info": aj_app::session_info::to_wire(&host.thread_info(address.thread).await?),
         "main": page(AgentId::Main).await?, "sub": page(AgentId::Sub(1)).await?,
         "environment": host.thread_environment(address.thread).await?,
         "accounts": host.thread_accounts(address.thread, None).await?,

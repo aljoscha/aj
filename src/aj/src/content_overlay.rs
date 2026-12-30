@@ -1,4 +1,4 @@
-//! Read-only content overlays: help, auth status, and session info.
+//! Read-only content overlays: help, auth status, and thread info.
 //!
 //! A [`ContentOverlay`] is a scrollable, non-interactive list of text
 //! rows shown inside an [`OverlayWindow`]. Esc or Enter close it
@@ -15,7 +15,7 @@
 //! page is interactive ([`crate::usage_overlay`]) and reuses only the row
 //! layout, not the [`ContentOverlay`] widget.
 //!
-//! Async overlays (auth, session info) open showing a single
+//! Async overlays (auth, thread info) open showing a single
 //! "Loading…" row and are refilled through the [`ListView`] handle
 //! [`open_content_overlay`] returns once the host's fetch lands. That
 //! keeps the fetch off the open path so a slow network probe never
@@ -35,6 +35,7 @@ use aj_app::keybindings::{
 };
 use aj_app::theme::{Theme, ThemeColor};
 use aj_app::usage::{ProviderUsageStatus, UsageOutcome, format_window_status, now_unix_ms};
+#[cfg(test)]
 use aj_session::ThreadId;
 use aj_wire::CredentialStatus;
 use aj_wire::SessionInfo;
@@ -463,7 +464,7 @@ fn render_section(lines: &[HelpLine], styles: &ContentStyles) -> Vec<Row> {
             ),
             // A single space, not the empty string: an empty `RichText` row
             // collapses to zero height in the `ListView` (see
-            // `session_info_rows`).
+            // `thread_info_rows`).
             HelpLine::Blank => plain(" "),
         })
         .collect()
@@ -755,7 +756,9 @@ pub(crate) fn usage_rows(
     rows
 }
 
-/// One session-info row rendered from the shared `aj_app` digest.
+pub(crate) use aj_app::session_info::ThreadHeading;
+
+/// One thread-info row rendered from the shared `aj_app` digest.
 /// Section headers sit at column 0 and key/value pairs indent to 2
 /// columns, and a blank spacer is emitted as a single-space row so it
 /// occupies a real line instead of collapsing to zero height in the
@@ -767,49 +770,59 @@ pub(crate) fn usage_rows(
 /// are split into numbered continuation rows before they reach [`RichText`](vaxis::vxfw::RichText).
 /// This keeps every valid pair distinguishable and terminal-inert while
 /// bounding the work and height of each unbounded [`ListView`] child.
-pub(crate) fn session_info_rows(
+pub(crate) fn thread_info_rows(
     stats: &SessionInfo,
-    tag: Option<&str>,
-    thread: Option<(ThreadId, Option<&str>)>,
+    heading: ThreadHeading,
+    styles: ContentStyles,
 ) -> Vec<Row> {
-    let tag = tag.map(one_line);
-    let thread_tag = thread.and_then(|(_, tag)| tag).map(one_line);
-    let thread = thread.map(|(id, _)| (id, thread_tag.as_deref()));
-    let rows = aj_app::session_info::digest(stats, tag.as_deref(), thread);
-    let key_width = rows
-        .iter()
-        .filter_map(|row| match row {
-            aj_app::session_info::InfoRow::Kv { key, .. } => Some(terminal_cells(
-                &one_line(key),
-                vaxis::gwidth::Method::Unicode,
-            )),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+    use aj_app::session_info::InfoRow;
+    let rows = aj_app::session_info::digest(stats, &heading);
+    // Keep long account names from affecting column widths outside their section.
+    let mut key_width = 0;
     let mut rendered = Vec::new();
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         match row {
-            aj_app::session_info::InfoRow::Header(title) => rendered.push(plain(title)),
-            aj_app::session_info::InfoRow::Kv { key, value } => {
-                let key = one_line(&key);
-                let value = one_line(&value);
+            InfoRow::Header(title) => {
+                key_width = rows[index + 1..]
+                    .iter()
+                    .take_while(|row| !matches!(row, InfoRow::Blank))
+                    .filter_map(|row| match row {
+                        InfoRow::Kv { key, .. } => Some(terminal_cells(
+                            &one_line(key),
+                            vaxis::gwidth::Method::Unicode,
+                        )),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let mut spans = vec![span(title, styles.heading)];
+                if index == 0 {
+                    spans.push(span(
+                        format!("  {}", one_line(&heading.label)),
+                        styles.muted,
+                    ));
+                }
+                rendered.push(Row::Text(spans));
+            }
+            InfoRow::Kv { key, value } => {
+                let key = one_line(key);
+                let value = one_line(value);
                 rendered.push(Row::columns(
                     2,
                     vec![key_width],
                     vec![
-                        vec![span(key, Style::default())],
+                        vec![span(key, styles.muted)],
                         vec![span(value, Style::default())],
                     ],
                 ));
             }
-            aj_app::session_info::InfoRow::Env { key, value } => {
-                rendered.extend(environment_rows(&key, &value));
+            InfoRow::Env { key, value } => {
+                rendered.extend(environment_rows(key, value));
             }
             // A single space, not the empty string: an empty `RichText`
             // row collapses to zero height in the `ListView`, which would
             // erase the gap between sections. One space forces a line.
-            aj_app::session_info::InfoRow::Blank => rendered.push(plain(" ")),
+            InfoRow::Blank => rendered.push(plain(" ")),
         }
     }
     rendered
@@ -1725,70 +1738,64 @@ mod tests {
         }
     }
 
-    /// The tag supplements the id rather than standing in for it: both rows
-    /// are on the page, adjacent, and the id row still carries the id. An
-    /// untagged session keeps the same shape and says so.
-    #[test]
-    fn the_tag_row_sits_beside_the_id_row_without_replacing_it() {
-        let rows = session_info_rows(&sample_stats(), Some("fix-auth"), None);
-        let texts: Vec<String> = rows.iter().map(row_text).collect();
-        let id_at = texts
-            .iter()
-            .position(|t| t.starts_with("  id ") && t.contains("2026-06-19-14-22-03-512"))
-            .unwrap_or_else(|| panic!("an id row: {texts:?}"));
-        let tag_at = texts
-            .iter()
-            .position(|t| t.starts_with("  tag ") && t.contains("fix-auth"))
-            .unwrap_or_else(|| panic!("a tag row: {texts:?}"));
-        assert_eq!(tag_at, id_at + 1, "the tag row follows the id: {texts:?}");
-
-        let untagged: Vec<String> = session_info_rows(&sample_stats(), None, None)
-            .iter()
-            .map(row_text)
-            .collect();
-        assert_eq!(untagged.len(), texts.len(), "same shape when untagged");
-        assert!(
-            untagged[tag_at].starts_with("  tag ") && untagged[tag_at].contains("(none)"),
-            "the row stays and says so: {:?}",
-            untagged[tag_at],
-        );
+    fn info_rows(stats: &SessionInfo, tag: Option<&str>) -> Vec<Row> {
+        thread_info_rows(
+            stats,
+            ThreadHeading {
+                tag: tag.map(str::to_owned),
+                label: "Draft".into(),
+                ..Default::default()
+            },
+            ContentStyles {
+                muted: Style::default(),
+                heading: Style::default(),
+            },
+        )
     }
 
     #[test]
     fn thread_info_label_is_terminal_inert() {
-        let rows = session_info_rows(
+        let rows = thread_info_rows(
             &sample_stats(),
-            Some("group"),
-            Some((ThreadId::from_u128(19), Some("retry\rhandling"))),
+            ThreadHeading {
+                id: Some(ThreadId::from_u128(19)),
+                label: "#00000013".into(),
+                tag: Some("retry\rhandling".into()),
+                parent: Some("#12345678 (source)".into()),
+                directory: Some("/home/u/proj".into()),
+            },
+            test_styles(),
         );
         let text = rows_text(&rows);
-        assert!(text.contains(&format!("#{}", ThreadId::from_u128(19))));
+        assert!(text.contains(&ThreadId::from_u128(19).to_string()));
         assert!(text.contains("retryhandling"), "{text}");
+        assert!(text.contains("#00000013") && text.contains("#12345678 (source)"));
+        assert!(text.contains("/home/u/proj"));
         assert!(!text.contains('\r'));
         let mut overlay = ContentOverlay::new(rows);
         let surface = overlay.draw(&draw_ctx(120, 100));
         let painted = crate::test_support::rows(&surface).join("\n");
         assert!(
-            painted.contains("Thread settings") && painted.contains("Session usage"),
+            painted.contains("Thread settings") && painted.contains("Usage"),
             "{painted}"
         );
         assert!(
-            painted.contains(&format!("#{}", ThreadId::from_u128(19)))
+            painted.contains(&ThreadId::from_u128(19).to_string())
                 && painted.contains("retryhandling"),
             "{painted}"
         );
     }
 
     #[test]
-    fn session_info_rows_render_identity_counts_and_tools() {
-        let rows = session_info_rows(&sample_stats(), Some("fix-auth"), None);
+    fn thread_info_rows_render_identity_counts_and_tools() {
+        let rows = info_rows(&sample_stats(), Some("fix-auth"));
         let blob = rows_text(&rows);
         assert!(blob.contains("2026-06-19-14-22-03-512"), "{blob}");
         assert!(blob.contains("home-u-proj"), "{blob}");
         assert!(blob.contains("anthropic / claude-sonnet-4-5"), "{blob}");
         assert!(blob.contains("48 KB"), "{blob}");
         assert!(blob.contains("read_file"), "{blob}");
-        assert!(blob.contains("Session tool calls (31)"), "{blob}");
+        assert!(blob.contains("Tool calls (31)"), "{blob}");
         assert!(blob.contains("total tokens"), "{blob}");
         assert!(blob.contains("$0.3300"), "{blob}");
         let breakdown = row_containing(&rows, "3750 tokens · $0.3300");
@@ -1801,11 +1808,11 @@ mod tests {
         // columns.
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         assert!(
-            texts.iter().any(|t| t == "Session"),
+            texts.iter().any(|t| t == "Thread  Draft"),
             "header at column 0 (no leading space): {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.starts_with("  id ")),
+            texts.iter().any(|t| t.starts_with("  tag ")),
             "key/value at column 2: {texts:?}"
         );
 
@@ -1830,8 +1837,8 @@ mod tests {
     /// bounded. Pathological valid text draws in a narrow viewport while a long
     /// key cannot push the neighboring identity value behind unbounded padding.
     #[test]
-    fn session_info_rows_render_only_the_recorded_environment() {
-        let without_env = session_info_rows(&sample_stats(), None, None);
+    fn thread_info_rows_render_only_the_recorded_environment() {
+        let without_env = info_rows(&sample_stats(), None);
         assert!(
             !without_env
                 .iter()
@@ -1860,7 +1867,7 @@ mod tests {
             ("ZWJ".to_string(), long_zwj_grapheme),
             (long_key.clone(), "long-key-value".to_string()),
         ]));
-        let rows = session_info_rows(&stats, None, None);
+        let rows = info_rows(&stats, None);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         let settings = texts
             .iter()
@@ -1872,8 +1879,8 @@ mod tests {
             .expect("Env section");
         let activity = texts
             .iter()
-            .position(|row| row == "Session activity")
-            .expect("Activity section");
+            .position(|row| row == "Details")
+            .expect("Details section");
 
         assert!(settings < env && env < activity, "section order: {texts:?}");
         let actor = texts
@@ -1946,11 +1953,11 @@ mod tests {
         let id_without_env = without_env
             .iter()
             .map(row_text)
-            .find(|row| row.starts_with("  id "))
+            .find(|row| row.starts_with("  session "))
             .expect("ordinary id row without env");
         let id_with_env = texts
             .iter()
-            .find(|row| row.starts_with("  id "))
+            .find(|row| row.starts_with("  session "))
             .expect("ordinary id row with env");
         assert_eq!(
             id_with_env, &id_without_env,
@@ -2023,7 +2030,7 @@ mod tests {
         let mut stats = sample_stats();
         stats.thread_env = Some(env);
 
-        let rows = session_info_rows(&stats, None, None);
+        let rows = info_rows(&stats, None);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         let env = texts
             .iter()
@@ -2031,8 +2038,8 @@ mod tests {
             .expect("Env section");
         let activity = texts
             .iter()
-            .position(|row| row == "Session activity")
-            .expect("Activity section");
+            .position(|row| row == "Details")
+            .expect("Details section");
         let env_rows = &rows[env + 1..activity - 1];
         let env_texts = &texts[env + 1..activity - 1];
 
@@ -2293,8 +2300,7 @@ mod tests {
             &test_styles(),
         );
         let stats = sample_stats();
-        let session =
-            session_info_rows(&stats, Some("VALUE continues inside its own column"), None);
+        let session = info_rows(&stats, Some("VALUE continues inside its own column"));
         let session_row = session
             .into_iter()
             .find(|row| row.spans().any(|span| span.text.starts_with("VALUE")))
@@ -2348,7 +2354,7 @@ mod tests {
     fn a_control_character_in_a_peer_tag_never_reaches_a_row() {
         use vaxis::vxfw::Widget;
 
-        let rows = session_info_rows(&sample_stats(), Some("ab\rcd"), None);
+        let rows = info_rows(&sample_stats(), Some("ab\rcd"));
         let blob = rows_text(&rows);
         assert!(!blob.contains('\r'), "the label is folded: {blob:?}");
         assert!(blob.contains("abcd"), "and it is still the label: {blob:?}");

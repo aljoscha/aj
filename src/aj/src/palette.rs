@@ -5,7 +5,7 @@
 //! dispatch inside its confirm callback, where the live [`EventContext`]
 //! can open a child overlay or move focus:
 //!
-//! - Commands that open a read-only overlay (help, auth, session info)
+//! - Commands that open a read-only overlay (help, auth, thread info)
 //!   push the child on top of the palette (it stays underneath, so
 //!   Esc returns to it) and, for the async ones, park a [`PendingFetch`]
 //!   the host fills once its fetch lands.
@@ -39,7 +39,7 @@ use crate::overlay::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FetchKind {
     Auth,
-    SessionInfo,
+    ThreadInfo,
 }
 
 /// A request the palette parks for the host loop: fetch `kind` and fill
@@ -147,7 +147,7 @@ fn dispatch_from_palette(
         let ch = chrome.borrow();
         let placement = match kind {
             FetchKind::Auth => OverlayPlacement::Small,
-            FetchKind::SessionInfo => OverlayPlacement::Large,
+            FetchKind::ThreadInfo => OverlayPlacement::Large,
         };
         let list = open_content_overlay(stack, editor, &ch, title, placement, loading_rows(), ctx);
         *fetch_slot.borrow_mut() = Some(PendingFetch { kind, list });
@@ -168,7 +168,7 @@ fn dispatch_from_palette(
             );
         }
         CommandAction::OpenAuthStatus => open_fetch(FetchKind::Auth, "Auth status", ctx),
-        CommandAction::OpenSessionInfo => open_fetch(FetchKind::SessionInfo, "Session info", ctx),
+        CommandAction::OpenThreadInfo => open_fetch(FetchKind::ThreadInfo, "Thread info", ctx),
         // The palette is already the top overlay, so re-opening is a
         // no-op that leaves it in place.
         CommandAction::OpenCommandPalette => {}

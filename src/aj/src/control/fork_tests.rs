@@ -217,13 +217,21 @@ async fn named_fork_operations_match_local_and_remote_without_switching_source()
                 .contains_key("BRANCH_TEST")
         );
         let fork_info = control
-            .session_info_at(&session, Some(fork.thread))
+            .thread_info_at(&session, Some(fork.thread))
             .await
             .unwrap();
         let source_info = control
-            .session_info_at(&session, Some(original.thread))
+            .thread_info_at(&session, Some(original.thread))
             .await
             .unwrap();
+        assert_eq!(fork_info.user_messages, 1);
+        assert_eq!(source_info.user_messages, 1);
+        let group = control.session_info(&session).await.unwrap();
+        assert_eq!(group.user_messages, 2);
+        assert_eq!(
+            group.usage.total_tokens,
+            fork_info.usage.total_tokens + source_info.usage.total_tokens
+        );
         assert_eq!(
             fork_info
                 .thread_env
@@ -522,7 +530,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
             );
         }
         for thread in ["0", "-1", "42", "not-an-id"] {
-            for route in ["history?before=999&limit=1", "accounts", "info", "env"] {
+            for route in ["history?before=999&limit=1", "accounts", "stats", "env"] {
                 let response = http
                     .get(format!("{base}/v1/sessions/{id}/threads/{thread}/{route}"))
                     .send()

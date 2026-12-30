@@ -1175,9 +1175,12 @@ thread ID, so the client retains its requested namespaced session ID.
   stored entries, message and tool counts, usage and its provider/model/account/served-speed
   breakdown, compaction usage, recorded settings, and `thread_env`.
   Counts and usage span all threads. Settings and environment
-  reflect the default thread. `GET /v1/sessions/{id}/threads/{thread}/info`
-  returns the same session totals with the addressed thread's settings and
-  environment in `thread_env`. Environment values are unredacted, with
+  reflect the default thread.
+- `GET /v1/sessions/{id}/threads/{thread}/stats`: same shape, scoped to the
+  addressed user thread. Usage includes its own sub-agents and compactions,
+  never inherited work. `user_messages` counts only its own user prompts.
+  Timestamps refer to this thread. Settings and environment include inherited
+  state at the fork point. Environment values are unredacted, with
   `null` meaning unrecorded and `{}` meaning recorded empty. The response's
   `session_id` is the host-local session id, not a gateway routing id.
   Clients render the facts and fetch only when the info overlay opens.

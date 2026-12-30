@@ -1,4 +1,4 @@
-//! Frontend-agnostic session-info digest.
+//! Frontend-agnostic thread info digest.
 //!
 //! Turns an [`aj_wire::SessionInfo`] into an ordered list of [`InfoRow`]s:
 //! labelled sections, key/value pairs, and blank spacers between
@@ -87,37 +87,58 @@ fn kv(key: &str, value: &str) -> InfoRow {
     }
 }
 
-/// Build the session-info digest: identity, recorded settings and environment,
-/// activity timing, message counts, aggregate usage, its usage breakdown per
-/// provider, model, account, and served speed, and the per-tool call breakdown,
-/// grouped into labelled sections separated by blank rows.
-///
-/// `tag` is the label the session carries, which lives beside the log rather
-/// than in it, so the caller supplies it. `thread` identifies the viewed
-/// thread and its own optional label. The user thread has no separate label:
-/// its session label is already shown above. Totals remain session-wide.
-pub fn digest(
-    stats: &SessionInfo,
-    tag: Option<&str>,
-    thread: Option<(aj_session::ThreadId, Option<&str>)>,
-) -> Vec<InfoRow> {
-    let total_messages = stats.user_messages + stats.assistant_messages + stats.tool_results;
+/// Identity and location from the client directory at the time of the request.
+#[derive(Default)]
+pub struct ThreadHeading {
+    pub id: Option<aj_session::ThreadId>,
+    pub label: String,
+    pub tag: Option<String>,
+    pub parent: Option<String>,
+    pub directory: Option<String>,
+}
 
-    let mut rows: Vec<InfoRow> = vec![
-        InfoRow::Header("Session".to_string()),
-        kv("id", &stats.session_id),
-        kv("tag", tag.unwrap_or("(none)")),
-        kv("project", project_name(stats)),
-        kv("file", &stats.path.display().to_string()),
+/// Facts for one user thread.
+pub fn digest(stats: &SessionInfo, heading: &ThreadHeading) -> Vec<InfoRow> {
+    let mut rows = vec![
+        InfoRow::Header("Thread".into()),
+        kv("tag", heading.tag.as_deref().unwrap_or("(none)")),
     ];
-    if let Some((id, tag)) = thread {
+    if let Some(parent) = &heading.parent {
+        rows.push(kv("forked from", parent));
+    }
+    if let Some(directory) = &heading.directory {
+        rows.push(kv("directory", directory));
+    }
+    rows.extend([
+        kv("project", project_name(stats)),
+        kv("created", &timestamp(stats.created_at, "(unknown)")),
+        kv("last activity", &timestamp(stats.last_activity, "(none)")),
+        kv("prompts", &stats.user_messages.to_string()),
+        InfoRow::Blank,
+        InfoRow::Header("Usage".into()),
+        kv("cost", &cost_summary(stats)),
+        kv("total tokens", &tokens(stats.usage.total_tokens)),
+        kv("input", &tokens(stats.usage.input)),
+        kv("output", &tokens(stats.usage.output)),
+        kv("cache read", &tokens(stats.usage.cache_read)),
+        kv("cache write", &tokens(stats.usage.cache_write)),
+        kv("of which compaction", &compaction_label(stats)),
+    ]);
+
+    if !stats.usage_breakdown.is_empty() {
+        rows.extend([InfoRow::Blank, InfoRow::Header("Usage by model".into())]);
+        for bucket in &stats.usage_breakdown {
+            rows.push(kv(&bucket_key(bucket), &bucket_value(bucket)));
+        }
+    }
+
+    if stats.tool_calls > 0 {
         rows.extend([
             InfoRow::Blank,
-            InfoRow::Header("Thread".to_string()),
-            kv("id", &format!("#{id}")),
+            InfoRow::Header(format!("Tool calls ({})", stats.tool_calls)),
         ]);
-        if let Some(tag) = tag {
-            rows.push(kv("tag", tag));
+        for (name, count) in &stats.tool_call_counts {
+            rows.push(kv(name, &count.to_string()));
         }
     }
     rows.extend([
@@ -176,49 +197,17 @@ pub fn digest(
         }
     }
 
-    rows.extend([
-        InfoRow::Blank,
-        InfoRow::Header("Session activity".to_string()),
-        kv("created", &timestamp(stats.created_at, "(unknown)")),
-        kv("last activity", &timestamp(stats.last_activity, "(none)")),
-        kv("transcript size", &size_label(stats.size_bytes)),
-        InfoRow::Blank,
-        InfoRow::Header("Session messages".to_string()),
-        kv("total", &total_messages.to_string()),
-        kv("user", &stats.user_messages.to_string()),
-        kv("assistant", &stats.assistant_messages.to_string()),
-        kv("tool results", &stats.tool_results.to_string()),
-        kv("sub-agents", &stats.subagents.to_string()),
-        kv("compactions", &stats.compactions.to_string()),
-        InfoRow::Blank,
-        InfoRow::Header("Session usage".to_string()),
-        kv("input", &stats.usage.input.to_string()),
-        kv("output", &stats.usage.output.to_string()),
-        kv("cache read", &stats.usage.cache_read.to_string()),
-        kv("cache write", &stats.usage.cache_write.to_string()),
-        kv("total tokens", &stats.usage.total_tokens.to_string()),
-        kv("cost", &session_cost_label(stats)),
-        kv("of which compaction", &compaction_label(stats)),
-    ]);
-
-    for bucket in &stats.usage_breakdown {
-        rows.push(kv(&bucket_key(bucket), &bucket_value(bucket)));
+    rows.extend([InfoRow::Blank, InfoRow::Header("Details".into())]);
+    if let Some(id) = heading.id {
+        rows.push(kv("thread", &id.to_string()));
     }
-
-    rows.push(InfoRow::Blank);
-    rows.push(InfoRow::Header(format!(
-        "Session tool calls ({})",
-        stats.tool_calls
-    )));
-
-    if stats.tool_call_counts.is_empty() {
-        rows.push(kv("(none)", ""));
-    } else {
-        for (name, count) in &stats.tool_call_counts {
-            rows.push(kv(name, &count.to_string()));
-        }
+    rows.push(kv("session", &stats.session_id));
+    rows.push(kv("file", &stats.path.display().to_string()));
+    if let Some(bytes) = stats.size_bytes {
+        rows.push(kv("transcript size", &size_label(bytes)));
     }
-
+    rows.push(kv("responses", &stats.assistant_messages.to_string()));
+    rows.push(kv("tool results", &stats.tool_results.to_string()));
     rows
 }
 
@@ -244,12 +233,26 @@ fn timestamp(value: Option<DateTime<Utc>>, fallback: &str) -> String {
     }
 }
 
-fn size_label(bytes: Option<u64>) -> String {
+fn tokens(count: u64) -> String {
+    let digits = count.to_string();
+    if digits.len() < 5 {
+        return digits;
+    }
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn size_label(bytes: u64) -> String {
     match bytes {
-        None => "(not saved yet)".to_string(),
-        Some(b) if b < 1024 => format!("{b} B"),
-        Some(b) if b < 1024 * 1024 => format!("{} KB", b / 1024),
-        Some(b) => format!("{} MB", b / (1024 * 1024)),
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{} KB", b / 1024),
+        b => format!("{} MB", b / (1024 * 1024)),
     }
 }
 
@@ -261,7 +264,7 @@ fn cost_label(total: f64) -> String {
     format!("${total:.4}")
 }
 
-fn session_cost_label(stats: &SessionInfo) -> String {
+fn cost_summary(stats: &SessionInfo) -> String {
     let mut label = cost_label(stats.usage.cost.total);
     let responses: usize = stats.usage_breakdown.iter().map(|b| b.responses).sum();
     let unpriced: usize = stats
@@ -299,7 +302,7 @@ fn bucket_value(bucket: &UsageBucket) -> String {
     } else {
         cost_label(bucket.usage.cost.total)
     };
-    let mut value = format!("{} tokens · {cost}", bucket.usage.total_tokens);
+    let mut value = format!("{} tokens · {cost}", tokens(bucket.usage.total_tokens));
     if bucket.unpriced_responses > 0 && bucket.unpriced_responses < bucket.responses {
         value.push_str(&format!(" · {} unpriced", bucket.unpriced_responses));
     }
@@ -321,7 +324,7 @@ fn compaction_label(stats: &SessionInfo) -> String {
     let usage = &stats.compaction_usage;
     format!(
         "{runs} {plural}, {} tokens, {}",
-        usage.total_tokens,
+        tokens(usage.total_tokens),
         cost_label(usage.cost.total)
     )
 }
@@ -451,104 +454,48 @@ mod tests {
     }
 
     #[test]
-    fn thread_identity_and_settings_are_separate_from_session_totals() {
-        let stats = to_wire(&sample_stats());
-        let rows = view(&digest(
+    fn thread_usage_precedes_details_and_does_not_itemize_agents() {
+        let id = aj_session::ThreadId::from_u128(19);
+        let mut stats = to_wire(&sample_stats());
+        stats.usage.total_tokens = 12345678;
+        let rows = digest(
             &stats,
-            Some("session label"),
-            Some((aj_session::ThreadId::from_u128(19), Some("retry"))),
-        ));
-        assert!(rows.contains(&RowView::Header("Thread".into())));
-        assert!(rows.contains(&RowView::Kv(
-            "id".into(),
-            format!("#{}", aj_session::ThreadId::from_u128(19))
-        )));
-        assert!(rows.contains(&RowView::Kv("tag".into(), "retry".into())));
-        assert!(rows.contains(&RowView::Header("Thread settings".into())));
-        assert!(rows.contains(&RowView::Header("Session messages".into())));
-        assert!(rows.contains(&RowView::Header("Session usage".into())));
-        let main = view(&digest(
-            &stats,
-            Some("session label"),
-            Some((aj_session::ThreadId::from_u128(12), None)),
-        ));
-        assert_eq!(
-            main.iter()
-                .filter(|row| matches!(row, RowView::Kv(key, _) if key == "tag"))
-                .count(),
-            1,
-            "the main thread does not acquire a second name"
+            &ThreadHeading {
+                id: Some(id),
+                tag: Some("retry".into()),
+                ..Default::default()
+            },
         );
-    }
-
-    #[test]
-    fn digest_sections_values_and_spacers_in_order() {
-        let rows = view(&digest(&to_wire(&sample_stats()), Some("fix-auth"), None));
-
-        // The section headers appear in order, each preceded by a blank
-        // spacer once the first section is done.
-        let expected = [
-            RowView::Header("Session".to_string()),
-            RowView::Kv("id".to_string(), "2026-06-19-14-22-03-512".to_string()),
-            RowView::Kv("tag".to_string(), "fix-auth".to_string()),
-            RowView::Kv("project".to_string(), "home-u-proj".to_string()),
-            RowView::Kv(
-                "file".to_string(),
-                "/home/u/.aj/sessions.sqlite3".to_string(),
-            ),
-            RowView::Blank,
-            RowView::Header("Thread settings".to_string()),
-            RowView::Kv(
-                "model".to_string(),
-                "anthropic / claude-sonnet-4-5".to_string(),
-            ),
-            RowView::Kv("thinking".to_string(), "medium".to_string()),
-            RowView::Kv("speed".to_string(), "(default)".to_string()),
-            RowView::Kv("verbosity".to_string(), "(default)".to_string()),
-            RowView::Blank,
-            RowView::Header("Thread Oracle settings".to_string()),
-            RowView::Kv("model".to_string(), "(default)".to_string()),
-            RowView::Kv("thinking".to_string(), "(default)".to_string()),
-            RowView::Kv("verbosity".to_string(), "(default)".to_string()),
-            RowView::Blank,
-            RowView::Header("Session activity".to_string()),
-            RowView::Kv("created".to_string(), "(unknown)".to_string()),
-            RowView::Kv("last activity".to_string(), "(none)".to_string()),
-            RowView::Kv("transcript size".to_string(), "48 KB".to_string()),
-            RowView::Blank,
-            RowView::Header("Session messages".to_string()),
-            RowView::Kv("total".to_string(), "63".to_string()),
-            RowView::Kv("user".to_string(), "15".to_string()),
-            RowView::Kv("assistant".to_string(), "18".to_string()),
-            RowView::Kv("tool results".to_string(), "30".to_string()),
-            RowView::Kv("sub-agents".to_string(), "2".to_string()),
-            RowView::Kv("compactions".to_string(), "1".to_string()),
-            RowView::Blank,
-            RowView::Header("Session usage".to_string()),
-            RowView::Kv("input".to_string(), "1000".to_string()),
-            RowView::Kv("output".to_string(), "2000".to_string()),
-            RowView::Kv("cache read".to_string(), "500".to_string()),
-            RowView::Kv("cache write".to_string(), "250".to_string()),
-            RowView::Kv("total tokens".to_string(), "3750".to_string()),
-            RowView::Kv("cost".to_string(), "$0.3300".to_string()),
-            RowView::Kv(
-                "of which compaction".to_string(),
-                "1 run, 0 tokens, $0.0000".to_string(),
-            ),
-            RowView::Kv(
-                "anthropic / claude-sonnet-4-5 [unknown]".to_string(),
-                "2250 tokens · $0.3000".to_string(),
-            ),
-            RowView::Kv(
-                "openai / gpt-5 (work) [unknown]".to_string(),
-                "1500 tokens · $0.0300".to_string(),
-            ),
-            RowView::Blank,
-            RowView::Header("Session tool calls (31)".to_string()),
-            RowView::Kv("read_file".to_string(), "12".to_string()),
-            RowView::Kv("Bash".to_string(), "8".to_string()),
-        ];
-        assert_eq!(rows, expected);
+        assert_eq!(value_of(&rows, "thread"), id.to_string());
+        assert_eq!(value_of(&rows, "tag"), "retry");
+        assert_eq!(value_of(&rows, "prompts"), "15");
+        assert_eq!(value_of(&rows, "total tokens"), "12,345,678");
+        assert_eq!(value_of(&rows, "cost"), "$0.3300");
+        assert_eq!(value_of(&rows, "read_file"), "12");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, InfoRow::Kv{key,..} if key=="sub-agents"))
+        );
+        let headings: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                InfoRow::Header(title) => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "Thread",
+                "Usage",
+                "Usage by model",
+                "Tool calls (31)",
+                "Thread settings",
+                "Thread Oracle settings",
+                "Details"
+            ]
+        );
     }
 
     #[test]
@@ -577,7 +524,7 @@ mod tests {
             wire.usage_breakdown[5].usage.served_speed.as_deref(),
             Some("custom\n\u{7}tier\r")
         );
-        let rows = digest(&wire, None, None);
+        let rows = digest(&wire, &ThreadHeading::default());
         assert_eq!(value_of(&rows, "speed"), "fast");
         let actual: Vec<_> = rows
             .iter()
@@ -627,7 +574,7 @@ mod tests {
         stats.settings.oracle_speed = Some("fast".into());
         stats.settings.oracle_verbosity = Some("default".into());
 
-        let rows = view(&digest(&to_wire(&stats), None, None));
+        let rows = view(&digest(&to_wire(&stats), &ThreadHeading::default()));
         let oracle = rows
             .iter()
             .position(|row| row == &RowView::Header("Thread Oracle settings".into()))
@@ -647,7 +594,10 @@ mod tests {
     /// with no environment record keeps the prior digest shape.
     #[test]
     fn digest_lists_the_recorded_environment_only_when_it_exists() {
-        let without_env = view(&digest(&to_wire(&sample_stats()), None, None));
+        let without_env = view(&digest(
+            &to_wire(&sample_stats()),
+            &ThreadHeading::default(),
+        ));
         assert!(
             !without_env
                 .iter()
@@ -657,7 +607,7 @@ mod tests {
 
         let mut stats = sample_stats();
         stats.session_env = Some(std::collections::BTreeMap::new());
-        let empty = view(&digest(&to_wire(&stats), None, None));
+        let empty = view(&digest(&to_wire(&stats), &ThreadHeading::default()));
         let env = empty
             .iter()
             .position(|row| row == &RowView::Header("Thread environment".to_string()))
@@ -675,7 +625,7 @@ mod tests {
             ("BEADS_ACTOR".to_string(), "azurite".to_string()),
             ("WORKTREE".to_string(), "/home/ubuntu/work/aj-1".to_string()),
         ]));
-        let rows = view(&digest(&to_wire(&stats), None, None));
+        let rows = view(&digest(&to_wire(&stats), &ThreadHeading::default()));
         let settings = rows
             .iter()
             .position(|row| row == &RowView::Header("Thread settings".to_string()))
@@ -684,14 +634,14 @@ mod tests {
             .iter()
             .position(|row| row == &RowView::Header("Thread environment".to_string()))
             .expect("Thread environment section");
-        let activity = rows
+        let details = rows
             .iter()
-            .position(|row| row == &RowView::Header("Session activity".to_string()))
-            .expect("Session activity section");
+            .position(|row| row == &RowView::Header("Details".to_string()))
+            .expect("Details section");
 
-        assert!(settings < env && env < activity, "section order: {rows:?}");
+        assert!(settings < env && env < details, "section order: {rows:?}");
         assert_eq!(
-            &rows[env..activity],
+            &rows[env..details],
             &[
                 RowView::Header("Thread environment".to_string()),
                 RowView::Env("BEADS_ACTOR".to_string(), "azurite".to_string()),
@@ -715,13 +665,19 @@ mod tests {
             ..Usage::default()
         };
         assert_eq!(
-            value_of(&digest(&to_wire(&stats), None, None), "of which compaction"),
-            "3 runs, 40900 tokens, $0.2500"
+            value_of(
+                &digest(&to_wire(&stats), &ThreadHeading::default()),
+                "of which compaction"
+            ),
+            "3 runs, 40,900 tokens, $0.2500"
         );
 
         stats.compactions = 0;
         assert_eq!(
-            value_of(&digest(&to_wire(&stats), None, None), "of which compaction"),
+            value_of(
+                &digest(&to_wire(&stats), &ThreadHeading::default()),
+                "of which compaction"
+            ),
             "(none)"
         );
     }
@@ -734,7 +690,7 @@ mod tests {
         stats.usage_breakdown[1].usage.cost = UsageCost::default();
         stats.usage_breakdown[1].unpriced_responses = 6;
 
-        let rows = digest(&to_wire(&stats), None, None);
+        let rows = digest(&to_wire(&stats), &ThreadHeading::default());
 
         assert_eq!(
             value_of(&rows, "cost"),
@@ -763,7 +719,10 @@ mod tests {
     /// shape does not depend on whether a label happens to be set.
     #[test]
     fn an_untagged_session_reads_as_none() {
-        let rows = view(&digest(&to_wire(&sample_stats()), None, None));
+        let rows = view(&digest(
+            &to_wire(&sample_stats()),
+            &ThreadHeading::default(),
+        ));
         assert!(
             rows.contains(&RowView::Kv("tag".to_string(), "(none)".to_string())),
             "{rows:?}",

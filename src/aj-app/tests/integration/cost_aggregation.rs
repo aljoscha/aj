@@ -139,7 +139,7 @@ fn a_mixed_model_session_totals_the_sum_of_its_per_response_costs() {
 
     let (_dir, log) = log_with(vec![on_dear, on_cheap]);
     let stats = log.stats().unwrap();
-    let rows = digest(&to_wire(&stats), None, None);
+    let rows = digest(&to_wire(&stats), &Default::default());
 
     assert_eq!(
         row(&rows, "cost"),
@@ -149,17 +149,17 @@ fn a_mixed_model_session_totals_the_sum_of_its_per_response_costs() {
     );
     assert_eq!(
         row(&rows, "total tokens"),
-        "4810000",
+        "4,810,000",
         "1,310,000 tokens on the first response and 3,500,000 on the second"
     );
     assert_eq!(
         row(&rows, "anthropic / model-dear [unknown]"),
-        "1310000 tokens · $5.0000",
+        "1,310,000 tokens · $5.0000",
         "the first response keeps its own provider, model, usage, and price"
     );
     assert_eq!(
         row(&rows, "openai / model-cheap [unknown]"),
-        "3500000 tokens · $2.2000",
+        "3,500,000 tokens · $2.2000",
         "the second response is a separate usage bucket"
     );
 }
@@ -192,7 +192,7 @@ fn a_session_that_burned_tokens_never_reports_zero_cost() {
         ),
     ]);
     let stats = log.stats().unwrap();
-    let rows = digest(&to_wire(&stats), None, None);
+    let rows = digest(&to_wire(&stats), &Default::default());
 
     let tokens = row(&rows, "total tokens");
     assert_ne!(

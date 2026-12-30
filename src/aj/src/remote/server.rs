@@ -285,10 +285,7 @@ fn router(state: Arc<ServerState>) -> Router {
             "/v1/sessions/{id}/threads/{thread}/accounts",
             get(thread_accounts),
         )
-        .route(
-            "/v1/sessions/{id}/threads/{thread}/info",
-            get(thread_session_info),
-        )
+        .route("/v1/sessions/{id}/threads/{thread}/stats", get(thread_info))
         .fallback(unknown_endpoint)
         .layer(axum::extract::DefaultBodyLimit::max(
             super::REQUEST_BODY_LIMIT,
@@ -767,13 +764,13 @@ async fn thread_accounts(
     .into_response())
 }
 
-async fn thread_session_info(
+async fn thread_info(
     State(state): State<Arc<ServerState>>,
     target: CommandTarget,
 ) -> Result<Response, ApiError> {
     let stats = state
         .host
-        .thread_session_info(target.checked_thread(&state.host)?)
+        .thread_info(target.checked_thread(&state.host)?)
         .await?;
     Ok(Json(aj_app::session_info::to_wire(&stats)).into_response())
 }

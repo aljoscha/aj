@@ -79,7 +79,9 @@ pub(crate) use deletion::DeletionRequest;
 
 use crate::agent_picker::{AgentPickerOutcome, PickerSnapshot, open_agent_picker};
 use crate::connect::Connected;
-use crate::content_overlay::{ContentStyles, Row, auth_rows, session_info_rows, set_rows};
+use crate::content_overlay::{
+    ContentStyles, Row, ThreadHeading, auth_rows, set_rows, thread_info_rows,
+};
 use crate::control::{Control, ControlError, ControlFrame, Stream};
 use crate::footer::FooterLine;
 use crate::frame_stats_box::FrameStatsBox;
@@ -3883,7 +3885,7 @@ async fn apply_tag_edit(world: &mut World, edit: TagEdit) {
 
 /// Apply a [`CommandAction`] the palette parked for the host loop.
 ///
-/// The palette handles the read-only overlays (help, auth, session info,
+/// The palette handles the read-only overlays (help, auth, thread info,
 /// usage), `Quit`, and re-open in its confirm callback, where the focus
 /// context is available. The config-editing surfaces (thinking, model,
 /// settings) need the session world, which only the host owns, so they open
@@ -4276,7 +4278,7 @@ async fn apply_command_action(
         // or never a catalog command (`OpenTaskOutput`). Nothing to do.
         CommandAction::Help
         | CommandAction::OpenAuthStatus
-        | CommandAction::OpenSessionInfo
+        | CommandAction::OpenThreadInfo
         | CommandAction::OpenCommandPalette
         | CommandAction::Quit
         | CommandAction::OpenTaskOutput { .. } => ActionEffect::None,
@@ -5224,6 +5226,27 @@ async fn fill_overlay(list: Rc<RefCell<ListView>>, rx: oneshot::Receiver<Vec<Row
     }
 }
 
+fn thread_heading(world: &World) -> ThreadHeading {
+    let rows = world.directory.rows();
+    let labels = crate::sidebar::ThreadLabels::new(rows);
+    let id = world.client().thread();
+    let current = rows
+        .iter()
+        .find(|row| row.id == world.session())
+        .and_then(|row| row.threads.iter().find(|t| Some(t.id) == id));
+    ThreadHeading {
+        id,
+        tag: focused_tag(world),
+        label: id.map_or_else(|| "Draft".into(), |id| format!("#{}", labels.label(id))),
+        parent: current
+            .and_then(|t| t.parent)
+            .map(|(id, _)| format!("#{}", labels.label(id))),
+        directory: current
+            .and_then(|t| t.working_directory.as_ref())
+            .map(|path| path.display().to_string()),
+    }
+}
+
 /// Spawn the async fetch backing a read-only overlay, delivering its
 /// rendered rows back to the drive loop over `tx`.
 ///
@@ -5266,31 +5289,22 @@ fn spawn_overlay_fetch(
                 let _ = tx.send(rows);
             });
         }
-        FetchKind::SessionInfo => {
+        FetchKind::ThreadInfo => {
             // The label lives beside the log, and the peer's row is where both
             // modes can read it, so it is taken here rather than inside the
             // spawned read.
-            let tag = directory_tag(world, world.session());
             let control = world.control.clone();
             let session = world.session().to_string();
             let thread = world.client().thread();
-            let thread_tag = if focused_is_first(world) {
-                None
-            } else {
-                focused_tag(world)
-            };
+            let heading = thread_heading(world);
             tokio::spawn(async move {
-                let rows = match control.session_info_at(&session, thread).await {
-                    Ok(stats) => session_info_rows(
-                        &stats,
-                        tag.as_deref(),
-                        thread.map(|id| (id, thread_tag.as_deref())),
-                    ),
+                let rows = match control.thread_info_at(&session, thread).await {
+                    Ok(stats) => thread_info_rows(&stats, heading, styles),
                     Err(err) => {
                         let message = if err.unknown_endpoint() {
-                            "This host is too old for session info. Update it.".to_string()
+                            "This host is too old for thread info. Update it.".to_string()
                         } else {
-                            format!("Could not read session info: {}", peer_refusal(&err))
+                            format!("Could not read thread info: {}", peer_refusal(&err))
                         };
                         // The overlay is already open, so failures belong there
                         // rather than in the transcript behind it.
@@ -8638,8 +8652,8 @@ async fn drive(
                         // its fetch and remember the list to fill.
                         let pending_fetch = shell.borrow().take_fetch();
                         if let Some(fetch) = pending_fetch {
-                            if fetch.kind == FetchKind::SessionInfo
-                                && refuse_while_attaching(world, shell, "show session info")
+                            if fetch.kind == FetchKind::ThreadInfo
+                                && refuse_while_attaching(world, shell, "show thread info")
                             {
                                 shell.borrow().overlays.borrow_mut().close_all();
                                 app.post_app_event(UserEvent {
@@ -15848,7 +15862,7 @@ mod tests {
 
     #[tokio::test]
     async fn palette_help_and_session_info_keep_large_modal_geometry() {
-        for (query, title) in [("help", "Help & Keymap"), ("info", "Session info")] {
+        for (query, title) in [("help", "Help & Keymap"), ("info", "Thread info")] {
             let dir = TempDir::new().unwrap();
             let (mut app, mut writer, world, shell, root) =
                 init_app_with_world(&dir, "streaming-text").await;
@@ -15857,8 +15871,8 @@ mod tests {
             type_text(&mut app, &mut writer, query).await;
             press(&mut app, &mut writer, b"\r").await;
             if query == "info" {
-                let fetch = shell.borrow().take_fetch().expect("session info fetch");
-                assert_eq!(fetch.kind, FetchKind::SessionInfo);
+                let fetch = shell.borrow().take_fetch().expect("thread info fetch");
+                assert_eq!(fetch.kind, FetchKind::ThreadInfo);
                 let (tx, rx) = oneshot::channel();
                 spawn_shell_overlay_fetch(&world, &shell, fetch.kind, tx);
                 let rows = tokio::time::timeout(Duration::from_secs(2), rx)
@@ -17835,8 +17849,8 @@ mod tests {
         let fetch = shell
             .borrow()
             .take_fetch()
-            .expect("session info parked an async fetch");
-        assert_eq!(fetch.kind, FetchKind::SessionInfo);
+            .expect("thread info parked an async fetch");
+        assert_eq!(fetch.kind, FetchKind::ThreadInfo);
         app.render(&root).expect("render");
         let loading = flatten(&shell.borrow_mut().draw(&full_draw_ctx())).join("\n");
         assert!(loading.contains("Loading"), "loading state: {loading}");
@@ -17873,7 +17887,7 @@ mod tests {
         assert!(!filled.contains("Loading"), "loading replaced: {filled}");
     }
 
-    /// Session info is parked directly by the palette, so its real drive-loop
+    /// Thread info is parked directly by the palette, so its real drive-loop
     /// fetch boundary refuses while the selected session is not yet usable.
     #[tokio::test]
     async fn palette_session_info_refuses_before_caught_at_the_fetch_boundary() {
@@ -17911,7 +17925,7 @@ mod tests {
                 let refused = settled(Duration::from_secs(3), || {
                     toast_lines(&observed_shell)
                         .iter()
-                        .any(|toast| toast.contains("Can't show session info"))
+                        .any(|toast| toast.contains("Can't show thread info"))
                         .then_some(())
                 })
                 .await;
@@ -17939,7 +17953,7 @@ mod tests {
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|toast| toast.contains("Can't show session info")),
+                .any(|toast| toast.contains("Can't show thread info")),
             "the real fetch boundary did not refuse: {:?}",
             toast_lines(&shell),
         );
@@ -19810,7 +19824,7 @@ mod tests {
                 .settings,
             aj_app::session_info::to_wire(&world.handles().log.lock().await.stats().unwrap())
                 .settings,
-            "session info reports recorded facts, not runtime defaults"
+            "thread info reports recorded facts, not runtime defaults"
         );
         apply_command(
             &mut world,
@@ -24666,7 +24680,7 @@ mod tests {
     /// A re-attach that lands on a fresh materialization repoints the world's
     /// direct handles. A stream that ended leaves the session unattached, so the
     /// host is free to release it, and the handles the world holds then name a
-    /// core nothing drives: the footer's task table, the tree and session-info
+    /// core nothing drives: the footer's task table, the tree and thread-info
     /// overlays and the export all read through them.
     #[cfg_attr(
         not(feature = "slow-tests"),
@@ -29620,7 +29634,7 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// The session-info page shows the label from the peer's row, usage, and
+    /// The thread-info page shows the label from the peer's row, usage, and
     /// environment extracted from the focused persisted log. The assertion is
     /// made on a drawn page so the extraction, fetch handoff, row renderer, and
     /// terminal widget are all part of the observed path.
@@ -29679,7 +29693,7 @@ mod tests {
         );
 
         let (tx, rx) = oneshot::channel();
-        spawn_shell_overlay_fetch(&world, &shell, FetchKind::SessionInfo, tx);
+        spawn_shell_overlay_fetch(&world, &shell, FetchKind::ThreadInfo, tx);
         let rows = rx.await.expect("the fetch delivered rows");
 
         let mut overlay = crate::content_overlay::ContentOverlay::new(rows);
@@ -29730,17 +29744,28 @@ mod tests {
             .await;
         assert!(handle_submit(&mut local_client, "persist the host log".to_string()).await);
         settle(&mut local_client).await;
-        let thread = local_client.client().thread();
+        refresh_browser_directory(&mut local_client).await;
+        let heading = thread_heading(&local_client);
         drop(local_client);
 
         let local = Control::local(remote.host.clone());
-        let stats = local.session_info(&session).await.expect("local stats");
+        let stats = local
+            .thread_info_at(&session, heading.id)
+            .await
+            .expect("local stats");
         assert_eq!(
             stats.thread_env.as_ref().unwrap()[sentinel_key],
             sentinel_value
         );
         assert!(stats.user_messages > 0 && !stats.usage_breakdown.is_empty());
-        let expected = session_info_rows(&stats, None, thread.map(|id| (id, None)));
+        let expected = thread_info_rows(
+            &stats,
+            heading,
+            ContentStyles {
+                muted: Default::default(),
+                heading: Default::default(),
+            },
+        );
         let mut overlay = crate::content_overlay::ContentOverlay::new(expected);
         let expected_page = flatten(&overlay.draw(&draw_ctx(120, 100))).join("\n");
         let gateway = RemoteGateway::over(&[&remote]).await;
@@ -29748,10 +29773,11 @@ mod tests {
 
         for url in [remote.url(), gateway.url()] {
             let client_dir = TempDir::new().expect("client dir");
-            let (world, shell) = connect_world_and_shell_at(&client_dir, &url, &[]).await;
+            let (mut world, shell) = connect_world_and_shell_at(&client_dir, &url, &[]).await;
+            refresh_browser_directory(&mut world).await;
             assert!(world.local.is_none(), "the fixture must use connect mode");
             let (tx, rx) = oneshot::channel();
-            spawn_shell_overlay_fetch(&world, &shell, FetchKind::SessionInfo, tx);
+            spawn_shell_overlay_fetch(&world, &shell, FetchKind::ThreadInfo, tx);
             let rows = rx.await.expect("the fetch delivered rows");
             let mut overlay = crate::content_overlay::ContentOverlay::new(rows);
             let page = flatten(&overlay.draw(&draw_ctx(120, 100))).join("\n");
@@ -29787,12 +29813,12 @@ mod tests {
             crate::remote::RemoteClient::new(&format!("{}/nowhere", remote.url())).unwrap(),
         );
         let (tx, rx) = oneshot::channel();
-        spawn_shell_overlay_fetch(&world, &shell, FetchKind::SessionInfo, tx);
+        spawn_shell_overlay_fetch(&world, &shell, FetchKind::ThreadInfo, tx);
         let rows = rx.await.expect("the fetch delivered its refusal");
         let mut overlay = crate::content_overlay::ContentOverlay::new(rows);
         let page = flatten(&overlay.draw(&draw_ctx(120, 8))).join("\n");
         assert!(
-            page.contains("This host is too old for session info. Update it."),
+            page.contains("This host is too old for thread info. Update it."),
             "{page}"
         );
         remote.shutdown().await;
