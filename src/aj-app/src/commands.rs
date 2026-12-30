@@ -166,6 +166,14 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::NewSession,
     },
     Command {
+        name: "thread-tree",
+        title: "tree",
+        category: "thread",
+        description: "Explore related threads and jump to a fork point.",
+        action_id: None,
+        action: CommandAction::OpenThreadTree,
+    },
+    Command {
         name: "thread-info",
         title: "info",
         category: "thread",
@@ -395,6 +403,7 @@ pub enum CommandAction {
     /// id, on-disk path, message and tool-call counts, and recorded
     /// settings. Read-only, so it's safe mid-turn.
     OpenThreadInfo,
+    OpenThreadTree,
     /// Open the thread selector with the current thread preselected.
     /// Enter changes the viewed thread.
     /// Esc cancels.

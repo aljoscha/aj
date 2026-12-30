@@ -2223,6 +2223,7 @@ impl Host {
                     created_at: preview.created_at,
                     prompt_count: preview.prompt_count,
                     first_prompt: preview.first_prompt,
+                    fork_message: preview.fork_message,
                 })
                 .collect(),
             incomplete: Vec::new(),

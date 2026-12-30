@@ -1313,6 +1313,7 @@ mod tests {
                 created_at: last,
                 prompt_count: count,
                 first_prompt: first_user.map(str::to_string),
+                fork_message: None,
             },
             last_activity: last,
             tag: None,

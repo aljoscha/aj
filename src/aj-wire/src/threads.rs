@@ -75,6 +75,9 @@ pub struct ThreadPreview {
     pub prompt_count: usize,
     /// Full text for search. Fall back to the first nonempty goal objective.
     pub first_prompt: Option<String>,
+    /// Last parent conversation message through the fork point, for navigation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_message: Option<String>,
 }
 
 /// The committed entry a new thread continues from. `Before` replaces the

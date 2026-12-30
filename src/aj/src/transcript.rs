@@ -1813,6 +1813,8 @@ pub struct TranscriptView {
     /// Set by Home while earlier history is unfetched: fetch all of it and
     /// keep the viewport at the top as it arrives.
     load_all_history: bool,
+    /// Seek only until this message is in the loaded window.
+    fork_message: Option<String>,
     /// Home just started loading the rest, and nobody has told the reader.
     history_announce: bool,
     /// A fetch failed. Nothing more is asked for until the user scrolls
@@ -2130,6 +2132,7 @@ impl TranscriptView {
             history_seen: (AgentId::Main, 1),
             anchor: None,
             load_all_history: false,
+            fork_message: None,
             history_announce: false,
             history_paused: false,
             opening_history: true,
@@ -2183,6 +2186,7 @@ impl TranscriptView {
     /// rebuild or an active-agent view switch. Cache retirement independently
     /// prevents reuse of surfaces from another model generation.
     pub(crate) fn reset_to_tail(&mut self) {
+        self.fork_message = None;
         self.cache.borrow_mut().clear();
         // Selection text is keyed by EntryId alone. Active-agent views reuse
         // those ids, and select-to-copy can run before the next draw.
@@ -2292,7 +2296,7 @@ impl TranscriptView {
         if self.history_paused || now.1 <= 1 || now != self.history_seen {
             return None;
         }
-        if self.load_all_history {
+        if self.load_all_history || self.fork_message.is_some() {
             return Some(MAX_HISTORY_PAGE);
         }
         let layout = self.history_layout.as_ref()?;
@@ -2330,9 +2334,46 @@ impl TranscriptView {
         self.history_layout = Some(layout);
     }
 
+    /// A cut before the first message opens at the beginning.
+    pub(crate) fn seek_fork(&mut self, message: Option<String>) {
+        self.reader_moved();
+        self.cancel_scroll_anim();
+        self.focused.set(false);
+        self.follow_tail = false;
+        self.fork_message = message;
+        self.load_all_history = self.fork_message.is_none();
+        if self.load_all_history {
+            self.list.borrow_mut().jump_to_item(0);
+        }
+        self.history_announce = self.history_now().1 > 1;
+    }
+
+    fn land_fork_message(&mut self) {
+        let Some(target) = &self.fork_message else {
+            return;
+        };
+        let chat = self.chat.borrow();
+        let index = chat.transcript(AgentId::Main).and_then(|t| {
+            t.entries().iter().position(|e| match &e.kind {
+                EntryKind::User(u) => u.message_id.as_ref() == Some(target),
+                EntryKind::Assistant(a) => a.message_id.as_ref() == Some(target),
+                _ => false,
+            })
+        });
+        if index.is_some() || chat.history_start(AgentId::Main) <= 1 {
+            self.fork_message = None;
+            self.history_announce = false;
+            let mut list = self.list.borrow_mut();
+            list.item_count =
+                Some(u32::try_from(self.entry_count()).expect("entry count fits u32"));
+            list.jump_to_item(u32::try_from(index.unwrap_or(0)).expect("entry index fits u32"));
+        }
+    }
+
     /// The reader scrolled by a gesture other than Home: a paused fetch may
     /// resume, and a Home load stops pulling the viewport to the top.
     fn reader_moved(&mut self) {
+        self.fork_message = None;
         self.history_paused = false;
         self.load_all_history = false;
         self.opening_history = false;
@@ -2347,6 +2388,7 @@ impl TranscriptView {
 
     /// A history fetch failed: ask for nothing more until the reader scrolls.
     pub(crate) fn pause_history(&mut self) {
+        self.fork_message = None;
         self.history_paused = true;
         self.load_all_history = false;
         self.opening_history = false;
@@ -2952,6 +2994,7 @@ impl TranscriptView {
 
     /// Scroll the transcript to the top (Home), mode-aware.
     pub(crate) fn scroll_to_top(&mut self, ctx: &mut EventContext) {
+        self.fork_message = None;
         if self.in_focus_mode() {
             // Focus mode: move the item cursor onto the first user message,
             // matching the `g` jump.
@@ -3919,6 +3962,7 @@ impl Widget for TranscriptView {
         self.activity
             .borrow_mut()
             .rebuild(&self.chat.borrow(), *self.display.borrow());
+        self.land_fork_message();
         let count = self.entry_count();
         // Unfetched earlier history has no rows here. The scroll bar still
         // accounts for it, estimated from how many lines the fetched log
@@ -5107,6 +5151,35 @@ mod tests {
         assert_eq!(view.list.borrow().scroll_top(), 0, "Home ends at the top");
         assert_eq!(view.list.borrow().lines_above, 0);
         assert_eq!(view.history_wanted(), None, "nothing is left");
+    }
+
+    #[test]
+    fn thread_tree_seek_stops_when_the_fork_message_is_visible() {
+        let chat = chat_with_notices(80);
+        chat.borrow_mut().set_history_start(400);
+        let mut view = transcript_view(&chat);
+        let ctx = draw_ctx(60, 12);
+        view.draw(&ctx);
+        let earlier = chat_with_user_messages(40);
+        let index = user_row(25);
+        let anchor = match &earlier
+            .borrow()
+            .transcript(AgentId::Main)
+            .unwrap()
+            .entries()[usize::try_from(index).unwrap()]
+        .kind
+        {
+            EntryKind::User(u) => u.message_id.clone().unwrap(),
+            _ => panic!(),
+        };
+        view.seek_fork(Some(anchor));
+        view.draw(&ctx);
+        assert_eq!(view.history_wanted(), Some(MAX_HISTORY_PAGE));
+        let page = Rc::try_unwrap(earlier).ok().unwrap().into_inner();
+        chat.borrow_mut().prepend_history(page, AgentId::Main, 100);
+        let rows = crate::test_support::rows(&view.draw(&ctx));
+        assert!(rows.iter().any(|r| r.contains("user 25")), "{rows:?}");
+        assert_eq!(view.history_wanted(), None);
     }
 
     #[test]

@@ -4107,6 +4107,17 @@ async fn apply_command_action(
             ActionEffect::OpenedOverlay
         }
         // The session selector is read-only and remains available while work runs.
+        CommandAction::OpenThreadTree => {
+            if let Some(current) = world.client().thread() {
+                open_thread_tree(world, shell, current);
+                ActionEffect::OpenedOverlay
+            } else {
+                shell
+                    .borrow()
+                    .show_toast("Send a prompt or set a goal to start a thread tree.");
+                ActionEffect::Redraw
+            }
+        }
         CommandAction::OpenThreadSelector => {
             let handles = shell.borrow().overlay_handles();
             open_session_selector(&handles, &world.directory);
@@ -5226,6 +5237,133 @@ async fn fill_overlay(list: Rc<RefCell<ListView>>, rx: oneshot::Receiver<Vec<Row
     }
 }
 
+fn land_fork_jump(world: &World, shell: &Rc<RefCell<Shell>>) -> bool {
+    let mut shell = shell.borrow_mut();
+    let Some((address, _)) = &shell.fork_jump else {
+        return false;
+    };
+    if world.session() != address.session
+        || world.client().thread() != Some(address.thread)
+        || world.client().withheld().is_some()
+    {
+        shell.fork_jump = None;
+        return false;
+    }
+    if world.connection != Connection::Connected {
+        return false;
+    }
+    let (_, message) = shell.fork_jump.take().unwrap();
+    world.chat.borrow_mut().set_active_view(AgentId::Main);
+    shell.view().transcript.borrow_mut().seek_fork(message);
+    true
+}
+
+fn open_thread_tree(world: &World, shell: &Rc<RefCell<Shell>>, current: ThreadId) {
+    use crate::overlay::{OverlayPlacement, close_all, close_top};
+    use crate::thread_tree::{Action, ThreadTree};
+    let handles = shell.borrow().overlay_handles();
+    let session = world.session().to_owned();
+    let mut cached = ThreadListing::default();
+    cached.directory.sessions = world.directory.rows().to_vec();
+    let theme = shell.borrow().theme.clone();
+    let styles = ContentStyles::from_theme(&theme.read());
+    let owner = Rc::downgrade(shell);
+    let target = session.clone();
+    let peer = world.control.clone();
+    let action = move |ctx: &mut EventContext, action: Action| {
+        let Some(shell) = owner.upgrade() else { return };
+        let h = shell.borrow().overlay_handles();
+        match action {
+            Action::Close => close_top(&h.stack, ctx, &h.editor),
+            Action::Info(heading) => {
+                let list = crate::content_overlay::open_content_overlay(
+                    &h.stack,
+                    &h.editor,
+                    &h.chrome,
+                    "Thread info",
+                    OverlayPlacement::Large,
+                    crate::content_overlay::loading_rows(),
+                    ctx,
+                );
+                let (tx, rx) = oneshot::channel();
+                spawn_thread_info(peer.clone(), target.clone(), heading, styles, tx);
+                shell
+                    .borrow_mut()
+                    .fills
+                    .push(Box::pin(fill_overlay(list, rx)));
+            }
+            Action::Open(thread) | Action::Jump(thread, _) => {
+                let address = aj_wire::ThreadAddress {
+                    session: target.clone(),
+                    thread,
+                };
+                if let Action::Jump(_, message) = action {
+                    shell.borrow_mut().fork_jump = Some((address.clone(), message));
+                }
+                *h.session_request.borrow_mut() = Some(SessionRequest::ResumeThread(address));
+                close_all(&h.stack, ctx, &h.editor);
+            }
+        }
+    };
+    let tree = Rc::new(RefCell::new(ThreadTree::new(
+        session.clone(),
+        current,
+        cached,
+        &theme.read(),
+        action,
+    )));
+    let widget = to_widget_ref(Rc::clone(&tree));
+    let window = crate::settings_ui::push_window(
+        &handles.stack,
+        &handles.chrome,
+        "Thread tree",
+        String::new(),
+        Rc::clone(&widget),
+        widget,
+        OverlayPlacement::Large,
+    );
+    let window = Rc::downgrade(&window);
+    let control = world.control.clone();
+    shell.borrow_mut().fills.push(Box::pin(async move {
+        let listing = control.thread_listing(std::slice::from_ref(&session)).await;
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        match listing {
+            Ok(listing) if listing.directory.sessions.iter().any(|r| r.id == session) => {
+                tree.borrow_mut().refresh(listing);
+            }
+            _ => window.borrow_mut().title = "Thread tree · refresh unavailable".into(),
+        }
+    }));
+}
+
+fn spawn_thread_info(
+    control: Control,
+    session: String,
+    heading: ThreadHeading,
+    styles: ContentStyles,
+    tx: oneshot::Sender<Vec<Row>>,
+) {
+    let thread = heading.id;
+    tokio::spawn(async move {
+        let rows = match control.thread_info_at(&session, thread).await {
+            Ok(stats) => thread_info_rows(&stats, heading, styles),
+            Err(err) => {
+                let message = if err.unknown_endpoint() {
+                    "This host is too old for thread info. Update it.".to_string()
+                } else {
+                    format!("Could not read thread info: {}", peer_refusal(&err))
+                };
+                // The overlay is already open, so failures belong there
+                // rather than in the transcript behind it.
+                vec![crate::content_overlay::plain(message)]
+            }
+        };
+        let _ = tx.send(rows);
+    });
+}
+
 fn thread_heading(world: &World) -> ThreadHeading {
     let rows = world.directory.rows();
     let labels = crate::sidebar::ThreadLabels::new(rows);
@@ -5290,29 +5428,13 @@ fn spawn_overlay_fetch(
             });
         }
         FetchKind::ThreadInfo => {
-            // The label lives beside the log, and the peer's row is where both
-            // modes can read it, so it is taken here rather than inside the
-            // spawned read.
-            let control = world.control.clone();
-            let session = world.session().to_string();
-            let thread = world.client().thread();
-            let heading = thread_heading(world);
-            tokio::spawn(async move {
-                let rows = match control.thread_info_at(&session, thread).await {
-                    Ok(stats) => thread_info_rows(&stats, heading, styles),
-                    Err(err) => {
-                        let message = if err.unknown_endpoint() {
-                            "This host is too old for thread info. Update it.".to_string()
-                        } else {
-                            format!("Could not read thread info: {}", peer_refusal(&err))
-                        };
-                        // The overlay is already open, so failures belong there
-                        // rather than in the transcript behind it.
-                        vec![crate::content_overlay::plain(message)]
-                    }
-                };
-                let _ = tx.send(rows);
-            });
+            spawn_thread_info(
+                world.control.clone(),
+                world.session().to_string(),
+                thread_heading(world),
+                styles,
+                tx,
+            );
         }
     }
 }
@@ -6374,6 +6496,7 @@ struct Shell {
     /// session-selector pick. Drained after each input event; a `Some`
     /// exits the drive loop with the matching [`SessionExit`].
     session_request: Rc<RefCell<Option<SessionRequest>>>,
+    fork_jump: Option<(aj_wire::ThreadAddress, Option<String>)>,
     /// A confirmed authentication request parked by a picker and drained by
     /// the drive loop, which owns the credential store and login task machinery.
     auth_request: Rc<RefCell<Option<AuthPickerRequest>>>,
@@ -6780,6 +6903,7 @@ impl Shell {
             window_title,
             session_scan,
             session_request,
+            fork_jump: None,
             auth_request,
             fills: Vec::new(),
             goal_entry_pending: true,
@@ -8296,6 +8420,9 @@ async fn drive(
                 name: REFOCUS_OVERLAY_EVENT.to_string(),
                 data: None,
             });
+            app.request_redraw();
+        }
+        if land_fork_jump(world, shell) {
             app.request_redraw();
         }
         // Live also describes a client before its first State frame. Its
@@ -23540,6 +23667,68 @@ mod tests {
             "the standing hint is what asks for one: {}",
             editor_top_bar_text(&shell),
         );
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn thread_tree_inspects_without_switching_and_jumps_to_the_original_reply() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell, mut app, mut writer, root) =
+            world_shell_app(&dir, "streaming-text", default_layers()).await;
+        install_unpaced_demo(&world, "streaming-text");
+        persist_session(&mut world).await;
+        let source = world.client().address().unwrap();
+        let at = world.client().last_reply().unwrap().0;
+        install_unpaced_demo(&world, "streaming-text");
+        run_prompt(&mut world, "later work").await;
+        assert_ne!(world.client().last_reply().unwrap().0, at);
+        let fork = world
+            .control
+            .fork(
+                &source,
+                aj_wire::ForkRequest {
+                    at: ForkPoint::Entry(at.clone()),
+                    changes: Default::default(),
+                    start: aj_wire::ForkStart::Prompt {
+                        input: aj_wire::PromptInput::Text {
+                            text: "another approach".into(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        apply_command(&mut world, &shell, CommandAction::OpenThreadTree).await;
+        focus_overlay(&mut app, &root);
+        writer.write_all(b"\x1b[Bi").unwrap();
+        for _ in 0..2 {
+            let event = app.next_input().await.unwrap();
+            app.handle_input(event);
+            app.render(&root).unwrap();
+        }
+        run_fills(&shell).await;
+        let info = top_overlay_rows(&shell).join("\n");
+        assert!(
+            info.contains(&fork.address.thread.simple().to_string()[24..]),
+            "{info}"
+        );
+        assert_eq!(world.client().address(), Some(source.clone()));
+        writer.write_all(b"\x1b").unwrap();
+        let event = app.next_input().await.unwrap();
+        app.handle_input(event);
+        app.render(&root).unwrap();
+        writer.write_all(b"f").unwrap();
+        let event = app.next_input().await.unwrap();
+        app.handle_input(event);
+        assert_eq!(
+            shell.borrow_mut().fork_jump,
+            Some((source.clone(), Some(at)))
+        );
+        assert!(
+            matches!(shell.borrow().take_session_request(),Some(SessionRequest::ResumeThread(a)) if a==source)
+        );
+        assert!(land_fork_jump(&world, &shell));
+        app.render(&root).unwrap();
         shut_down(&world).await;
     }
 

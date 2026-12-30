@@ -1283,7 +1283,10 @@ thread ID, so the client retains its requested namespaced session ID.
   `thread`, `created_at`, `prompt_count` and `first_prompt`. Only that thread's
   own user prompts count. The first nonempty prompt is not truncated. If none
   exists, use its first nonempty goal objective or null. Goals do not count as
-  prompts. Activity comes from the thread's directory row.
+  prompts. A fork preview can also carry `fork_message`, the ID of the last
+  user or assistant message on the parent through the fork point. The tree
+  uses this ID to locate the cut in a paged transcript, not the parent's
+  local sequence number. Activity comes from the thread's directory row.
   A gateway reads every connected host concurrently within one deadline,
   forwarding each attachment only to its owner. It namespaces session IDs in
   the directory and previews, leaving thread IDs unchanged. Hosts it cannot

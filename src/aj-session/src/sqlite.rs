@@ -2006,6 +2006,12 @@ impl SqliteStore {
             "SELECT entry FROM entries WHERE thread=?1 AND {} AND type='goal_change' ORDER BY seq",
             *STATE
         ))?;
+        // The parent clock is local. Return a durable message ID so a client
+        // never has to translate it into a cursor through inherited history.
+        let mut anchor = self.connection.prepare_cached(
+            "SELECT entry_id FROM entries WHERE thread=?1 AND seq<=?2
+             AND type IN ('user','assistant') ORDER BY seq DESC LIMIT 1",
+        )?;
         let mut previews = Vec::new();
         for (project, session, threads) in directory {
             let metadata = &session.metadata;
@@ -2064,6 +2070,13 @@ impl SqliteStore {
                     created_at: created_at.unwrap_or(thread.last_activity),
                     prompt_count,
                     first_prompt,
+                    fork_message: match thread.parent {
+                        Some((parent, at)) => anchor
+                            .query_row(params![parent, bound(at)], |r| r.get::<_, Uuid>(0))
+                            .optional()?
+                            .map(|id| id.to_string()),
+                        None => None,
+                    },
                 });
             }
         }

@@ -641,6 +641,8 @@ pub struct ThreadPreview {
     /// Full text of the first nonempty prompt, falling back to the first
     /// nonempty goal objective. A goal doesn't count as a prompt.
     pub first_prompt: Option<String>,
+    /// Last parent conversation message through the fork point, for navigation.
+    pub fork_message: Option<String>,
 }
 
 /// Order mixed UUIDv7 and legacy directories by creation time, newest first.
