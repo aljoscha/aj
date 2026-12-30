@@ -1060,12 +1060,18 @@ mod tests {
         for entry in &data.entries {
             let mut record = serde_json::to_value(entry).unwrap();
             record["thread"] = rename(entry.thread);
+            record["entry"]["timestamp"] = "2024-01-02T03:04:05Z".into();
             bytes.push_str(&format!("{record}\n"));
         }
         fs::write(&file, bytes).unwrap();
         let old = project("v2");
         old.import_jsonl(&file).unwrap();
         assert_eq!(old.thread_summaries(&id).unwrap().len(), 2);
+        let (_, previews) = old.thread_listing(&[], &|| false).unwrap();
+        assert_eq!(previews.len(), 2);
+        for preview in previews {
+            assert_eq!(preview.created_at.to_rfc3339(), "2024-01-02T03:04:05+00:00");
+        }
         assert!(
             old.user_threads(&id)
                 .unwrap()

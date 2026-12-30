@@ -4033,7 +4033,10 @@ fn legacy_directory_is_adopted_on_resume_not_on_read() {
             [thread],
         )
         .unwrap();
-    assert!(store.session_preview(&id, &|| false).unwrap().is_some());
+    assert_eq!(
+        store.thread_listing(&[], &|| false).unwrap().1[0].thread,
+        thread
+    );
     assert!(store.thread_directory(&id, thread).unwrap().is_none());
     drop(ThreadLog::resume(&store, &id).unwrap());
     assert_eq!(
@@ -4082,6 +4085,21 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
     assert_eq!(*threads, other.thread_summaries(&session).unwrap());
     assert_eq!(threads[0].id, main);
     assert_eq!(threads[1].id, fork);
+    let (all, previews) = local.thread_listing(&[], &|| false).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].session_id, own);
+    let (_, attached) = local
+        .thread_listing(std::slice::from_ref(&session), &|| false)
+        .unwrap();
+    assert_eq!(attached.len(), 3);
+    let preview = attached.iter().find(|p| p.thread == fork).unwrap();
+    assert_eq!(preview.first_prompt.as_deref(), Some("sibling"));
+    assert_eq!(preview.prompt_count, 1);
+    assert_eq!(
+        preview.created_at,
+        aj_session::session_created_at(&fork.to_string()).unwrap()
+    );
     assert!(threads[1].archived);
 
     assert!(local.owning_project(&session[28..]).unwrap().is_none());

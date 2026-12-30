@@ -51,7 +51,7 @@ use aj_models::types::UserContent;
 use aj_models::{ThinkingConfig, thinking_config_from_name};
 use aj_session::ThreadId;
 use aj_session::{ProjectSessions, PromptEntry};
-use aj_wire::SessionPreview;
+use aj_wire::ThreadListing;
 use aj_wire::{
     CredentialMutation, CredentialOutcome, CredentialOverview, ForkPoint, StoredCredentialMetadata,
 };
@@ -97,7 +97,7 @@ use crate::prompt_history::{HistoryFetch, HistoryScope, open_prompt_history};
 use crate::quit_hint::QuitHint;
 use crate::remote::RemoteError;
 use crate::session_env::open_session_env;
-use crate::session_selector::{SessionScan, extend_session_scan, open_session_selector};
+use crate::session_selector::{SessionScan, open_session_selector};
 use crate::session_tag::{TagEdit, open_thread_tag};
 use crate::settings_ui::{
     MODEL_SETTING_ID, SelectorActivity, SettingsCatalogs, SettingsUi, SettingsValues, SkillRow,
@@ -5429,16 +5429,19 @@ async fn recv_history(fill: Option<&mut HistoryFill>) -> Option<aj_wire::PromptH
     }
 }
 
-/// Request the previews of `ids` through the host boundary without blocking
-/// input or drawing. Dropping the receiver when the overlay closes cancels the
-/// remaining reads.
-fn spawn_session_scan(
-    world: &World,
-    ids: Vec<String>,
-    tx: UnboundedSender<Result<Vec<SessionPreview>, ControlError>>,
-) {
+/// One read per open. Closing or superseding this overlay drops the receiver
+/// and cancels its request without affecting a new switcher.
+fn spawn_session_scan(world: &World, scan: Rc<SessionScan>) -> SessionFill {
     let control = world.control.clone();
-    tokio::spawn(async move { control.session_previews(ids, tx).await });
+    let attached = scan.attached.clone();
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => {}
+            result = control.thread_listing(&attached) => { let _ = tx.send(result); }
+        }
+    });
+    SessionFill { scan, rx }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5910,12 +5913,9 @@ struct HistoryFill {
     next_update: tokio::time::Instant,
 }
 
-/// The in-flight session-preview scan the drive loop streams into. Holds
-/// the `!Send` [`SessionScan`] plus the scan's own receiver.
 struct SessionFill {
-    scan: SessionScan,
-    rx: UnboundedReceiver<Result<Vec<SessionPreview>, ControlError>>,
-    failed: bool,
+    scan: Rc<SessionScan>,
+    rx: UnboundedReceiver<Result<ThreadListing, ControlError>>,
 }
 
 /// The editor's visible-row cap from the terminal height, `aj`'s
@@ -6013,7 +6013,7 @@ pub(crate) struct OverlayHandles {
     /// Where the prompt-history overlay parks a recalled prompt.
     pub(crate) recall_slot: Rc<RefCell<Option<String>>>,
     /// Where the session selector parks its preview-scan request.
-    pub(crate) session_scan: Rc<RefCell<Option<SessionScan>>>,
+    pub(crate) session_scan: Rc<RefCell<Option<Rc<SessionScan>>>>,
     /// Where the session selector parks a confirmed resume request.
     pub(crate) session_request: Rc<RefCell<Option<SessionRequest>>>,
     /// Where an authentication picker parks its exact confirmed request.
@@ -6386,7 +6386,7 @@ struct Shell {
     window_title: String,
     /// A session-preview scan request parked by the session selector on
     /// open, for the drive loop to run off the loop and fill.
-    session_scan: Rc<RefCell<Option<SessionScan>>>,
+    session_scan: Rc<RefCell<Option<Rc<SessionScan>>>>,
     /// A session change parked by the `NewSession` command or a confirmed
     /// session-selector pick. Drained after each input event; a `Some`
     /// exits the drive loop with the matching [`SessionExit`].
@@ -6515,7 +6515,7 @@ impl Shell {
             Rc::new(RefCell::new(None));
         let history_fetch: Rc<RefCell<Option<HistoryFetch>>> = Rc::new(RefCell::new(None));
         let recall_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let session_scan: Rc<RefCell<Option<SessionScan>>> = Rc::new(RefCell::new(None));
+        let session_scan: Rc<RefCell<Option<Rc<SessionScan>>>> = Rc::new(RefCell::new(None));
         let session_request: Rc<RefCell<Option<SessionRequest>>> = Rc::new(RefCell::new(None));
         let auth_request: Rc<RefCell<Option<AuthPickerRequest>>> = Rc::new(RefCell::new(None));
         let tag_edit: Rc<RefCell<Option<TagEdit>>> = Rc::new(RefCell::new(None));
@@ -6865,7 +6865,7 @@ impl Shell {
     }
 
     /// Collect the session-preview scan request parked by the selector, if any.
-    fn take_session_scan(&self) -> Option<SessionScan> {
+    fn take_session_scan(&self) -> Option<Rc<SessionScan>> {
         self.session_scan.borrow_mut().take()
     }
 
@@ -8232,10 +8232,6 @@ async fn drive(
     // the UI thread, paired with a fresh receiver for each open or scope change.
     // Superseded reads cannot fill the current scope.
     let mut pending_history: Option<HistoryFill> = None;
-    // Session-selector preview scans stream their per-file preview batches
-    // here. The `SessionScan` (holding the `!Send` select) stays on the host
-    // side in `pending_session` while the blocking scan sends only the
-    // (Send) previews back.
     let mut pending_session: Option<SessionFill> = None;
     // Session HTML export renders and writes off the loop, delivering only its
     // result notice string back here.
@@ -8708,17 +8704,8 @@ async fn drive(
                         if let Some(fetch) = shell.borrow().take_history_fetch() {
                             pending_history = Some(spawn_history_scan(world, fetch));
                         }
-                        // A session-selector open: give it a fresh channel,
-                        // run the preview scan off the loop for the rows it
-                        // opened with, and remember the selector to stream into.
                         if let Some(scan) = shell.borrow().take_session_scan() {
-                            let (tx, rx) = unbounded_channel();
-                            spawn_session_scan(world, scan.session_ids(), tx);
-                            pending_session = Some(SessionFill {
-                                scan,
-                                rx,
-                                failed: false,
-                            });
+                            pending_session = Some(spawn_session_scan(world, scan));
                         }
                         // A confirmed authentication request from a picker.
                         // Bind out first so no RefCell ref crosses the await.
@@ -8935,30 +8922,22 @@ async fn drive(
                 app.request_redraw();
             }
 
-            // --- Session-selector preview fill ---
-            // Sits BELOW the input arm on purpose, for the same reason as the
-            // prompt-history fill above: many streamed batches must not starve
-            // typing in the filter field under `biased`.
-            //
-            maybe_sessions = recv_optional(pending_session.as_mut().map(|f| &mut f.rx)) => {
-                if let Some(fill) = pending_session.as_mut() {
-                    match maybe_sessions {
-                        Some(Ok(previews)) => {
-                            extend_session_scan(&fill.scan, &previews, Utc::now());
-                            app.request_redraw();
+            listing = recv_optional(pending_session.as_mut().map(|f| &mut f.rx)) => {
+                if let Some(fill) = pending_session.take() {
+                    match listing {
+                        Some(Ok(listing)) => {
+                            for failure in &listing.incomplete {
+                                shell.borrow().show_toast(format!("Threads from {}: {}", failure.host, failure.message));
+                            }
+                            fill.scan.refresh(listing, Utc::now());
                         }
                         Some(Err(error)) => {
-                            fill.failed = true;
                             fill.scan.finish(true);
-                            shell.borrow().show_toast(format!("Session previews: {}", peer_refusal(&error)));
-                            app.request_redraw();
+                            shell.borrow().show_toast(format!("Thread listing: {}", peer_refusal(&error)));
                         }
-                        None => {
-                            fill.scan.finish(fill.failed);
-                            pending_session = None;
-                            app.request_redraw();
-                        }
+                        None => fill.scan.finish(true),
                     }
+                    app.request_redraw();
                 }
             }
 
@@ -22711,12 +22690,12 @@ mod tests {
     }
 
     async fn fill_browser_previews(world: &World, scan: &SessionScan) {
-        let (tx, mut rx) = unbounded_channel();
-        world.control.session_previews(scan.session_ids(), tx).await;
-        while let Some(batch) = rx.recv().await {
-            extend_session_scan(scan, &batch.expect("host previews"), Utc::now());
-        }
-        scan.finish(false);
+        let listing = world
+            .control
+            .thread_listing(&scan.attached)
+            .await
+            .expect("host thread listing");
+        scan.refresh(listing, Utc::now());
     }
 
     /// The selector starts with selectable directory rows, fills host previews,
@@ -29729,10 +29708,10 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// The selector's preview read asks for exactly the rows it opened with,
-    /// which the directory already holds, so opening it lists nothing again.
+    /// Opening a switcher asks for fresh membership, not previews restricted
+    /// to the stale list of sessions in the sidebar.
     #[tokio::test]
-    async fn the_session_selector_previews_exactly_its_rows() {
+    async fn the_session_selector_requests_a_fresh_listing() {
         use axum::{Json, Router, extract::Query, http::Uri};
 
         let dir = TempDir::new().expect("tempdir");
@@ -29751,8 +29730,7 @@ mod tests {
             .collect();
         assert_eq!(shown.len(), 3, "the selector opens over every session");
 
-        // A peer that records every request and answers previews for the ids
-        // it was asked about.
+        let expected = vec![world.session().to_owned()];
         let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new()));
         let recorded = Arc::clone(&requests);
         let router = Router::new().fallback(
@@ -29761,27 +29739,14 @@ mod tests {
                 async move {
                     let ids: Vec<String> = params
                         .into_iter()
-                        .filter(|(key, _)| key == "session")
+                        .filter(|(key, _)| key == "attached")
                         .map(|(_, id)| id)
-                        .collect();
-                    let previews: Vec<_> = ids
-                        .iter()
-                        .map(|id| {
-                            serde_json::json!({
-                                "session_id": id, "modified": "2026-01-01T00:00:00Z",
-                                "created_at": "2026-01-01T00:00:00Z",
-                                "last_message_at": "2026-01-01T00:00:00Z",
-                                "message_count": 1,
-                                "first_user_message": format!("preview of {id}"),
-                                "tag": null, "archived": false
-                            })
-                        })
                         .collect();
                     recorded
                         .lock()
                         .expect("requests")
                         .push((uri.path().to_string(), ids));
-                    Json(serde_json::json!({"previews": previews, "incomplete": []}))
+                    Json(ThreadListing::default())
                 }
             },
         );
@@ -29796,14 +29761,12 @@ mod tests {
         focus_overlay(&mut app, &root);
         let (mut theme_watch, mut history) = drive_parts();
         let observed = Arc::clone(&requests);
-        let expected = shown.len();
         let interaction = async {
             // Any input turn hands the parked scan to the loop.
             writer.write_all(b"p").unwrap();
             let asked = poll_for(|| {
                 let requests = observed.lock().expect("requests");
-                let ids = requests.iter().map(|(_, ids)| ids.len()).sum::<usize>();
-                (ids >= expected).then_some(())
+                (!requests.is_empty()).then_some(())
             })
             .await;
             drop(writer);
@@ -29821,14 +29784,9 @@ mod tests {
             interaction,
         );
         assert!(matches!(exit.unwrap(), SessionExit::Quit));
-        assert!(asked.is_some(), "the selector never read its previews");
+        assert!(asked.is_some(), "the selector never requested a fresh list");
         let requests = requests.lock().expect("requests").clone();
-        assert!(
-            requests.iter().all(|(path, _)| path == "/v1/previews"),
-            "opening the selector read only previews: {requests:?}",
-        );
-        let asked: Vec<String> = requests.into_iter().flat_map(|(_, ids)| ids).collect();
-        assert_eq!(asked, shown, "the previews asked for are the rows shown");
+        assert_eq!(requests, [("/v1/threads".to_string(), expected)]);
         host.shutdown().await;
         serving.abort();
     }

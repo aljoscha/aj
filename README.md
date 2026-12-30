@@ -113,8 +113,11 @@ work. **Thread continue** resumes an interrupted turn.
 
 The thread picker and prompt-history search (`Ctrl+R`) match every term you
 type, in any order and ignoring case. Quote a phrase to match it exactly.
-The picker also searches thread tags and UUIDs. A leading `#`
-narrows the search to tags.
+The picker searches thread tags and UUIDs, the session label and the full
+first prompt on each thread. If a thread has no prompt text, the picker
+uses its first goal instead. A leading `#` narrows the search to tags.
+Prompt counts exclude inherited history and sub-agent work. Opening the
+picker refreshes the list without interrupting your search.
 
 Press `Tab` to focus the transcript and move through earlier user messages.
 Press `b` on a focused message to edit it and fork a new thread from that

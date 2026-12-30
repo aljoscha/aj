@@ -1936,9 +1936,10 @@ async fn explicit_migration_keeps_legacy_sources_unchanged_across_resumes() {
     assert!(
         revived
             .host
-            .session_previews_for(&ids)
+            .thread_listing(&ids)
             .await
             .unwrap()
+            .previews
             .is_empty()
     );
     assert!(!revived.persistence.in_database(&session).unwrap());
@@ -1953,7 +1954,13 @@ async fn explicit_migration_keeps_legacy_sources_unchanged_across_resumes() {
     assert!(row.live && row.archived);
     assert_eq!(row.tag.as_deref(), Some("fix-auth"));
     assert_eq!(
-        revived.host.session_previews_for(&ids).await.unwrap().len(),
+        revived
+            .host
+            .thread_listing(&ids)
+            .await
+            .unwrap()
+            .previews
+            .len(),
         1
     );
     assert_eq!(client.client.session(), session);
@@ -10124,10 +10131,39 @@ async fn a_turns_refreshes_never_read_the_directory() {
     harness.host.shutdown().await;
 }
 
+#[tokio::test]
+async fn opening_the_switcher_refreshes_membership_and_previews_together() {
+    let harness = Harness::new(Vec::new());
+    let host = &harness.host;
+    let mut log = ThreadLog::create(&harness.persistence).unwrap();
+    let prompt = |text: &str| aj_session::LogEntryKind::Message {
+        message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
+            aj_models::types::UserMessage::text(text),
+        )),
+    };
+    let point = log.append(AgentId::Main, prompt("original")).unwrap().id;
+    let initial = host.thread_listing(&[]).await.unwrap();
+    assert_eq!(initial.directory.sessions[0].threads.len(), 1);
+    let fork = log.fork(&point, vec![prompt("alternative")], None).unwrap();
+    let before = host.store_listings();
+    assert_eq!(host.published_directory(), initial.directory);
+    assert_eq!(host.store_listings(), before);
+    let refreshed = host.thread_listing(&[]).await.unwrap();
+    assert_eq!(host.store_listings(), before + 1);
+    assert_eq!(refreshed.directory.sessions[0].threads[1].id, fork);
+    let preview = refreshed
+        .previews
+        .iter()
+        .find(|p| p.thread == fork)
+        .unwrap();
+    assert_eq!(preview.first_prompt.as_deref(), Some("alternative"));
+    assert_eq!(preview.prompt_count, 1);
+    assert_eq!(host.published_directory(), refreshed.directory);
+    host.shutdown().await;
+}
+
 /// A session a sibling process leaves in the store appears at the next
-/// enumeration point and not before. The host is the single writer of its
-/// working directory, so a sibling's session is a conflict to
-/// surface when asked, not a workload to poll for.
+/// enumeration point and not before. The host does not poll for it.
 #[tokio::test]
 async fn a_siblings_session_appears_at_the_next_enumeration_point() {
     let harness = Harness::new(vec![finalized_text_message("hi back")]);

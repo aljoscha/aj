@@ -33,7 +33,7 @@ use aj_wire::{
     PromptRequest, QueueOperation, QueueRequest, SessionList, SettingsOverrides, SettingsRequest,
     SteerRequest, TagRequest,
 };
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use reqwest::StatusCode;
 
 use crate::remote::{RemoteClient, RemoteCommand, RemoteError, RemoteEvents};
@@ -209,11 +209,6 @@ impl ControlError {
         }
     }
 }
-
-/// Sessions per preview request. Small enough that the first rows of the
-/// browser fill within one round trip, large enough that a store of hundreds
-/// of sessions is a few dozen requests rather than one per row.
-const PREVIEW_BATCH: usize = 16;
 
 /// The host this frontend drives.
 #[derive(Clone)]
@@ -762,81 +757,23 @@ impl Control {
         }
     }
 
-    /// Read the previews of `ids`, the sessions a browser is showing. Batches
-    /// arrive independently, errors do not discard healthy rows, and receiver
-    /// closure cancels work.
-    pub(crate) async fn session_previews(
+    /// One fresh directory and the previews for this project's rows,
+    /// including any other sessions the client has attached.
+    pub(crate) async fn thread_listing(
         &self,
-        ids: Vec<String>,
-        tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<aj_wire::SessionPreview>, ControlError>>,
-    ) {
-        // Batches start in the order given so the first rows fill first. A few
-        // in flight let healthy hosts make progress beside a slow one.
-        let batches: Vec<Vec<String>> = ids.chunks(PREVIEW_BATCH).map(<[String]>::to_vec).collect();
-        let mut reads = futures::stream::iter(batches)
-            .map(|batch| async move {
-                match self {
-                    Self::Local(local) => local
-                        .host
-                        .session_previews_for(&batch)
-                        .await
-                        .map(|previews| {
-                            (
-                                previews
-                                    .iter()
-                                    .map(aj_app::session_preview::to_wire)
-                                    .collect(),
-                                Vec::new(),
-                            )
-                        })
-                        .map_err(ControlError::from),
-                    Self::Remote(remote) => remote
-                        .client
-                        .session_previews(&batch)
-                        .await
-                        .map(|answer| (answer.previews, answer.incomplete))
-                        .map_err(ControlError::from),
+        attached: &[String],
+    ) -> Result<aj_wire::ThreadListing, ControlError> {
+        match self {
+            Self::Local(local) => Ok(local.host.thread_listing(attached).await?),
+            Self::Remote(remote) => remote.client.thread_listing(attached).await.map_err(|err| {
+                if err.code() == Some("unknown_endpoint") {
+                    ControlError::Preview(
+                        "This host is too old for thread listings. Update it.".into(),
+                    )
+                } else {
+                    err.into()
                 }
-            })
-            .buffer_unordered(4);
-        let mut reported = std::collections::HashSet::new();
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = tx.closed() => return,
-                next = reads.next() => next,
-            };
-            let Some(result) = next else {
-                break;
-            };
-            let sent = match result {
-                Ok((previews, incomplete)) => {
-                    let mut sent = tx.send(Ok(previews));
-                    for failure in incomplete {
-                        if sent.is_ok() && reported.insert(failure.host.clone()) {
-                            sent = tx.send(Err(ControlError::Preview(format!(
-                                "previews from {}: {}",
-                                failure.host, failure.message
-                            ))));
-                        }
-                    }
-                    sent
-                }
-                Err(err) => {
-                    // A refusal applies to the remaining batches too. Dropping
-                    // the stream cancels every in-flight request future.
-                    let message = if err.unknown_endpoint() {
-                        "This host is too old for session previews. Update it.".to_string()
-                    } else {
-                        format!("previews: {err}")
-                    };
-                    let _ = tx.send(Err(ControlError::Preview(message)));
-                    return;
-                }
-            };
-            if sent.is_err() {
-                return;
-            }
+            }),
         }
     }
 
@@ -1283,25 +1220,14 @@ pub(crate) mod history_tests {
 }
 
 #[cfg(test)]
-mod preview_tests {
+mod thread_listing_tests {
     use super::*;
     use crate::remote::tests::{HostHandles, addr, bounded, scripted, scripted_host};
     use crate::remote::{IdentityGate, RemoteServer};
     use std::time::Duration;
 
-    async fn collect(control: &Control, ids: &[String]) -> Vec<aj_wire::SessionPreview> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        bounded("preview scan", control.session_previews(ids.to_vec(), tx)).await;
-        let mut rows = Vec::new();
-        while let Some(batch) = rx.recv().await {
-            rows.extend(batch.expect("preview batch"));
-        }
-        rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        rows
-    }
-
     #[tokio::test]
-    async fn preview_adapters_read_archived_and_locked_cold_logs_without_materializing() {
+    async fn thread_listing_reads_archived_and_locked_threads_without_materializing() {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
         use aj_session::log::LogEntryKind;
@@ -1344,195 +1270,59 @@ mod preview_tests {
         assert_eq!(before.sessions.len(), 1);
         assert!(before.sessions.iter().all(|row| !row.live));
         assert!(WriterLock::is_held(&persistence, &id).expect("rival holds the session"));
-        let ids: Vec<String> = before.sessions.iter().map(|row| row.id.clone()).collect();
-        let local = collect(&Control::local(host.clone()), &ids).await;
-        let remote = collect(&Control::remote(client.clone()), &ids).await;
+        let local = bounded(
+            "local listing",
+            Control::local(host.clone()).thread_listing(&[]),
+        )
+        .await
+        .expect("local");
+        let remote = bounded(
+            "remote listing",
+            Control::remote(client.clone()).thread_listing(&[]),
+        )
+        .await
+        .expect("remote");
         assert_eq!(local, remote);
-        assert_eq!(remote.len(), 1);
-        let row = remote
-            .iter()
-            .find(|row| row.session_id == id)
-            .expect("preview");
-        assert_eq!(row.first_user_message.as_deref(), Some(text.as_str()));
-        assert_eq!(row.message_count, 1);
-        assert_eq!(row.tag.as_deref(), Some("label"));
-        assert!(row.archived);
-        assert!(
-            host.sessions()
-                .await
-                .expect("directory")
-                .sessions
-                .iter()
-                .all(|row| !row.live)
-        );
-        // Ids the store does not have, or could never hold, are left out of a
-        // batch rather than refusing the rows beside them.
+        assert_eq!(remote.directory, before);
+        assert_eq!(remote.previews.len(), 1);
+        let row = &remote.previews[0];
+        let session = &remote.directory.sessions[0];
+        assert_eq!(row.session_id, id);
+        assert_eq!(row.thread, session.threads[0].id);
+        assert_eq!(row.first_prompt.as_deref(), Some(text.as_str()));
+        assert_eq!(row.prompt_count, 1);
+        assert_eq!(session.tag.as_deref(), Some("label"));
+        assert!(session.archived);
+        assert!(remote.incomplete.is_empty());
+        // A writer outside this host added a session after the last enumeration.
+        let mut added = ThreadLog::create(&persistence).expect("log");
+        added
+            .append(
+                AgentId::Main,
+                LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::User(UserMessage::text(
+                        "added externally",
+                    ))),
+                },
+            )
+            .unwrap();
         let answer = client
-            .session_previews(&["absent".to_string(), "bad/id".to_string(), id.clone()])
+            .thread_listing(&["absent".to_string(), "bad/id".to_string(), id.clone()])
             .await
-            .expect("batch");
-        assert_eq!(answer.previews.len(), 1);
-        assert_eq!(answer.previews[0].session_id, id);
+            .expect("fresh listing");
+        assert_eq!(answer.directory.sessions.len(), 2);
+        assert!(answer.directory.sessions.iter().all(|row| !row.live));
+        assert_eq!(answer.previews.len(), 2);
+        assert!(
+            answer
+                .previews
+                .iter()
+                .any(|row| row.session_id == added.session_id()
+                    && row.first_prompt.as_deref() == Some("added externally"))
+        );
         assert!(answer.incomplete.is_empty());
         host.shutdown().await;
         server.shutdown().await;
-    }
-
-    fn preview_json(id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "session_id": id, "modified": "2026-01-01T00:00:00Z",
-            "created_at": "2026-01-01T00:00:00Z", "last_message_at": "2026-01-01T00:00:00Z",
-            "message_count": 0, "first_user_message": null,
-            "tag": null, "archived": false
-        })
-    }
-
-    fn requested(params: &[(String, String)]) -> Vec<String> {
-        params
-            .iter()
-            .filter(|(key, _)| key == "session")
-            .map(|(_, id)| id.clone())
-            .collect()
-    }
-
-    /// A batch that has answered reaches the browser while a later batch is
-    /// still being read, and closing the browser stops the remaining reads.
-    #[tokio::test]
-    async fn preview_remote_emits_ready_batches_and_cancels_abandoned_reads() {
-        use axum::{Json, Router, extract::Query, routing::get};
-        let ids: Vec<String> = (0..PREVIEW_BATCH * 2).map(|i| format!("s{i:02}")).collect();
-        let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let app = Router::new().route(
-            "/v1/previews",
-            get(move |Query(params): Query<Vec<(String, String)>>| {
-                let started = started.clone();
-                async move {
-                    let batch = requested(&params);
-                    let _ = started.send(batch.clone());
-                    // The second batch never answers.
-                    if batch.first().map(String::as_str) != Some("s00") {
-                        futures::future::pending::<()>().await;
-                    }
-                    Json(serde_json::json!({
-                        "previews": batch.iter().map(|id| preview_json(id)).collect::<Vec<_>>(),
-                        "incomplete": [],
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind(addr("127.0.0.1:0"))
-            .await
-            .expect("bind");
-        let control = Control::remote(
-            RemoteClient::new(&format!("http://{}", listener.local_addr().expect("addr")))
-                .expect("client"),
-        );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let scan = tokio::spawn(async move {
-            control.session_previews(ids, tx).await;
-        });
-        let rows = bounded("first batch before the slow one completes", rx.recv())
-            .await
-            .expect("batch")
-            .expect("previews");
-        assert_eq!(rows.len(), PREVIEW_BATCH);
-        assert_eq!(rows[0].session_id, "s00");
-        let mut started = Vec::new();
-        for _ in 0..2 {
-            started.push(
-                bounded("in-flight request", requests.recv())
-                    .await
-                    .expect("request"),
-            );
-        }
-        assert!(started.iter().all(|batch| batch.len() == PREVIEW_BATCH));
-        drop(rx);
-        bounded("abandoned scan stops", scan)
-            .await
-            .expect("scan task");
-        server.abort();
-        let _ = server.await;
-    }
-
-    /// Through a gateway a batch answers for the hosts it could read and names
-    /// the ones it could not. The client keeps the rows, reports each failing
-    /// host once, and treats a host that lacks the endpoint as a refusal.
-    #[tokio::test]
-    async fn preview_remote_keeps_partial_batches_and_reports_each_host_once() {
-        use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
-        let ids: Vec<String> = (0..PREVIEW_BATCH + 1)
-            .map(|i| {
-                let host = if i % 2 == 0 { "good" } else { "old" };
-                format!("{host}/{i:02}")
-            })
-            .collect();
-        let app = Router::new().route(
-                "/v1/previews",
-                get(|Query(params): Query<Vec<(String, String)>>| async move {
-                    let batch = requested(&params);
-                    let previews: Vec<_> = batch
-                        .iter()
-                        .filter(|id| id.starts_with("good"))
-                        // One good row is gone from the store.
-                        .filter(|id| !id.ends_with("/00"))
-                        .map(|id| preview_json(id))
-                        .collect();
-                    Json(serde_json::json!({
-                        "previews": previews,
-                        "incomplete": [{"host": "old", "message": "This host is too old for session previews. Update it."}],
-                    }))
-                    .into_response()
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind(addr("127.0.0.1:0"))
-            .await
-            .expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
-        });
-        let control = Control::remote(RemoteClient::new(&base).expect("client"));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        bounded("scan", control.session_previews(ids.clone(), tx)).await;
-        let mut rows = Vec::new();
-        let mut errors = Vec::new();
-        while let Some(batch) = rx.recv().await {
-            match batch {
-                Ok(batch) => rows.extend(batch),
-                Err(err) => errors.push(err.to_string()),
-            }
-        }
-        assert_eq!(rows.len(), (PREVIEW_BATCH + 1).div_ceil(2) - 1, "{rows:?}");
-        assert!(rows.iter().all(|row| row.session_id.starts_with("good/")));
-        assert_eq!(
-            errors.len(),
-            1,
-            "two batches, one host named once: {errors:?}"
-        );
-        assert!(
-            errors[0].contains("previews from old")
-                && errors[0].contains("too old for session previews")
-        );
-
-        // A peer without the endpoint at all is one refusal, not one per batch.
-        let control =
-            Control::remote(RemoteClient::new(&format!("{base}/nowhere")).expect("client"));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        bounded("scan", control.session_previews(ids, tx)).await;
-        let mut errors = Vec::new();
-        while let Some(batch) = rx.recv().await {
-            errors.push(
-                batch
-                    .expect_err("no rows from a missing endpoint")
-                    .to_string(),
-            );
-        }
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        server.abort();
-        let _ = server.await;
     }
 }
 

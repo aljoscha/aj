@@ -7,13 +7,12 @@
 //!
 //! SQLite alone supplies session discovery and metadata.
 
-use aj_models::types::{Message, UserContent};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::log::{LogEntry, LogEntryKind, SessionError, ThreadKind};
+use crate::log::SessionError;
 
 pub use crate::legacy::MigrationResult;
 
@@ -127,7 +126,32 @@ impl ProjectSessions {
         let Some(store) = self.sqlite_reader()? else {
             return Ok(Vec::new());
         };
+        let _snapshot = store.snapshot()?;
         Ok(store.host_listing()?)
+    }
+
+    /// The switcher's directory and previews from a single SQLite snapshot.
+    /// Membership covers every project so UUID abbreviations are unambiguous.
+    /// Read prompt text only for this project and explicitly attached sessions.
+    /// Cancellation discards the entire response.
+    pub fn thread_listing(
+        &self,
+        attached: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Vec<HostListingRow>, Vec<ThreadPreview>), SessionError> {
+        if cancel() {
+            return Ok(Default::default());
+        }
+        let Some(store) = self.sqlite_reader()? else {
+            return Ok(Default::default());
+        };
+        let _snapshot = store.snapshot()?;
+        let rows = store.host_listing()?;
+        let previews = store.thread_previews(&rows, attached, cancel)?;
+        if cancel() {
+            return Ok(Default::default());
+        }
+        Ok((rows, previews))
     }
 
     /// Projects in this database, including the current project.
@@ -495,59 +519,6 @@ impl ProjectSessions {
             .map(|session| session.metadata.session_id)
             .min_by(|a, b| newest_session_first(a, b)))
     }
-
-    /// The preview of a stored session, read without loading or locking it.
-    /// `Ok(None)` when the database does not hold the session. A
-    /// sticky `cancel` drops an interrupted read, which is `Ok(None)` too,
-    /// rather than returning partial counts.
-    pub fn session_preview(
-        &self,
-        session_id: &str,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Option<SessionPreview>, SessionError> {
-        if !crate::is_valid_session_id(session_id) {
-            return Err(SessionError::InvalidSessionId(session_id.to_string()));
-        }
-        if cancel() {
-            return Ok(None);
-        }
-        let Some(store) = self.sqlite_reader()? else {
-            return Ok(None);
-        };
-        let Some(metadata) = store.session_metadata(session_id)? else {
-            return Ok(None);
-        };
-        let mut preview = {
-            // Counts and times come from the index. Only the entries that
-            // can supply the preview text are read, and only until one does.
-            let summary = store.message_summary(session_id)?;
-            let mut accumulator = PreviewAccumulator {
-                message_count: summary.count,
-                last_message_at: summary.last_at,
-                ..Default::default()
-            };
-            store.scan(session_id, "user", true, |entry| {
-                accumulator.push_text(&entry);
-                accumulator.first_user_message.is_none() && !cancel()
-            })?;
-            if accumulator.first_user_message.is_none() {
-                store.scan(session_id, "goal_change", false, |entry| {
-                    accumulator.push_text(&entry);
-                    accumulator.first_goal_objective.is_none() && !cancel()
-                })?;
-            }
-            accumulator.finish(session_id, metadata.updated_at)
-        };
-        if cancel() {
-            return Ok(None);
-        }
-        // The label and the archived bit are display metadata here: one that
-        // cannot be read leaves the preview unlabelled or unarchived rather
-        // than failing it.
-        preview.tag = self.read_tag(session_id).ok().flatten();
-        preview.archived = self.read_archived(session_id).unwrap_or(false);
-        Ok(Some(preview))
-    }
 }
 
 /// Project, session and user threads from the host's directory.
@@ -669,96 +640,17 @@ impl SessionMetadata {
     }
 }
 
-/// Richer per-session snapshot used by the interactive session
-/// selector overlay.
-///
-/// Unlike [`SessionMetadata`], a [`SessionPreview`] counts the session's
-/// `Message` entries and carries the first nonempty user-role text block,
-/// falling back to the first nonempty goal objective. The counts come from
-/// the index and only the entries that can supply the text are read. Only a
-/// stored session has one.
-#[derive(Debug, Clone)]
-pub struct SessionPreview {
-    /// The session id (e.g. `2025-05-11-14-22-03-512`).
+/// Switcher facts for one selectable user thread. Only prompts authored
+/// on that thread count, regardless of inherited or delegated work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadPreview {
     pub session_id: String,
-    /// When the session last changed. Held as a real [`DateTime`] (not a
-    /// pre-formatted string) so the renderer can choose whatever date/age
-    /// formatting it likes.
-    pub modified: DateTime<Utc>,
-    /// Session creation time. Parsed from `session_id` (which is
-    /// minted as a millisecond-precision UTC timestamp on
-    /// [`crate::log::ThreadLog::create`]). Falls back to
-    /// `modified` when the id doesn't parse, so an id this build doesn't
-    /// recognise still produces a structurally complete row.
+    pub thread: crate::ThreadId,
     pub created_at: DateTime<Utc>,
-    /// Time of the most recent message-kind entry: the
-    /// [`LogEntry::timestamp`] of the last [`LogEntryKind::Message`] entry
-    /// appended. Falls back to `modified` when that entry carries no
-    /// timestamp or no message-kind entry has been appended yet.
-    pub last_message_at: DateTime<Utc>,
-    /// Number of [`LogEntryKind::Message`] entries in the
-    /// log. User, assistant, and tool_result messages all
-    /// contribute; non-message entries (`SystemPrompt`) are
-    /// skipped.
-    pub message_count: usize,
-    /// Display text from the first nonempty user thread, user-role textual block,
-    /// falling back to the first nonempty `GoalChange` objective.
-    /// Internal context and delegated task prompts are not user input. Later goal
-    /// edits or clears do not replace the fallback. `None` when neither source
-    /// has nonempty text.
-    /// Text is trimmed but not truncated. This display fallback does not
-    /// contribute to `message_count` or `last_message_at`.
-    pub first_user_message: Option<String>,
-    /// The label the session carries, `None` when it has none.
-    ///
-    /// It is not an entry of the session, so
-    /// [`ProjectSessions::session_preview`] fills it in after the
-    /// entries are read.
-    pub tag: Option<String>,
-    /// Whether the session is archived.
-    ///
-    /// Filled in like `tag`.
-    pub archived: bool,
-}
-
-#[derive(Default)]
-struct PreviewAccumulator {
-    message_count: usize,
-    first_user_message: Option<String>,
-    first_goal_objective: Option<String>,
-    last_message_at: Option<DateTime<Utc>>,
-}
-
-impl PreviewAccumulator {
-    /// Take the preview text this entry offers, if none is held yet.
-    fn push_text(&mut self, entry: &LogEntry) {
-        if let LogEntryKind::Message { message } = &entry.entry {
-            if self.first_user_message.is_none()
-                && entry.thread == ThreadKind::Main
-                && let Some(Message::User(user)) = message.as_stored_wire()
-            {
-                self.first_user_message = first_user_text(&user.content);
-            }
-        } else if self.first_goal_objective.is_none()
-            && let LogEntryKind::GoalChange { goal: Some(goal) } = &entry.entry
-            && !goal.objective.trim().is_empty()
-        {
-            self.first_goal_objective = Some(goal.objective.trim().to_owned());
-        }
-    }
-
-    fn finish(self, session_id: &str, modified: DateTime<Utc>) -> SessionPreview {
-        SessionPreview {
-            session_id: session_id.to_owned(),
-            modified,
-            created_at: parse_session_id_created_at(session_id).unwrap_or(modified),
-            last_message_at: self.last_message_at.unwrap_or(modified),
-            message_count: self.message_count,
-            first_user_message: self.first_user_message.or(self.first_goal_objective),
-            tag: None,
-            archived: false,
-        }
-    }
+    pub prompt_count: usize,
+    /// Full text of the first nonempty prompt, falling back to the first
+    /// nonempty goal objective. A goal doesn't count as a prompt.
+    pub first_prompt: Option<String>,
 }
 
 /// Order mixed UUIDv7 and legacy directories by creation time, newest first.
@@ -797,22 +689,6 @@ pub fn parse_session_id_created_at(session_id: &str) -> Option<DateTime<Utc>> {
         .map(|naive| naive.and_utc())
 }
 
-/// Return the text from the first [`UserContent::Text`] block in
-/// `content`, if any: the user-input text of a preview.
-fn first_user_text(content: &[UserContent]) -> Option<String> {
-    content.iter().find_map(|b| match b {
-        UserContent::Text(t) => {
-            let trimmed = t.text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use crate::log::test_support::message_entry;
@@ -829,7 +705,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::log::ThreadLog;
+    use crate::log::{LogEntry, LogEntryKind, ThreadKind, ThreadLog};
 
     /// Store a session under `id`: one message.
     fn stored_session(persistence: &ProjectSessions, id: &str) {
@@ -952,9 +828,10 @@ mod tests {
         assert!(persistence.session_metadata(&id).unwrap().is_none());
         assert!(
             persistence
-                .session_preview(&id, &|| false)
+                .thread_listing(&[], &|| false)
                 .unwrap()
-                .is_none()
+                .1
+                .is_empty()
         );
         assert!(persistence.get_latest_session_id().unwrap().is_none());
         assert!(persistence.user_threads(&id).unwrap().is_none());
@@ -1011,10 +888,8 @@ mod tests {
         let rows = persistence.list_sessions().expect("list");
         assert_eq!(rows.len(), 1, "the file is not a second session");
         let preview = preview_of(&persistence, &id);
-        assert_eq!(preview.first_user_message.as_deref(), Some("hello"));
-        assert_eq!(preview.message_count, 2);
-        assert_eq!(preview.tag.as_deref(), Some("fix-auth"));
-        assert!(preview.archived);
+        assert_eq!(preview.first_prompt.as_deref(), Some("hello"));
+        assert_eq!(preview.prompt_count, 1);
         let listed = persistence.listing().expect("listing");
         assert_eq!(listed.len(), 1, "the file is not a second row");
         assert_eq!(listed[0].tag.as_deref(), Some("fix-auth"));
@@ -1176,10 +1051,13 @@ mod tests {
     }
 
     /// The uncancelled preview of `session_id`, which the test expects to exist.
-    fn preview_of(persistence: &ProjectSessions, session_id: &str) -> SessionPreview {
+    fn preview_of(persistence: &ProjectSessions, session_id: &str) -> ThreadPreview {
         persistence
-            .session_preview(session_id, &|| false)
-            .expect("read the preview")
+            .thread_listing(&[], &|| false)
+            .expect("read the previews")
+            .1
+            .into_iter()
+            .find(|p| p.session_id == session_id)
             .expect("an uncancelled read yields a preview")
     }
 
@@ -1216,29 +1094,53 @@ mod tests {
     }
 
     #[test]
-    fn session_preview_rejects_paths_and_drops_cancelled_reads() {
+    fn a_bad_prompt_does_not_hide_other_threads() {
+        let (_dir, store) = fixture();
+        let mut log = ThreadLog::create(&store).unwrap();
+        let tip = log
+            .append(AgentId::Main, message_entry(user_msg("original")))
+            .unwrap()
+            .id;
+        let child = log
+            .fork(&tip, vec![message_entry(user_msg("healthy"))], None)
+            .unwrap();
+        let db = rusqlite::Connection::open(store.sqlite_path()).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE entries SET entry='{}' WHERE thread=?1 AND type='user'",
+                [log.thread_id().unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+        let (directory, previews) = store.thread_listing(&[], &|| false).unwrap();
+        assert_eq!(directory[0].2.len(), 2);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].thread, child);
+        assert_eq!(previews[0].first_prompt.as_deref(), Some("healthy"));
+    }
+
+    #[test]
+    fn thread_listing_discards_cancelled_reads() {
         let (_dir, persistence) = fixture();
-        for id in ["../outside", "a/b", ""] {
-            assert!(matches!(
-                persistence.session_preview(id, &|| false),
-                Err(SessionError::InvalidSessionId(_))
-            ));
-        }
         let mut log = ThreadLog::create(&persistence).expect("log");
         append_user_then_assistant(&mut log, "hello", "reply");
         let polls = std::cell::Cell::new(0);
         let preview = persistence
-            .session_preview(log.session_id(), &|| {
+            .thread_listing(&[], &|| {
                 polls.set(polls.get() + 1);
                 polls.get() > 1
             })
             .expect("read");
         assert!(polls.get() > 1, "cancelled within the reader");
-        assert!(preview.is_none(), "no partial preview escapes");
+        assert!(
+            preview.0.is_empty() && preview.1.is_empty(),
+            "no partial preview escapes"
+        );
     }
 
     #[test]
-    fn session_preview_captures_first_user_message_and_count() {
+    fn thread_preview_captures_first_prompt_and_count() {
         let (_dir, persistence) = fixture();
 
         let mut log = ThreadLog::create(&persistence).expect("create");
@@ -1250,8 +1152,8 @@ mod tests {
 
         let p = preview_of(&persistence, log.session_id());
         assert_eq!(p.session_id, log.session_id());
-        assert_eq!(p.message_count, 3);
-        assert_eq!(p.first_user_message.as_deref(), Some("hello world"));
+        assert_eq!(p.prompt_count, 2);
+        assert_eq!(p.first_prompt.as_deref(), Some("hello world"));
     }
 
     #[test]
@@ -1269,9 +1171,8 @@ mod tests {
         }
         {
             let p = preview_of(&persistence, log.session_id());
-            assert_eq!(p.first_user_message, None);
-            assert_eq!(p.message_count, 0);
-            assert_eq!(p.last_message_at, p.modified);
+            assert_eq!(p.first_prompt, None);
+            assert_eq!(p.prompt_count, 0);
         }
 
         log.append(
@@ -1284,11 +1185,10 @@ mod tests {
         {
             let p = preview_of(&persistence, log.session_id());
             assert_eq!(
-                p.first_user_message.as_deref(),
+                p.first_prompt.as_deref(),
                 Some("Repair login\nKeep compatibility")
             );
-            assert_eq!(p.message_count, 0, "an objective is not a message");
-            assert_eq!(p.last_message_at, p.modified);
+            assert_eq!(p.prompt_count, 0, "an objective is not a message");
         }
 
         log.append(
@@ -1303,10 +1203,6 @@ mod tests {
             message_entry(user_msg("Inspect one file for the parent agent")),
         )
         .expect("delegated task prompt");
-        let before = persistence
-            .session_preview(log.session_id(), &|| false)
-            .expect("read")
-            .expect("preview");
         log.append(
             AgentId::Main,
             LogEntryKind::GoalChange {
@@ -1319,15 +1215,14 @@ mod tests {
         {
             let p = preview_of(&persistence, log.session_id());
             assert_eq!(
-                p.first_user_message.as_deref(),
+                p.first_prompt.as_deref(),
                 Some("Repair login\nKeep compatibility"),
                 "internal context, delegated tasks, edits and clears do not replace the objective"
             );
             assert_eq!(
-                p.message_count, 2,
-                "only internal context and the task are messages"
+                p.prompt_count, 0,
+                "internal context and delegated tasks are not user prompts"
             );
-            assert_eq!(p.last_message_at, before.last_message_at);
         }
     }
 
@@ -1364,11 +1259,8 @@ mod tests {
                 .expect("follow-up");
             {
                 let p = preview_of(&persistence, log.session_id());
-                assert_eq!(
-                    p.first_user_message.as_deref(),
-                    Some("Focus on the timeout")
-                );
-                assert_eq!(p.message_count, 4);
+                assert_eq!(p.first_prompt.as_deref(), Some("Focus on the timeout"));
+                assert_eq!(p.prompt_count, 2);
             }
         }
     }
@@ -1512,57 +1404,41 @@ mod tests {
         );
     }
 
-    /// Listing never opens a log, which is what the host's directory build
-    /// depends on: an unreadable log is still a session.
-    /// A preview carries the label its session's sidecar holds, and only that
-    /// session's.
     #[test]
-    fn previews_carry_the_labels_the_sidecars_hold() {
+    fn switcher_reads_metadata_and_prompts_from_one_snapshot() {
         let (_dir, persistence) = fixture();
-        let mut ids = Vec::new();
-        for i in 0..3 {
-            let mut log = ThreadLog::create(&persistence).expect("create");
-            append_user_then_assistant(&mut log, &format!("prompt {i}"), &format!("reply {i}"));
-            ids.push(log.session_id().to_string());
-        }
-        persistence
-            .write_tag(&ids[1], Some("fix-auth"))
-            .expect("write");
-
-        let labels: Vec<Option<String>> = ids
-            .iter()
-            .map(|id| preview_of(&persistence, id).tag)
-            .collect();
-        assert_eq!(labels, vec![None, Some("fix-auth".to_string()), None]);
-    }
-
-    /// A preview carries the archived bit off its session's sidecar. It is the
-    /// only place a preview can learn the bit: the per-file walk reads the
-    /// log, which never held it.
-    #[test]
-    fn previews_carry_the_archived_bit() {
-        let (_dir, persistence) = fixture();
-        let mut ids = Vec::new();
-        for i in 0..2 {
-            let mut log = ThreadLog::create(&persistence).expect("create");
-            append_user_then_assistant(&mut log, &format!("prompt {i}"), &format!("reply {i}"));
-            ids.push(log.session_id().to_string());
-        }
-        persistence.write_archived(&ids[1], true).expect("archive");
-
-        let archived: Vec<bool> = ids
-            .iter()
-            .map(|id| preview_of(&persistence, id).archived)
-            .collect();
-        assert_eq!(archived, vec![false, true]);
+        let log = std::cell::RefCell::new(ThreadLog::create(&persistence).unwrap());
+        append_user_then_assistant(&mut log.borrow_mut(), "first", "ok");
+        let session = log.borrow().session_id().to_owned();
+        let polls = std::cell::Cell::new(0);
+        let (rows, previews) = persistence
+            .thread_listing(&[], &|| {
+                // The first poll precedes the read. Commit from another
+                // connection as soon as the directory is available.
+                polls.set(polls.get() + 1);
+                if polls.get() == 2 {
+                    append_user_then_assistant(&mut log.borrow_mut(), "second", "ok");
+                    persistence.write_tag(&session, Some("updated")).unwrap();
+                    persistence.write_archived(&session, true).unwrap();
+                }
+                false
+            })
+            .unwrap();
+        assert_eq!(rows[0].1.tag, None);
+        assert!(!rows[0].1.archived);
+        assert_eq!(previews[0].prompt_count, 1);
+        let (rows, previews) = persistence.thread_listing(&[], &|| false).unwrap();
+        assert_eq!(rows[0].1.tag.as_deref(), Some("updated"));
+        assert!(rows[0].1.archived);
+        assert_eq!(previews[0].prompt_count, 2);
     }
 
     #[test]
-    fn session_preview_ignores_non_user_first_messages() {
+    fn thread_preview_ignores_non_user_first_messages() {
         let (_dir, persistence) = fixture();
         let mut log = ThreadLog::create(&persistence).expect("create");
         // First message is a tool_result (not a user prompt). The
-        // preview should leave `first_user_message` at `None`.
+        // preview should leave `first_prompt` at `None`.
         log.append(
             AgentId::Main,
             message_entry(AgentMessage::wire(Message::ToolResult(
@@ -1572,8 +1448,8 @@ mod tests {
         .expect("append");
 
         let p = preview_of(&persistence, log.session_id());
-        assert!(p.first_user_message.is_none());
-        assert_eq!(p.message_count, 1);
+        assert!(p.first_prompt.is_none());
+        assert_eq!(p.prompt_count, 0);
     }
 
     #[test]
@@ -1615,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn session_preview_populates_created_at_from_session_id() {
+    fn thread_preview_populates_created_at_from_session_id() {
         let (_dir, persistence) = fixture();
         let mut log = ThreadLog::create(&persistence).expect("create");
         append_user_then_assistant(&mut log, "hi", "ok");
@@ -1628,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn session_preview_counts_tool_result_entries() {
+    fn thread_preview_excludes_assistant_and_tool_result_entries() {
         let (_dir, persistence) = fixture();
         let mut log = ThreadLog::create(&persistence).expect("create");
         {
@@ -1657,6 +1533,6 @@ mod tests {
         }
 
         // Three wire-level messages: user, assistant, tool_result.
-        assert_eq!(preview_of(&persistence, log.session_id()).message_count, 3);
+        assert_eq!(preview_of(&persistence, log.session_id()).prompt_count, 1);
     }
 }

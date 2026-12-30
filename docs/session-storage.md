@@ -164,6 +164,12 @@ or pending work. Schema 016 indexes sub-agent edges for this lookup. Each
 journal publishes only its own writer's commits. All subscribers receive
 the same entries and announcements.
 
+Schema 017 indexes user prompts by thread and sequence. The switcher
+counts each thread's own prompts from that index and reads only as far
+as its first nonempty prompt, falling back to a goal. One SQLite snapshot
+supplies the directory and previews. Periodic status updates use the
+cached directory and live runtimes, without reading or sending prompts.
+
 A session export reads a separate snapshot of all threads. No export or
 reader can rely on the relative order of independent forks. Export keeps
 parents before children and translates anchors to file positions. Entry

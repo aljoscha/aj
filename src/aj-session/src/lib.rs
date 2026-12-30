@@ -74,7 +74,7 @@ pub use log::{
     UnknownThread, ViewStart, WorkClock, tokens_spent, validate_session_env,
 };
 pub use persistence::{
-    HostListingRow, ProjectSessions, SessionListing, SessionMetadata, SessionPreview,
+    HostListingRow, ProjectSessions, SessionListing, SessionMetadata, ThreadPreview,
 };
 pub use persistence::{newest_session_first, parse_session_id_created_at as session_created_at};
 pub use prompt_history::PromptEntry;

@@ -1972,6 +1972,10 @@ impl Host {
     /// Touches no filesystem: this is what a refresh serves, and it runs on
     /// every published frame.
     fn directory(&self) -> SessionList {
+        self.directory_with(|| self.inner.cold.rows())
+    }
+
+    fn directory_with(&self, rows: impl FnOnce() -> store::Rows) -> SessionList {
         // Retirement refreshes cold rows before removing a runtime. Take
         // live handles first so that a transition cannot hide the session.
         let mut live: HashMap<String, Vec<Arc<ThreadRuntime>>> = HashMap::new();
@@ -1986,32 +1990,7 @@ impl Host {
                 .or_default()
                 .push(Arc::clone(&entry.session));
         }
-        let cold = self.inner.cold.rows();
-        let mut summaries: BTreeMap<String, SessionSummary> = cold
-            .into_iter()
-            .map(|session| {
-                (
-                    session.id.clone(),
-                    SessionSummary {
-                        other_project: session.other_project,
-                        id: session.id,
-                        threads: session.threads,
-                        live: false,
-                        working: false,
-                        // A cold row carries no position: a list-observed
-                        // seq is never a cursor.
-                        last_seq: None,
-                        last_activity: session.last_activity,
-                        tag: session.tag,
-                        // Only a gateway names the host a row belongs to.
-                        // Every row here is this host's own.
-                        host: None,
-                        unreachable: false,
-                        archived: session.archived,
-                    },
-                )
-            })
-            .collect();
+        let mut summaries = rows();
         // A live session always wins the id: the cold cache holds the row
         // the store had for it at the last enumeration, and of those two
         // answers only the host's own is current.
@@ -2040,8 +2019,6 @@ impl Host {
         }
         let mut sessions: Vec<SessionSummary> = summaries.into_values().collect();
         sessions.sort_by(|left, right| aj_session::newest_session_first(&left.id, &right.id));
-        // No hosts: a plain host serves one working directory, and the field
-        // is a gateway's.
         SessionList {
             sessions,
             hosts: Vec::new(),
@@ -2207,35 +2184,38 @@ impl Host {
         .map_err(|err| HostError::Internal(Box::new(err)))?
     }
 
-    /// Scan the named stored logs without materializing or locking them. An
-    /// id this store does not have, cannot read, or could never hold is left
-    /// out rather than failing the batch: the directory the ids came from is
-    /// refreshed separately. Dropping this future cancels the blocking reader.
-    pub async fn session_previews_for(
+    /// One switcher snapshot, including sessions created by other writers.
+    /// Dropping the request cancels the preview scan.
+    pub async fn thread_listing(
         &self,
-        sessions: &[String],
-    ) -> Result<Vec<aj_session::SessionPreview>, HostError> {
-        let persistence = self.inner.persistence.clone();
-        let sessions = sessions.to_vec();
+        attached: &[String],
+    ) -> Result<aj_wire::ThreadListing, HostError> {
+        self.alive()?;
+        let cold = Arc::clone(&self.inner.cold);
+        let attached = attached.to_vec();
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
-            let mut previews = Vec::with_capacity(sessions.len());
-            for session in &sessions {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                if let Ok(Some(owner)) = persistence.owning_project(session)
-                    && let Ok(Some(preview)) =
-                        owner.session_preview(session, &|| cancel.is_cancelled())
-                {
-                    previews.push(preview);
-                }
-            }
-            previews
+        let (rows, previews) = tokio::task::spawn_blocking(move || {
+            cold.thread_listing(&attached, &|| cancel.is_cancelled())
         })
         .await
-        .map_err(|err| HostError::Internal(Box::new(err)))
+        .map_err(|err| HostError::Internal(Box::new(err)))?
+        .map_err(|err| HostError::Internal(Box::new(err)))?;
+        self.inner.shared.fanout.mark_list_dirty();
+        Ok(aj_wire::ThreadListing {
+            directory: self.directory_with(|| rows),
+            previews: previews
+                .into_iter()
+                .map(|preview| aj_wire::ThreadPreview {
+                    session_id: preview.session_id,
+                    thread: preview.thread,
+                    created_at: preview.created_at,
+                    prompt_count: preview.prompt_count,
+                    first_prompt: preview.first_prompt,
+                })
+                .collect(),
+            incomplete: Vec::new(),
+        })
     }
 
     /// Read submitted prompts without materializing sessions. `Some(session)`

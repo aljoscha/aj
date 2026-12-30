@@ -436,16 +436,19 @@ impl RemoteClient {
         self.get(&format!("/v1/sessions/{session}/env")).await
     }
 
-    pub(crate) async fn session_previews(
+    pub(crate) async fn thread_listing(
         &self,
-        sessions: &[String],
-    ) -> Result<aj_wire::SessionPreviews, RemoteError> {
-        let query: Vec<(&str, &str)> = sessions.iter().map(|id| ("session", id.as_str())).collect();
+        attached: &[String],
+    ) -> Result<aj_wire::ThreadListing, RemoteError> {
+        let query: Vec<(&str, &str)> = attached
+            .iter()
+            .map(|id| ("attached", id.as_str()))
+            .collect();
         // Like prompt history, leave room for a gateway's bounded upstream reads
         // to return partial results before this client gives up.
         let response = self
             .http
-            .get(format!("{}/v1/previews", self.base))
+            .get(format!("{}/v1/threads", self.base))
             .query(&query)
             .timeout(REQUEST_TIMEOUT * 2)
             .send()

@@ -199,7 +199,7 @@ fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/v1/hello", get(hello))
         .route("/v1/events", get(events))
-        .route("/v1/previews", get(session_previews))
+        .route("/v1/threads", get(thread_listing))
         .route("/v1/sessions", get(sessions).post(create_session))
         .route("/v1/prompt-history/stream", get(all_prompt_history))
         .route(
@@ -457,26 +457,16 @@ async fn queue_command(
     }
 }
 
-/// Previews for the sessions named by repeated `session` parameters, the
-/// same key the events route reads.
-async fn session_previews(
+async fn thread_listing(
     State(state): State<Arc<ServerState>>,
     Query(params): Query<Vec<(String, String)>>,
-) -> Result<Response, ApiError> {
-    let sessions: Vec<String> = params
+) -> Result<Json<aj_wire::ThreadListing>, ApiError> {
+    let attached: Vec<_> = params
         .into_iter()
-        .filter(|(key, _)| key == "session")
+        .filter(|(key, _)| key == "attached")
         .map(|(_, value)| value)
         .collect();
-    let previews = state.host.session_previews_for(&sessions).await?;
-    Ok(Json(aj_wire::SessionPreviews {
-        previews: previews
-            .iter()
-            .map(aj_app::session_preview::to_wire)
-            .collect(),
-        incomplete: Vec::new(),
-    })
-    .into_response())
+    Ok(Json(state.host.thread_listing(&attached).await?))
 }
 
 async fn all_prompt_history(State(state): State<Arc<ServerState>>) -> Response {

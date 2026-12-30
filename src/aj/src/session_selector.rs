@@ -1,4 +1,4 @@
-//! Thread switching over a session directory snapshot, enriched with session previews.
+//! Thread switching over a session directory snapshot, refreshed on open.
 //! The first thread retains session context. Additional threads use their stored
 //! IDs and tags, and every stored row routes to its exact thread address.
 //! Archive reveal is local to this overlay and never starts another preview read.
@@ -13,7 +13,7 @@ use aj_app::keybindings::{
 use aj_app::session::SessionRequest;
 use aj_session::ThreadId;
 use aj_wire::{DirectoryHost, SessionSummary};
-use aj_wire::{SessionPreview, ThreadAddress};
+use aj_wire::{ThreadAddress, ThreadListing, ThreadPreview};
 use chrono::{DateTime, Datelike, Utc};
 use vaxis::vxfw::{
     DrawContext, Event, EventContext, FilterableSelect, OverlayWindow, RelativePoint, SelectColumn,
@@ -61,25 +61,17 @@ impl SelectorTarget {
     }
 }
 
-/// A parked request for the host to scan session previews and fill the
-/// selector's list. The select handle is `!Send`, so it stays on the UI
-/// thread. The spawned scan produces only the (Send) previews.
+/// Shared between the overlay and its one outstanding listing request.
 pub(crate) struct SessionScan {
     pub(crate) select: Rc<RefCell<FilterableSelect>>,
-    /// The active session id, for its leading marker and pre-selection.
     current: String,
     current_thread: Option<ThreadId>,
-    /// filter_key -> target, indexed on open and preview updates, and read
-    /// by the confirm callback (which sees only the row's filter key).
+    /// Confirm only sees a filter key. Resolve it against this snapshot.
     ids: Rc<RefCell<HashMap<String, SelectorTarget>>>,
-    /// Every preview delivered so far, archived ones included, shared with
-    /// the widget so its toggle can rebuild the rows without rescanning.
-    rows: SelectorRows,
-    /// Whether archived sessions are being shown, flipped by the widget's
-    /// toggle and read here so a batch arriving after it lands filters the
-    /// same way.
-    reveal: Rc<Cell<bool>>,
-    window: Option<Rc<RefCell<OverlayWindow>>>,
+    rows: RefCell<SelectorRows>,
+    reveal: Cell<bool>,
+    window: RefCell<Weak<RefCell<OverlayWindow>>>,
+    pub(crate) attached: Vec<String>,
 }
 
 impl SessionScan {
@@ -89,14 +81,8 @@ impl SessionScan {
             .is_some_and(|overlay| Rc::ptr_eq(&overlay.focus, &self.select.borrow().focus_target()))
     }
 
-    /// The sessions this selector opened with, in directory order, archived
-    /// ones included: the ids its preview read asks for.
-    pub(crate) fn session_ids(&self) -> Vec<String> {
-        self.rows.rows.iter().map(|row| row.id.clone()).collect()
-    }
-
     pub(crate) fn finish(&self, failed: bool) {
-        if let Some(window) = &self.window {
+        if let Some(window) = self.window.borrow().upgrade() {
             window.borrow_mut().title = if failed {
                 "Switch thread · preview search incomplete"
             } else {
@@ -105,16 +91,37 @@ impl SessionScan {
             .to_string();
         }
     }
+
+    /// The directory covers the entire store for suffix disambiguation.
+    /// The switcher shows only the startup project and attached sessions.
+    pub(crate) fn refresh(&self, listing: ThreadListing, now: DateTime<Utc>) {
+        let ThreadListing {
+            directory,
+            previews,
+            incomplete,
+        } = listing;
+        *self.rows.borrow_mut() = SelectorRows {
+            labels: crate::sidebar::ThreadLabels::new(&directory.sessions),
+            rows: directory
+                .sessions
+                .into_iter()
+                .filter(|row| !row.other_project || self.attached.contains(&row.id))
+                .collect(),
+            hosts: directory.hosts,
+            previews,
+        };
+        self.rebuild(now);
+        self.finish(!incomplete.is_empty());
+    }
 }
 
 /// Rows the shared selector widget can rebuild when its archived toggle
 /// changes. The directory owns membership, order, tags, and archive state.
-#[derive(Clone)]
 struct SelectorRows {
     labels: crate::sidebar::ThreadLabels,
     rows: Vec<SessionSummary>,
     hosts: Vec<DirectoryHost>,
-    previews: Rc<RefCell<Vec<SessionPreview>>>,
+    previews: Vec<ThreadPreview>,
 }
 
 impl SelectorRows {
@@ -150,13 +157,19 @@ pub(crate) fn open_session_selector(
         labels: crate::sidebar::ThreadLabels::new(directory.rows()),
         rows: directory.project_rows().cloned().collect(),
         hosts: directory.hosts().to_vec(),
-        previews: Rc::new(RefCell::new(Vec::new())),
+        previews: Vec::new(),
     };
     open_selector(
         handles,
         directory.focused().to_owned(),
         directory.focused_address().map(|a| a.thread),
         rows,
+        directory
+            .rows()
+            .iter()
+            .filter(|r| directory.is_attached(&r.id))
+            .map(|r| r.id.clone())
+            .collect(),
     );
 }
 
@@ -165,15 +178,16 @@ fn open_selector(
     current: String,
     current_thread: Option<ThreadId>,
     rows: SelectorRows,
+    attached: Vec<String>,
 ) {
     let ids: Rc<RefCell<HashMap<String, SelectorTarget>>> = Rc::new(RefCell::new(HashMap::new()));
-    let reveal = Rc::new(Cell::new(false));
+    let reveal = Cell::new(false);
     let initial = rows.items(&ids, &current, current_thread, reveal.get(), Utc::now());
     let select = Rc::new(RefCell::new(FilterableSelect::new(
         initial,
         handles.chrome.select.clone(),
     )));
-    select.borrow_mut().set_literal_search(true);
+    select.borrow_mut().set_literal_filter();
     select
         .borrow()
         .select_matching(|item| item.marker.is_some());
@@ -185,7 +199,7 @@ fn open_selector(
         sel.set_scope_sigil(TAG_SCOPE_SIGIL);
         // Keep enough of the prompt to recognize a session, even when metadata
         // needs clipping in a narrow overlay or beside a long host name.
-        sel.set_label_reserve(24);
+        sel.set_label_reserve(18);
         let ids_c = Rc::clone(&ids);
         let request_c = Rc::clone(&handles.session_request);
         let stack_c = Rc::clone(&handles.stack);
@@ -208,15 +222,19 @@ fn open_selector(
             close_top(&stack_cancel, ctx, &editor_cancel)
         }));
     }
+    let scan = Rc::new(SessionScan {
+        select,
+        current,
+        current_thread,
+        ids,
+        rows: RefCell::new(rows),
+        reveal,
+        window: RefCell::default(),
+        attached,
+    });
     let selector = Rc::new(RefCell::new(SessionSelector {
         deletion: Rc::clone(&handles.deletion),
-        select: Rc::clone(&select),
-        ids: Rc::clone(&ids),
-        rows: rows.clone(),
-        reveal: Rc::clone(&reveal),
-        current: current.clone(),
-        current_thread,
-        window: None,
+        scan: Rc::clone(&scan),
     }));
     let window = push_window(
         &handles.stack,
@@ -227,16 +245,8 @@ fn open_selector(
         focus,
         OverlayPlacement::Large,
     );
-    selector.borrow_mut().window = Some(Rc::downgrade(&window));
-    *handles.session_scan.borrow_mut() = Some(SessionScan {
-        select,
-        current,
-        current_thread,
-        ids,
-        rows,
-        reveal,
-        window: Some(window),
-    });
+    *scan.window.borrow_mut() = Rc::downgrade(&window);
+    *handles.session_scan.borrow_mut() = Some(scan);
 }
 
 /// The selector widget: the list, and what the archived toggle needs to
@@ -247,32 +257,19 @@ fn open_selector(
 /// Esc) falls through to the select underneath, which still owns them.
 pub(crate) struct SessionSelector {
     deletion: Rc<RefCell<Option<crate::interactive::DeletionRequest>>>,
-    select: Rc<RefCell<FilterableSelect>>,
-    ids: Rc<RefCell<HashMap<String, SelectorTarget>>>,
-    rows: SelectorRows,
-    reveal: Rc<Cell<bool>>,
-    current: String,
-    current_thread: Option<ThreadId>,
-    /// The window frame, for the subtitle the toggle rewrites. `None` until
-    /// the push that creates it returns. The frame owns this widget, so the
-    /// back-reference must not retain it and its previews after closing.
-    window: Option<Weak<RefCell<OverlayWindow>>>,
+    scan: Rc<SessionScan>,
 }
 
-impl SessionSelector {
-    /// Rebuild the rows for the current setting of the toggle, keeping the
-    /// highlight on the row it was on when that row survives.
-    ///
-    /// From the retained source rows, so revealing starts no read. A preview
-    /// batch still to arrive fills in behind this through
-    /// [`extend_session_scan`], which reads the same flag.
+impl SessionScan {
+    /// Membership and preview text may change together. Preserve the active
+    /// query and select the same address, not the same index or prompt text.
     fn rebuild(&self, now: DateTime<Utc>) {
         let was = self
             .select
             .borrow()
             .selected()
             .and_then(|item| self.ids.borrow().get(&item.filter_key).cloned());
-        let items = self.rows.items(
+        let items = self.rows.borrow().items(
             &self.ids,
             &self.current,
             self.current_thread,
@@ -288,7 +285,7 @@ impl SessionSelector {
                 });
             }
         }
-        if let Some(window) = self.window.as_ref().and_then(Weak::upgrade) {
+        if let Some(window) = self.window.borrow().upgrade() {
             window.borrow_mut().subtitle = subtitle(self.reveal.get());
         }
     }
@@ -303,7 +300,7 @@ impl Widget for SessionSelector {
         let mut surface = Surface::with_size(ctx.max.size());
         surface.children.push(SubSurface {
             origin: RelativePoint { row: 0, col: 0 },
-            surface: draw_widget(&to_widget_ref(Rc::clone(&self.select)), ctx),
+            surface: draw_widget(&to_widget_ref(Rc::clone(&self.scan.select)), ctx),
             z_index: 0,
         });
         surface
@@ -314,17 +311,18 @@ impl Widget for SessionSelector {
             return;
         };
         if action_matches(key, ACTION_THREAD_TOGGLE_ARCHIVED) {
-            self.reveal.set(!self.reveal.get());
-            self.rebuild(Utc::now());
+            self.scan.reveal.set(!self.scan.reveal.get());
+            self.scan.rebuild(Utc::now());
             ctx.consume_and_redraw();
         } else if action_matches(key, ACTION_THREAD_DELETE)
             || action_matches(key, ACTION_SESSION_DELETE)
         {
             if let Some(target) = self
+                .scan
                 .select
                 .borrow()
                 .selected()
-                .and_then(|item| self.ids.borrow().get(&item.filter_key).cloned())
+                .and_then(|item| self.scan.ids.borrow().get(&item.filter_key).cloned())
                 && let Some(id) = target.thread
             {
                 *self.deletion.borrow_mut() = Some(crate::interactive::DeletionRequest {
@@ -342,36 +340,6 @@ impl Widget for SessionSelector {
     }
 }
 
-/// Enrich directory rows in place, preserving the selected row and scroll.
-/// Retain hidden previews too, so archive reveal never requests another read.
-pub(crate) fn extend_session_scan(
-    scan: &SessionScan,
-    previews: &[SessionPreview],
-    now: DateTime<Utc>,
-) {
-    scan.rows.previews.borrow_mut().extend_from_slice(previews);
-    // Preview enrichment does not change membership. Enumerate the flattened
-    // rows, not sessions, so update_item can preserve cursor and scroll anchors
-    // even as each row's search corpus changes.
-    let items = scan.rows.items(
-        &scan.ids,
-        &scan.current,
-        scan.current_thread,
-        scan.reveal.get(),
-        now,
-    );
-    let select = scan.select.borrow();
-    for (index, item) in items.into_iter().enumerate() {
-        let session = &scan.ids.borrow()[&item.filter_key].session;
-        if previews
-            .iter()
-            .any(|preview| preview.session_id == *session)
-        {
-            select.update_item(index, item);
-        }
-    }
-}
-
 /// Build selector rows from the client-side directory snapshot. The directory
 /// supplies fallback rows until previews arrive. Prompt text enriches both
 /// the label and the search corpus without changing the routing identity.
@@ -385,19 +353,18 @@ fn build_items(
     let rows = &source.rows;
     let labels = &source.labels;
     let hosts = &source.hosts;
-    let previews = source.previews.borrow();
-    let previews: HashMap<_, _> = previews
+    let previews: HashMap<_, _> = source
+        .previews
         .iter()
-        .map(|p| (p.session_id.as_str(), p))
+        .map(|p| ((p.session_id.as_str(), p.thread), p))
         .collect();
     let mut ids = ids.borrow_mut();
     ids.clear();
     let mut items = Vec::new();
     for row in rows {
-        let preview = previews.get(row.id.as_str()).copied();
         let Some((first, rest)) = row.threads.split_first() else {
             if shown(row, current.0, reveal) {
-                let item = build_item(row, hosts, preview, current.0, now);
+                let item = build_item(row, hosts, None, current.0, now);
                 ids.insert(
                     item.filter_key.clone(),
                     SelectorTarget {
@@ -423,13 +390,8 @@ fn build_items(
             own.live = thread.live;
             own.archived = row.archived || thread.archived;
             own.last_activity = thread.last_activity;
-            let mut item = build_item(
-                &own,
-                hosts,
-                if index == 0 { preview } else { None },
-                "",
-                now,
-            );
+            let preview = previews.get(&(row.id.as_str(), thread.id)).copied();
+            let mut item = build_item(&own, hosts, preview, "", now);
             if thread.interrupted && !row.unreachable {
                 item.columns[1] = SelectColumn::new("interrupted");
             }
@@ -440,7 +402,7 @@ fn build_items(
                 if let Some(tag) = &thread.tag {
                     item.filter_key.push_str(&format!(" {}", one_line(tag)));
                 }
-                item.label = format!(
+                let prefix = format!(
                     "  ↳ #{label}{}",
                     thread
                         .tag
@@ -448,38 +410,13 @@ fn build_items(
                         .map(|tag| format!(" {}", one_line(tag)))
                         .unwrap_or_default()
                 );
-                item.prefix = Some(truncate_chars(
-                    &item.label,
-                    TAG_COLUMN_MAX_CHARS + label.len(),
-                ));
-                let session_label = row
-                    .tag
-                    .as_deref()
-                    .map(one_line)
-                    .or_else(|| preview.map(format_primary))
-                    .unwrap_or_else(|| {
-                        session_label(
-                            session_label_source(&row.id, row.host.as_deref()),
-                            FALLBACK_LABEL_MAX_CHARS,
-                        )
-                    });
-                item.label = format!(
-                    "in {}",
-                    truncate_chars(&session_label, FALLBACK_LABEL_MAX_CHARS)
-                );
-                item.scope_key = thread.tag.as_deref().map(one_line);
-                if let Some(prompt) = preview.and_then(|p| p.first_user_message.as_deref()) {
-                    item.filter_key.push_str(&format!(" {prompt}"));
+                item.prefix = Some(truncate_chars(&prefix, TAG_COLUMN_MAX_CHARS + label.len()));
+                if preview.is_none()
+                    && let Some(tag) = &row.tag
+                {
+                    item.label = format!("in {}", one_line(tag));
                 }
-            } else if let Some(preview) = preview
-                && !rest.is_empty()
-            {
-                // These counts cover the session, not only its original thread.
-                item.columns[3] = SelectColumn::new(if preview.message_count == 1 {
-                    "session msg"
-                } else {
-                    "session msgs"
-                });
+                item.scope_key = thread.tag.as_deref().map(one_line);
             }
             if is_current(thread.id) {
                 item = item.with_marker(FOCUS_MARKER.chars().next().expect("focus marker"));
@@ -517,7 +454,7 @@ fn shown(row: &SessionSummary, current: &str, reveal: bool) -> bool {
 fn build_item(
     row: &SessionSummary,
     hosts: &[DirectoryHost],
-    preview: Option<&SessionPreview>,
+    preview: Option<&ThreadPreview>,
     current: &str,
     now: DateTime<Utc>,
 ) -> SelectItem {
@@ -540,7 +477,7 @@ fn build_item(
     let tag_key = tag.as_deref().unwrap_or("");
     let host_key = host.as_deref().unwrap_or("");
     let mut filter_key = format!("{tag_key} {} {host_key}", row.id);
-    if let Some(prompt) = preview.and_then(|preview| preview.first_user_message.as_deref()) {
+    if let Some(prompt) = preview.and_then(|preview| preview.first_prompt.as_deref()) {
         filter_key = format!("{prompt} {filter_key}");
     }
     // The directory snapshot owns archive state, not a preview read racing
@@ -570,7 +507,7 @@ fn session_state(row: &SessionSummary) -> &'static str {
 fn session_columns(
     row: &SessionSummary,
     host: Option<&str>,
-    preview: Option<&SessionPreview>,
+    preview: Option<&ThreadPreview>,
     now: DateTime<Utc>,
 ) -> Vec<SelectColumn> {
     // Empty host fields reserve no space when every row is local or direct,
@@ -585,9 +522,12 @@ fn session_columns(
             SelectColumn::new("").with_gap_after(1),
             SelectColumn::new(""),
             SelectColumn::new(""),
-            SelectColumn::new(format!("last {}", format_age(now, row.last_activity))),
         ],
     });
+    columns.push(SelectColumn::new(format!(
+        "last {}",
+        format_age(now, row.last_activity)
+    )));
     columns
 }
 
@@ -628,31 +568,27 @@ fn subtitle(reveal: bool) -> String {
 
 /// The trailing preview shows the first prompt line. The row widget clips it
 /// to the space left after metadata. Search retains the entire prompt.
-fn format_primary(preview: &SessionPreview) -> String {
-    let raw = preview
-        .first_user_message
-        .as_deref()
-        .unwrap_or("(no user message yet)");
+fn format_primary(preview: &ThreadPreview) -> String {
+    let raw = preview.first_prompt.as_deref().unwrap_or("(no prompt yet)");
     one_line(raw.lines().next().unwrap_or(raw))
 }
 
 /// Inline labels stay beside their values. Counts and units occupy separate
 /// cells so the numbers align even when the unit is singular.
-fn log_columns(preview: &SessionPreview, now: DateTime<Utc>) -> Vec<SelectColumn> {
+fn log_columns(preview: &ThreadPreview, now: DateTime<Utc>) -> Vec<SelectColumn> {
     vec![
-        SelectColumn::new(preview.message_count.to_string())
+        SelectColumn::new(preview.prompt_count.to_string())
             .with_alignment(TextAlign::Right)
             .with_gap_after(1),
-        SelectColumn::new(if preview.message_count == 1 {
-            "msg"
+        SelectColumn::new(if preview.prompt_count == 1 {
+            "prompt"
         } else {
-            "msgs"
+            "prompts"
         }),
         SelectColumn::new(format!(
             "created {}",
             format_created(now, preview.created_at)
         )),
-        SelectColumn::new(format!("last {}", format_age(now, preview.last_message_at))),
     ]
 }
 
@@ -719,13 +655,16 @@ mod tests {
     fn snapshot_rows(
         rows: &[SessionSummary],
         hosts: &[DirectoryHost],
-        previews: &[SessionPreview],
+        previews: &[Fixture],
     ) -> SelectorRows {
         SelectorRows {
             labels: crate::sidebar::ThreadLabels::new(rows),
             rows: rows.to_vec(),
             hosts: hosts.to_vec(),
-            previews: Rc::new(RefCell::new(previews.to_vec())),
+            previews: previews
+                .iter()
+                .map(|fixture| fixture.preview.clone())
+                .collect(),
         }
     }
 
@@ -741,6 +680,7 @@ mod tests {
             current,
             current_thread,
             snapshot_rows(rows, hosts, &[]),
+            vec![],
         );
     }
 
@@ -830,7 +770,7 @@ mod tests {
         let handles = OverlayHandles::for_tests();
         open_session_selector(&handles, &directory);
         let scan = handles.session_scan.borrow_mut().take().unwrap();
-        assert_eq!(scan.session_ids(), ["held", "local"]);
+        assert_eq!(scan.attached, ["held", "local"]);
         assert_eq!(selected_target(&scan).thread, Some(visible));
         let rendered = drawn_rows(&handles).join("\n");
         println!("{rendered}");
@@ -860,7 +800,7 @@ mod tests {
             let target = &ids[&item.filter_key];
             target.session == "second" && target.thread == Some(ThreadId::from_u128(12))
         });
-        let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
+        let widget = Rc::clone(&scan.window.borrow().upgrade().unwrap().borrow().child);
         for (code, thread) in [('d', Some(ThreadId::from_u128(12))), ('x', None)] {
             let key = Key {
                 codepoint: u32::from(code),
@@ -891,7 +831,6 @@ mod tests {
                     &[],
                 );
                 let scan = handles.session_scan.borrow_mut().take().unwrap();
-                assert_eq!(scan.session_ids(), ["first", "second"]);
                 assert_eq!(
                     selected_target(&scan),
                     SelectorTarget {
@@ -899,9 +838,10 @@ mod tests {
                         thread: Some(id)
                     }
                 );
-                let items = scan
-                    .rows
-                    .items(&scan.ids, session, Some(id), false, Utc::now());
+                let items =
+                    scan.rows
+                        .borrow()
+                        .items(&scan.ids, session, Some(id), false, Utc::now());
                 assert_eq!(items.iter().filter(|item| item.marker.is_some()).count(), 1);
                 assert_eq!(
                     items
@@ -1031,7 +971,7 @@ mod tests {
             &[],
         );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
-        let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
+        let widget = Rc::clone(&scan.window.borrow().upgrade().unwrap().borrow().child);
         for expected_count in [3, 2, 3] {
             widget.borrow_mut().capture_event(
                 &mut EventContext::new(),
@@ -1042,16 +982,9 @@ mod tests {
                 }),
             );
             assert_eq!(scan.select.borrow().visible_labels().len(), expected_count);
-            extend_session_scan(
-                &scan,
-                &[preview(
-                    "session",
-                    Some("updated prompt"),
-                    42,
-                    Duration::hours(1),
-                )],
-                Utc::now(),
-            );
+            let mut updated = preview("session", Some("updated prompt"), 42, Duration::hours(1));
+            updated.preview.thread = ThreadId::from_u128(12);
+            extend_session_scan(&scan, &[updated], Utc::now());
             assert_eq!(
                 selected_target(&scan),
                 SelectorTarget {
@@ -1071,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn grouped_preview_enrichment_preserves_thread_and_scroll() {
+    fn grouped_preview_enrichment_preserves_selected_thread() {
         let handles = OverlayHandles::for_tests();
         let rows: Vec<_> = (0..20).map(|i| family(&format!("s{i:02}"))).collect();
         open_snapshot(
@@ -1082,36 +1015,17 @@ mod tests {
             &[],
         );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
-        let before = drawn_rows(&handles);
-        let anchor = before
-            .iter()
-            .position(|line| line.contains("s16"))
-            .unwrap_or_else(|| panic!("{}", before.join("\n")));
-        for session in ["s00", "s15", "s04"] {
-            extend_session_scan(
-                &scan,
-                &[preview(
-                    session,
-                    Some(&format!("prompt {session}")),
-                    42,
-                    Duration::hours(1),
-                )],
-                Utc::now(),
-            );
-            assert_eq!(
-                selected_target(&scan),
-                SelectorTarget {
-                    session: "s15".into(),
-                    thread: Some(ThreadId::from_u128(12))
-                }
-            );
-            assert_eq!(
-                drawn_rows(&handles)
-                    .iter()
-                    .position(|line| line.contains("s16")),
-                Some(anchor)
-            );
-        }
+        let mut updated = preview("s15", Some("prompt s15"), 42, Duration::hours(1));
+        updated.preview.thread = ThreadId::from_u128(12);
+        extend_session_scan(&scan, &[updated], Utc::now());
+        assert_eq!(
+            selected_target(&scan),
+            SelectorTarget {
+                session: "s15".into(),
+                thread: Some(ThreadId::from_u128(12))
+            }
+        );
+        assert!(drawn_rows(&handles).join("\n").contains("prompt s15"));
         let picked = scan.select.borrow().selected().unwrap();
         for text in ["prompt s15", "topic", "lab", "#0000000c", "retry"] {
             assert!(
@@ -1121,7 +1035,7 @@ mod tests {
             );
         }
         assert_eq!(picked.scope_key.as_deref(), Some("retry"));
-        assert!(!metadata_text(&picked).contains("42"));
+        assert!(metadata_text(&picked).contains("42 prompts"));
     }
 
     #[test]
@@ -1147,16 +1061,14 @@ mod tests {
                 &[],
             );
             let scan = handles.session_scan.borrow_mut().take().unwrap();
-            extend_session_scan(
-                &scan,
-                &[preview(
-                    "session",
-                    Some("fix authentication"),
-                    42,
-                    Duration::hours(1),
-                )],
-                Utc::now(),
+            let mut updated = preview(
+                "session",
+                Some("fix authentication"),
+                42,
+                Duration::hours(1),
             );
+            updated.preview.thread = ThreadId::from_u128(12);
+            extend_session_scan(&scan, &[updated], Utc::now());
             let focus = Rc::clone(&handles.stack.borrow().top().unwrap().focus);
             for c in query.chars() {
                 let mut ctx = EventContext::new();
@@ -1174,8 +1086,8 @@ mod tests {
                 let lines = drawn_rows(&handles).join("\n");
                 println!("{lines}");
                 assert!(
-                    lines.contains("in topic"),
-                    "filtered result keeps its session context: {lines}"
+                    lines.contains("fix authentication"),
+                    "filtered result shows its own prompt: {lines}"
                 );
             }
             if query == "#" {
@@ -1301,14 +1213,22 @@ mod tests {
             &[],
         );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
+        let mut named = preview("session", Some("try new index"), 1, Duration::hours(1));
+        named.preview.thread = ThreadId::from_u128(12);
+        let mut unnamed = preview("session", None, 0, Duration::hours(1));
+        unnamed.preview.thread = ThreadId::from_u128(9);
         extend_session_scan(
             &scan,
-            &[preview(
-                "session",
-                Some("fix authentication"),
-                42,
-                Duration::hours(1),
-            )],
+            &[
+                preview(
+                    "session",
+                    Some("fix authentication"),
+                    42,
+                    Duration::hours(1),
+                ),
+                named,
+                unnamed,
+            ],
             Utc::now(),
         );
         let window = Rc::clone(&handles.stack.borrow().top().unwrap().widget);
@@ -1330,60 +1250,86 @@ mod tests {
             .find(|line| line.contains("  ↳ #0000000c retry"))
             .unwrap();
         assert!(
-            main.contains("topic") && main.contains("idle") && main.contains("42 session msgs"),
+            main.contains("topic") && main.contains("idle") && main.contains("42 prompts"),
             "{main}"
         );
         assert!(!main.contains("working") && !main.contains(FOCUS_MARKER));
         assert!(
-            named.contains("working") && named.contains(FOCUS_MARKER),
+            named.contains("working")
+                && named.contains(FOCUS_MARKER)
+                && named.contains("1 prompt ")
+                && named.contains("try new index"),
             "{named}"
         );
         assert!(
-            unnamed.contains("idle") && !unnamed.contains(FOCUS_MARKER),
+            unnamed.contains("idle")
+                && !unnamed.contains(FOCUS_MARKER)
+                && unnamed.contains("0 prompts")
+                && unnamed.contains("(no prompt yet)"),
             "{unnamed}"
         );
         for child in [unnamed, named] {
-            assert!(!child.contains("msgs") && !child.contains("42") && !child.contains("created"));
+            assert!(
+                child.contains("prompt")
+                    && !child.contains("42 prompts")
+                    && child.contains("created")
+            );
             assert!(
                 child.find('↳').unwrap() < child.find("lab").unwrap(),
                 "{child}"
             );
         }
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Switch thread · loading previews"))
-        );
         scan.finish(false);
         assert_eq!(
-            scan.window.as_ref().unwrap().borrow().title,
+            scan.window.borrow().upgrade().unwrap().borrow().title,
             "Switch thread"
         );
         scan.finish(true);
         assert_eq!(
-            scan.window.as_ref().unwrap().borrow().title,
+            scan.window.borrow().upgrade().unwrap().borrow().title,
             "Switch thread · preview search incomplete"
         );
     }
 
-    fn preview(
-        session_id: &str,
-        first_user: Option<&str>,
-        count: usize,
-        age: Duration,
-    ) -> SessionPreview {
-        let now = Utc::now();
-        let last = now - age;
-        SessionPreview {
-            session_id: session_id.to_string(),
-            modified: last,
-            created_at: last,
-            last_message_at: last,
-            message_count: count,
-            first_user_message: first_user.map(|s| s.to_string()),
+    #[derive(Clone)]
+    struct Fixture {
+        preview: ThreadPreview,
+        last_activity: DateTime<Utc>,
+        tag: Option<String>,
+        archived: bool,
+    }
+
+    fn preview(session_id: &str, first_user: Option<&str>, count: usize, age: Duration) -> Fixture {
+        let last = Utc::now() - age;
+        Fixture {
+            preview: ThreadPreview {
+                session_id: session_id.to_string(),
+                thread: ThreadId::from_u128(3),
+                created_at: last,
+                prompt_count: count,
+                first_prompt: first_user.map(str::to_string),
+            },
+            last_activity: last,
             tag: None,
             archived: false,
         }
+    }
+
+    fn extend_session_scan(scan: &SessionScan, previews: &[Fixture], now: DateTime<Utc>) {
+        let rows = scan.rows.borrow();
+        let directory = aj_wire::SessionList {
+            sessions: rows.rows.clone(),
+            hosts: rows.hosts.clone(),
+        };
+        drop(rows);
+        scan.refresh(
+            ThreadListing {
+                directory,
+                previews: previews.iter().map(|p| p.preview.clone()).collect(),
+                incomplete: vec![],
+            },
+            now,
+        );
     }
 
     fn directory_row(
@@ -1394,7 +1340,10 @@ mod tests {
     ) -> SessionSummary {
         SessionSummary {
             other_project: false,
-            threads: Vec::new(),
+            threads: vec![aj_wire::ThreadSummary {
+                last_activity: Utc::now() - age,
+                ..thread(ThreadId::from_u128(3), tag, false)
+            }],
             id: id.to_string(),
             live: false,
             working: false,
@@ -1409,22 +1358,22 @@ mod tests {
 
     /// The same preview, labelled: what the scan produces for a session whose
     /// sidecar holds a tag.
-    fn tagged(preview: SessionPreview, tag: &str) -> SessionPreview {
-        SessionPreview {
+    fn tagged(preview: Fixture, tag: &str) -> Fixture {
+        Fixture {
             tag: Some(tag.to_string()),
             ..preview
         }
     }
 
     /// Matching directory and preview fixtures, without reading a session store.
-    fn snapshot(previews: &[SessionPreview]) -> Vec<SessionSummary> {
+    fn snapshot(previews: &[Fixture]) -> Vec<SessionSummary> {
         previews
             .iter()
             .map(|preview| SessionSummary {
                 archived: preview.archived,
-                last_activity: preview.last_message_at,
+                last_activity: preview.last_activity,
                 ..directory_row(
-                    &preview.session_id,
+                    &preview.preview.session_id,
                     preview.tag.as_deref(),
                     None,
                     Duration::zero(),
@@ -1433,17 +1382,17 @@ mod tests {
             .collect()
     }
 
-    fn preview_item(preview: &SessionPreview, is_current: bool, now: DateTime<Utc>) -> SelectItem {
+    fn preview_item(preview: &Fixture, is_current: bool, now: DateTime<Utc>) -> SelectItem {
         let rows = snapshot(std::slice::from_ref(preview));
         let current = if is_current {
-            preview.session_id.as_str()
+            preview.preview.session_id.as_str()
         } else {
             ""
         };
-        build_item(&rows[0], &[], Some(preview), current, now)
+        build_item(&rows[0], &[], Some(&preview.preview), current, now)
     }
 
-    fn scan_over(previews: Vec<SessionPreview>, current: &str) -> (SessionScan, OverlayHandles) {
+    fn scan_over(previews: Vec<Fixture>, current: &str) -> (Rc<SessionScan>, OverlayHandles) {
         let handles = OverlayHandles::for_tests();
         open_snapshot(
             &handles,
@@ -1511,7 +1460,7 @@ mod tests {
         assert_eq!(item.prefix.as_deref(), Some("fix-auth"));
         assert_eq!(item.label, "debug the protocol");
         assert_eq!(item.scope_key.as_deref(), Some("fix-auth"));
-        assert!(metadata_text(&item).starts_with("idle 42 msgs created "));
+        assert!(metadata_text(&item).starts_with("idle 42 prompts created "));
 
         let untagged = preview_item(&p, false, Utc::now());
         assert_eq!(untagged.prefix, None);
@@ -1590,10 +1539,10 @@ mod tests {
         let now = Utc::now();
         let mut current = directory_row("current", None, None, Duration::minutes(1));
         current.archived = true;
-        current.last_activity = now - Duration::minutes(1);
+        current.threads[0].last_activity = now - Duration::minutes(1);
         let mut other = directory_row("other", None, None, Duration::minutes(2));
         other.archived = true;
-        other.last_activity = now - Duration::minutes(2);
+        other.threads[0].last_activity = now - Duration::minutes(2);
         let ids = Rc::new(RefCell::new(HashMap::new()));
         let rows = snapshot_rows(&[current, other], &[], &[]);
 
@@ -1682,7 +1631,7 @@ mod tests {
         assert!(drawn.contains("preview search incomplete"), "{drawn}");
         scan.finish(false);
         assert_eq!(
-            scan.window.as_ref().unwrap().borrow().title,
+            scan.window.borrow().upgrade().unwrap().borrow().title,
             "Switch thread"
         );
         if let Some(cancel) = scan.select.borrow_mut().on_cancel.as_mut() {
@@ -1692,81 +1641,55 @@ mod tests {
         assert!(handles.session_request.borrow().is_none());
     }
 
-    /// Previews land one at a time behind an already usable list. Each arrival
-    /// fills in its own row and leaves the highlight on the row the user put it
-    /// on, including when that row is the one being filled in.
+    /// Refresh replaces the snapshot, including sessions created and deleted
+    /// elsewhere. A changed label or a shifted row cannot move the selection.
     #[test]
-    fn arriving_previews_fill_rows_in_place_and_keep_the_highlight() {
-        let handles = OverlayHandles::for_tests();
-        let rows: Vec<_> = (0..40)
-            .map(|i| directory_row(&format!("s{i:02}"), None, None, Duration::minutes(i)))
-            .collect();
-        open_snapshot(&handles, "s00".to_string(), None, &rows, &[]);
-        let scan = handles
-            .session_scan
-            .borrow_mut()
-            .take()
-            .expect("preview scan parked");
-        drawn_rows(&handles);
+    fn refresh_changes_membership_and_keeps_selection_by_address() {
+        let (_handles, scan) = selector_over(
+            &[
+                preview("removed", Some("needle one"), 1, Duration::zero()),
+                preview("kept", Some("needle two"), 1, Duration::zero()),
+            ],
+            "needle",
+        );
         assert!(
             scan.select
                 .borrow()
-                .select_matching(|item| item.filter_key.contains("s33"))
+                .select_matching(|item| item.label == "needle two")
         );
-        let before = drawn_rows(&handles);
-        let anchor = before
-            .iter()
-            .position(|row| row.contains("s32"))
-            .expect("an unchanged row is visible beside the selection");
-        for i in [33i64, 5, 31] {
-            extend_session_scan(
-                &scan,
-                &[preview(
-                    &format!("s{i:02}"),
-                    Some(&format!("prompt {i}")),
-                    1,
-                    Duration::minutes(i),
-                )],
-                Utc::now(),
-            );
-            let selected = scan
-                .select
-                .borrow()
-                .selected()
-                .map(|item| item.filter_key)
-                .expect("highlight present");
-            assert_eq!(
-                scan.ids
-                    .borrow()
-                    .get(&selected)
-                    .map(|target| target.session.as_str()),
-                Some("s33"),
-                "arrival of s{i:02} moved the highlight"
-            );
-            assert_eq!(
-                drawn_rows(&handles)
-                    .iter()
-                    .position(|row| row.contains("s32")),
-                Some(anchor),
-                "arrival of s{i:02} scrolled the viewport"
-            );
-        }
-        assert!(
-            scan.select
-                .borrow()
-                .selected()
-                .map(|item| item.filter_key)
-                .is_some_and(|key| key.contains("prompt 33"))
+        let selected = selected_target(&scan);
+        let mut kept = family("kept");
+        kept.threads.swap(0, 1);
+        let mut hidden = family("hidden");
+        hidden.other_project = true;
+        let mut sibling = preview("kept", Some("needle sibling"), 1, Duration::zero());
+        sibling.preview.thread = ThreadId::from_u128(9);
+        scan.refresh(
+            ThreadListing {
+                directory: aj_wire::SessionList {
+                    sessions: vec![family("new"), kept, hidden],
+                    hosts: vec![],
+                },
+                previews: vec![
+                    preview("new", Some("needle three"), 1, Duration::zero()).preview,
+                    preview("kept", Some("needle four"), 1, Duration::zero()).preview,
+                    sibling.preview,
+                    preview("hidden", Some("needle hidden"), 1, Duration::zero()).preview,
+                ],
+                incomplete: Vec::new(),
+            },
+            Utc::now(),
         );
-        let labels = scan.select.borrow().visible_labels();
-        assert_eq!(labels.len(), 40);
-        assert_eq!(labels[5], "prompt 5");
-        assert_eq!(labels[31], "prompt 31");
-        assert_eq!(labels[32], "s32", "unread rows keep their fallback label");
+        assert_eq!(scan.select.borrow().query(), "needle");
+        assert_eq!(
+            scan.select.borrow().visible_labels(),
+            ["needle three", "needle sibling", "needle four"]
+        );
+        assert_eq!(selected_target(&scan), selected);
     }
 
     #[test]
-    fn archive_toggle_retains_previews_and_directory_authority_across_batches() {
+    fn archive_toggle_retains_previews_and_directory_authority_across_refreshes() {
         use vaxis::key::{Key, Modifiers};
 
         let handles = OverlayHandles::for_tests();
@@ -1783,7 +1706,7 @@ mod tests {
         ];
         open_snapshot(&handles, "current".to_string(), None, &rows, &[]);
         let scan = handles.session_scan.borrow_mut().take().expect("scan");
-        let widget = Rc::clone(&scan.window.as_ref().unwrap().borrow().child);
+        let widget = Rc::clone(&scan.window.borrow().upgrade().unwrap().borrow().child);
         let toggle = || {
             let key = Key {
                 codepoint: u32::from('t'),
@@ -1823,31 +1746,20 @@ mod tests {
             scan.select.borrow().visible_labels(),
             ["current prompt", "hidden prompt", "pending"]
         );
-        extend_session_scan(
-            &scan,
-            &[preview(
-                "pending",
-                Some("pending prompt"),
-                3,
-                Duration::hours(2),
-            )],
-            Utc::now(),
-        );
+        let all = [
+            preview("current", Some("current prompt"), 1, Duration::minutes(1)),
+            preview("hidden", Some("hidden prompt"), 2, Duration::hours(1)),
+            preview("pending", Some("pending prompt"), 3, Duration::hours(2)),
+        ];
+        extend_session_scan(&scan, &all, Utc::now());
         assert_eq!(
             scan.select.borrow().visible_labels(),
             ["current prompt", "hidden prompt", "pending prompt"]
         );
         toggle();
-        extend_session_scan(
-            &scan,
-            &[preview(
-                "hidden",
-                Some("enriched hidden prompt"),
-                4,
-                Duration::hours(1),
-            )],
-            Utc::now(),
-        );
+        let mut latest = all;
+        latest[1].preview.first_prompt = Some("enriched hidden prompt".into());
+        extend_session_scan(&scan, &latest, Utc::now());
         assert_eq!(scan.select.borrow().visible_labels(), ["current prompt"]);
         toggle();
         assert_eq!(
@@ -1872,7 +1784,7 @@ mod tests {
             confirm(&mut EventContext::new(), &picked);
         }
         assert!(
-            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::Resume(id)) if id == "hidden")
+            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::ResumeThread(address)) if address.session == "hidden")
         );
     }
 
@@ -1912,7 +1824,7 @@ mod tests {
             cb(&mut ctx, &picked);
         }
         assert!(
-            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::Resume(id)) if id == "2025-05-10"),
+            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::ResumeThread(address)) if address.session == "2025-05-10"),
             "parked a resume for the picked id: {:?}",
             handles.session_request.borrow().as_ref().map(|_| ()),
         );
@@ -1928,7 +1840,7 @@ mod tests {
             cb(&mut ctx, &picked);
         }
         assert!(
-            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::Resume(id)) if id == "2025-05-09"),
+            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::ResumeThread(address)) if address.session == "2025-05-09"),
             "the frontend decides whether the current row is a no-op or retry",
         );
         assert!(
@@ -1988,7 +1900,7 @@ mod tests {
     fn confirm_switch_parks_and_closes() {
         let (request, stack, toasts) = confirm_switch_over();
         assert!(
-            matches!(request.borrow().as_ref(), Some(SessionRequest::Resume(id)) if id == "other"),
+            matches!(request.borrow().as_ref(), Some(SessionRequest::ResumeThread(address)) if address.session == "other"),
             "an idle switch parks a resume for the picked id",
         );
         assert!(!stack.borrow().is_open(), "the confirm closed the overlay");
@@ -2017,27 +1929,25 @@ mod tests {
             .and_hms_opt(20, 0, 0)
             .unwrap()
             .and_utc();
-        let p = SessionPreview {
-            session_id: "2025-05-11-13-22-00-000".into(),
-            modified: now - Duration::hours(2),
-            created_at: chrono::NaiveDate::from_ymd_opt(2025, 5, 11)
-                .unwrap()
-                .and_hms_opt(13, 22, 0)
-                .unwrap()
-                .and_utc(),
-            last_message_at: now - Duration::hours(2),
-            message_count: 42,
-            first_user_message: Some("refactor".into()),
-            tag: None,
-            archived: false,
-        };
+        let mut p = preview(
+            "2025-05-11-13-22-00-000",
+            Some("refactor"),
+            42,
+            Duration::hours(2),
+        );
+        p.preview.created_at = chrono::NaiveDate::from_ymd_opt(2025, 5, 11)
+            .unwrap()
+            .and_hms_opt(13, 22, 0)
+            .unwrap()
+            .and_utc();
+        p.last_activity = now - Duration::hours(2);
         assert_eq!(
             metadata_text(&preview_item(&p, false, now)),
-            "idle 42 msgs created 13:22 last 2h"
+            "idle 42 prompts created 13:22 last 2h"
         );
         assert_eq!(
             metadata_text(&preview_item(&tagged(p, "fix-auth"), false, now)),
-            "idle 42 msgs created 13:22 last 2h",
+            "idle 42 prompts created 13:22 last 2h",
             "the label has a column of its own and does not lead this one",
         );
     }
@@ -2125,9 +2035,10 @@ mod tests {
                 ),
             ];
             let rows = [
-                SessionSummary {
-                    working: true,
-                    ..directory_row("current", Some("alpha"), host, Duration::hours(2))
+                {
+                    let mut row = directory_row("current", Some("alpha"), host, Duration::hours(2));
+                    row.threads[0].working = true;
+                    row
                 },
                 directory_row("other", Some("b"), host, Duration::hours(1)),
                 directory_row("pending", None, host, Duration::minutes(1)),
@@ -2155,7 +2066,7 @@ mod tests {
                     "the current marker does not follow selection: {current}"
                 );
                 assert!(!current.contains("(current)"), "{current}");
-                for metadata in ["working", "42", "msgs", "created", "last 2h"] {
+                for metadata in ["working", "42", "prompts", "created", "last 2h"] {
                     assert!(
                         current.find(metadata).expect("metadata visible")
                             < current
@@ -2176,15 +2087,15 @@ mod tests {
                     !other.contains('▌'),
                     "selection must not gain the current marker: {other}"
                 );
-                assert!(current.contains("42 msgs"), "{current}");
-                assert!(other.contains("1 msg "), "{other}");
+                assert!(current.contains("42 prompts"), "{current}");
+                assert!(other.contains("1 prompt "), "{other}");
                 assert!(!current.contains('·') && !other.contains('·'));
                 let column = |line: &str, text: &str| {
                     line[..line.find(text).expect("field visible")]
                         .chars()
                         .count()
                 };
-                for field in ["msg", "created", "last", "preview-start"] {
+                for field in ["prompt", "created", "last", "preview-start"] {
                     let other_field = if field == "preview-start" {
                         "other prompt"
                     } else {
@@ -2234,7 +2145,7 @@ mod tests {
                     Duration::hours(1),
                 ),
             ];
-            previews[0].created_at = Utc::now() - Duration::days(800);
+            previews[0].preview.created_at = Utc::now() - Duration::days(800);
             let host_id = host.map(|_| "host-a");
             let hosts = if mode == "local" {
                 Vec::new()
@@ -2321,7 +2232,7 @@ mod tests {
                     );
                 }
                 if width == 160 {
-                    for field in ["unreachable", "123456 msgs", "created", "last 2h"] {
+                    for field in ["unreachable", "123456 prompts", "created", "last 2h"] {
                         assert!(metadata.contains(field), "{text}");
                     }
                     if let Some(wide) = &wide {
@@ -2390,7 +2301,7 @@ mod tests {
 
     /// Three rows the filter can tell apart: two labelled, one not, with
     /// `fix` reachable through a prompt as well as through a label.
-    fn filter_previews() -> Vec<SessionPreview> {
+    fn filter_previews() -> Vec<Fixture> {
         vec![
             tagged(
                 preview(
@@ -2423,7 +2334,7 @@ mod tests {
     /// key at a time, through the widget the overlay stack hands focus to.
     /// Nothing here reaches past the composed overlay, so dropping the scope
     /// wiring or the tag column shows up in the drawn rows.
-    fn selector_over(previews: &[SessionPreview], query: &str) -> (OverlayHandles, SessionScan) {
+    fn selector_over(previews: &[Fixture], query: &str) -> (OverlayHandles, Rc<SessionScan>) {
         use vaxis::key::Key;
         use vaxis::vxfw::{Event, EventContext, Phase};
 
@@ -2457,7 +2368,7 @@ mod tests {
     }
 
     /// The labels of the rows a query left visible, in rank order.
-    fn matched(previews: &[SessionPreview], query: &str) -> Vec<String> {
+    fn matched(previews: &[Fixture], query: &str) -> Vec<String> {
         let (_handles, scan) = selector_over(previews, query);
         // Bound to a name so the `Ref` is released before `scan` drops.
         let labels = scan.select.borrow().visible_labels();
@@ -2507,7 +2418,7 @@ mod tests {
             confirm(&mut EventContext::new(), &picked);
         }
         assert!(
-            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::Resume(id)) if id == "second")
+            matches!(handles.session_request.borrow().as_ref(), Some(SessionRequest::ResumeThread(address)) if address.session == "second")
         );
     }
 
@@ -2551,8 +2462,8 @@ mod tests {
         assert_eq!(
             matched(&previews, "here's something I was pondering"),
             [
-                "Here's something I was pondering",
-                "pondering something I was: here's"
+                "pondering something I was: here's",
+                "Here's something I was pondering"
             ],
         );
         for query in [
@@ -2650,7 +2561,7 @@ mod tests {
             row.split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
-                .contains("3 msgs created "),
+                .contains("3 prompts created "),
             "and the metadata column is still there: {row}",
         );
 
@@ -2667,15 +2578,15 @@ mod tests {
     }
 
     /// An archived session for the selector's fixtures.
-    fn put_away(preview: SessionPreview) -> SessionPreview {
-        SessionPreview {
+    fn put_away(preview: Fixture) -> Fixture {
+        Fixture {
             archived: true,
             ..preview
         }
     }
 
     /// The rows for `previews`, as the overlay builds them.
-    fn rows_for(previews: &[SessionPreview], current: &str, reveal: bool) -> Vec<String> {
+    fn rows_for(previews: &[Fixture], current: &str, reveal: bool) -> Vec<String> {
         let ids = Rc::new(RefCell::new(HashMap::new()));
         build_items(
             &ids,

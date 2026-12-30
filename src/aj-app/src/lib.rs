@@ -43,7 +43,6 @@ pub mod recovery;
 pub mod scripted;
 pub mod session;
 pub mod session_info;
-pub mod session_preview;
 pub mod session_setup;
 pub mod settings;
 pub mod shutdown;

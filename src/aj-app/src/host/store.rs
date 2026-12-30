@@ -1,59 +1,22 @@
-//! The stored part of the host's session directory: the sessions the host
-//! is not holding live, as it last read them from the store.
-//!
-//! A `list` frame is produced on a coalescing tick whose frequent trigger is
-//! session events, so producing one may touch neither the database nor the
-//! filesystem. It does not: a refresh reads [`ColdSessions::rows`], which
-//! is memory. The rows are brought up to date at enumeration points, which
-//! are rare and externally paced: host startup, an explicit session listing,
-//! a stream attach that takes `list` frames, and the release of a session.
-//!
-//! The host is the single writer of its working directory's store, so this
-//! is not a staleness the design has to chase. A
-//! concurrent writer's sessions cannot be served by this host anyway, and its
-//! activity becomes visible at the next enumeration point. That cuts both ways:
-//! a row whose session another process deleted is offered until then, and an
-//! attach to it is refused, since membership is answered off the store rather
-//! than off these rows.
-//!
-//! An enumeration is one read of the store ([`ProjectSessions::listing`]):
-//! every session with its stamp, last position, label and archived bit, the
-//! from SQLite. It replaces the rows without reading conversation history.
-//! Enumerations run one at a time, so each reads the
-//! store after the one before it published.
-//!
-//! The rows cover live sessions too. The host answers a live session off
-//! its own state, and the row is what it falls back on once the session is
-//! released.
+//! The durable half of the host directory. An explicit read, stream attach
+//! or runtime retirement refreshes it. Between reads, publishing a list
+//! merges live runtimes with these rows without touching SQLite. Another
+//! writer's changes become visible at the next read. Prompt text belongs
+//! only to the caller that requested it, never to the cache.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 
 use aj_session::{ProjectSessions, SessionError};
+use aj_wire::SessionSummary;
 
-use chrono::{DateTime, Utc};
-
-/// One session the store holds that the host is not holding live.
-///
-/// No durable position: a cold row carries an activity stamp instead, since
-/// a position seen in a list is never a cursor.
-#[derive(Clone)]
-pub(crate) struct ColdSession {
-    pub(crate) other_project: bool,
-    pub(crate) threads: Vec<aj_wire::ThreadSummary>,
-    pub(crate) id: String,
-    pub(crate) last_activity: DateTime<Utc>,
-    /// The session's label, `None` when it has none.
-    pub(crate) tag: Option<String>,
-    /// Whether the user has put the session away.
-    pub(crate) archived: bool,
-}
+pub(super) type Rows = BTreeMap<String, SessionSummary>;
 
 /// The store's sessions as the host last saw them.
 pub(crate) struct ColdSessions {
     store: ProjectSessions,
-    rows: StdMutex<HashMap<String, Row>>,
+    rows: StdMutex<Rows>,
     /// Held by an enumeration from its read to its publication. Two
     /// enumerations that overlapped could publish the older read last.
     enumerating: StdMutex<()>,
@@ -61,20 +24,11 @@ pub(crate) struct ColdSessions {
     membership_lookups: AtomicU64,
 }
 
-/// What the host holds of one session.
-struct Row {
-    other_project: bool,
-    threads: Vec<aj_wire::ThreadSummary>,
-    last_activity: DateTime<Utc>,
-    tag: Option<String>,
-    archived: bool,
-}
-
 impl ColdSessions {
     pub(crate) fn new(store: ProjectSessions) -> Self {
         Self {
             store,
-            rows: StdMutex::new(HashMap::new()),
+            rows: StdMutex::new(Rows::new()),
             enumerating: StdMutex::new(()),
             listings: AtomicU64::new(0),
             membership_lookups: AtomicU64::new(0),
@@ -85,52 +39,36 @@ impl ColdSessions {
     ///
     /// Touches no filesystem, which is the whole point: this is what a
     /// refresh serves.
-    pub(crate) fn rows(&self) -> Vec<ColdSession> {
-        let rows = self.cache();
-        rows.iter()
-            .map(|(id, row)| ColdSession {
-                other_project: row.other_project,
-                threads: row.threads.clone(),
-                id: id.clone(),
-                last_activity: row.last_activity,
-                tag: row.tag.clone(),
-                archived: row.archived,
-            })
-            .collect()
+    pub(super) fn rows(&self) -> Rows {
+        self.cache().clone()
     }
 
-    /// The label this host holds for `id`, if it holds one.
-    ///
-    /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the stored label: a read that failed says nothing about
-    /// the label, and what the last enumeration or release recorded is the
-    /// best answer left.
-    #[cfg(test)]
-    pub(crate) fn label(&self, id: &str) -> Option<String> {
-        self.cache().get(id).and_then(|row| row.tag.clone())
-    }
-
-    /// Whether this host last knew `id` to be archived.
-    ///
-    /// Touches no filesystem. What a materialization falls back to when it
-    /// cannot read the stored bit, on the reasoning [`Self::label`] gives.
-    #[cfg(test)]
-    pub(crate) fn archived(&self, id: &str) -> bool {
-        self.cache().get(id).is_some_and(|row| row.archived)
-    }
-
-    /// Re-read the store and replace the rows with what it holds. The
-    /// enumeration point, and the only path here that lists the store. It
-    /// blocks on the database and the filesystem, so an async caller runs it
-    /// where blocking is allowed.
-    ///
-    /// A store that cannot be read leaves the rows as they stood.
     pub(crate) fn enumerate(&self) -> Result<(), SessionError> {
         let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
         self.listings.fetch_add(1, Ordering::Relaxed);
-        let rows = self
-            .store
-            .host_listing()?
+        *self.cache() = self.directory(self.store.host_listing()?);
+        Ok(())
+    }
+
+    /// Keep the rows from this read paired with their previews even if
+    /// another enumeration replaces the cache before the caller resumes.
+    pub(super) fn thread_listing(
+        &self,
+        attached: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Rows, Vec<aj_session::ThreadPreview>), SessionError> {
+        let _one_at_a_time = self.enumerating.lock().expect("enumeration lock poisoned");
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        let (listing, previews) = self.store.thread_listing(attached, cancel)?;
+        let rows = self.directory(listing);
+        if !cancel() {
+            *self.cache() = rows.clone();
+        }
+        Ok((rows, previews))
+    }
+
+    fn directory(&self, listing: Vec<aj_session::HostListingRow>) -> Rows {
+        listing
             .into_iter()
             .map(|(project, session, threads)| {
                 let threads = threads
@@ -149,7 +87,13 @@ impl ColdSessions {
                         last_activity: thread.last_activity,
                     })
                     .collect();
-                let row = Row {
+                let row = SessionSummary {
+                    id: session.metadata.session_id.clone(),
+                    live: false,
+                    working: false,
+                    last_seq: None,
+                    host: None,
+                    unreachable: false,
                     other_project: project != self.store.project_id(),
                     threads,
                     last_activity: session.metadata.modified_at,
@@ -157,16 +101,15 @@ impl ColdSessions {
                     archived: session.archived,
                 };
                 (session.metadata.session_id, row)
-            });
-        *self.cache() = rows.collect();
-        Ok(())
+            })
+            .collect()
     }
 
     /// How many times this has read the store's listing.
     ///
     /// The refresh contract is about the store reads a refresh does *not*
     /// do, which its answers cannot show, so this is the seam the tests assert
-    /// on. Only [`Self::enumerate`] lists the store, once each time: a
+    /// on. Each enumeration lists the store once. A
     /// membership question is answered for its one id (see
     /// [`Self::contains`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -194,7 +137,7 @@ impl ColdSessions {
         Ok(self.store.owning_project(id)?.is_some())
     }
 
-    fn cache(&self) -> MutexGuard<'_, HashMap<String, Row>> {
+    fn cache(&self) -> MutexGuard<'_, Rows> {
         self.rows.lock().expect("cold session cache poisoned")
     }
 }
@@ -207,6 +150,7 @@ mod tests {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
     use aj_session::{LogEntryKind, ThreadLog};
+    use chrono::{DateTime, Utc};
     use tempfile::TempDir;
 
     /// A real store in a temp dir, and the directory over it.
@@ -237,8 +181,8 @@ mod tests {
         aj_session::jsonl_session(store, append).0
     }
 
-    fn row(cold: &ColdSessions, id: &str) -> Option<ColdSession> {
-        cold.rows().into_iter().find(|row| row.id == id)
+    fn row(cold: &ColdSessions, id: &str) -> Option<SessionSummary> {
+        cold.rows().remove(id)
     }
 
     fn modified(store: &ProjectSessions, id: &str) -> DateTime<Utc> {
@@ -283,8 +227,6 @@ mod tests {
         cold.enumerate().expect("enumerate");
         assert_eq!(shown(&cold, &id), (Some("fix-auth".into()), true));
         assert_eq!(shown(&cold, &other), (None, false));
-        assert_eq!(cold.label(&id).as_deref(), Some("fix-auth"));
-        assert!(cold.archived(&id));
 
         store.write_tag(&id, Some("renamed")).expect("relabel");
         store.write_archived(&id, false).expect("unarchive");
@@ -294,7 +236,6 @@ mod tests {
         store.write_tag(&id, None).expect("clear the label");
         cold.enumerate().expect("enumerate");
         assert_eq!(shown(&cold, &id), (None, false));
-        assert_eq!(cold.label(&id), None);
     }
 
     #[test]

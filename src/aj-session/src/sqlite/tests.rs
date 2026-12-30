@@ -748,7 +748,10 @@ fn branch_annotations_are_isolated_and_empty_branches_are_listed() {
     assert_eq!(branches[1].head, Some(eid("root")));
     assert_eq!(branches[1].tag.as_deref(), Some("alternative"));
     assert!(branches[1].archived);
-    assert_eq!(branches[1].last_activity, time());
+    assert_eq!(
+        branches[1].last_activity,
+        crate::session_created_at(&branch.to_string()).unwrap()
+    );
     assert_eq!(branches[1].last_seq, 0);
     assert_eq!(
         ids(&store, SESSION),
@@ -837,7 +840,17 @@ fn branch_activity_includes_owned_children_without_moving_the_main_head() {
     assert_eq!(owner.last_seq, 2);
     assert_eq!(owner.last_activity, report.timestamp.unwrap());
     assert_eq!(sibling.last_seq, 0);
-    assert_eq!(sibling.last_activity, time());
+    assert_eq!(
+        sibling.last_activity,
+        crate::session_created_at(&sibling.id.to_string()).unwrap()
+    );
+    assert_eq!(
+        store
+            .writer_info(SESSION, sibling.id)
+            .unwrap()
+            .last_activity,
+        sibling.last_activity
+    );
 }
 
 #[test]
@@ -2071,6 +2084,7 @@ fn released_migrations_keep_their_fingerprints() {
         ("014-binary-identities", 115470263),
         ("015-thread-directory", 2008694803),
         ("016-sub-agent-edges", 1776263465),
+        ("017-user-prompts", 604340509),
     ];
     let pinned: Vec<(&str, i64)> = (1..=MIGRATIONS.len())
         .map(|applied| {

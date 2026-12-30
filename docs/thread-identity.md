@@ -77,3 +77,31 @@ pair at the boundary before dispatching by thread ID.
     apply the settings recorded through the selected point, then explicit
     fork overrides. Never borrow later settings from the source. Both an
     entry and a "before" target must belong to the source history.
+17. **Prompt counts.** The switcher shows how many user prompts were
+    recorded directly on each user thread. A fork starts at zero before its
+    first prompt. Inherited history, sub-agent work, assistant messages and
+    tool activity never contribute. Derive counts from stored prompts rather
+    than maintaining separate counters.
+18. **Thread previews.** Beside the tag, show the first line of the first
+    nonempty prompt authored on that thread, clipped to fit. Keep the full
+    prompt searchable. Fall back to the thread's first nonempty goal
+    objective, then a neutral placeholder. Never borrow inherited text.
+    Keep the created and last activity columns in the switcher.
+19. **Thread timestamps.** Show when the thread itself was created. For a
+    fork this is when it was created, not the historical point it continues
+    from. Last activity includes the thread's own sub-agents, never
+    inherited or sibling activity. Keep the existing date and age formats.
+20. **Discovery freshness.** An explicit thread listing or opening the
+    switcher reads a fresh SQLite snapshot, including which threads exist.
+    Filter those results locally as the user types. Periodic sidebar and
+    live status updates use memory only, never polling SQLite.
+21. **Switcher search.** Match a thread's tag and ID, its session label,
+    and the full text of its first prompt or fallback goal. Do not search
+    the rest of the conversation. Keep project filtering and archive reveal.
+22. **Switcher order.** Show sessions newest created first. Within each
+    session, show threads in creation order, original first. Activity never
+    reorders rows. Search filters without reordering. Keep sidebar ordering
+    unchanged.
+23. **Opening the switcher.** Show cached rows immediately. Replace them
+    with the fresh listing, preserving the search text, archive toggle and
+    selected thread by identity. If the read fails, keep cached rows usable.

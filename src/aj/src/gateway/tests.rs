@@ -900,12 +900,10 @@ async fn a_client_only_ever_sees_namespaced_ids() {
     right.stop().await;
 }
 
-/// A preview batch may name sessions on several hosts. The gateway reads each
-/// owning host once, hands the answers back under the ids the client asked
-/// with, and names a host it could not read once, keeping the other host's
-/// rows. An id nobody owns is simply absent, like a session a host lost.
+/// Listing asks even hosts with no attached sessions and preserves a
+/// failed host's last directory alongside successful hosts' fresh rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read() {
+async fn a_thread_listing_fans_out_per_host_and_names_the_ones_it_could_not_read() {
     let mut left = Upstream::start().await;
     let mut right = Upstream::start().await;
     let kept = left.create().await;
@@ -931,7 +929,7 @@ async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read(
 
     let answer = fixture
         .client
-        .session_previews(&[kept.clone(), lost.clone(), other.clone()])
+        .thread_listing(&[])
         .await
         .expect("both hosts answer");
     assert!(answer.incomplete.is_empty(), "{answer:?}");
@@ -947,12 +945,25 @@ async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read(
         ids, expected,
         "answers come back under the client's own ids"
     );
+    for id in ids {
+        let row = answer
+            .directory
+            .sessions
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        assert_eq!(
+            row.host.as_deref(),
+            Some(SessionAddress::parse(id).unwrap().host.as_str())
+        );
+        assert!(!row.unreachable);
+    }
     let text = |id: &str| {
         answer
             .previews
             .iter()
             .find(|p| p.session_id == id)
-            .and_then(|p| p.first_user_message.clone())
+            .and_then(|p| p.first_prompt.clone())
     };
     assert_eq!(text(&kept).as_deref(), Some("left needle"));
     assert_eq!(text(&lost).as_deref(), Some("right needle"));
@@ -968,7 +979,7 @@ async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read(
         .await;
     let answer = fixture
         .client
-        .session_previews(&[
+        .thread_listing(&[
             kept.clone(),
             lost.clone(),
             other.clone(),
@@ -986,6 +997,13 @@ async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read(
     expected.sort_unstable();
     assert_eq!(ids, expected, "{answer:?}");
     assert_eq!(answer.incomplete.len(), 1, "{answer:?}");
+    assert!(
+        answer
+            .directory
+            .sessions
+            .iter()
+            .any(|row| row.id == lost && row.unreachable)
+    );
     assert_eq!(answer.incomplete[0].host, right.host_name());
     assert!(answer.incomplete[0].message.contains("unreachable"));
 
@@ -1000,7 +1018,7 @@ async fn a_preview_batch_fans_out_per_host_and_names_the_ones_it_could_not_read(
     not(feature = "slow-tests"),
     ignore = "slow: real stalled-upstream deadline"
 )]
-async fn a_preview_batch_outwaits_the_gateways_stalled_upstream() {
+async fn a_thread_listing_outwaits_the_gateways_stalled_upstream() {
     let mut healthy = Upstream::start().await;
     let session = healthy.create().await;
     healthy.prompt(&session, "healthy preview").await;
@@ -1015,7 +1033,7 @@ async fn a_preview_batch_outwaits_the_gateways_stalled_upstream() {
 
     let client = fixture.client.clone();
     let sessions = vec![kept.clone(), stalled.to_string()];
-    let reading = tokio::spawn(async move { client.session_previews(&sessions).await });
+    let reading = tokio::spawn(async move { client.thread_listing(&sessions).await });
     bounded(
         "the connected host to accept the preview read",
         requested.notified(),
@@ -1041,12 +1059,12 @@ async fn a_preview_batch_outwaits_the_gateways_stalled_upstream() {
     assert_eq!(answer.previews.len(), 1, "{answer:?}");
     assert_eq!(answer.previews[0].session_id, kept);
     assert_eq!(
-        answer.previews[0].first_user_message.as_deref(),
+        answer.previews[0].first_prompt.as_deref(),
         Some("healthy preview")
     );
     assert_eq!(answer.incomplete.len(), 1, "{answer:?}");
     assert_eq!(answer.incomplete[0].host, "wedged");
-    assert_eq!(answer.incomplete[0].message, "preview read timed out");
+    assert_eq!(answer.incomplete[0].message, "thread listing timed out");
 
     fixture.shutdown().await;
     healthy.stop().await;
@@ -1056,7 +1074,7 @@ async fn a_preview_batch_outwaits_the_gateways_stalled_upstream() {
 /// Stalled hosts must not make a healthy host wait for a read slot or make
 /// partial results wait for successive timeout waves.
 #[tokio::test]
-async fn a_preview_batch_returns_healthy_hosts_without_timeout_waves() {
+async fn a_thread_listing_returns_healthy_hosts_without_timeout_waves() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let (requested, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -1115,19 +1133,23 @@ async fn a_preview_batch_returns_healthy_hosts_without_timeout_waves() {
                             std::future::pending::<()>().await;
                             return;
                         }
-                        "/v1/previews?session=session" => {
+                        "/v1/threads?attached=session" => {
                             requested.send(index).unwrap();
                             // A healthy host follows more than eight stalled hosts
                             // in routing order. No read may wait for a free slot.
                             if (4..15).contains(&index) {
                                 std::future::pending::<()>().await;
                             }
-                            serde_json::json!({"previews": [{
-                                "session_id": "session", "modified": "2026-01-01T00:00:00Z",
-                                "created_at": "2026-01-01T00:00:00Z", "last_message_at": "2026-01-01T00:00:00Z",
-                                "size_bytes": 100, "message_count": 1,
-                                "first_user_message": format!("healthy preview {index}"),
-                                "tag": null, "archived": false
+                            serde_json::json!({"directory": {"sessions": [{
+                                "id": "session", "live": true, "working": false,
+                                "last_activity": "2026-01-01T00:00:00Z",
+                                "tag": "fresh"
+                            }]}, "previews": [{
+                                "session_id": "session",
+                                "thread": "01900000-0000-7000-8000-000000000001",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "prompt_count": 1,
+                                "first_prompt": format!("healthy preview {index}")
                             }], "incomplete": []})
                         }
                         _ => panic!("unexpected request: {request}"),
@@ -1136,7 +1158,7 @@ async fn a_preview_batch_returns_healthy_hosts_without_timeout_waves() {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     ).as_bytes()).await.unwrap();
-                    if path.starts_with("/v1/previews?") {
+                    if path.starts_with("/v1/threads?") {
                         // Client EOF acknowledges transport receipt on this
                         // close-only connection. Advancing the clock cannot
                         // race response bytes still waiting on the OS.
@@ -1182,7 +1204,7 @@ async fn a_preview_batch_returns_healthy_hosts_without_timeout_waves() {
     let started = tokio::time::Instant::now();
     let client = fixture.client.clone();
     let batch = sessions.clone();
-    let reading = tokio::spawn(async move { client.session_previews(&batch).await });
+    let reading = tokio::spawn(async move { client.thread_listing(&batch).await });
     let phase = std::cell::Cell::new("all sixteen host reads");
     let answer = tokio::select! {
         _ = &mut watchdog => panic!("waiting for {} with the clock frozen", phase.get()),
@@ -1214,20 +1236,28 @@ async fn a_preview_batch_returns_healthy_hosts_without_timeout_waves() {
     tokio::time::resume();
     drop(release_clock);
     watchdog.await.unwrap();
+    assert_eq!(answer.directory.sessions.len(), 16);
+    for (index, row) in answer.directory.sessions.iter().enumerate() {
+        assert_eq!(row.id, sessions[index]);
+        assert_eq!(
+            row.tag.as_deref(),
+            (!(4..15).contains(&index)).then_some("fresh")
+        );
+    }
     let mut previews = answer.previews;
     previews.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     assert_eq!(previews.len(), 5);
     for (index, preview) in [0, 1, 2, 3, 15].into_iter().zip(&previews) {
         assert_eq!(preview.session_id, sessions[index]);
         assert_eq!(
-            preview.first_user_message.as_deref(),
+            preview.first_prompt.as_deref(),
             Some(format!("healthy preview {index}").as_str())
         );
     }
     assert_eq!(answer.incomplete.len(), 11);
     for (index, failure) in answer.incomplete.iter().enumerate() {
         assert_eq!(failure.host, format!("host-{:02}", index + 4));
-        assert_eq!(failure.message, "preview read timed out");
+        assert_eq!(failure.message, "thread listing timed out");
     }
     fixture.shutdown().await;
     stop.send(()).unwrap();

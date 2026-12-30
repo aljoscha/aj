@@ -23,9 +23,9 @@ pub struct ThreadSummary {
     pub has_open_turn: bool,
     /// Latest position on this user thread or a child it owns, zero for an empty root.
     pub last_seq: u64,
-    /// Latest owned activity timestamp, falling back to the session's first entry.
-    /// An empty root uses its session creation time. Legacy history with no
-    /// timestamp uses the Unix epoch. Naming and archiving change none of these.
+    /// Latest owned activity, falling back to the first owned entry.
+    /// Undated forks use their creation time, empty roots the session's
+    /// creation time, and undated legacy roots the Unix epoch.
     pub last_activity: DateTime<Utc>,
 }
 

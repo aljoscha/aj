@@ -265,6 +265,13 @@ impl SelectItem {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Fuzzy,
+    LiteralRanked,
+    LiteralInOrder,
+}
+
 /// The model shared between the widget, the row [`Builder`], and the filter's
 /// `on_change` callback: the full item set, the filtered view onto it, the
 /// matcher, and the column widths the row layout aligns to.
@@ -284,7 +291,7 @@ struct SelectState {
     /// The optional narrowing sigil ([`FilterableSelect::set_scope_sigil`]).
     scope_sigil: Option<char>,
     matcher: FuzzyMatcher,
-    literal_search: bool,
+    search: Search,
     /// Widest `prefix` across all items (0 when none set), the width of the
     /// right-aligned metadata column.
     prefix_width: usize,
@@ -651,7 +658,7 @@ fn rank(state: &mut SelectState, candidates: Vec<usize>) -> Vec<(usize, u32)> {
         query,
         matcher,
         scope_sigil,
-        literal_search,
+        search,
         ..
     } = state;
     let stripped = scope_sigil.and_then(|sigil| query.trim_start().strip_prefix(sigil));
@@ -669,8 +676,14 @@ fn rank(state: &mut SelectState, candidates: Vec<usize>) -> Vec<(usize, u32)> {
         };
         (i, text)
     });
-    if *literal_search {
+    if *search != Search::Fuzzy {
         let query = crate::text_search::TextQuery::new(query);
+        if *search == Search::LiteralInOrder {
+            // Equal scores keep source order even when merging streamed rows.
+            return entries
+                .filter_map(|(i, text)| query.score(text).map(|_| (i, 0)))
+                .collect();
+        }
         let mut ranked: Vec<_> = entries
             .filter_map(|(i, text)| query.score(text).map(|score| (i, score)))
             .collect();
@@ -805,7 +818,7 @@ impl FilterableSelect {
             interacted: false,
             scope_sigil: None,
             matcher: FuzzyMatcher::new(),
-            literal_search: false,
+            search: Search::Fuzzy,
             prefix_width: 0,
             label_width: 0,
             has_marker: false,
@@ -855,7 +868,7 @@ impl FilterableSelect {
                 state.interacted = true;
                 // Quote delimiters are syntax in literal search. Keep its
                 // edits outside the fuzzy-token monotonicity assumption.
-                if is_append && !state.literal_search {
+                if is_append && state.search == Search::Fuzzy {
                     narrow_filter(&mut state, &mut list);
                 } else {
                     full_filter(&mut state, &mut list);
@@ -894,7 +907,18 @@ impl FilterableSelect {
     /// order breaking ties. Apostrophes and other punctuation are literal.
     pub fn set_literal_search(&mut self, enabled: bool) {
         let mut state = self.state.borrow_mut();
-        state.literal_search = enabled;
+        state.search = if enabled {
+            Search::LiteralRanked
+        } else {
+            Search::Fuzzy
+        };
+        full_filter(&mut state, &mut self.list.borrow_mut());
+    }
+
+    /// Apply the same literal matching without reordering grouped rows.
+    pub fn set_literal_filter(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.search = Search::LiteralInOrder;
         full_filter(&mut state, &mut self.list.borrow_mut());
     }
 

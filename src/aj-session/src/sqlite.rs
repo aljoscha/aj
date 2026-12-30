@@ -57,10 +57,6 @@ fn sql_list(types: &[&[&str]]) -> String {
     format!("({})", quoted.join(", "))
 }
 
-/// Row types of messages the agents exchange.
-static MESSAGES: LazyLock<String> =
-    LazyLock::new(|| sql_list(&[threads::MESSAGE_TYPES, threads::TOOL_OUTPUT_TYPES]));
-
 /// Selects the state entries: `type IN (...)` over
 /// [`threads::STATE_TYPES`]. The list decides which rows a query returns.
 /// The `entries_state` index only makes that fast, and only while its
@@ -182,6 +178,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "016-sub-agent-edges",
         "CREATE INDEX threads_runs ON threads(parent) WHERE kind='sub';",
+    ),
+    (
+        "017-user-prompts",
+        "CREATE INDEX entries_prompts ON entries(thread, seq) WHERE type='user';",
     ),
 ];
 
@@ -542,12 +542,6 @@ pub struct SessionAnnotations {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub archived: bool,
-}
-
-/// What a listing shows of a session's messages, read without their bodies.
-pub(crate) struct MessageSummary {
-    pub count: usize,
-    pub last_at: Option<DateTime<Utc>>,
 }
 
 /// Storage failures are distinct from validation failures of a session's entries.
@@ -957,6 +951,16 @@ impl SqliteStore {
         )?;
         let session = key(id)?;
         let mut remap = std::collections::HashMap::new();
+        // Legacy local IDs have no creation time. Use the first dated
+        // entry each thread owns, not the time we happened to import it.
+        let mut created = std::collections::HashMap::new();
+        if data.header.version < 3 {
+            for owned in &data.entries {
+                if let Some(at) = owned.entry.timestamp {
+                    created.entry(owned.thread).or_insert(at);
+                }
+            }
+        }
         // Allocate threads in header order, including empty ones. Their
         // parent links are needed for agent clocks. Replace file offsets
         // with the parent entries' own sequences before committing.
@@ -964,7 +968,7 @@ impl SqliteStore {
             let parent = thread.parent.map(|(parent, _)| remap[&parent]);
             let at = thread.parent.map(|(_, at)| integer(at)).transpose()?;
             let new_id = match thread.id {
-                crate::jsonl::ExportId::Local(_) => ThreadId::now_v7(),
+                crate::jsonl::ExportId::Local(_) => migration_uuid(created.remove(&thread.id)),
                 crate::jsonl::ExportId::Thread(id) => {
                     if tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
@@ -1262,7 +1266,6 @@ impl SqliteStore {
     }
 
     pub(crate) fn host_listing(&self) -> Result<Vec<crate::HostListingRow>, SqliteError> {
-        let _snapshot = self.snapshot()?;
         let mut directory = std::collections::HashMap::<String, Vec<crate::ThreadSummary>>::new();
         for (session, thread) in self.directory(None, None)? {
             directory.entry(session).or_default().push(thread);
@@ -1369,16 +1372,16 @@ impl SqliteStore {
         self.connection.query_row(
             "SELECT t.label,t.archived,t.clock,COALESCE(t.updated_at,s.created_at),
               COALESCE((SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
-                  FROM entries e WHERE e.seq=CASE WHEN t.clock=0 THEN t.forked_at ELSE t.clock END
-                  AND e.thread=CASE WHEN t.clock=0 THEN t.parent WHEN t.last_seq=t.clock THEN t.id
+                  FROM entries e WHERE e.seq=t.clock
+                  AND e.thread=CASE WHEN t.last_seq=t.clock THEN t.id
                       ELSE (SELECT id FROM threads INDEXED BY threads_runs WHERE parent=t.id AND kind='sub' AND last_seq=t.clock) END),
                   (SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
-                    FROM entries e WHERE e.thread=(SELECT id FROM threads WHERE session=t.session ORDER BY ordinal LIMIT 1) AND e.seq=1),
-                  CASE WHEN t.clock=0 AND t.parent IS NULL THEN s.created_at ELSE '1970-01-01T00:00:00Z' END)
+                    FROM entries e WHERE e.thread=t.id AND e.seq=1),
+                  CASE WHEN t.parent IS NOT NULL THEN NULL WHEN t.clock=0 THEN s.created_at ELSE '1970-01-01T00:00:00Z' END)
               FROM threads t JOIN sessions s ON t.session=s.id
               WHERE t.session=?1 AND s.project=?2 AND t.id=?3 AND t.kind='main' AND NOT t.history_only",
             params![key(session)?,self.project_id,id],|row|Ok(crate::branches::WriterInfo{
-                tag:row.get(0)?,archived:row.get(1)?,clock:unsigned_column(row,2)?,updated_at:time_column(row,3)?,last_activity:time_column(row,4)?,
+                tag:row.get(0)?,archived:row.get(1)?,clock:unsigned_column(row,2)?,updated_at:time_column(row,3)?,last_activity:activity_column(row,4,id)?,
             })).map_err(Into::into)
     }
 
@@ -1461,7 +1464,7 @@ impl SqliteStore {
         };
         // A LEFT JOIN on the activity entry makes SQLite read its JSON
         // despite the expression index. Scalar subqueries use the indexed
-        // timestamps for both the tip and the root fallback.
+        // timestamps for the tip and the first owned entry.
         let mut stmt = self.connection.prepare_cached(&format!(
             "WITH child_activity AS (
                  SELECT parent, id AS child_id, MAX(last_seq) AS tip, SUM(turn = 'working') > 0 AS working FROM threads
@@ -1471,11 +1474,11 @@ impl SqliteStore {
                     th.label, th.archived, MAX(th.last_seq, COALESCE(child.tip, 0)),
                     COALESCE((SELECT CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END
                                FROM entries e INDEXED BY entries_directory
-                               WHERE e.thread = CASE WHEN child.tip > th.last_seq THEN child.child_id WHEN th.last_seq = 0 THEN th.parent ELSE th.id END
-                                 AND e.seq = CASE WHEN child.tip > th.last_seq THEN child.tip WHEN th.last_seq=0 THEN th.forked_at ELSE th.last_seq END),
+                               WHERE e.thread = CASE WHEN child.tip > th.last_seq THEN child.child_id ELSE th.id END
+                                 AND e.seq = CASE WHEN child.tip > th.last_seq THEN child.tip ELSE th.last_seq END),
                         (SELECT CASE WHEN json_valid(first.entry) THEN json_extract(first.entry, '$.timestamp') END FROM entries first INDEXED BY entries_directory
-                         WHERE first.thread = (SELECT id FROM threads WHERE session=th.session ORDER BY ordinal LIMIT 1) AND first.seq=1),
-                        CASE WHEN s.last_seq = 0 THEN s.updated_at
+                         WHERE first.thread = th.id AND first.seq=1),
+                        CASE WHEN th.parent IS NOT NULL THEN NULL WHEN s.last_seq = 0 THEN s.updated_at
                              ELSE '1970-01-01T00:00:00Z' END),
                     s.id,
                     th.turn = 'working' OR COALESCE(child.working, 0)
@@ -1498,16 +1501,17 @@ impl SqliteStore {
                 .transpose()?;
             let tag: Option<String> = row.get(4)?;
             validate_tag(tag.as_deref())?;
+            let id = row.get(0)?;
             branches.push((
                 row.get::<_, Uuid>(8)?.to_string(),
                 crate::ThreadSummary {
-                    id: row.get(0)?,
+                    id,
                     parent,
                     head: row.get::<_, Option<Uuid>>(3)?.map(|id| id.to_string()),
                     tag,
                     archived: row.get(5)?,
                     last_seq: unsigned_column(row, 6)?,
-                    last_activity: time_column(row, 7)?,
+                    last_activity: activity_column(row, 7, id)?,
                     has_open_turn: row.get(9)?,
                 },
             ));
@@ -1954,100 +1958,86 @@ impl SqliteStore {
         Ok(entries)
     }
 
-    /// How many messages the agents exchanged in the session, counted from
-    /// an index, and when the last one was written, read from its entry.
-    pub(crate) fn message_summary(&self, session_id: &str) -> Result<MessageSummary, SqliteError> {
-        let Some(session) = self.session(session_id)? else {
-            return Ok(MessageSummary {
-                count: 0,
-                last_at: None,
-            });
-        };
-        let count = self.connection.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM threads th
-                 JOIN entries e INDEXED BY entries_path ON e.thread = th.id
-                 WHERE th.session = ?1 AND e.type IN {}",
-                *MESSAGES
-            ),
-            params![session],
-            |row| unsigned_column(row, 0),
-        )?;
-        // The newest rows are walked until the first message among them.
-        let last: Option<String> = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT json_extract(entry, '$.timestamp') FROM entries
-                     WHERE thread IN (SELECT id FROM threads WHERE session = ?1) AND type IN {} ORDER BY json_extract(entry, '$.timestamp') DESC LIMIT 1",
-                    *MESSAGES
-                ),
-                params![session],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(MessageSummary {
-            count: usize::try_from(count)
-                .map_err(|_| SqliteError::Invalid("message count exceeds memory".into()))?,
-            last_at: last
-                .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
-                .map(|time| time.with_timezone(&Utc)),
-        })
-    }
-
-    /// Visit the session's entries of one type in append order, until
-    /// `visit` returns `false`. `main_only` leaves out sub-agent
-    /// threads. Rows of other types are passed over without their
-    /// entries, and a scan that stops early has read no row far past
-    /// where it stopped (see [`Self::walk`]).
-    pub(crate) fn scan(
+    /// Reads under the same snapshot as the directory. Count from the
+    /// partial index, fetching bodies only up to the first usable text.
+    pub(crate) fn thread_previews(
         &self,
-        session_id: &str,
-        kind: &str,
-        main_only: bool,
-        mut visit: impl FnMut(LogEntry) -> bool,
-    ) -> Result<(), SqliteError> {
-        let Some(session) = self.session(session_id)? else {
-            return Ok(());
-        };
-        // One snapshot, so concurrent appends cannot keep the scan alive.
-        let _snapshot = self.connection.unchecked_transaction()?;
-        // A thread's entries come after the one it continues
-        // from, which is what lets the walk leave it alone until then.
-        self.timeline.load(&self.connection, session)?;
-        let mut whole = self.connection.prepare_cached(
-            "SELECT id, 0 FROM threads
-             INDEXED BY threads_session
-             WHERE session = ?1 AND (?2 = 0 OR kind = 'main')",
+        directory: &[crate::HostListingRow],
+        attached: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<crate::ThreadPreview>, SqliteError> {
+        let mut count = self.connection.prepare_cached(
+            "SELECT count(*) FROM entries INDEXED BY entries_prompts WHERE thread=?1 AND type='user'",
         )?;
-        let spans = whole.query_map(params![session, main_only], |row| {
-            Ok(Span {
-                thread: row.get(0)?,
-                after: unsigned_column(row, 1)?,
-                upto: u64::MAX,
-            })
-        })?;
-        let spans: Vec<Span> = spans.collect::<Result<_, _>>()?;
-        let mut read_entry = self
-            .connection
-            .prepare_cached("SELECT entry FROM entries WHERE thread = ?1 AND seq = ?2")?;
-        let mut failed = None;
-        self.walk(&spans, false, Some(kind), |row| {
-            let read = read_entry.query_row(
-                params![row.thread, bound(self.timeline.local(row.thread, row.seq))],
-                |row| row.get::<_, String>(0),
-            );
-            let parsed = read.map_err(SqliteError::from);
-            match parsed.and_then(|text| parse_entry(&text)) {
-                Ok(entry) => visit(entry),
-                Err(error) => {
-                    failed = Some(error);
-                    false
-                }
+        let mut prompts = self.connection.prepare_cached(
+            "SELECT entry FROM entries INDEXED BY entries_prompts WHERE thread=?1 AND type='user' ORDER BY seq",
+        )?;
+        let mut goals = self.connection.prepare_cached(&format!(
+            "SELECT entry FROM entries WHERE thread=?1 AND {} AND type='goal_change' ORDER BY seq",
+            *STATE
+        ))?;
+        let mut previews = Vec::new();
+        for (project, session, threads) in directory {
+            let metadata = &session.metadata;
+            if project != &self.project_id && !attached.contains(&metadata.session_id) {
+                continue;
             }
-        })?;
-        failed.map_or(Ok(()), Err)
+            'threads: for thread in threads {
+                if cancel() {
+                    return Ok(Vec::new());
+                }
+                let prompt_count =
+                    usize::try_from(count.query_row([thread.id], |r| unsigned_column(r, 0))?)
+                        .map_err(|_| SqliteError::Invalid("prompt count exceeds memory".into()))?;
+                let mut first_prompt = None;
+                for statement in [&mut prompts, &mut goals] {
+                    let mut rows = statement.query([thread.id])?;
+                    while let Some(row) = rows.next()? {
+                        if cancel() {
+                            return Ok(Vec::new());
+                        }
+                        // A damaged prompt must not hide healthy siblings or
+                        // cause a later prompt to stand in for the first.
+                        let Ok(entry) = parse_entry(&row.get::<_, String>(0)?) else {
+                            continue 'threads;
+                        };
+                        let text = match entry.entry {
+                            crate::LogEntryKind::Message { message } => {
+                                crate::prompt_history::extract_user_prompt_text(&message)
+                            }
+                            crate::LogEntryKind::GoalChange { goal: Some(goal) } => {
+                                Some(goal.objective)
+                            }
+                            _ => None,
+                        };
+                        if let Some(text) = text
+                            && !text.trim().is_empty()
+                        {
+                            first_prompt = Some(text.trim().to_owned());
+                            break;
+                        }
+                    }
+                    if first_prompt.is_some() {
+                        break;
+                    }
+                }
+                // The original session UUID preserves the legacy name's
+                // timestamp. A fork has its own UUID even before its first entry.
+                let created_at = if thread.parent.is_some() {
+                    crate::session_created_at(&thread.id.to_string())
+                } else {
+                    crate::session_created_at(&metadata.session_id)
+                };
+                previews.push(crate::ThreadPreview {
+                    session_id: metadata.session_id.clone(),
+                    thread: thread.id,
+                    created_at: created_at.unwrap_or(thread.last_activity),
+                    prompt_count,
+                    first_prompt,
+                });
+            }
+        }
+        Ok(previews)
     }
 
     /// Read prompt text at one snapshot, in project/name order and newest
@@ -3116,6 +3106,19 @@ fn row_type(entry: &LogEntry) -> Result<&'static str, SqliteError> {
         )));
     }
     Ok(kind)
+}
+
+// A fork with no dated work of its own starts at its creation time,
+// never the date of the inherited entry it happens to continue from.
+fn activity_column(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    id: ThreadId,
+) -> rusqlite::Result<DateTime<Utc>> {
+    if row.get_ref(index)? == rusqlite::types::ValueRef::Null {
+        return Ok(crate::session_created_at(&id.to_string()).unwrap_or_default());
+    }
+    time_column(row, index)
 }
 
 fn time_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<DateTime<Utc>> {

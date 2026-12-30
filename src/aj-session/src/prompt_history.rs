@@ -171,7 +171,7 @@ pub(crate) fn recorded_prompt(
 
 /// Join a user message's text blocks with a newline. `None` when there
 /// is no text content (a tool-result message or an assistant message).
-fn extract_user_prompt_text(msg: &AgentMessage) -> Option<String> {
+pub(crate) fn extract_user_prompt_text(msg: &AgentMessage) -> Option<String> {
     let user = match &msg.kind {
         AgentMessageKind::Wire(Message::User(u)) => u,
         _ => return None,

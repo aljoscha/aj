@@ -185,7 +185,7 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/hosts/{id}", delete(withdraw))
         .route("/v1/sessions", get(sessions).post(create_session))
         .route("/v1/prompt-history/stream", get(prompt_history))
-        .route("/v1/previews", get(session_previews))
+        .route("/v1/threads", get(thread_listing))
         // Everything about one session goes to the host that owns it, whether or
         // not this build knows the route. `{id}` on its own is here for the same
         // reason: a route a newer host serves there is not this gateway's to
@@ -202,86 +202,133 @@ fn router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
-/// Previews for a batch of namespaced ids: one upstream read per owning host,
-/// answers re-namespaced, hosts that could not answer named once in
-/// `incomplete`. An id no enrolled host owns is left out, the same as an id a
-/// host does not have.
-async fn session_previews(
+/// A switcher read asks every connected host, including one whose last
+/// directory was empty. Attachment IDs extend preview scope, not membership.
+async fn thread_listing(
     State(state): State<Arc<ServerState>>,
     Query(params): Query<Vec<(String, String)>>,
-) -> Json<aj_wire::SessionPreviews> {
+) -> Json<aj_wire::ThreadListing> {
     use futures::StreamExt;
-    let requests: Vec<AttachRequest> = params
+    let directory = state.gateway.sessions();
+    let requests: Vec<_> = params
         .into_iter()
-        .filter(|(key, _)| key == "session")
+        .filter(|(key, _)| key == "attached")
         .map(|(_, session)| AttachRequest {
-            thread: None,
             session,
+            thread: None,
             cursor: None,
         })
         .collect();
-    let plan = state.gateway.group(&requests);
-    let directory = state.gateway.sessions();
-    // Start every owning host together, as for history. A stalled group must
-    // neither consume another group's read budget nor hide its healthy reply.
-    let concurrency = plan.groups.len().max(1);
-    let deadline = tokio::time::Instant::now() + state.gateway.tuning().upstream_timeout;
-    let reads = futures::stream::iter(plan.groups)
+    let mut attached: std::collections::HashMap<_, Vec<_>> = state
+        .gateway
+        .group(&requests)
+        .groups
+        .into_iter()
         .map(|group| {
-            let label = directory
-                .hosts
-                .iter()
-                .find(|row| row.id.as_deref() == Some(group.host_id.as_str()))
-                .and_then(|row| row.name.clone())
-                .unwrap_or_else(|| group.host_id.clone());
-            let client = group
-                .dial
-                .as_ref()
-                .ok_or_else(|| "host is unreachable".to_string())
-                .and_then(|address| {
-                    state
-                        .gateway
-                        .remote_client(address)
-                        .map_err(|e| e.to_string())
-                });
-            async move {
-                let result = async {
-                    let client = client?;
-                    let sessions: Vec<String> =
-                        group.attach.iter().map(|r| r.session.clone()).collect();
-                    client.session_previews(&sessions).await.map_err(|e| {
-                        if e.code() == Some("unknown_endpoint") {
-                            "This host is too old for session previews. Update it.".to_string()
-                        } else {
-                            e.to_string()
-                        }
-                    })
-                };
-                let result = tokio::time::timeout_at(deadline, result)
-                    .await
-                    .unwrap_or_else(|_| Err("preview read timed out".to_string()));
-                (group.host_id, label, result)
-            }
+            (
+                group.host_id,
+                group.attach.into_iter().map(|a| a.session).collect(),
+            )
         })
-        .buffer_unordered(concurrency)
-        .collect::<Vec<_>>()
-        .await;
-    let mut merged = aj_wire::SessionPreviews::default();
-    for (host_id, host, result) in reads {
+        .collect();
+
+    // One deadline for all hosts. A stalled host cannot consume another's
+    // budget or hold up the reply for more than one timeout.
+    let deadline = tokio::time::Instant::now() + state.gateway.tuning().upstream_timeout;
+    let reads = directory.hosts.iter().map(|host| {
+        let gateway = &state.gateway;
+        let ids = host
+            .id
+            .as_ref()
+            .and_then(|id| attached.remove(id))
+            .unwrap_or_default();
+        async move {
+            let read = async {
+                let id = host
+                    .id
+                    .as_deref()
+                    .filter(|_| !host.unreachable)
+                    .ok_or_else(|| "host is unreachable".to_string())?;
+                let target = gateway.create_target(Some(id)).map_err(|e| e.to_string())?;
+                let client = gateway
+                    .remote_client(&target.address)
+                    .map_err(|e| e.to_string())?;
+                let answer = client.thread_listing(&ids).await.map_err(|e| {
+                    if e.code() == Some("unknown_endpoint") {
+                        "This host is too old for thread listings. Update it.".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+                Ok((id, answer))
+            };
+            let result = tokio::time::timeout_at(deadline, read)
+                .await
+                .unwrap_or_else(|_| Err("thread listing timed out".to_string()));
+            (host, result)
+        }
+    });
+    let mut reads = reads.collect::<futures::stream::FuturesUnordered<_>>();
+    let mut merged = aj_wire::ThreadListing::default();
+    merged.directory.hosts.clone_from(&directory.hosts);
+    let mut rows = Vec::new();
+    let mut failed = std::collections::HashSet::new();
+    while let Some((host, result)) = reads.next().await {
         match result {
-            Ok(answer) => {
+            Ok((id, answer)) => {
+                for mut row in answer.directory.sessions {
+                    if crate::gateway::naming::addressable_session(&row.id).is_err() {
+                        continue;
+                    }
+                    let local = std::mem::take(&mut row.id);
+                    row.id = SessionAddress::new(id, &local).to_string();
+                    row.host = Some(id.to_string());
+                    row.unreachable = false;
+                    rows.push((local, row));
+                }
                 for mut preview in answer.previews {
-                    preview.session_id =
-                        SessionAddress::new(&host_id, &preview.session_id).to_string();
+                    preview.session_id = SessionAddress::new(id, &preview.session_id).to_string();
                     merged.previews.push(preview);
                 }
                 merged.incomplete.extend(answer.incomplete);
             }
-            Err(message) => merged
-                .incomplete
-                .push(aj_wire::HostFailure { host, message }),
+            Err(message) => {
+                if let Some(id) = &host.id {
+                    failed.insert(id.as_str());
+                }
+                let host = host
+                    .name
+                    .clone()
+                    .or_else(|| host.id.clone())
+                    .unwrap_or_else(|| {
+                        crate::remote::endpoint_label(host.address.as_deref().unwrap_or_default())
+                    });
+                merged
+                    .incomplete
+                    .push(aj_wire::HostFailure { host, message });
+            }
         }
     }
+    // Only failed hosts fall back to their last advertised rows. In
+    // particular, a successful empty response removes all stale rows.
+    if !failed.is_empty() {
+        for raw in &directory.sessions {
+            let Ok(Some(host)) = raw.get::<String>("host") else {
+                continue;
+            };
+            if failed.contains(host.as_str())
+                && let Ok(row) = serde_json::to_vec(raw)
+                    .and_then(|data| serde_json::from_slice::<aj_wire::SessionSummary>(&data))
+                && let Ok(id) = SessionAddress::parse(&row.id)
+            {
+                rows.push((id.session, row));
+            }
+        }
+    }
+    rows.sort_by(|(a, left), (b, right)| {
+        aj_session::newest_session_first(a, b).then_with(|| left.host.cmp(&right.host))
+    });
+    merged.directory.sessions = rows.into_iter().map(|(_, row)| row).collect();
     merged.incomplete.sort_by(|a, b| a.host.cmp(&b.host));
     Json(merged)
 }

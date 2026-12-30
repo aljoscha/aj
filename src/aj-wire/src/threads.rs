@@ -55,6 +55,28 @@ pub struct ThreadSummary {
     pub last_activity: DateTime<Utc>,
 }
 
+/// A one-off switcher read. The directory includes all projects for
+/// unambiguous labels. Only the startup project and attached sessions
+/// contribute prompt text. A gateway names each failed host once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListing {
+    pub directory: crate::SessionList,
+    pub previews: Vec<ThreadPreview>,
+    pub incomplete: Vec<crate::HostFailure>,
+}
+
+/// Durable facts for one selectable thread, excluding inherited history.
+/// Never sent on the live list stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPreview {
+    pub session_id: String,
+    pub thread: ThreadId,
+    pub created_at: DateTime<Utc>,
+    pub prompt_count: usize,
+    /// Full text for search. Fall back to the first nonempty goal objective.
+    pub first_prompt: Option<String>,
+}
+
 /// The committed entry a new thread continues from. `Before` replaces the
 /// named message rather than continuing after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

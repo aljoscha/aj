@@ -1262,22 +1262,23 @@ thread ID, so the client retains its requested namespaced session ID.
   not open it. The session address selects exactly one host through the
   gateway's wildcard route, with no gateway-wide aggregation. No provider keys,
   bearer tokens, or credential contents travel in either request or report.
-- `GET /v1/previews?session=<id>` (repeatable): the session browser's
-  `SessionPreviews` in `aj-wire`, `{previews, incomplete}`. Each preview
-  carries the full first nonempty user-thread prompt block in
-  `first_user_message`, falling back to the first nonempty goal objective when
-  no such message exists.
-  Internal context and delegated task prompts are not user input. This fallback
-  does not count as a message.
-  Previews also carry message count, creation, last-message and
-  modification timestamps, tag, and archive bit, describing the whole
-  session, not the addressed thread. The read opens no session. An id the
-  host does not have, cannot read, or could never hold is left out rather than
-  refusing the batch. A gateway splits a batch by owning host, reads each host
-  once, returns previews under the ids the client asked with, and names a host
-  it could not read once in `incomplete` `[{host, message}]`, keeping the other
-  hosts' rows. Owning hosts are read concurrently within one batch deadline,
-  so stalled hosts do not delay healthy reads behind timeout waves.
+- `GET /v1/threads?attached=<id>` (optional, repeatable): the thread switcher's
+  `ThreadListing` in `aj-wire`, `{directory, previews, incomplete}`. A host reads
+  a fresh SQLite snapshot without opening a runtime. `directory` is a
+  `SessionList` covering all projects, with current live status. `previews`
+  covers stored user threads in the host's startup project, plus those of
+  attached sessions in other projects. Archived rows are included. Unknown
+  attachments do not limit the result. Each preview carries `session_id`,
+  `thread`, `created_at`, `prompt_count` and `first_prompt`. Only that thread's
+  own user prompts count. The first nonempty prompt is not truncated. If none
+  exists, use its first nonempty goal objective or null. Goals do not count as
+  prompts. Activity comes from the thread's directory row.
+  A gateway reads every connected host concurrently within one deadline,
+  forwarding each attachment only to its owner. It namespaces session IDs in
+  the directory and previews, leaving thread IDs unchanged. Hosts it cannot
+  read appear in `incomplete` as `{host, message}`. Their last known directory
+  rows remain visible without previews. A successful response replaces that
+  host's rows, even when empty. Periodic `list` frames carry no previews.
 
 The interactive client's Ctrl+R searches these host-side prompt histories.
 Up/Ctrl+P instead recalls client-local submissions from `$AJ_HOME/history.jsonl`
@@ -1883,7 +1884,7 @@ Login runs the OAuth flow on the client and stores the result on the host
 (section 5.12). A store, logout or reset request whose answer is lost is
 reported as unconfirmed and is never retried automatically.
 
-Reads that belong to a user gesture (session previews, prompt history,
+Reads that belong to a user gesture (thread listings, prompt history,
 provider usage, environment values) are requested when the user opens the
 view, never by directory enumeration or the sidebar.
 
