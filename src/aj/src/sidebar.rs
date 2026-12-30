@@ -605,7 +605,7 @@ pub(crate) fn rows_for_display(
 }
 
 /// The session row opens its first thread. Other threads follow in
-/// creation order, indented and identified without synthesizing names.
+/// Thread tree order, indented and identified without synthesizing names.
 pub(crate) fn rows_for_threads(
     directory: &aj_app::directory::SessionDirectory,
     reveal_archived: bool,
@@ -627,7 +627,8 @@ pub(crate) fn rows_for_threads(
             continue;
         }
         let mut family = Vec::with_capacity(session.threads.len());
-        for (index, thread) in session.threads.iter().enumerate() {
+        crate::thread_tree::visit_in_fork_order(&session.threads, |thread, _, _| {
+            let first = family.is_empty();
             let address = ThreadAddress {
                 session: session.id.clone(),
                 thread: thread.id,
@@ -636,8 +637,8 @@ pub(crate) fn rows_for_threads(
                 id: session.id.clone(),
                 thread: Some(thread.id),
                 thread_digits: labels.digits(thread.id),
-                fork: index != 0,
-                tag: if index == 0 {
+                fork: !first,
+                tag: if first {
                     session.tag.clone()
                 } else {
                     thread.tag.clone()
@@ -661,7 +662,7 @@ pub(crate) fn rows_for_threads(
                 last_activity: thread.last_activity,
             };
             family.push(row);
-        }
+        });
         let visible_fork = family
             .iter()
             .any(|row| row.fork && (reveal_archived || !row.put_away()));
@@ -4032,7 +4033,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_rows_show_only_their_own_interruption_and_work() {
+    fn thread_rows_keep_individual_status_and_step_in_fork_order() {
         use aj_agent::events::AgentSettings;
         use aj_app::{chat::ChatState, directory::SessionDirectory};
         use aj_wire::{Frame, ThreadSummary};
@@ -4091,7 +4092,6 @@ mod tests {
         );
         assert_eq!(rows[0].tag.as_deref(), Some("topic"));
         let lines = painted(rows, vec![], 5);
-        println!("{}", lines.join("\n"));
         assert!(
             lines[0].starts_with(" •") && lines[0].contains("topic"),
             "{lines:?}"
@@ -4118,6 +4118,32 @@ mod tests {
         assert!(
             lines[2].starts_with(" *") && lines[2].contains("↳ #0000000c"),
             "{lines:?}"
+        );
+
+        // A later-created sibling branches earlier. Its child stays
+        // beside it even though the child was created last.
+        session.threads[1].parent = Some((ThreadId::from_u128(30), 90));
+        session.threads[2].parent = Some((ThreadId::from_u128(30), 10));
+        session.threads[3].parent = Some((ThreadId::from_u128(12), 20));
+        let _ = directory.apply(Frame::List {
+            sessions: vec![session.clone()],
+            hosts: vec![],
+        });
+        let state = SidebarState {
+            visible: true,
+            rows: rows_for_threads(&directory, true),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.rows.iter().map(|r| r.thread).collect::<Vec<_>>(),
+            [30, 12, 15, 9].map(|n| Some(ThreadId::from_u128(n)))
+        );
+        assert_eq!(
+            step_target(&state, false),
+            Some(StripGesture::FocusFork(ThreadAddress {
+                session: address.session.clone(),
+                thread: ThreadId::from_u128(15)
+            }))
         );
 
         session.unreachable = true;

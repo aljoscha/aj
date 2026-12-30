@@ -1911,11 +1911,13 @@ footer.
 ### 8.2 The sidebar
 
 Each session's sidebar row opens its default thread. Other user threads
-appear indented below it in creation order, with abbreviated UUIDs and
-optional tags. Each row has its own working and unseen-output indicators.
+appear indented below it with abbreviated UUIDs and optional tags.
+As in Thread tree, each parent precedes its descendants. Siblings follow
+fork position, with creation order breaking ties. Each row has its own
+working and unseen-output indicators.
 Renaming a row edits that thread's tag. A visible fork keeps the session
 row visible for context even when that row would otherwise be archived or
-capped. The history tree is not a navigation surface. Fork-from-message stays in the transcript, where the user chooses
+capped. Fork-from-message stays in the transcript, where the user chooses
 the point to diverge. The `thread fork` command instead prepares an empty
 prompt after the last completed main assistant reply in loaded history.
 The point is fixed when the command runs, even if another reply finishes

@@ -100,8 +100,9 @@ pair at the boundary before dispatching by thread ID.
     the rest of the conversation. Keep project filtering and archive reveal.
 22. **Switcher order.** Show sessions newest created first. Within each
     session, show threads in creation order, original first. Activity never
-    reorders rows. Search filters without reordering. Keep sidebar ordering
-    unchanged.
+    reorders rows. Search filters without reordering. The sidebar and Thread tree
+    show each branch together, parent first. Order siblings by fork position,
+    breaking ties by creation order.
 23. **Opening the switcher.** Show cached rows immediately. Replace them
     with the fresh listing, preserving the search text, archive toggle and
     selected thread by identity. If the read fails, keep cached rows usable.

@@ -15,6 +15,55 @@ use vaxis::{
 
 use crate::{overlay::select_styles_from_theme, sidebar::ThreadLabels, text::one_line};
 
+/// Visit parents before their descendants. The parent index refers to
+/// the traversal, not the creation-ordered directory. Stable sorting keeps
+/// creation order for forks at the same point.
+pub(crate) fn visit_in_fork_order(
+    threads: &[ThreadSummary],
+    mut visit: impl FnMut(&ThreadSummary, Option<usize>, bool),
+) {
+    // The sidebar walks every session, most of which have no forks.
+    if let [only] = threads {
+        visit(only, None, true);
+        return;
+    }
+    // Directory order is creation order. Parents always precede children.
+    // Deleted parents leave additional roots, never synthetic navigation targets.
+    let mut seen = HashSet::new();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for thread in threads {
+        let parent = thread
+            .parent
+            .map(|(id, _)| id)
+            .filter(|id| seen.contains(id));
+        if seen.insert(thread.id) {
+            children.entry(parent).or_default().push(thread);
+        }
+    }
+    let roots = children.remove(&None).unwrap_or_default();
+    let mut stack: Vec<_> = roots
+        .into_iter()
+        .rev()
+        .map(|thread| (thread, None, true))
+        .collect();
+    let mut emitted = 0;
+    while let Some((thread, parent, last)) = stack.pop() {
+        if let Some(mut forks) = children.remove(&Some(thread.id)) {
+            forks.sort_by_key(|t| t.parent.map(|(_, at)| at));
+            let index = emitted;
+            stack.extend(
+                forks
+                    .into_iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, fork)| (fork, Some(index), i == 0)),
+            );
+        }
+        visit(thread, parent, last);
+        emitted += 1;
+    }
+}
+
 pub(crate) enum Action {
     Close,
     Open(ThreadId),
@@ -96,37 +145,7 @@ impl ThreadTree {
             })
             .collect();
 
-        // Directory order is creation order. Parents always precede children.
-        // Deleted parents leave additional roots, never synthetic navigation targets.
-        let mut seen = HashSet::new();
-        let mut children = HashMap::<_, Vec<_>>::new();
-        for thread in session.threads {
-            let parent = thread
-                .parent
-                .map(|(id, _)| id)
-                .filter(|id| seen.contains(id));
-            if seen.insert(thread.id) {
-                children.entry(parent).or_default().push(thread);
-            }
-        }
-        let roots = children.remove(&None).unwrap_or_default();
-        let mut stack: Vec<_> = roots
-            .into_iter()
-            .rev()
-            .map(|thread| (thread, None, true))
-            .collect();
-        while let Some((thread, parent, last)) = stack.pop() {
-            if let Some(mut forks) = children.remove(&Some(thread.id)) {
-                forks.sort_by_key(|t| t.parent.map(|(_, at)| at));
-                let index = self.rows.len();
-                stack.extend(
-                    forks
-                        .into_iter()
-                        .rev()
-                        .enumerate()
-                        .map(|(i, fork)| (fork, Some(index), i == 0)),
-                );
-            }
+        visit_in_fork_order(&session.threads, |thread, parent, last| {
             let preview = previews.remove(&thread.id);
             let name = thread
                 .tag
@@ -136,14 +155,14 @@ impl ThreadTree {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("#{}", self.labels.label(thread.id)));
             self.rows.push(Row {
-                thread,
+                thread: thread.clone(),
                 preview,
                 name,
                 parent,
                 last,
                 on_path: false,
             });
-        }
+        });
         let current = self
             .rows
             .iter()
