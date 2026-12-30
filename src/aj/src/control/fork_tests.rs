@@ -224,6 +224,13 @@ async fn named_fork_operations_match_local_and_remote_without_switching_source()
             .thread_info_at(&session, Some(original.thread))
             .await
             .unwrap();
+        assert!(source_info.predecessors.is_empty());
+        assert_eq!(fork_info.predecessors.len(), 1);
+        assert_eq!(fork_info.predecessors[0].id, original.thread);
+        assert_eq!(
+            fork_info.predecessors[0].tokens,
+            source_info.usage.total_tokens
+        );
         assert_eq!(fork_info.user_messages, 1);
         assert_eq!(source_info.user_messages, 1);
         let group = control.session_info(&session).await.unwrap();

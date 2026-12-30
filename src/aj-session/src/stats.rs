@@ -1,6 +1,5 @@
 //! Recorded activity of a whole session or one user thread and its runs.
-//! Both count work even after compaction. Only settings and environment
-//! depend on the head's inherited history.
+//! Both count work even after compaction. Frozen prefixes are reported separately.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +43,15 @@ fn compare_usage_buckets(a: &UsageBucket, b: &UsageBucket) -> Ordering {
         .then_with(|| a.usage.served_speed.cmp(&b.usage.served_speed))
 }
 
+/// One ancestor’s own usage through the inherited local clock.
+#[derive(Debug, Clone)]
+pub struct PredecessorUsage {
+    pub id: crate::ThreadId,
+    pub tag: Option<String>,
+    pub usage: Usage,
+    pub unpriced: bool,
+}
+
 /// A read-only digest of a [`ThreadLog`].
 ///
 /// Counts span the requested scope, not the current model context.
@@ -64,6 +72,7 @@ pub struct SessionStats {
     pub total_entries: usize,
     /// Direct prompts for a thread. Whole-session totals also count agent instructions.
     pub user_messages: usize,
+    pub predecessors: Vec<PredecessorUsage>,
     pub assistant_messages: usize,
     pub tool_results: usize,
     /// Total tool calls, counted as `tool_call` blocks inside assistant
@@ -113,7 +122,7 @@ pub(crate) enum Source<'a> {
     Thread {
         store: &'a SqliteStore,
         owner: crate::ThreadId,
-        fork: bool,
+        prefixes: Vec<(crate::ThreadId, u64)>,
         upto: u64,
     },
     Draft,
@@ -201,6 +210,7 @@ impl SessionStats {
             }
         };
 
+        let mut predecessors = Vec::new();
         let mut created_at = parse_session_id_created_at(state.session_id());
         let size_bytes = match source {
             Source::Session(size) => {
@@ -213,9 +223,31 @@ impl SessionStats {
                 store,
                 owner,
                 upto,
-                fork,
+                prefixes,
             } => {
-                if fork {
+                for (id, cut) in prefixes {
+                    let mut usage = Usage::default();
+                    let mut unpriced = false;
+                    store.visit_owned(id, cut, |_, entry| {
+                        let part = match &entry.entry {
+                            LogEntryKind::Message { message } => match message.as_stored_wire() {
+                                Some(Message::Assistant(a)) => &a.usage,
+                                _ => return,
+                            },
+                            LogEntryKind::Compaction { usage, .. } => usage,
+                            _ => return,
+                        };
+                        usage.accumulate(part);
+                        unpriced |= part.total_tokens > 0 && part.cost.total == 0.0;
+                    })?;
+                    predecessors.push(PredecessorUsage {
+                        id,
+                        tag: store.thread_label(id)?,
+                        usage,
+                        unpriced,
+                    });
+                }
+                if !predecessors.is_empty() {
                     created_at = parse_session_id_created_at(&owner.to_string());
                 }
                 let mut first = None;
@@ -255,6 +287,7 @@ impl SessionStats {
             size_bytes,
             total_entries,
             user_messages,
+            predecessors,
             assistant_messages,
             tool_results,
             tool_calls,
@@ -548,6 +581,26 @@ mod tests {
             session.size_bytes.unwrap(),
             original.size_bytes.unwrap() + now.size_bytes.unwrap()
         );
+        assert!(original.predecessors.is_empty());
+        let cut = fork.append(AgentId::Main, reply(7)).unwrap().id;
+        let child = fork.fork(&cut, vec![prompt("nested")], None).unwrap();
+        fork.append(AgentId::Sub(1), reply(400)).unwrap();
+        fork.append(AgentId::Main, reply(500)).unwrap();
+        let stats = crate::ThreadRead::of_stored_thread(&db, main.session_id(), child)
+            .unwrap()
+            .thread_stats()
+            .unwrap();
+        assert_eq!(stats.usage.total_tokens, 0);
+        let chain: Vec<_> = stats
+            .predecessors
+            .iter()
+            .map(|p| (p.id, p.usage.total_tokens, p.usage.cost.total))
+            .collect();
+        assert_eq!(
+            chain,
+            [(main.thread_id().unwrap(), 100, 1.0), (id, 42, 3.0)]
+        );
+        assert!(stats.predecessors[1].unpriced);
     }
 
     /// Build an assistant message carrying explicit token usage and a

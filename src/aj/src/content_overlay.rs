@@ -782,6 +782,49 @@ pub(crate) fn thread_info_rows(
     let mut rendered = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         match row {
+            InfoRow::Lineage {
+                predecessors,
+                current,
+                total,
+            } => {
+                let width = |s: &str| terminal_cells(&one_line(s), vaxis::gwidth::Method::Unicode);
+                let mut names = 0;
+                let mut numbers = "Tokens".len();
+                for part in predecessors.iter().chain([current, total]) {
+                    names = names.max(width(&part.label));
+                    numbers = numbers.max(part.tokens.len());
+                }
+                let line = |name: &str, n: &str, cost: &str, style: Style| {
+                    Row::columns(
+                        2,
+                        vec![names, numbers],
+                        vec![
+                            vec![span(one_line(name), style)],
+                            vec![span(format!("{n:>numbers$}"), style)],
+                            vec![span(cost, style)],
+                        ],
+                    )
+                };
+                rendered.push(line("", "Tokens", "Cost", styles.muted));
+                for part in predecessors {
+                    rendered.push(line(&part.label, &part.tokens, &part.cost, styles.muted));
+                }
+                rendered.push(line(
+                    &current.label,
+                    &current.tokens,
+                    &current.cost,
+                    styles.heading,
+                ));
+                rendered.push(line(
+                    &total.label,
+                    &total.tokens,
+                    &total.cost,
+                    Style {
+                        bold: true,
+                        ..Default::default()
+                    },
+                ));
+            }
             InfoRow::Header(title) => {
                 key_width = rows[index + 1..]
                     .iter()
@@ -1682,6 +1725,7 @@ mod tests {
             size_bytes: Some(48 * 1024),
             total_entries: 127,
             user_messages: 15,
+            predecessors: vec![],
             assistant_messages: 18,
             tool_results: 30,
             tool_calls: 31,
@@ -1751,6 +1795,52 @@ mod tests {
                 heading: Style::default(),
             },
         )
+    }
+
+    #[test]
+    fn thread_info_lineage_is_cumulative_but_details_are_local() {
+        let mut stats = sample_stats();
+        stats.predecessors = vec![
+            aj_wire::PredecessorUsage {
+                id: ThreadId::from_u128(1),
+                tag: Some("root\rbranch".into()),
+                tokens: 100000,
+                cost: 5.,
+                unpriced: false,
+            },
+            aj_wire::PredecessorUsage {
+                id: ThreadId::from_u128(2),
+                tag: None,
+                tokens: 50000,
+                cost: 0.,
+                unpriced: true,
+            },
+        ];
+        let rows = thread_info_rows(
+            &stats,
+            ThreadHeading {
+                id: Some(ThreadId::from_u128(3)),
+                tag: Some("current".into()),
+                label: "#00000003".into(),
+                ..Default::default()
+            },
+            test_styles(),
+        );
+        let mut overlay = ContentOverlay::new(rows);
+        let page = crate::test_support::rows(&overlay.draw(&draw_ctx(72, 100))).join("\n");
+        let line = |name: &str| {
+            page.lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(line("rootbranch"), "rootbranch 100,000 $5.0000");
+        assert_eq!(line("#00000002"), "#00000002 50,000 unpriced");
+        assert_eq!(line("●"), "● current 3750 $0.3300");
+        assert_eq!(line("Total"), "Total 153,750 $5.3300 + unpriced");
+        assert_eq!(line("total tokens"), "total tokens 3750");
     }
 
     #[test]

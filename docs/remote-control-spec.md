@@ -1178,7 +1178,11 @@ thread ID, so the client retains its requested namespaced session ID.
   reflect the default thread.
 - `GET /v1/sessions/{id}/threads/{thread}/stats`: same shape, scoped to the
   addressed user thread. Usage includes its own sub-agents and compactions,
-  never inherited work. `user_messages` counts only its own user prompts.
+  never inherited work. On forks, `predecessors` lists ancestors oldest first.
+  Each reports its ID, optional tag, tokens, recorded cost and whether any
+  usage was unpriced. It includes only work owned through the next fork point.
+  An omitted list means no breakdown is available.
+  `user_messages` counts only its own user prompts.
   Timestamps refer to this thread. Settings and environment include inherited
   state at the fork point. Environment values are unredacted, with
   `null` meaning unrecorded and `{}` meaning recorded empty. The response's

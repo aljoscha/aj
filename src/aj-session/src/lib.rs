@@ -79,7 +79,7 @@ pub use persistence::{
 pub use persistence::{newest_session_first, parse_session_id_created_at as session_created_at};
 pub use prompt_history::PromptEntry;
 pub use repair::{turn_unanswered, unanswered_spawns, unanswered_tool_calls};
-pub use stats::{SessionStats, UsageBucket};
+pub use stats::{PredecessorUsage, SessionStats, UsageBucket};
 pub use tag::{MAX_TAG_BYTES, TagError, normalize_tag};
 pub use tool_details::{compact_tool_details, resolve_tool_details};
 

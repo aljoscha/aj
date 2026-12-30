@@ -35,7 +35,7 @@ pub use provider_usage::{
 };
 
 mod session_info;
-pub use session_info::{SessionInfo, UsageBucket};
+pub use session_info::{PredecessorUsage, SessionInfo, UsageBucket};
 
 mod prompt_history;
 pub use prompt_history::{HistoryPrompt, PROMPT_HISTORY_LIMIT, PromptHistory};

@@ -189,6 +189,17 @@ impl Timeline {
         }
     }
 
+    /// Frozen local clocks in inheritance order, excluding the growing owner.
+    pub(crate) fn predecessors(&self) -> Vec<(ThreadId, u64)> {
+        let layout = self.0.read().unwrap();
+        layout
+            .segments
+            .iter()
+            .take_while(|s| Some(s.owner) != layout.selected)
+            .map(|s| (s.owner, s.len))
+            .collect()
+    }
+
     pub(crate) fn first_run_entry(&self, thread: ThreadId) -> Option<u64> {
         self.0.read().unwrap().first.get(&thread).copied()
     }

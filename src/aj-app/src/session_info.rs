@@ -20,6 +20,17 @@ pub fn to_wire(stats: &SessionStats) -> aj_wire::SessionInfo {
         size_bytes: stats.size_bytes,
         total_entries: stats.total_entries,
         user_messages: stats.user_messages,
+        predecessors: stats
+            .predecessors
+            .iter()
+            .map(|p| aj_wire::PredecessorUsage {
+                id: p.id,
+                tag: p.tag.clone(),
+                tokens: p.usage.total_tokens,
+                cost: p.usage.cost.total,
+                unpriced: p.unpriced,
+            })
+            .collect(),
         assistant_messages: stats.assistant_messages,
         tool_results: stats.tool_results,
         tool_calls: stats.tool_calls,
@@ -66,17 +77,33 @@ pub fn to_wire(stats: &SessionStats) -> aj_wire::SessionInfo {
     }
 }
 
-/// One digest row: a section header, an ordinary key/value pair, a raw
-/// environment pair, or a blank spacer between sections.
+pub struct Contribution {
+    pub label: String,
+    pub tokens: String,
+    pub cost: String,
+}
+
+/// One section heading, lineage table, key/value pair, environment pair or spacer.
 ///
 /// Environment text stays typed until the frontend's terminal boundary because
 /// its validation permits arbitrary non-NUL values and almost-arbitrary keys.
 /// A terminal frontend must quote and escape it rather than applying the
 /// display rules used for ordinary digest fields.
 pub enum InfoRow {
+    Lineage {
+        predecessors: Vec<Contribution>,
+        current: Contribution,
+        total: Contribution,
+    },
     Header(String),
-    Kv { key: String, value: String },
-    Env { key: String, value: String },
+    Kv {
+        key: String,
+        value: String,
+    },
+    Env {
+        key: String,
+        value: String,
+    },
     Blank,
 }
 
@@ -95,6 +122,49 @@ pub struct ThreadHeading {
     pub tag: Option<String>,
     pub parent: Option<String>,
     pub directory: Option<String>,
+}
+
+fn lineage(stats: &SessionInfo, heading: &ThreadHeading) -> InfoRow {
+    let labels = crate::directory::ThreadLabels::from_ids(
+        stats.predecessors.iter().map(|p| p.id).chain(heading.id),
+    );
+    let contribution = |label: String, count, cost, unknown| Contribution {
+        label,
+        tokens: tokens(count),
+        cost: match (unknown, cost) {
+            (true, 0.0) => "unpriced".into(),
+            (true, _) => format!("{} + unpriced", cost_label(cost)),
+            _ => cost_label(cost),
+        },
+    };
+    let mut count = stats.usage.total_tokens;
+    let mut cost = stats.usage.cost.total;
+    let mut unknown = stats
+        .usage_breakdown
+        .iter()
+        .any(|b| b.unpriced_responses > 0)
+        || (stats.compaction_usage.total_tokens > 0 && stats.compaction_usage.cost.total == 0.0);
+    let name = heading.tag.as_ref().unwrap_or(&heading.label);
+    let current = contribution(format!("● {name}"), count, cost, unknown);
+    let predecessors = stats
+        .predecessors
+        .iter()
+        .map(|p| {
+            count += p.tokens;
+            cost += p.cost;
+            unknown |= p.unpriced;
+            let label = p
+                .tag
+                .clone()
+                .unwrap_or_else(|| format!("#{}", labels.label(p.id)));
+            contribution(label, p.tokens, p.cost, p.unpriced)
+        })
+        .collect();
+    InfoRow::Lineage {
+        predecessors,
+        current,
+        total: contribution("Total".into(), count, cost, unknown),
+    }
 }
 
 /// Facts for one user thread.
@@ -116,6 +186,15 @@ pub fn digest(stats: &SessionInfo, heading: &ThreadHeading) -> Vec<InfoRow> {
         kv("prompts", &stats.user_messages.to_string()),
         InfoRow::Blank,
         InfoRow::Header("Usage".into()),
+    ]);
+    if !stats.predecessors.is_empty() {
+        rows.extend([
+            lineage(stats, heading),
+            InfoRow::Blank,
+            InfoRow::Header("This thread".into()),
+        ]);
+    }
+    rows.extend([
         kv("cost", &cost_summary(stats)),
         kv("total tokens", &tokens(stats.usage.total_tokens)),
         kv("input", &tokens(stats.usage.input)),
@@ -348,6 +427,7 @@ mod tests {
             size_bytes: Some(48 * 1024),
             total_entries: 127,
             user_messages: 15,
+            predecessors: vec![],
             assistant_messages: 18,
             tool_results: 30,
             tool_calls: 31,
@@ -449,6 +529,7 @@ mod tests {
                 InfoRow::Kv { key, value } => RowView::Kv(key.clone(), value.clone()),
                 InfoRow::Env { key, value } => RowView::Env(key.clone(), value.clone()),
                 InfoRow::Blank => RowView::Blank,
+                InfoRow::Lineage { .. } => panic!("unexpected lineage on a root"),
             })
             .collect()
     }

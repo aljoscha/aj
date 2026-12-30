@@ -2759,7 +2759,7 @@ impl ThreadRead {
 
     /// Committed activity of the selected user thread and its own runs through
     /// the planned clock. Inherited history contributes settings and environment,
-    /// never usage. Blocking database I/O on a connection of its own.
+    /// with predecessor usage reported separately at each fork point.
     pub fn thread_stats(self) -> Result<crate::SessionStats, SessionError> {
         use crate::stats::Source;
         let (database, project) = (self.database.clone(), self.project_id.clone());
@@ -2771,16 +2771,10 @@ impl ThreadRead {
                 let owner = crate::sqlite::canonical_uuid(&read.session_id)
                     .and_then(|session| read.timeline.selected(session))
                     .ok_or_else(|| SessionError::InvalidHead("no selected user thread".into()))?;
-                let fork = read.plan.as_ref().is_some_and(|plan| {
-                    plan.threads
-                        .user_thread(owner)
-                        .and_then(|i| plan.threads.get(i))
-                        .is_some_and(|thread| thread.parent.is_some())
-                });
                 Source::Thread {
                     store,
                     owner,
-                    fork,
+                    prefixes: read.timeline.predecessors(),
                     upto: read.timeline.local(owner, read.count),
                 }
             }

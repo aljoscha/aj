@@ -1654,6 +1654,13 @@ impl SqliteStore {
         Ok(entries)
     }
 
+    pub(crate) fn thread_label(&self, id: ThreadId) -> Result<Option<String>, SqliteError> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT label FROM threads WHERE id=?1")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
     /// Stream one owner's entries through its local clock, including its runs.
     /// No order is promised. Returns the bytes of those same stored entries.
     pub(crate) fn visit_owned(

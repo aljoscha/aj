@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::RecordedSettings;
 
+/// One user thread's contribution through the next fork point.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PredecessorUsage {
+    pub id: crate::ThreadId,
+    pub tag: Option<String>,
+    pub tokens: u64,
+    pub cost: f64,
+    pub unpriced: bool,
+}
+
 /// Recorded facts for a session (/info) or one user thread (/threads/{thread}/stats).
 /// Thread totals include delegated work but not inherited history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +37,9 @@ pub struct SessionInfo {
     pub total_entries: usize,
     /// On thread reads, counts only prompts from the user.
     pub user_messages: usize,
+    /// Oldest first. Not included in usage or any other thread totals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<PredecessorUsage>,
     pub assistant_messages: usize,
     pub tool_results: usize,
     pub tool_calls: usize,
