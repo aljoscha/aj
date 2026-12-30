@@ -83,7 +83,7 @@ fn startup_loads_only_the_user_dotenv() {
     let setting = "AJ_THINKING=invalid-dotenv-level\n";
     std::fs::write(project.path().join(".env"), setting).unwrap();
     for cwd in [&project, &nested] {
-        let output = run_aj(&home, cwd, &["list-sessions"]);
+        let output = run_aj(&home, cwd, &["list-threads"]);
         assert!(
             output.status.success(),
             "{}",
@@ -93,7 +93,7 @@ fn startup_loads_only_the_user_dotenv() {
 
     std::fs::create_dir_all(home.path().join(".aj")).unwrap();
     std::fs::write(home.path().join(".aj/.env"), setting).unwrap();
-    let output = run_aj(&home, &nested, &["list-sessions"]);
+    let output = run_aj(&home, &nested, &["list-threads"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid-dotenv-level"));
 }
@@ -153,7 +153,7 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         (output.status.success(), stdout)
     };
 
-    let (ok, before) = run(&["list-sessions"]);
+    let (ok, before) = run(&["list-threads"]);
     assert!(ok && before.contains("No sessions found"), "{before}");
     let (ok, dry) = run(&["migrate-session", &id, "--dry-run"]);
     assert!(ok && dry.contains("would import into SQLite"), "{dry}");
@@ -186,9 +186,11 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         "{all}"
     );
     assert!(other.in_database(&other_id).unwrap());
-    let (ok, listed) = run(&["list-sessions"]);
+    let (ok, listed) = run(&["list-threads", "--full"]);
     assert!(
-        ok && listed.lines().count() == 1 && listed.contains(&stored),
+        ok && listed.lines().count() == 2
+            && listed.contains(&stored)
+            && !listed.contains(&other_id),
         "{listed}"
     );
 
@@ -229,6 +231,29 @@ fn cli_deletion_requires_the_previewed_revision() {
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
+    store.write_thread_tag(&id, main, Some("original")).unwrap();
+    store
+        .write_thread_tag(&id, fork, Some("alternative"))
+        .unwrap();
+    store.write_thread_archived(&id, fork, true).unwrap();
+    let created = aj_session::session_created_at(&id)
+        .unwrap()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    assert_eq!(
+        run(&["list-threads"]),
+        format!(
+            "{created}  original\n  {}  original\n  {}  alternative [archived]\n",
+            &main.simple().to_string()[24..],
+            &fork.simple().to_string()[24..]
+        )
+    );
+    assert_eq!(
+        run(&["list-threads", "--full"]),
+        format!(
+            "{created}  {id}  original\n  {main}  original\n  {fork}  alternative [archived]\n"
+        )
+    );
     let preview = |args: &[&str]| {
         let text = run(args);
         text.split_once("--confirm ")
@@ -263,7 +288,7 @@ fn session_env_is_refused_before_utility_dispatch_side_effects() {
     let output = run_aj(
         &home,
         &cwd,
-        &["--env", "MISSING", "list-sessions", "--env", "OK=value"],
+        &["--env", "MISSING", "list-threads", "--env", "OK=value"],
     );
 
     assert!(!output.status.success(), "malformed --env was accepted");

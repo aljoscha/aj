@@ -2399,7 +2399,7 @@ impl LogSnapshot {
         })?
     }
 
-    /// The id under which this log is listed by `aj list-sessions`.
+    /// The id under which this log is listed by `aj list-threads --full`.
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -4302,7 +4302,7 @@ impl ThreadLog {
         self.store.lock().expect("SQLite mutex poisoned").stored
     }
 
-    /// The id under which this log is listed by `aj list-sessions`.
+    /// The id under which this log is listed by `aj list-threads --full`.
     pub fn session_id(&self) -> &str {
         &self.session_id
     }

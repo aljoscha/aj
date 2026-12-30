@@ -15,7 +15,7 @@
 use aj_agent::TaskRegistry;
 use aj_agent::events::AgentId;
 use aj_conf::Config;
-use aj_session::{ProjectSessions, SessionMetadata};
+use aj_session::ProjectSessions;
 use anyhow::Result;
 
 pub mod actions;
@@ -72,16 +72,9 @@ pub(crate) fn drop_background_tasks(registry: &TaskRegistry) {
     registry.abort_drivers();
 }
 
-/// `aj list-sessions`: list existing sessions
-/// for the current project, latest first.
-///
-/// Output: one row per session, as [`session_line`] formats it. Archived
-/// sessions are marked, not dropped: a listing lists, and only the
-/// interactive pickers filter. The iteration lives in
-/// [`ProjectSessions::list_sessions`] (`aj-session`). This function
-/// resolves the store and prints what [`session_listing`] answers.
-pub fn handle_list_sessions() -> Result<()> {
-    for line in session_listing(&current_project_persistence()?)? {
+/// List the launch project's threads, with addresses valid across the store.
+pub fn handle_list_threads(full: bool) -> Result<()> {
+    for line in thread_listing(&current_project_persistence()?, full)? {
         println!("{line}");
     }
     Ok(())
@@ -247,39 +240,56 @@ pub fn task_records_report(persistence: &ProjectSessions) -> Result<Vec<String>>
     Ok(lines)
 }
 
-/// The lines `list-sessions` prints for `persistence`, latest first, or the
-/// one line that says the store holds nothing.
-///
-/// Separate from the printing so the store's answer is what a test reads.
-/// An unreadable listing is an error, including its archive metadata.
-fn session_listing(persistence: &ProjectSessions) -> Result<Vec<String>> {
-    let mut sessions = persistence.listing()?;
-    if sessions.is_empty() {
-        return Ok(vec!["No sessions found for this project.".to_string()]);
-    }
-    sessions.sort_by(|left, right| {
-        aj_session::newest_session_first(&left.metadata.session_id, &right.metadata.session_id)
+fn thread_listing(persistence: &ProjectSessions, full: bool) -> Result<Vec<String>> {
+    let mut groups = persistence.host_listing()?;
+    // Hidden projects still participate in suffix resolution by continue.
+    let labels = (!full).then(|| {
+        directory::ThreadLabels::from_ids(
+            groups
+                .iter()
+                .flat_map(|(_, _, threads)| threads.iter().map(|t| t.id)),
+        )
     });
-    Ok(sessions
-        .iter()
-        .map(|session| session_line(&session.metadata, session.archived))
-        .collect())
+    groups.retain(|(project, _, _)| project == persistence.project_id());
+    if groups.is_empty() {
+        return Ok(vec!["No sessions found for this project.".into()]);
+    }
+    groups.sort_by(|(_, a, _), (_, b, _)| {
+        aj_session::newest_session_first(&a.metadata.session_id, &b.metadata.session_id)
+    });
+    let mut lines = Vec::new();
+    for (_, session, threads) in groups {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let id = session.metadata.session_id;
+        let created = aj_session::session_created_at(&id).unwrap_or(session.metadata.modified_at);
+        let mut header = created.format("%Y-%m-%d %H:%M:%S").to_string();
+        if full {
+            header.push_str("  ");
+            header.push_str(&id);
+        }
+        lines.push(listing_row(header, session.tag, session.archived));
+        for thread in threads {
+            let id = match &labels {
+                Some(labels) => labels.label(thread.id),
+                None => thread.id.to_string(),
+            };
+            lines.push(listing_row(format!("  {id}"), thread.tag, thread.archived));
+        }
+    }
+    Ok(lines)
 }
 
-/// One `list-sessions` row: `<session_id> (modified: <utc-ts>)`, with a
-/// trailing ` [archived]` when the session is archived.
-/// Nothing in a row is computed from the session's entries, so the listing
-/// costs the same however long the sessions are.
-///
-/// The marker trails the metadata so the ids stay left-aligned down the column
-/// and every row that carries one carries it at the end.
-fn session_line(session: &SessionMetadata, archived: bool) -> String {
-    format!(
-        "{} (modified: {}){}",
-        session.session_id,
-        session.modified_display(),
-        if archived { " [archived]" } else { "" }
-    )
+fn listing_row(mut row: String, tag: Option<String>, archived: bool) -> String {
+    if let Some(tag) = tag {
+        row.push_str("  ");
+        row.push_str(&tag);
+    }
+    if archived {
+        row.push_str(" [archived]");
+    }
+    row
 }
 
 /// `aj update-models`: refresh the on-disk model catalog at
@@ -300,45 +310,9 @@ pub async fn handle_update_models_command() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
     use tempfile::TempDir;
 
     use super::*;
-
-    /// A row modified at a fixed instant, so a test can pin the whole line and
-    /// not only the marker.
-    fn row(session_id: &str) -> SessionMetadata {
-        let modified_at = DateTime::from_timestamp(1_700_000_000, 0).expect("a valid instant");
-        SessionMetadata::new(session_id.to_string(), modified_at, 7)
-    }
-
-    #[test]
-    fn an_archived_session_is_marked() {
-        assert_eq!(
-            session_line(&row("2024-01-01-00-00-00"), true),
-            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC) [archived]",
-            "an archived session printed with no marker, or with the rest of the row changed",
-        );
-    }
-
-    #[test]
-    fn an_unarchived_session_is_not_marked() {
-        assert_eq!(
-            session_line(&row("2024-01-01-00-00-00"), false),
-            "2024-01-01-00-00-00 (modified: 2023-11-14 22:13:20 UTC)",
-            "an unarchived session printed a marker, or the row lost its id or time",
-        );
-    }
-
-    #[test]
-    fn the_marker_is_all_that_archiving_adds() {
-        let session = row("2024-02-03-04-05-06");
-        assert_eq!(
-            session_line(&session, true),
-            format!("{} [archived]", session_line(&session, false)),
-            "archiving a session changed more of its row than the trailing marker",
-        );
-    }
 
     /// A stored session and a legacy file with an archive sidecar.
     fn store_with_two_sessions() -> (TempDir, ProjectSessions, String, String) {
@@ -386,26 +360,22 @@ mod tests {
         let (_, Some(put_away)) = persistence.migrate_jsonl_with_id(&put_away).unwrap() else {
             panic!("expected fresh migration")
         };
-        let lines = session_listing(&persistence).expect("the listing");
-        assert_eq!(lines.len(), 2, "a listing lists every session: {lines:?}");
-        assert!(lines[0].starts_with(&kept), "newest session first");
-        let line_for = |id: &str| -> String {
-            lines
-                .iter()
-                .find(|line| line.starts_with(id))
-                .unwrap_or_else(|| panic!("{id} is not in the listing: {lines:?}"))
-                .clone()
-        };
-        assert!(
-            line_for(&put_away).ends_with(") [archived]"),
-            "the archived session printed as: {}",
-            line_for(&put_away),
+        let lines = thread_listing(&persistence, true).unwrap();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].ends_with(&kept));
+        assert_eq!(lines[2], "");
+        assert_eq!(
+            lines[3],
+            format!("2024-02-03 04:05:06  {put_away} [archived]")
         );
-        assert!(
-            !line_for(&kept).contains("[archived]"),
-            "an unarchived session printed as archived: {}",
-            line_for(&kept),
-        );
+        for (row, session) in [(1, &kept), (4, &put_away)] {
+            let thread = persistence.first_user_thread(session).unwrap().unwrap();
+            assert_eq!(lines[row], format!("  {thread}"));
+            assert_eq!(
+                thread_listing(&persistence, false).unwrap()[row],
+                format!("  {}", &thread.simple().to_string()[24..])
+            );
+        }
     }
 
     #[test]
@@ -415,7 +385,7 @@ mod tests {
         let saved = persistence.sessions_dir().join("saved-meta");
         std::fs::rename(&meta, &saved).unwrap();
         std::fs::write(&meta, "not a directory").unwrap();
-        assert_eq!(session_listing(&persistence).unwrap().len(), 1);
+        assert_eq!(thread_listing(&persistence, false).unwrap().len(), 2);
         assert!(persistence.get_latest_session_id().unwrap().is_some());
 
         std::fs::remove_file(&meta).unwrap();
@@ -426,8 +396,8 @@ mod tests {
         persistence.write_archived(&put_away, false).unwrap();
         std::fs::rename(&meta, &saved).unwrap();
         std::fs::write(&meta, "not a directory").unwrap();
-        let lines = session_listing(&persistence).unwrap();
-        assert_eq!(lines.len(), 2);
+        let lines = thread_listing(&persistence, false).unwrap();
+        assert_eq!(lines.len(), 5);
         assert!(lines.iter().all(|line| !line.contains("[archived]")));
         assert!(persistence.get_latest_session_id().unwrap().is_some());
     }

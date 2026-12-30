@@ -1,7 +1,7 @@
 //! Project-level session discovery.
 //!
 //! [`ProjectSessions`] is the owner of a project's sessions. It
-//! lists them (for `aj list-sessions` and `aj continue`), answers for one
+//! lists them (for `aj list-threads` and `aj continue`), answers for one
 //! session without opening it, and hands [`crate::log::ThreadLog`]
 //! its connection to the database.
 //!
@@ -666,15 +666,6 @@ impl SessionMetadata {
             modified_at,
             last_seq,
         }
-    }
-
-    /// The modification time, formatted for the `list-sessions` output.
-    ///
-    /// Derived on demand rather than held: a listing that only fingerprints
-    /// files (the session host's directory refresh) enumerates the whole store
-    /// on a timer and never renders a row.
-    pub fn modified_display(&self) -> String {
-        self.modified_at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
     }
 }
 

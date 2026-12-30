@@ -64,7 +64,7 @@ fn compare_usage_buckets(a: &UsageBucket, b: &UsageBucket) -> Ordering {
 /// holds, not what is currently in the model's context.
 #[derive(Debug, Clone)]
 pub struct SessionStats {
-    /// The id the session is listed under (`aj list-sessions`).
+    /// The id the session is listed under (`aj list-threads --full`).
     pub session_id: String,
     /// The database that stores the session, shared with other sessions.
     pub path: PathBuf,

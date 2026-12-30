@@ -1,7 +1,7 @@
 //! [`clap`]-derived argument parsing for the `aj` binary.
 //!
 //! The binary runs the interactive TUI unless a one-shot subcommand
-//! (`list-sessions`, `version`, `update-models`) is given.
+//! (`list-threads`, `version`, `update-models`) is given.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -99,7 +99,7 @@ pub struct Args {
 
     /// Address to accept clients on. `--listen` alone binds
     /// `127.0.0.1:6161`. Use `--listen=<addr>` for another address (the `=`
-    /// is required).
+    /// is required). Connecting to an AJ host grants access to its whole store.
     ///
     /// Without this option, `serve` and `gateway` still listen on
     /// `127.0.0.1:6161`. Other runs accept no clients.
@@ -137,19 +137,17 @@ pub struct Args {
     #[arg(long, env = "AJ_ALLOW", value_delimiter = ',')]
     pub allow: Vec<String>,
 
-    /// Name original Main in the session this run creates. Its name is
+    /// Name the original user thread of a new session. Its name is
     /// shown on the session's sidebar row.
     ///
     /// Ignored with a notice when the run opens an existing session.
     #[arg(long)]
     pub tag: Option<String>,
 
-    /// Set an environment variable for the commands the agent runs, in
-    /// sessions this run creates. Repeatable.
+    /// Set an environment variable for commands in the new thread. Repeatable.
     ///
     /// The first `=` separates the key from the value, so a value may
-    /// contain `=`. A session that is continued or attached keeps its own
-    /// environment, and a notice says so.
+    /// contain `=`. Resumed threads keep their recorded environment.
     //
     // No environment-variable binding on purpose: session identity must be
     // stated on the create, not inherited from the launching process.
@@ -172,7 +170,7 @@ pub struct Args {
     pub name: Option<String>,
 
     /// Subcommand selector for the utilities
-    /// (`list-sessions`, `version`, `continue`, `update-models`) and the
+    /// (`list-threads`, `version`, `continue`, `update-models`) and the
     /// remote-control modes (`serve`, `connect`).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -599,7 +597,7 @@ pub enum ConnectSession<'a> {
 
 /// What a run says when `--tag` named a session it never created.
 ///
-/// The flag labels original Main in a new session. A resumed thread keeps
+/// The flag labels the original thread in a new session. A resumed thread keeps
 /// whatever label it was given, and relabelling it from the launch line would
 /// be a second meaning for one flag, so the run reports instead.
 pub const TAG_WITHOUT_A_CREATE: &str = "--tag has nothing to name: this run resumed a session rather than creating one. \
@@ -624,8 +622,14 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:6161";
 /// Subcommands.
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// List existing sessions for this project.
-    ListSessions,
+    /// List this project's user threads grouped by session, newest sessions first.
+    ///
+    /// Times are UTC. Pass a displayed thread ID to `aj continue`.
+    ListThreads {
+        /// Show full session and thread UUIDs instead of short thread IDs.
+        #[arg(long)]
+        full: bool,
+    },
     /// Preview permanent deletion of one thread and its unshared history.
     ///
     /// Other threads keep their history. Deleting the last thread deletes
@@ -641,7 +645,7 @@ pub enum Command {
     ///
     /// Removes database content only. Legacy JSONL files are left untouched.
     DeleteSession {
-        /// Session ID from `aj list-sessions`.
+        /// Session ID from `aj list-threads --full`.
         session_id: String,
         /// Delete permanently using the revision printed by the preview.
         #[arg(long, value_name = "REVISION")]
@@ -691,15 +695,15 @@ pub enum Command {
     /// thread tags and archive state. Pending work is omitted. Fails if
     /// `ID.jsonl` already exists in the directory.
     ExportSession {
-        /// Session ID from `aj list-sessions`.
+        /// Session ID from `aj list-threads --full`.
         session_id: String,
         /// Directory to write the self-contained `ID.jsonl` into.
         directory: PathBuf,
     },
     /// Import a JSONL session file into this project.
     ///
-    /// The session keeps the ID in its file name. The file is left
-    /// unchanged. Fails if this project already has a session with that ID.
+    /// Modern exports keep their IDs. Import refuses IDs already present
+    /// anywhere in this store. The file is left unchanged.
     ImportSession {
         /// Path to a self-contained `ID.jsonl` file. Older entry-only files
         /// may supply their tag and archive state through adjacent `meta/` sidecars.
@@ -712,7 +716,7 @@ pub enum Command {
     /// session, and whether each process is still alive. Exits with an error
     /// when the store has a problem. Changes nothing and repairs nothing.
     Doctor,
-    /// Continue a user thread, or the latest unarchived session without an ID.
+    /// Resume a user thread. Without an ID, open the default thread of this project's newest unarchived session.
     ///
     /// Arguments after the ID are sent as the next message.
     Continue {
@@ -727,7 +731,7 @@ pub enum Command {
     /// Refresh the user model catalog at `~/.aj/models.json` from
     /// `https://models.dev/api.json`.
     UpdateModels,
-    /// Serve this working directory's sessions with no terminal UI.
+    /// Serve all projects in this AJ store without a terminal UI.
     ///
     /// The address comes from `--listen` or `AJ_LISTEN`. `--listen` may be
     /// given before or after `serve`. Without either, it listens on
@@ -736,13 +740,13 @@ pub enum Command {
     Serve,
     /// Open a user thread on a remote aj host in the interactive UI.
     ///
-    /// With no session id, the host's most recently modified unarchived
-    /// session is attached. Fails if none exists. Use `--new` to create a
-    /// session.
+    /// Without an ID, open the default thread of the most recently active
+    /// unarchived session in the host's startup project. Fails if none exists.
+    /// Use `--new` to create a session.
     ///
-    /// Arguments after the session id are sent as the next message:
+    /// Arguments after the ID are sent as the next message:
     /// `aj connect URL ID <args...>`. To send a prompt to an existing
-    /// session, name the session id first. With `--new`, every argument
+    /// thread, give its ID first. With `--new`, every argument
     /// after the URL is the prompt: `aj connect URL --new <args...>`.
     Connect {
         /// Base URL of the host's control port (e.g.
@@ -816,7 +820,7 @@ mod tests {
     #[test]
     fn subcommand_help_and_parsing_scope_shared_options() {
         for (command, expected) in [
-            ("list-sessions", vec![]),
+            ("list-threads", vec![]),
             ("update-models", vec![]),
             ("continue", vec!["listen", "auth", "allow", "name", "env"]),
             ("serve", vec!["listen", "auth", "allow", "name"]),
@@ -917,7 +921,7 @@ mod tests {
                 vec!["continue"],
                 vec!["serve"],
                 vec!["gateway"],
-                vec!["list-sessions"],
+                vec!["list-threads"],
                 vec!["migrate-session", "id"],
                 vec!["update-models"],
             ] {
@@ -963,7 +967,7 @@ mod tests {
                 vec!["continue", "id"],
                 vec!["connect", "http://host"],
                 vec!["gateway"],
-                vec!["list-sessions"],
+                vec!["list-threads"],
                 vec!["update-models"],
             ] {
                 let args = parse(&[vec!["aj"], command].concat());
@@ -1055,7 +1059,7 @@ mod tests {
             vec!["aj", "--default-account", "continue", "--account=personal"],
             vec!["aj", "--account=work", "serve"],
             vec!["aj", "gateway", "--default-account"],
-            vec!["aj", "--account=", "list-sessions"],
+            vec!["aj", "--account=", "list-threads"],
             vec!["aj", "update-models", "--default-account"],
         ] {
             assert!(

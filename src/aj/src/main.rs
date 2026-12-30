@@ -172,7 +172,7 @@ async fn async_main() -> Result<()> {
 
     match args.command {
         Some(Command::UpdateModels) => aj_app::handle_update_models_command().await,
-        Some(Command::ListSessions) => aj_app::handle_list_sessions(),
+        Some(Command::ListThreads { full }) => aj_app::handle_list_threads(full),
         Some(Command::DeleteThread {
             ref thread,
             ref confirm,
@@ -325,7 +325,7 @@ mod startup_tests {
             "connect",
             "http://host:6161"
         ])));
-        assert!(!is_interactive(&args_of(&["aj", "list-sessions"])));
+        assert!(!is_interactive(&args_of(&["aj", "list-threads"])));
         assert!(!is_interactive(&args_of(&["aj", "update-models"])));
         assert!(
             !is_interactive(&args_of(&["aj", "serve"])),

@@ -206,48 +206,8 @@ pub(crate) enum Presence {
     Listed,
 }
 
-/// Labels identify user threads within the peer's directory. Keep the
-/// whole address for navigation and the suffix just for display.
-#[derive(Clone)]
-pub(crate) struct ThreadLabels(std::collections::HashMap<ThreadId, usize>);
-
-impl ThreadLabels {
-    pub(crate) fn new(rows: &[SessionSummary]) -> Self {
-        // Group equal suffixes together without changing display order.
-        // Each ID's longest shared suffix is with one of its two neighbors.
-        let mut ids: Vec<_> = rows
-            .iter()
-            .flat_map(|row| row.threads.iter().map(|t| t.id))
-            .collect();
-        ids.sort_unstable_by_key(|id| id.as_u128().reverse_bits());
-        ids.dedup();
-        let mut extended = std::collections::HashMap::new();
-        for pair in ids.windows(2) {
-            let shared =
-                usize::try_from((pair[0].as_u128() ^ pair[1].as_u128()).trailing_zeros() / 4)
-                    .expect("a UUID has 32 hexadecimal digits");
-            if shared >= 8 {
-                for &id in pair {
-                    let digits = extended.entry(id).or_insert(8);
-                    *digits = (*digits).max(shared + 1);
-                }
-            }
-        }
-        Self(extended)
-    }
-
-    fn digits(&self, id: ThreadId) -> usize {
-        self.0.get(&id).copied().unwrap_or(8)
-    }
-
-    pub(crate) fn label(&self, id: ThreadId) -> String {
-        thread_label(id, self.digits(id))
-    }
-}
-
-fn thread_label(id: ThreadId, digits: usize) -> String {
-    id.simple().to_string()[32 - digits..].to_owned()
-}
+pub(crate) use aj_app::directory::ThreadLabels;
+use aj_app::directory::thread_label;
 
 /// One row of the sidebar.
 pub(crate) struct SidebarRow {
