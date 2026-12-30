@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use aj_agent::events::AgentId;
+use aj_agent::message::AgentMessageKind;
 use aj_models::types::{AssistantContent, Message, Usage};
 use chrono::{DateTime, Utc};
 
@@ -75,8 +76,7 @@ pub struct SessionStats {
     pub predecessors: Vec<PredecessorUsage>,
     pub assistant_messages: usize,
     pub tool_results: usize,
-    /// Total tool calls, counted as `tool_call` blocks inside assistant
-    /// messages (one assistant message can carry several).
+    /// Model tool calls and recorded nested calls, including unfinished calls.
     pub tool_calls: usize,
     /// Per-tool call counts, sorted most-used first and ties broken by
     /// name so the order is stable across runs.
@@ -148,6 +148,15 @@ impl SessionStats {
         let mut last_activity: Option<DateTime<Utc>> = None;
         let mut per_tool: HashMap<String, usize> = HashMap::new();
 
+        let mut count_calls = |content: &[AssistantContent]| {
+            for content in content {
+                if let AssistantContent::ToolCall(call) = content {
+                    tool_calls += 1;
+                    *per_tool.entry(call.name.clone()).or_insert(0) += 1;
+                }
+            }
+        };
+
         let session = matches!(source, Source::Session(_));
         let mut count = |entry: &LogEntry| {
             total_entries += 1;
@@ -187,15 +196,17 @@ impl SessionStats {
                             if a.usage.total_tokens > 0 && a.usage.cost.total == 0.0 {
                                 bucket.unpriced_responses += 1;
                             }
-                            for content in &a.content {
-                                if let AssistantContent::ToolCall(call) = content {
-                                    tool_calls += 1;
-                                    *per_tool.entry(call.name.clone()).or_insert(0) += 1;
-                                }
-                            }
+                            count_calls(&a.content);
                         }
                         Some(Message::ToolResult(_)) => tool_results += 1,
-                        None => {}
+                        None => {
+                            // Nested calls are audit records, not additional model responses.
+                            if let AgentMessageKind::ToolActivity(activity) = &message.kind
+                                && let Message::Assistant(a) = &activity.message
+                            {
+                                count_calls(&a.content);
+                            }
+                        }
                     }
                 }
                 LogEntryKind::SubAgentSpawn { .. } => subagents += 1,

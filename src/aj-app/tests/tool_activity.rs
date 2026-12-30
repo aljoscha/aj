@@ -112,6 +112,16 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     );
     let mut resumed = ThreadLog::resume(&persistence, guard.session_id()).unwrap();
     drop(guard);
+    for stats in [
+        resumed.read_history(AgentId::Main).thread_stats().unwrap(),
+        resumed.stats().unwrap(),
+    ] {
+        // Count both calls, not the result or a synthetic model response.
+        assert_eq!(stats.tool_calls, 2);
+        assert_eq!(stats.tool_call_counts, [("read_file".into(), 2)]);
+        assert_eq!(stats.assistant_messages, 0);
+        assert!(stats.usage_breakdown.is_empty());
+    }
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
     let thread = resumed.all().linearize(&head, AgentId::Main);
     assert_eq!(thread.agent_messages().len(), 4);

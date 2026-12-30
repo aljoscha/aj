@@ -1174,7 +1174,9 @@ thread ID, so the client retains its requested namespaced session ID.
   host-local path of the database that stores it, timestamps, the summed size of the session's
   stored entries, message and tool counts, usage and its provider/model/account/served-speed
   breakdown, compaction usage, recorded settings, and `thread_env`.
-  Counts and usage span all threads. Settings and environment
+  Both session and thread statistics count model tool calls and each recorded
+  nested code-mode call by name. Nested activity adds no model messages or usage.
+  Session counts and usage span all threads. Settings and environment
   reflect the default thread.
 - `GET /v1/sessions/{id}/threads/{thread}/stats`: same shape, scoped to the
   addressed user thread. Usage includes its own sub-agents and compactions,
