@@ -1504,7 +1504,7 @@ fn fold_selected_startup(world: &mut World, startup: PendingStartup) {
             let notice = if created {
                 format!("Created session {}.", world.session())
             } else {
-                format!("Opened session {}.", world.session())
+                format!("Opened {}.", focused_subject(world))
             };
             fold_notice(world, &notice);
         }
@@ -1589,11 +1589,10 @@ fn complete_pending_transition(app: &mut AsyncApp, shell: &Rc<RefCell<Shell>>, w
                     .show_toast(format!("Started a fresh session ({session})."));
             }
         }
-        PendingTransition::Switch { session, tag } => {
-            shell.borrow().show_toast(format!(
-                "Switched to {}.",
-                session_subject(&session, tag.as_deref())
-            ));
+        PendingTransition::Switch { .. } => {
+            shell
+                .borrow()
+                .show_toast(format!("Switched to {}.", focused_subject(world)));
         }
     }
     app.request_redraw();
@@ -9138,20 +9137,26 @@ async fn shut_down_host(world: &World) {
     }
 }
 
-/// Main keeps its quiet session presentation. Additional threads always name
-/// their ID, even while their directory row (and optional tag) is arriving.
-fn thread_suffix(world: &World) -> String {
+/// Name the thread that actually opened, even when selected by session ID.
+/// A draft has no thread ID until its first durable action.
+fn focused_subject(world: &World) -> String {
+    let tag = focused_tag(world)
+        .map(|tag| format!(" ({})", crate::text::one_line(&tag)))
+        .unwrap_or_default();
     match world.client().thread() {
-        Some(id) if !focused_is_first(world) => {
-            let tag = focused_tag(world)
-                .map(|tag| format!(" ({})", crate::text::one_line(&tag)))
-                .unwrap_or_default();
-            format!(
-                " - thread #{}{tag}",
-                crate::sidebar::ThreadLabels::new(world.directory.rows()).label(id)
-            )
-        }
-        _ => String::new(),
+        Some(id) => format!(
+            "thread #{}{tag}",
+            crate::sidebar::ThreadLabels::new(world.directory.rows()).label(id)
+        ),
+        None => format!("a draft{tag}"),
+    }
+}
+
+fn thread_suffix(world: &World) -> String {
+    if focused_is_first(world) {
+        String::new()
+    } else {
+        format!(" - {}", focused_subject(world))
     }
 }
 
@@ -11896,9 +11901,11 @@ mod tests {
         assert_eq!(world.session(), first);
 
         assert!(
-            toast_lines(&shell)
-                .iter()
-                .any(|t| t == &format!("Switched to {first}.")),
+            toast_lines(&shell).iter().any(|t| t
+                == &format!(
+                    "Switched to thread #{}.",
+                    aj_app::directory::thread_label(world.client().thread().unwrap(), 8)
+                )),
             "the switch reports itself in a toast: {:?}",
             toast_lines(&shell),
         );
@@ -27953,7 +27960,7 @@ mod tests {
 
         let painted = painted_rows(&shell, 100, 40).join("\n");
         assert!(
-            painted.contains(&format!("Switched to {}.", world.session())),
+            painted.contains("Switched to a draft."),
             "the confirmation is painted: {painted}",
         );
         shut_down(&world).await;
@@ -31332,7 +31339,7 @@ mod tests {
                 let connected = status.borrow().connection == Connection::Connected;
                 let success = toast_lines(&observed_shell)
                     .iter()
-                    .any(|toast| toast == "Switched to selected-slow-target.");
+                    .any(|toast| toast == "Switched to a draft.");
                 (connected && success).then_some(())
             })
             .await;
@@ -31626,8 +31633,13 @@ mod tests {
             .expect("the launch's dialed row");
         let attached = kinds
             .iter()
-            .position(|kind| kind.starts_with("Opened session "))
-            .expect("the launch's opened-session notice");
+            .position(|kind| {
+                kind == &format!(
+                    "Opened thread #{}.",
+                    aj_app::directory::thread_label(world.client().thread().unwrap(), 8)
+                )
+            })
+            .expect("the launch's opened-thread notice");
         assert!(
             user < dialed && dialed < attached,
             "the launch rows did not land on top of the history, in order: {kinds:?}",
@@ -35475,7 +35487,8 @@ mod tests {
         assert!(
             toast_lines(&shell)
                 .iter()
-                .any(|toast| toast.contains("Switched to thread #")),
+                .any(|toast| toast.starts_with("Switched to thread #")
+                    && !toast.contains(world.session())),
             "{:?}",
             toast_lines(&shell),
         );
