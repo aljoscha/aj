@@ -145,7 +145,7 @@ fn lineage(stats: &SessionInfo, heading: &ThreadHeading) -> InfoRow {
         .any(|b| b.unpriced_responses > 0)
         || (stats.compaction_usage.total_tokens > 0 && stats.compaction_usage.cost.total == 0.0);
     let name = heading.tag.as_ref().unwrap_or(&heading.label);
-    let current = contribution(format!("● {name}"), count, cost, unknown);
+    let current = contribution(name.clone(), count, cost, unknown);
     let predecessors = stats
         .predecessors
         .iter()

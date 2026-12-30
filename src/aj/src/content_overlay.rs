@@ -1838,7 +1838,7 @@ mod tests {
         };
         assert_eq!(line("rootbranch"), "rootbranch 100,000 $5.0000");
         assert_eq!(line("#00000002"), "#00000002 50,000 unpriced");
-        assert_eq!(line("●"), "● current 3750 $0.3300");
+        assert_eq!(line("current"), "current 3750 $0.3300");
         assert_eq!(line("Total"), "Total 153,750 $5.3300 + unpriced");
         assert_eq!(line("total tokens"), "total tokens 3750");
     }
