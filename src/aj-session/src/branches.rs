@@ -9,10 +9,10 @@ pub use aj_session_format::ThreadId;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadSummary {
     pub id: ThreadId,
-    /// The thread and position this branch continues from. The parent
+    /// The thread and position this thread continues from. The parent
     /// may survive only as shared history, absent from the directory.
     pub parent: Option<(ThreadId, u64)>,
-    /// The tip entry, or the fork point before this branch has an entry.
+    /// The tip entry, or the fork point before this thread has an entry.
     /// A root without an entry has no head.
     pub head: Option<String>,
     pub tag: Option<String>,
@@ -114,78 +114,83 @@ impl crate::ProjectSessions {
 
     /// All durable user threads in this project, in creation order per session.
     /// One store query, with no runtime opens or legacy imports.
-    pub fn branch_directory(&self) -> Result<Vec<(String, ThreadSummary)>, crate::SessionError> {
+    pub fn thread_directory_rows(
+        &self,
+    ) -> Result<Vec<(String, ThreadSummary)>, crate::SessionError> {
         match self.sqlite_reader()? {
-            Some(store) => Ok(store.branch_directory(None)?),
+            Some(store) => Ok(store.thread_directory_rows(None)?),
             None => Ok(Vec::new()),
         }
     }
 
-    /// List stored branches in creation order without importing a legacy file or opening an
-    /// agent. An absent session has no branches. Existing database migrations
+    /// List stored threads in creation order without importing a legacy file or opening an
+    /// agent. An absent session has no threads. Existing database migrations
     /// follow the same upgrade policy as other store reads.
-    pub fn branches(&self, session: &str) -> Result<Vec<ThreadSummary>, crate::SessionError> {
+    pub fn thread_summaries(
+        &self,
+        session: &str,
+    ) -> Result<Vec<ThreadSummary>, crate::SessionError> {
         if !crate::is_valid_session_id(session) {
             return Err(crate::sqlite::SqliteError::InvalidSessionId(session.into()).into());
         }
         match self.sqlite_reader()? {
-            Some(store) => Ok(store.branches(session)?),
+            Some(store) => Ok(store.thread_summaries(session)?),
             None => Ok(Vec::new()),
         }
     }
 
-    /// Read a branch's tag without loading its transcript. A missing session
-    /// or a thread that is not its Main thread is refused.
-    pub fn read_branch_tag(
+    /// Read a thread's tag without loading its transcript. A missing session
+    /// or a thread that is not its user thread is refused.
+    pub fn read_thread_tag(
         &self,
         session: &str,
-        branch: ThreadId,
+        thread: ThreadId,
     ) -> Result<Option<String>, crate::SessionError> {
-        Ok(self.branch_annotations(session, branch)?.tag)
+        Ok(self.thread_annotations(session, thread)?.tag)
     }
 
-    /// Read a branch's archive marker with the same membership checks as its tag.
-    pub fn read_branch_archived(
+    /// Read a thread's archive marker with the same membership checks as its tag.
+    pub fn read_thread_archived(
         &self,
         session: &str,
-        branch: ThreadId,
+        thread: ThreadId,
     ) -> Result<bool, crate::SessionError> {
-        Ok(self.branch_annotations(session, branch)?.archived)
+        Ok(self.thread_annotations(session, thread)?.archived)
     }
 
-    fn branch_annotations(
+    fn thread_annotations(
         &self,
         session: &str,
-        branch: ThreadId,
+        thread: ThreadId,
     ) -> Result<crate::sqlite::SessionAnnotations, crate::SessionError> {
         let store = self
             .sqlite_reader()?
             .ok_or_else(|| crate::SessionError::NotStored(session.into()))?;
-        Ok(store.branch_annotations(session, branch)?)
+        Ok(store.thread_annotations(session, thread)?)
     }
 
-    /// Set a normalized branch tag. The caller holds the session's writer
-    /// lock. A missing session or a thread that is not its Main thread is
-    /// refused. The first surviving Main thread's tag is also the session display tag.
+    /// Set a normalized thread tag. The caller holds the session's writer
+    /// lock. A missing session or a thread that is not its user thread is
+    /// refused. The first surviving user thread's tag is also the session display tag.
     /// This does not change activity time.
-    pub fn write_branch_tag(
+    pub fn write_thread_tag(
         &self,
         session: &str,
-        branch: ThreadId,
+        thread: ThreadId,
         tag: Option<&str>,
     ) -> Result<(), crate::SessionError> {
         if !self.in_database(session)? {
             return Err(crate::SessionError::NotStored(session.into()));
         }
-        Ok(self.sqlite_writer()?.set_branch_tag(session, branch, tag)?)
+        Ok(self.sqlite_writer()?.set_thread_tag(session, thread, tag)?)
     }
 
-    /// Set a branch's archive marker under the session's writer lock.
+    /// Set a thread's archive marker under the session's writer lock.
     /// Archiving changes no execution state or session metadata.
-    pub fn write_branch_archived(
+    pub fn write_thread_archived(
         &self,
         session: &str,
-        branch: ThreadId,
+        thread: ThreadId,
         archived: bool,
     ) -> Result<(), crate::SessionError> {
         if !self.in_database(session)? {
@@ -193,6 +198,6 @@ impl crate::ProjectSessions {
         }
         Ok(self
             .sqlite_writer()?
-            .set_branch_archived(session, branch, archived)?)
+            .set_thread_archived(session, thread, archived)?)
     }
 }

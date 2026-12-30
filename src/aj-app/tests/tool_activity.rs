@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_agent::message::{AgentMessage, AgentMessageKind};
-use aj_agent::store::SessionStore;
+use aj_agent::store::AgentStore;
 use aj_agent::tool::ToolDetails;
 use aj_app::chat::{ChatState, ClientView, EntryKind, ToolStatus};
 use aj_app::session::AgentLifecycle;
 use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage,
 };
-use aj_session::{Journal, ProjectSessions, SessionLog};
+use aj_session::{Journal, ProjectSessions, ThreadLog};
 use aj_wire::{DecodedFrame, Frame};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
     let dir = tempfile::TempDir::new().unwrap();
     let persistence = ProjectSessions::new(dir.path().join("sessions"));
-    let log = Arc::new(Mutex::new(SessionLog::create(&persistence).unwrap()));
+    let log = Arc::new(Mutex::new(ThreadLog::create(&persistence).unwrap()));
     let journal = Journal::new(Arc::clone(&log));
     let body = "nested output, not model input\n".repeat(30);
     let details = ToolDetails::Text {
@@ -110,7 +110,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
         raw.contains("body_ref"),
         "fixture must exercise detail hydration"
     );
-    let mut resumed = SessionLog::resume(&persistence, guard.session_id()).unwrap();
+    let mut resumed = ThreadLog::resume(&persistence, guard.session_id()).unwrap();
     drop(guard);
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
     let thread = resumed.all().linearize(&head, AgentId::Main);
@@ -214,7 +214,7 @@ async fn tool_activity_persists_replays_and_stays_out_of_model_context() {
             Default::default(),
         )
         .unwrap();
-    let resumed = SessionLog::resume(&persistence, resumed.session_id()).unwrap();
+    let resumed = ThreadLog::resume(&persistence, resumed.session_id()).unwrap();
     let head = resumed.latest_leaf(AgentId::Main).unwrap();
     let thread = resumed.all().linearize(&head, AgentId::Main);
     let messages = aj_agent::projection::transcript_to_messages(

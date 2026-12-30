@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use aj_agent::events::{AgentId, AgentSettings};
 use aj_agent::message::AgentMessage;
-use aj_agent::store::{SessionStore, SubAgentStart};
+use aj_agent::store::{AgentStore, SubAgentStart};
 use aj_models::types::{AssistantContent, AssistantMessage, Message, ToolCall, UserMessage};
-use aj_session::{Journal, LogEntryKind, LogSnapshot, ProjectSessions, SessionLog};
+use aj_session::{Journal, LogEntryKind, LogSnapshot, ProjectSessions, ThreadLog};
 use tokio::sync::Mutex;
 
 fn user(text: &str) -> LogEntryKind {
@@ -16,7 +16,7 @@ fn user(text: &str) -> LogEntryKind {
 fn context(snapshot: &LogSnapshot) -> serde_json::Value {
     serde_json::to_value(
         snapshot
-            .model_branch(AgentId::Sub(1))
+            .model_history(AgentId::Sub(1))
             .unwrap()
             .agent_messages(),
     )
@@ -24,7 +24,7 @@ fn context(snapshot: &LogSnapshot) -> serde_json::Value {
 }
 
 fn assert_inherited(snapshot: &LogSnapshot, endpoint: &str) {
-    let child = snapshot.agent_branch(AgentId::Sub(1)).unwrap();
+    let child = snapshot.agent_history(AgentId::Sub(1)).unwrap();
     let spawn = child
         .entries()
         .iter()
@@ -52,7 +52,7 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     };
     let source = project("source");
     let target = project("target");
-    let mut initial = SessionLog::create(&source).unwrap();
+    let mut initial = ThreadLog::create(&source).unwrap();
     let fork_at = initial
         .append(AgentId::Main, user("shared request"))
         .unwrap()
@@ -61,16 +61,16 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         .append(AgentId::Main, user("A-only request"))
         .unwrap();
     let session_id = initial.session_id().to_owned();
-    let selected_a = initial.current_branch_id().unwrap();
+    let selected_a = initial.thread_id().unwrap();
     let log = Arc::new(Mutex::new(initial));
     let a = Journal::new(Arc::clone(&log));
     let branch_b = log
         .lock()
         .await
-        .fork_branch(&fork_at, vec![user("B-only retained request")], None)
+        .fork(&fork_at, vec![user("B-only retained request")], None)
         .unwrap();
     let b = Journal::new(Arc::new(Mutex::new(
-        SessionLog::resume_branch(&source, &session_id, branch_b).unwrap(),
+        ThreadLog::open_thread(&source, &session_id, branch_b).unwrap(),
     )));
     let retained = b.lock().await.head().unwrap().clone();
     let response = LogEntryKind::Message {
@@ -93,7 +93,7 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         .await
         .unwrap();
     assert_ne!(b.id(), Some(selected_a));
-    assert_eq!(log.lock().await.current_branch_id(), Some(selected_a));
+    assert_eq!(log.lock().await.thread_id(), Some(selected_a));
     let started = b
         .sub_agent_start(&SubAgentStart {
             child: 1,
@@ -123,14 +123,14 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     b.record(|branch| branch.append(AgentId::Main, user("B later request")))
         .await
         .unwrap();
-    let snapshot = b.lock().await.branch_read(AgentId::Sub(1)).read().unwrap();
+    let snapshot = b.lock().await.read_history(AgentId::Sub(1)).read().unwrap();
     assert_eq!(context(&snapshot), frozen);
     assert_inherited(&snapshot, &endpoint);
     let tail = b
         .record(|branch| Ok(branch.append(AgentId::Sub(1), user("child tail"))?.id))
         .await
         .unwrap();
-    assert_eq!(log.lock().await.current_branch_id(), Some(selected_a));
+    assert_eq!(log.lock().await.thread_id(), Some(selected_a));
     b.record(|branch| {
         branch.append_compaction(
             AgentId::Sub(1),
@@ -145,7 +145,7 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     })
     .await
     .expect("child compaction must validate against bound B, not selected A");
-    let snapshot = b.lock().await.branch_read(AgentId::Sub(1)).read().unwrap();
+    let snapshot = b.lock().await.read_history(AgentId::Sub(1)).read().unwrap();
     let compacted = context(&snapshot);
     let text = compacted.to_string();
     for included in ["child summary", "B-only retained request", "child tail"] {
@@ -158,13 +158,13 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
     ] {
         assert!(!text.contains(excluded), "leaked {excluded}: {text}");
     }
-    assert_eq!(log.lock().await.current_branch_id(), Some(selected_a));
+    assert_eq!(log.lock().await.thread_id(), Some(selected_a));
     let b_head = b.lock().await.head().cloned();
     drop((a, b, log));
 
-    let snapshot = SessionLog::resume_branch(&source, &session_id, branch_b)
+    let snapshot = ThreadLog::open_thread(&source, &session_id, branch_b)
         .unwrap()
-        .branch(AgentId::Sub(1))
+        .history(AgentId::Sub(1))
         .unwrap();
     assert_eq!(context(&snapshot), compacted);
     assert_inherited(&snapshot, &endpoint);
@@ -173,15 +173,15 @@ async fn inherited_child_compacts_on_bound_fork_while_main_remains_selected() {
         .unwrap();
     assert_eq!(target.import_jsonl(&exported).unwrap(), session_id);
     let imported_b = target
-        .branches(&session_id)
+        .thread_summaries(&session_id)
         .unwrap()
         .into_iter()
         .find(|branch| branch.head == b_head)
         .unwrap()
         .id;
-    let snapshot = SessionLog::resume_branch(&target, &session_id, imported_b)
+    let snapshot = ThreadLog::open_thread(&target, &session_id, imported_b)
         .unwrap()
-        .branch(AgentId::Sub(1))
+        .history(AgentId::Sub(1))
         .unwrap();
     assert_eq!(context(&snapshot), compacted);
     assert_inherited(&snapshot, &endpoint);

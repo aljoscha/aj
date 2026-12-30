@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::{Command, CommandOutcome, HostSetup, Request, SessionHost};
+use crate::host::{Command, CommandOutcome, Host, HostSetup, Request};
 use crate::session_setup::RunConfigDefaults;
 use crate::settings::ConfigLayers;
 use crate::test_support::{finalized_text_message, scripted_run_config};
@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> SessionHost {
-    SessionHost::new(HostSetup {
+fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> Host {
+    Host::new(HostSetup {
         config: Arc::new(Mutex::new(aj_conf::Config::default())),
         layers: Arc::new(Mutex::new(ConfigLayers {
             user: aj_conf::Config::default(),
@@ -40,11 +40,11 @@ fn host(dir: &tempfile::TempDir, responses: Vec<AssistantMessage>) -> SessionHos
 fn the_driver_counts_what_the_log_sums() {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{ToolResultMessage, Usage, UserMessage};
-    use aj_session::SessionLog;
+    use aj_session::ThreadLog;
 
     let dir = tempfile::TempDir::new().unwrap();
     let sessions = aj_session::ProjectSessions::new(dir.path().join("sessions"));
-    let mut log = SessionLog::create(&sessions).unwrap();
+    let mut log = ThreadLog::create(&sessions).unwrap();
     let goal = |id: &str, status| GoalRecord {
         id: id.into(),
         objective: "work".into(),

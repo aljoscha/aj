@@ -1,4 +1,4 @@
-//! The HTTP transport over a [`SessionHost`].
+//! The HTTP transport over a [`Host`].
 //!
 //! Commands are JSON POSTs, reads are GETs, and effects arrive on one SSE
 //! stream per connection. The server owns no protocol state of its own: it
@@ -18,8 +18,8 @@ use std::time::Duration;
 use aj_agent::events::AgentId;
 use aj_agent::tool::TaskId;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, ListFrames,
-    QueueOp, SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, Host, HostError, ListFrames,
+    QueueOp, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::thinking_display_from_name;
 use aj_conf::ConfigVerbosity;
@@ -28,7 +28,7 @@ use aj_session::{ThreadId, normalize_tag};
 use aj_wire::{
     AccountRequest, ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest,
     EmptyRequest, EnvRequest, ErrorResponse, Frame, KillAgentRequest, PromptRequest,
-    QueueOperation, QueueOutcome, QueueRequest, RequestBody, SessionCreated, SessionSettings,
+    QueueOperation, QueueOutcome, QueueRequest, RequestBody, SessionCreated, SettingsOverrides,
     SettingsRequest, SteerRequest, TagRequest, decode_request,
 };
 use axum::body::Bytes;
@@ -89,7 +89,7 @@ pub(crate) enum ServerError {
 }
 
 struct ServerState {
-    host: SessionHost,
+    host: Host,
     gate: IdentityGate,
     /// How long a stream may be idle before a heartbeat frame. Carried here
     /// rather than read from [`HEARTBEAT`] at the write site so a test can
@@ -112,7 +112,7 @@ impl RemoteServer {
     /// unauthenticated. Returning means the listener is accepting, so a
     /// caller may dial [`Self::url`] immediately.
     pub(crate) async fn bind(
-        host: SessionHost,
+        host: Host,
         addr: SocketAddr,
         gate: IdentityGate,
     ) -> Result<Self, ServerError> {
@@ -122,7 +122,7 @@ impl RemoteServer {
     /// [`Self::bind`] with the heartbeat interval named, so a test can watch
     /// an idle stream without a thirty-second wait.
     pub(crate) async fn bind_with(
-        host: SessionHost,
+        host: Host,
         addr: SocketAddr,
         gate: IdentityGate,
         heartbeat: Duration,
@@ -701,18 +701,14 @@ impl<S: Send + Sync> FromRequestParts<S> for CommandTarget {
 }
 
 impl CommandTarget {
-    fn checked_thread(&self, host: &SessionHost) -> Result<ThreadId, ApiError> {
+    fn checked_thread(&self, host: &Host) -> Result<ThreadId, ApiError> {
         let thread = self
             .thread
             .ok_or_else(|| ApiError::invalid("missing thread"))?;
         Ok(host.checked_thread(&self.id, thread)?)
     }
 
-    async fn command(
-        &self,
-        host: &SessionHost,
-        command: Command,
-    ) -> Result<CommandOutcome, HostError> {
+    async fn command(&self, host: &Host, command: Command) -> Result<CommandOutcome, HostError> {
         match self.thread {
             Some(thread) => {
                 host.thread_command(host.checked_thread(&self.id, thread)?, command)
@@ -1169,10 +1165,7 @@ fn frame_stream(
 /// Exactly one axis per request: the host applies, logs and publishes one
 /// change at a time, and a body naming two would leave a client guessing
 /// which one a refusal referred to.
-fn settings_change(
-    host: &SessionHost,
-    request: SettingsRequest,
-) -> Result<SettingsChange, ApiError> {
+fn settings_change(host: &Host, request: SettingsRequest) -> Result<SettingsChange, ApiError> {
     let SettingsRequest {
         agent,
         change,
@@ -1180,7 +1173,7 @@ fn settings_change(
         ..
     } = request;
     let oracle = change.oracle();
-    let is_oracle = oracle != SessionSettings::default();
+    let is_oracle = oracle != SettingsOverrides::default();
     let named = [&change.model, &change.oracle_model]
         .into_iter()
         .filter(|v| v.is_some())
@@ -1205,7 +1198,7 @@ fn settings_change(
         return Err(ApiError::invalid("Oracle settings belong to the session"));
     }
     let account = change.account.clone();
-    let SessionSettings {
+    let SettingsOverrides {
         model,
         thinking,
         thinking_display,
@@ -1549,7 +1542,7 @@ mod oracle_settings_tests {
                 SettingsRequest {
                     persist: Default::default(),
                     agent: None,
-                    change: SessionSettings {
+                    change: SettingsOverrides {
                         oracle_thinking: Some(level.into()),
                         ..Default::default()
                     },
@@ -1561,16 +1554,16 @@ mod oracle_settings_tests {
             );
         }
         for change in [
-            SessionSettings {
+            SettingsOverrides {
                 oracle_thinking: Some("high".into()),
                 thinking: Some("off".into()),
                 ..Default::default()
             },
-            SessionSettings {
+            SettingsOverrides {
                 oracle_thinking: Some("default".into()),
                 ..Default::default()
             },
-            SessionSettings {
+            SettingsOverrides {
                 speed: Some("invalid mode".into()),
                 ..Default::default()
             },
@@ -1593,7 +1586,7 @@ mod oracle_settings_tests {
                 SettingsRequest {
                     persist: Default::default(),
                     agent: Some(AgentId::Sub(0)),
-                    change: SessionSettings {
+                    change: SettingsOverrides {
                         oracle_thinking: Some("off".into()),
                         ..Default::default()
                     }

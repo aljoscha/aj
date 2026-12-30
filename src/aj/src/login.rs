@@ -325,7 +325,7 @@ impl LoginDialog {
     }
 
     /// Whether forwarding `key` to `TextField` reaches its final text-insert
-    /// branch rather than one of its fixed editing commands.
+    /// thread rather than one of its fixed editing commands.
     fn field_key_inserts_text(key: &Key) -> bool {
         key.text.is_some()
             && !key.matches(Key::BACKSPACE, Modifiers::empty())

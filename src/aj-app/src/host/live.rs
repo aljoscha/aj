@@ -1,4 +1,4 @@
-//! One live session: the composed [`SessionCore`], the state the host
+//! One live session: the composed [`ThreadCore`], the state the host
 //! publishes about it, and the channel its driver takes requests on.
 //!
 //! **Lock ordering.** The session log's async mutex is the outer
@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::host::fanout::Fanout;
 use crate::host::{Command, CommandOutcome, HostError};
-use crate::session::SessionCore;
+use crate::session::ThreadCore;
 use crate::session_setup::RunConfigSnapshot;
 
 /// What a session's driver accepts. Every mutation goes through here, so
@@ -130,7 +130,7 @@ pub(crate) struct ThreadStatus {
     pub(crate) goal: Option<aj_agent::goal::Goal>,
     pub(crate) last_activity: DateTime<Utc>,
     /// The latest owned entry timestamp, stable across live and cold reads.
-    pub(crate) branch_activity: DateTime<Utc>,
+    pub(crate) thread_activity: DateTime<Utc>,
     /// The session's label, read from the store when the session
     /// was materialized and kept current by the tag command.
     ///
@@ -190,7 +190,7 @@ pub(crate) fn settings_of(
 pub(crate) struct ThreadRuntime {
     pub(super) project: std::sync::Arc<super::ProjectContext>,
     pub(super) other_project: bool,
-    pub(crate) core: SessionCore,
+    pub(crate) core: ThreadCore,
     status: StdMutex<ThreadStatus>,
     requests: UnboundedSender<Request>,
     /// Set before shutdown is queued, so work becoming ready behind an
@@ -200,7 +200,7 @@ pub(crate) struct ThreadRuntime {
 
 impl ThreadRuntime {
     pub(crate) fn new(
-        core: SessionCore,
+        core: ThreadCore,
         status: ThreadStatus,
         requests: UnboundedSender<Request>,
         project: std::sync::Arc<super::ProjectContext>,
@@ -352,7 +352,7 @@ impl ThreadRuntime {
     /// What waits for `agent` in the session's store: pending input and
     /// undelivered task notifications.
     pub(crate) fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
-        aj_agent::store::SessionStore::waiting(&self.core.journal, agent)
+        aj_agent::store::AgentStore::waiting(&self.core.journal, agent)
     }
 }
 

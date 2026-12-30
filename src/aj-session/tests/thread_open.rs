@@ -1,6 +1,6 @@
 use aj_agent::{events::AgentId, message::AgentMessage};
 use aj_models::types::{Message, UserMessage};
-use aj_session::{LogEntryKind, ProjectSessions, SessionLock, SessionLog, TurnState};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog, TurnState, WriterLock};
 
 const ID: &str = "2000-01-01-00-00-00-001";
 
@@ -9,7 +9,7 @@ fn legacy_subagent_root_does_not_steal_mains_name() {
     let root = tempfile::tempdir().unwrap();
     let source = ProjectSessions::new(root.path().join("source"));
     let target = ProjectSessions::new(root.path().join("target"));
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     for text in ["legacy child", "original Main"] {
         log.append(
             AgentId::Main,
@@ -42,14 +42,14 @@ fn legacy_subagent_root_does_not_steal_mains_name() {
     let bytes: String = records.iter().map(|record| format!("{record}\n")).collect();
     std::fs::write(&file, bytes).unwrap();
     target.import_jsonl(&file).unwrap();
-    let main = target.branches(&id).unwrap()[0].id;
+    let main = target.thread_summaries(&id).unwrap()[0].id;
     assert_eq!(
-        target.read_branch_tag(&id, main).unwrap().as_deref(),
+        target.read_thread_tag(&id, main).unwrap().as_deref(),
         Some("visible")
     );
     assert_eq!(target.read_tag(&id).unwrap().as_deref(), Some("visible"));
     target
-        .write_branch_tag(&id, main, Some("renamed Main"))
+        .write_thread_tag(&id, main, Some("renamed Main"))
         .unwrap();
     assert_eq!(
         target.read_tag(&id).unwrap().as_deref(),
@@ -57,7 +57,7 @@ fn legacy_subagent_root_does_not_steal_mains_name() {
     );
     target.write_tag(&id, Some("Main projection")).unwrap();
     assert_eq!(
-        target.read_branch_tag(&id, main).unwrap().as_deref(),
+        target.read_thread_tag(&id, main).unwrap().as_deref(),
         Some("Main projection")
     );
     let exported = target
@@ -88,7 +88,7 @@ fn old_export_names_follow_visible_session_tag_precedence() {
         });
         std::fs::write(&source, format!("{header}\n")).unwrap();
         let id = store.import_jsonl(&source).unwrap();
-        let branches = store.branches(&id).unwrap();
+        let branches = store.thread_summaries(&id).unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].tag.as_deref(), expected);
         assert_eq!(store.read_tag(&id).unwrap().as_deref(), expected);
@@ -122,14 +122,14 @@ fn resolving_a_legacy_file_requires_explicit_migration() {
     });
     std::fs::write(meta.join(format!("{id}.tag")), "stored name\n").unwrap();
     {
-        let _lock = SessionLock::try_acquire(&store, &id, "test")
+        let _lock = WriterLock::try_acquire(&store, &id, "test")
             .unwrap()
             .unwrap();
         assert!(store.user_threads(&id).unwrap().is_none());
         assert!(!store.in_database(&id).unwrap());
     }
     store.migrate_jsonl(&id).unwrap();
-    let _lock = SessionLock::try_acquire(&store, &id, "test")
+    let _lock = WriterLock::try_acquire(&store, &id, "test")
         .unwrap()
         .unwrap();
     assert!(!store.user_threads(&id).unwrap().unwrap().is_empty());
@@ -140,7 +140,7 @@ fn resolving_a_legacy_file_requires_explicit_migration() {
 fn resolving_stored_target_does_not_settle_its_open_turn() {
     let root = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(root.path().join("sessions"));
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     log.append(
         AgentId::Main,
         LogEntryKind::Message {
@@ -151,12 +151,12 @@ fn resolving_stored_target_does_not_settle_its_open_turn() {
     let id = log.session_id().to_owned();
     log.set_turn(AgentId::Main, TurnState::Working).unwrap();
     let before = serde_json::to_value(store.read_entries(&id).unwrap()).unwrap();
-    assert!(store.branches(&id).unwrap()[0].has_open_turn);
-    let _lock = SessionLock::try_acquire(&store, &id, "test")
+    assert!(store.thread_summaries(&id).unwrap()[0].has_open_turn);
+    let _lock = WriterLock::try_acquire(&store, &id, "test")
         .unwrap()
         .unwrap();
     assert!(!store.user_threads(&id).unwrap().unwrap().is_empty());
-    assert!(store.branches(&id).unwrap()[0].has_open_turn);
+    assert!(store.thread_summaries(&id).unwrap()[0].has_open_turn);
     assert_eq!(
         serde_json::to_value(store.read_entries(&id).unwrap()).unwrap(),
         before

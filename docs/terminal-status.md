@@ -12,8 +12,8 @@ the root. Results take priority over running work at that limit.
 
 - `working`: an agent, compaction, or background task is running. The focused
   thread also counts an active goal continuing between turns.
-- `done`: Main finished successfully and the result is unseen.
-- `error`: Main failed and the result is unseen. A tool failure alone does
+- `done`: the main agent finished successfully and the result is unseen.
+- `error`: the main agent failed and the result is unseen. A tool failure alone does
   not count.
 
 Idle threads need no record. Cancellation and explicit yield are idle unless

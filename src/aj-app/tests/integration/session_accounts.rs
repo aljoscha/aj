@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId};
 use aj_app::host::{
-    AttachRequest, Attachment, Command, HostSetup, SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, Host, HostSetup, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::{ConfigLayers, PersistAction};
@@ -24,7 +24,7 @@ use aj_models::types::{
     SimpleStreamOptions, StopReason, StreamOptions, ToolCall, UserContent,
 };
 use aj_session::ProjectSessions;
-use aj_wire::{AccountSelection, Frame, SessionSettings};
+use aj_wire::{AccountSelection, Frame, SettingsOverrides};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
@@ -155,8 +155,8 @@ impl Store {
         }
     }
 
-    fn host(&self) -> SessionHost {
-        SessionHost::new(HostSetup {
+    fn host(&self) -> Host {
+        Host::new(HostSetup {
             config: Arc::new(Mutex::new(Config {
                 spill_dir: Some(self.dir.path().join("spill").to_string_lossy().into_owned()),
                 compact_keep_recent: 1,
@@ -226,7 +226,7 @@ async fn frames_until(stream: &mut Attachment, done: impl Fn(&Frame) -> bool) ->
     .await
 }
 
-async fn attach(host: &SessionHost, session: &str) -> Attachment {
+async fn attach(host: &Host, session: &str) -> Attachment {
     let mut stream = bounded(host.attach(&[AttachRequest {
         thread: None,
         session: session.into(),
@@ -238,13 +238,13 @@ async fn attach(host: &SessionHost, session: &str) -> Attachment {
     stream
 }
 
-async fn command(host: &SessionHost, session: &str, command: Command) {
+async fn command(host: &Host, session: &str, command: Command) {
     bounded(host.command(session, command))
         .await
         .expect("command accepted");
 }
 
-async fn select(host: &SessionHost, session: &str, account: Option<&str>) {
+async fn select(host: &Host, session: &str, account: Option<&str>) {
     command(
         host,
         session,
@@ -286,7 +286,7 @@ async fn finish_turn(stream: &mut Attachment, agent: AgentId) -> Vec<Frame> {
     frames
 }
 
-async fn turn(host: &SessionHost, session: &str, agent: AgentId) -> Vec<Frame> {
+async fn turn(host: &Host, session: &str, agent: AgentId) -> Vec<Frame> {
     let mut stream = attach(host, session).await;
     command(host, session, prompt(agent)).await;
     finish_turn(&mut stream, agent).await
@@ -338,7 +338,7 @@ fn assert_credential(message: &AssistantMessage, label: &str, token: &str) {
     assert_eq!(text, token);
 }
 
-async fn assert_turn(host: &SessionHost, session: &str, label: &str, token: &str) {
+async fn assert_turn(host: &Host, session: &str, label: &str, token: &str) {
     let frames = turn(host, session, AgentId::Main).await;
     let replies = messages(&frames, AgentId::Main);
     assert_eq!(replies.len(), 1, "one credential-resolving inference");
@@ -518,11 +518,11 @@ async fn creator_account_is_applied_before_the_optional_first_prompt() {
     let host = store.host();
     let (ready, release) = store.provider.hold_next();
     let session = bounded(host.create_with(
-        Some(SessionSettings {
+        Some(SettingsOverrides {
             account: Some(AccountSelection {
                 name: Some(String::new()),
             }),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         }),
         Some(vec![UserContent::text("start immediately")]),
         None,

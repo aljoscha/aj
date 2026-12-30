@@ -55,7 +55,7 @@ use vaxis::vxfw::{
 const PATH_DELIMITERS: &[char] = &[' ', '\t', '"', '\'', '='];
 
 /// Cap on the number of entries returned from the single-directory
-/// `read_dir` walk used by the direct-path-completion branch.
+/// `read_dir` walk used by the direct-path-completion thread.
 const DIRECT_PATH_ENTRY_CAP: usize = 500;
 
 /// The default provider: dispatches between fuzzy `@` file search and

@@ -6,7 +6,7 @@
 //! and returns a plan; there is no provider, no async, and no I/O. The
 //! host (`aj`) calls [`prepare_compaction`] to compute a
 //! [`CompactionPlan`], generates the summary against its model, and
-//! records the result with `SessionLog::append_compaction`.
+//! records the result with `ThreadLog::append_compaction`.
 
 use std::collections::BTreeSet;
 
@@ -214,7 +214,7 @@ fn usage_anchor_is_stale(entries: &[LogEntry]) -> bool {
     false
 }
 
-/// Estimate context occupancy for a branch, honoring
+/// Estimate context occupancy for a thread, honoring
 /// compaction.
 ///
 /// Like [`estimate_context_tokens`] but compaction-aware. When a
@@ -228,7 +228,7 @@ fn usage_anchor_is_stale(entries: &[LogEntry]) -> bool {
 /// Both compaction `tokens_before` / `tokens_after` and the resumed
 /// footer occupancy go through here, so the reported numbers match what
 /// the next request will actually send.
-pub fn estimate_branch_context(
+pub fn estimate_history_context(
     branch: &ThreadHistory,
     present: NotificationPresenter,
 ) -> ContextEstimate {
@@ -243,12 +243,12 @@ pub fn estimate_branch_context(
     }
 }
 
-/// Estimate what the model context of `branch` holds once the compaction
+/// Estimate what the model context of `thread` holds once the compaction
 /// `plan` describes is stored with `summary`: the number its entry
-/// carries as `tokens_after`. `branch` is the one `plan` was made from.
+/// carries as `tokens_after`. `thread` is the one `plan` was made from.
 ///
 /// No response follows a new checkpoint, so this is the heuristic size of
-/// the projection, as [`estimate_branch_context`] reports for the branch
+/// the projection, as [`estimate_history_context`] reports for the thread
 /// once the checkpoint is its last entry.
 pub fn estimate_compacted_context(
     branch: &ThreadHistory,
@@ -658,7 +658,7 @@ pub fn prepare_compaction(
     };
 
     // `tokens_before` is the current (compaction-aware) occupancy.
-    let tokens_before = estimate_branch_context(branch, present).tokens;
+    let tokens_before = estimate_history_context(branch, present).tokens;
 
     let (reserved_users, user_tokens) = reserve_user_messages(entries, keep_recent_tokens / 2);
     let cut = find_tail_cut(
@@ -830,7 +830,7 @@ mod tests {
         Message::ToolResult(ToolResultMessage::text(id, name, body, false))
     }
 
-    /// A two-turn branch: a large first turn, then a tool-using
+    /// A two-turn thread: a large first turn, then a tool-using
     /// second turn (user, tool_call, tool_result, assistant).
     fn sample_entries() -> Vec<LogEntry> {
         vec![
@@ -885,7 +885,7 @@ mod tests {
             compaction_entry("4", "2", "SUMMARY"),
         ];
         let conv = ThreadHistory::from_entries("t".to_string(), entries);
-        let est = estimate_branch_context(&conv, TaskNotification::as_stored);
+        let est = estimate_history_context(&conv, TaskNotification::as_stored);
         assert_eq!(est.last_usage_index, None);
         assert!(
             est.tokens < 1_000,
@@ -906,7 +906,7 @@ mod tests {
             msg_entry("4", assistant_with_usage("new reply", 5_000)),
         ];
         let conv = ThreadHistory::from_entries("t".to_string(), entries);
-        let est = estimate_branch_context(&conv, TaskNotification::as_stored);
+        let est = estimate_history_context(&conv, TaskNotification::as_stored);
         assert!(est.last_usage_index.is_some());
         assert!(
             (5_000..6_000).contains(&est.tokens),
@@ -1153,8 +1153,8 @@ mod tests {
         let without =
             ThreadHistory::from_entries("t".to_string(), vec![msg_entry("0", user("hi"))]);
         assert!(
-            estimate_branch_context(&with_notice, TaskNotification::as_stored).tokens
-                > estimate_branch_context(&without, TaskNotification::as_stored).tokens,
+            estimate_history_context(&with_notice, TaskNotification::as_stored).tokens
+                > estimate_history_context(&without, TaskNotification::as_stored).tokens,
             "the notice must contribute to occupancy"
         );
     }
@@ -1182,8 +1182,8 @@ mod tests {
         assert!(projected.contains("presented notice"));
         assert!(!projected.contains("stored notice"));
         assert!(
-            estimate_branch_context(&branch, short).tokens
-                < estimate_branch_context(&branch, TaskNotification::as_stored).tokens
+            estimate_history_context(&branch, short).tokens
+                < estimate_history_context(&branch, TaskNotification::as_stored).tokens
         );
         assert_ne!(
             find_cut_point(branch.entries(), 0, 100, short)
@@ -1200,7 +1200,7 @@ mod tests {
         assert!(!summary_input.contains("stored notice"));
         assert_eq!(
             plan.tokens_before,
-            estimate_branch_context(&branch, short).tokens
+            estimate_history_context(&branch, short).tokens
         );
 
         // A separate cut leaves a notification in the retained tail.

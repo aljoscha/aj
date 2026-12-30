@@ -48,7 +48,7 @@ async fn host_with_handles(
     };
     assert!(!setup.auth.has_auth(&unavailable.provider).await.unwrap());
     setup.catalog = Arc::new(vec![model, second, unavailable]);
-    let host = aj_app::host::SessionHost::new(setup).unwrap();
+    let host = aj_app::host::Host::new(setup).unwrap();
     let server = crate::remote::RemoteServer::bind(
         host.clone(),
         "127.0.0.1:0".parse().unwrap(),
@@ -258,8 +258,8 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
         // Branch-draft ownership is a UI rule, independent of transport.
         if mode == "local" {
             for disposition in ["stage", "rearm", "switch"] {
-                let anchor = Rc::clone(&shell.borrow().view().branch_anchor);
-                arm_branch(&anchor, "opening-thread".into());
+                let anchor = Rc::clone(&shell.borrow().view().fork_draft);
+                arm_fork(&anchor, "opening-thread".into());
                 let fetch = open(&world, &shell, CommandAction::OpenModelSelector);
                 fill_host_selector(fetch).await;
                 focus_overlay(&mut app, &root);
@@ -268,7 +268,7 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
                 let edits = shell.borrow().take_activity();
                 assert_eq!(edits.len(), 1);
                 if disposition == "rearm" {
-                    arm_branch(&anchor, "different-thread".into());
+                    arm_fork(&anchor, "different-thread".into());
                 }
                 if disposition == "switch" {
                     focus(&mut world, &shell, &mut app, &other).await;
@@ -542,7 +542,7 @@ async fn custom_models_are_selectable_through_local_and_remote_controls() {
         ..anonymous.clone()
     };
     setup.catalog = Arc::new(vec![anonymous, unavailable, environment]);
-    let host = aj_app::host::SessionHost::new(setup).unwrap();
+    let host = aj_app::host::Host::new(setup).unwrap();
     let session = host.create().await.unwrap();
     let server = crate::remote::RemoteServer::bind(
         host.clone(),

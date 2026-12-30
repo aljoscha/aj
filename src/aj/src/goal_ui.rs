@@ -28,7 +28,7 @@ pub(crate) fn open_goal(
     handles: OverlayHandles,
     control: Control,
     target: (String, Option<ThreadId>),
-    draft: Option<crate::branch::ThreadDraft>,
+    draft: Option<crate::fork::ThreadDraft>,
     chat: Rc<RefCell<ChatState>>,
     redraw: UnboundedSender<()>,
     entry: bool,

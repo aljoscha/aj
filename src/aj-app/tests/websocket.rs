@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aj_agent::events::AgentId;
-use aj_app::host::{AttachRequest, Attachment, Command, HostSetup, SessionHost};
+use aj_app::host::{AttachRequest, Attachment, Command, Host, HostSetup};
 use aj_app::session_setup::RunConfigDefaults;
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{harness_config, snapshot, stored_messages};
@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 
-async fn host(dir: &TempDir, listener: &TcpListener) -> SessionHost {
+async fn host(dir: &TempDir, listener: &TcpListener) -> Host {
     let mut info = ModelRegistry::load(None)
         .get("openai", "gpt-6.2-sol")
         .unwrap()
@@ -41,7 +41,7 @@ async fn host(dir: &TempDir, listener: &TcpListener) -> SessionHost {
     let mut config = harness_config(dir);
     config.code_mode = false;
     config.auto_compact = false;
-    SessionHost::new(HostSetup {
+    Host::new(HostSetup {
         config: Arc::new(Mutex::new(config)),
         layers: Arc::new(Mutex::new(ConfigLayers {
             user: Default::default(),

@@ -8,7 +8,7 @@
 //! - the routes: the handshake, the reads, the mutations, and the status
 //!   vocabulary,
 //! - reducer equivalence: one client attached in process as the oracle and
-//!   one through HTTP, folded with the same [`SessionClient`] and compared on
+//!   one through HTTP, folded with the same [`ThreadClient`] and compared on
 //!   [`CanonicalState`], including the fault-injection variant that cuts the
 //!   stream and re-attaches with a cursor. The no-fault comparisons use the
 //!   full canonical form, the seeded cut sweep uses its convergent tier,
@@ -30,8 +30,8 @@ use std::time::Duration;
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_app::chat::{ChatState, SubAgentStatus};
 use aj_app::cli::args::Args;
-use aj_app::client::SessionClient;
-use aj_app::host::{AttachRequest, Attachment, Command, CommandOutcome, HostSetup, SessionHost};
+use aj_app::client::ThreadClient;
+use aj_app::host::{AttachRequest, Attachment, Command, CommandOutcome, Host, HostSetup};
 use aj_app::session_setup::RunConfigSnapshot;
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{
@@ -54,7 +54,7 @@ use aj_session::{ProjectSessions, ThreadId};
 use aj_wire::{
     ArchiveRequest, CancelRequest, CompactRequest, CreateSessionRequest, Cursor, DecodedFrame,
     ErrorResponse, Frame, ModelSelection, PROTOCOL_VERSION, PromptInput, PromptRequest,
-    QueueOperation, QueueRequest, SessionSettings, SessionSummary, SettingsRequest, SteerRequest,
+    QueueOperation, QueueRequest, SessionSummary, SettingsOverrides, SettingsRequest, SteerRequest,
     TagRequest,
 };
 use async_trait::async_trait;
@@ -571,7 +571,7 @@ pub(crate) fn scripted_host(
     provider: Arc<dyn Provider>,
     handles: HostHandles,
     name: Option<&str>,
-) -> SessionHost {
+) -> Host {
     scripted_host_with_run_config(dir, snapshot(provider), handles, name)
 }
 
@@ -581,9 +581,8 @@ fn scripted_host_with_run_config(
     run_config: RunConfigSnapshot,
     handles: HostHandles,
     name: Option<&str>,
-) -> SessionHost {
-    SessionHost::new(host_setup(dir, run_config, handles, name))
-        .expect("a host over the temp store")
+) -> Host {
+    Host::new(host_setup(dir, run_config, handles, name)).expect("a host over the temp store")
 }
 
 pub(crate) fn host_setup(
@@ -825,7 +824,7 @@ async fn terminal_status_does_not_announce_completion_during_attach() {
     // Complete Main before draining the block, forcing its post-CaughtUp repair.
     bash.release().await;
     finish_status_turn(&mut observer).await;
-    let mut client = SessionClient::for_thread(aj_wire::ThreadAddress { session, thread });
+    let mut client = ThreadClient::for_thread(aj_wire::ThreadAddress { session, thread });
     let mut chat = ChatState::new(settings());
     let _ = client.apply(&mut chat, opening);
     let mut caught_up = false;
@@ -1125,7 +1124,7 @@ struct Fixture {
     /// Declared first, so it runs while the store is still there.
     _tasks: aj_app::test_support::RecordedTasks,
     _dir: TempDir,
-    host: SessionHost,
+    host: Host,
     server: RemoteServer,
     client: RemoteClient,
     /// The config the host's sessions read, and the layers a persisting
@@ -1183,7 +1182,7 @@ impl Fixture {
     /// A second host and server over the *same* session store, for the
     /// single-writer conflict. It shares nothing else: its own config, its own
     /// catalog, its own port.
-    async fn rival(&self) -> (SessionHost, RemoteServer, RemoteClient) {
+    async fn rival(&self) -> (Host, RemoteServer, RemoteClient) {
         let host = scripted_host(
             &self._dir,
             scripted(Vec::new(), 0, Duration::ZERO),
@@ -1230,7 +1229,7 @@ impl Fixture {
     }
 
     /// Apply one settings change over the wire.
-    async fn settings(&self, session: &str, change: SessionSettings) -> Result<(), RemoteError> {
+    async fn settings(&self, session: &str, change: SettingsOverrides) -> Result<(), RemoteError> {
         self.client
             .command(
                 session,
@@ -1280,7 +1279,7 @@ impl Fixture {
 /// reads, which is what lets one fold run against either transport and be
 /// compared against the other.
 enum Transport {
-    Local(SessionHost),
+    Local(Host),
     Remote(RemoteClient),
 }
 
@@ -1348,7 +1347,7 @@ impl Source {
 struct Attached {
     transport: Transport,
     source: Source,
-    client: SessionClient,
+    client: ThreadClient,
     chat: ChatState,
     /// The highest durable position this client has been handed, which is what
     /// [`Self::settle`] compares against the host's own published mark.
@@ -1356,7 +1355,7 @@ struct Attached {
     /// Counted here rather than read off the fold, because the fold's cursor
     /// deliberately lags what it applied by one durable frame: an entry's
     /// trailing untagged events may still be in flight, so the client claims
-    /// only the entry before it (see `SessionClient::cursor`). That lag is
+    /// only the entry before it (see `ThreadClient::cursor`). That lag is
     /// right for the offer a re-attach makes and wrong for the question this
     /// asks, which is whether everything the host published has arrived.
     delivered: Option<u64>,
@@ -1365,20 +1364,20 @@ struct Attached {
 impl Attached {
     /// Attach with no cursor and apply the whole block.
     async fn attach(transport: Transport, session: &str) -> Self {
-        Self::attach_branch(transport, session, None).await
+        Self::attach_fork(transport, session, None).await
     }
 
-    async fn attach_branch(transport: Transport, session: &str, thread: Option<ThreadId>) -> Self {
+    async fn attach_fork(transport: Transport, session: &str, thread: Option<ThreadId>) -> Self {
         let thread = match &transport {
             Transport::Local(host) => host.open_target(session, thread).await.unwrap(),
             Transport::Remote(client) => client.open_target(session, thread).await.unwrap(),
         };
         let client = match thread {
-            Some(thread) => SessionClient::for_thread(aj_wire::ThreadAddress {
+            Some(thread) => ThreadClient::for_thread(aj_wire::ThreadAddress {
                 session: session.to_owned(),
                 thread,
             }),
-            None => SessionClient::new(session.to_owned()),
+            None => ThreadClient::new(session.to_owned()),
         };
         let source = transport.attach(session, thread, None).await;
         let mut this = Self {
@@ -1821,14 +1820,14 @@ async fn creation_applies_settings_and_runs_a_first_prompt() {
     let session = fixture
         .client
         .create_session(CreateSessionRequest {
-            settings: Some(SessionSettings {
+            settings: Some(SettingsOverrides {
                 model: Some(ModelSelection {
                     api: "scripted".to_string(),
                     url: None,
                     name: "scripted".to_string(),
                 }),
                 speed: Some("fast".to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             prompt: Some(PromptInput::Text {
                 text: "say hello".to_string(),
@@ -2012,9 +2011,9 @@ async fn control_create_defaults_unstated_thinking_against_the_selected_model() 
         ("no creator settings", None, "default"),
         (
             "only an unrelated creator setting",
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 speed: Some("fast".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             "fast",
         ),
@@ -2124,8 +2123,8 @@ async fn control_never_drops_env_from_a_remote_create() {
     }
     fixture.host.shutdown().await;
     let persistence = ProjectSessions::new(fixture._dir.path().join("sessions"));
-    let log = aj_session::SessionLog::resume(&persistence, &remote)
-        .expect("persisted log after the turn");
+    let log =
+        aj_session::ThreadLog::resume(&persistence, &remote).expect("persisted log after the turn");
     assert_eq!(log.all().session_env(), Some(&env));
     fixture.shutdown().await;
 }
@@ -2182,13 +2181,13 @@ async fn a_model_change_resolves_against_the_host_catalog() {
     fixture
         .settings(
             &session,
-            SessionSettings {
+            SettingsOverrides {
                 model: Some(ModelSelection {
                     api: "openai".to_string(),
                     url: None,
                     name: "gpt-catalog".to_string(),
                 }),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         )
         .await
@@ -3106,9 +3105,9 @@ async fn an_unknown_session_answers_404_on_every_route() {
         RemoteCommand::Settings(SettingsRequest {
             persist: Default::default(),
             agent: None,
-            change: SessionSettings {
+            change: SettingsOverrides {
                 thinking: Some("off".to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         }),
         RemoteCommand::KillTask(1),
@@ -3251,38 +3250,38 @@ async fn a_malformed_settings_body_answers_400() {
 
     let bodies = [
         // No axis at all.
-        SessionSettings::default(),
+        SettingsOverrides::default(),
         // Two axes: the host applies, logs and publishes one at a time.
-        SessionSettings {
+        SettingsOverrides {
             thinking: Some("off".to_string()),
             speed: Some("fast".to_string()),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
         // Names outside the vocabulary, one axis at a time.
-        SessionSettings {
+        SettingsOverrides {
             thinking: Some("ludicrous".to_string()),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             speed: Some("warp!".to_string()),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             thinking_display: Some("interpretive-dance".to_string()),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             verbosity: Some("shouty".to_string()),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
         // An incomplete model triple is malformed rather than unservable.
-        SessionSettings {
+        SettingsOverrides {
             model: Some(ModelSelection {
                 api: String::new(),
                 url: None,
                 name: "gpt-catalog".to_string(),
             }),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         },
     ];
     for change in bodies {
@@ -3415,8 +3414,8 @@ async fn a_fork_before_an_entry_resolves_over_http() {
         .unwrap();
     let history = {
         let log = handles.journal.lock().await;
-        log.branch()
-            .branch(AgentId::Main)
+        log.log()
+            .history(AgentId::Main)
             .unwrap()
             .entries_in_order()
             .iter()
@@ -3559,13 +3558,13 @@ async fn a_model_the_host_does_not_have_answers_409() {
     let err = fixture
         .settings(
             &session,
-            SessionSettings {
+            SettingsOverrides {
                 model: Some(ModelSelection {
                     api: "anthropic".to_string(),
                     url: None,
                     name: "claude-not-in-this-catalog".to_string(),
                 }),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         )
         .await
@@ -3602,9 +3601,9 @@ async fn a_remote_settings_change_without_persistence_is_session_only() {
     fixture
         .settings(
             &session,
-            SessionSettings {
+            SettingsOverrides {
                 thinking: Some("high".to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         )
         .await
@@ -3639,9 +3638,9 @@ async fn a_draft_s_settings_change_is_confirmed_in_the_answer_over_the_wire() {
         RemoteCommand::Settings(SettingsRequest {
             persist: Default::default(),
             agent: None,
-            change: SessionSettings {
+            change: SettingsOverrides {
                 thinking: Some(level.to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         })
     };
@@ -4692,9 +4691,9 @@ async fn probe_every_route(
         RemoteCommand::Settings(SettingsRequest {
             persist: Default::default(),
             agent: None,
-            change: SessionSettings {
+            change: SettingsOverrides {
                 thinking: Some("off".to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         }),
         RemoteCommand::Env(aj_wire::EnvRequest {
@@ -5068,9 +5067,9 @@ async fn a_mid_session_joiner_sees_the_active_settings() {
     fixture
         .settings(
             &session,
-            SessionSettings {
+            SettingsOverrides {
                 thinking: Some("high".to_string()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
         )
         .await
@@ -5959,7 +5958,7 @@ async fn fork_output_and_reattachment_leave_the_source_client_unchanged() {
         .await
         .unwrap();
     assert!(fork.incomplete.is_none());
-    let mut fresh = Attached::attach_branch(
+    let mut fresh = Attached::attach_fork(
         Transport::Remote(fixture.client()),
         &session,
         Some(fork.address.thread),
@@ -6424,7 +6423,7 @@ async fn a_busy_environment_edit_forwards_the_host_refusal() {
     not(feature = "slow-tests"),
     ignore = "slow: remote catch-up quiet window"
 )]
-async fn branch_context_and_environment_cross_both_control_adapters() {
+async fn fork_context_and_environment_cross_both_control_adapters() {
     let fixture = Fixture::new(vec![finalized_text_message("original answer")]).await;
     let session = fixture.create().await;
     let controls = [
@@ -6453,7 +6452,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
                 if let aj_app::chat::EntryKind::User(user) = &entry.kind {
                     Some((
                         user.message_id.clone().unwrap(),
-                        user.branch_settings.clone().unwrap(),
+                        user.recorded_settings.clone().unwrap(),
                     ))
                 } else {
                     None
@@ -6515,7 +6514,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
                 aj_wire::ForkRequest {
                     at: aj_wire::ForkPoint::Before(message.clone()),
                     changes: aj_wire::ThreadChanges {
-                        settings: SessionSettings {
+                        settings: SettingsOverrides {
                             verbosity: Some(verbosity.into()),
                             ..Default::default()
                         },
@@ -6576,7 +6575,7 @@ async fn branch_context_and_environment_cross_both_control_adapters() {
 }
 
 #[tokio::test]
-async fn fork_overrides_reject_non_branch_settings_without_creating_a_branch() {
+async fn fork_overrides_reject_non_fork_settings_without_creating_a_fork() {
     let http = reqwest::Client::new();
     let fixture = Fixture::new(vec![finalized_text_message("ready")]).await;
     let session = fixture.create().await;

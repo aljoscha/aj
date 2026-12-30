@@ -58,7 +58,7 @@ async fn fork_with_unfinished_assignment(reopen_fork: bool) {
     );
     h.host.shutdown().await;
 
-    // A later prompt is stored on the original Main, which still waits for
+    // A later prompt is stored on the original user thread, which still waits for
     // its recovered assignment. It supplies a fork point after the spawn.
     let (original, mut requests) = held_over(&h);
     original.prompt(&session, "later original prompt").await;

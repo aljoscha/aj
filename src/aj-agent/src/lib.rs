@@ -1,6 +1,6 @@
 // The agent runtime. It drives tools through the
 // [`tool::ToolDefinition`] / [`tool::ToolContext`] surface, stores what is
-// durable through the session's [`store::SessionStore`], and announces
+// durable through the session's [`store::AgentStore`], and announces
 // what is in flight on its [`bus::EventBus`]. A host owns the session
 // store and sends its clients both.
 pub mod bus;
@@ -50,7 +50,7 @@ use crate::message::{
 };
 use crate::projection::transcript_to_messages;
 use crate::queue::{ContextHint, PendingKind, WaitingKind};
-use crate::store::SessionStore;
+use crate::store::AgentStore;
 use crate::tool::{
     ErasedToolDefinition, ExecutionMode, SpawnMode, SpawnResult, SpawnedAgent, StartedTask,
     TaskEventSink, TaskId, TaskKind, TaskNotice, TaskOutputSource, TaskRead, TaskStatus,
@@ -285,7 +285,7 @@ pub struct Agent {
     /// nothing that is stored is announced.
     bus: EventBus,
     /// Where this agent stores what is durable, before it holds it.
-    store: Arc<dyn SessionStore>,
+    store: Arc<dyn AgentStore>,
     /// Cancellation token for the in-flight turn. The agent does not
     /// fire it: the binary installs a fresh token per turn (via
     /// [`Agent::prompt`] and friends) and calls `cancel()` from a
@@ -403,7 +403,7 @@ impl Agent {
         model_info: Arc<ModelInfo>,
         stream_options: StreamOptions,
         default_thinking: Option<ThinkingConfig>,
-        store: Arc<dyn SessionStore>,
+        store: Arc<dyn AgentStore>,
         task_registry: TaskRegistry,
     ) -> Self {
         // Project the runtime tool definitions onto the wire-level
@@ -2301,7 +2301,7 @@ pub struct SubAgentBuilder {
     /// environment overlay, and keeps bookkeeping of its own.
     session_state: SessionState,
     bus: EventBus,
-    store: Arc<dyn SessionStore>,
+    store: Arc<dyn AgentStore>,
     task_registry: TaskRegistry,
 }
 
@@ -2641,7 +2641,7 @@ pub trait TaskStore: Send + Sync {
 
     /// End task `id`: save `notice`, drop the task's record if it has one,
     /// and hold the notification as waiting for `owner`'s agent (see
-    /// [`store::SessionStore::take_waiting`]), as one step. On an error nothing
+    /// [`store::AgentStore::take_waiting`]), as one step. On an error nothing
     /// happened.
     fn finish(&self, id: TaskId, owner: AgentId, notice: &AgentMessage) -> Result<(), BoxError>;
 }
@@ -3504,7 +3504,7 @@ mod task_registry_tests {
         }
 
         fn waiting(&self, owner: AgentId) -> Vec<AgentMessage> {
-            let waiting = crate::store::SessionStore::waiting(&self.waiting, owner);
+            let waiting = crate::store::AgentStore::waiting(&self.waiting, owner);
             waiting.iter().cloned().map(Waiting::into_message).collect()
         }
     }
@@ -3763,7 +3763,7 @@ mod task_registry_tests {
 
         let (status, _) = registry.read(id).expect("terminal task stays readable");
         assert!(status.is_terminal());
-        let waiting = crate::store::SessionStore::waiting(&store, AgentId::Main);
+        let waiting = crate::store::AgentStore::waiting(&store, AgentId::Main);
         assert_eq!(waiting.notifications(), 1);
     }
 
@@ -3879,7 +3879,7 @@ struct SessionContextWrapper {
     /// The parent agent's store. The wrapper stores the start and the end
     /// of a sub-agent run through it, and a sub-agent it spawns stores
     /// through it too.
-    store: Arc<dyn SessionStore>,
+    store: Arc<dyn AgentStore>,
     /// Identity of the agent whose tool call this wrapper serves.
     /// Surfaced through [`ToolContext::agent_id`], recorded as the
     /// owner of the background tasks this agent starts, and stored as
@@ -4337,7 +4337,7 @@ struct BackgroundAgentRun {
     task: String,
     kind: TaskKind,
     task_id: TaskId,
-    store: Arc<dyn SessionStore>,
+    store: Arc<dyn AgentStore>,
     events: TaskEventSink,
     output: Arc<AgentTaskOutput>,
 }
@@ -4601,7 +4601,7 @@ mod event_protocol_tests {
     use crate::bus::{SubscriptionHandle, listener_from_sync};
     use crate::events::{AgentEvent, AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
-    use crate::store::{MemoryStore, SessionStore, Stored};
+    use crate::store::{AgentStore, MemoryStore, Stored};
     use crate::tool::{
         ErasedToolDefinition, TaskId, TaskKind, TaskNotice, TaskStatus, ToolContext,
         ToolDefinition, ToolDetails, ToolOutcome,
@@ -5123,7 +5123,7 @@ mod event_protocol_tests {
     }
 
     fn build_agent_on(
-        store: Arc<dyn SessionStore>,
+        store: Arc<dyn AgentStore>,
         scripts: Vec<Vec<AssistantMessageEvent>>,
         tools: Vec<ErasedToolDefinition>,
     ) -> Agent {
@@ -5182,7 +5182,7 @@ mod event_protocol_tests {
     /// A [`ProviderScript`] can delay a step, for a child inference that
     /// stalls until it is cancelled for example.
     fn build_agent_from(
-        store: Arc<dyn SessionStore>,
+        store: Arc<dyn AgentStore>,
         tasks: TaskRegistry,
         scripts: Vec<ProviderScript>,
         tools: Vec<ErasedToolDefinition>,
@@ -8084,7 +8084,7 @@ mod event_protocol_tests {
         format!("{agent:?} {role}")
     }
 
-    impl crate::store::SessionStore for TestStore {
+    impl crate::store::AgentStore for TestStore {
         fn turn_started(&self, _: AgentId) -> crate::store::StoreFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }

@@ -203,7 +203,7 @@ fn cli_deletion_requires_the_previewed_revision() {
     use aj_agent::events::AgentId;
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
-    use aj_session::SessionLog;
+    use aj_session::ThreadLog;
 
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new_in(home.path()).unwrap();
@@ -214,15 +214,13 @@ fn cli_deletion_requires_the_previewed_revision() {
         home.path().join(".aj/sessions").join(project),
         project.to_owned(),
     );
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let message = |text: &str| LogEntryKind::Message {
         message: AgentMessage::wire(Message::User(UserMessage::text(text))),
     };
     let root = log.append(AgentId::Main, message("shared")).unwrap();
-    let main = log.current_branch_id().unwrap();
-    let fork = log
-        .fork_branch(&root.id, vec![message("private")], None)
-        .unwrap();
+    let main = log.thread_id().unwrap();
+    let fork = log.fork(&root.id, vec![message("private")], None).unwrap();
     let id = log.session_id().to_owned();
     drop(log);
 

@@ -8,9 +8,10 @@ pair at the boundary before dispatching by thread ID.
 
 1. **Terminology.** A user thread is a conversation the user directs. A
    sub-agent thread belongs to the user thread that spawned it. The original
-   thread is the first user thread of a session. A fork creates another user
-   thread that inherits history, not execution ownership. Use these terms
-   instead of “Main thread” and “branch”.
+   thread is the first user thread of a session. Its default thread is the
+   first surviving user thread. A fork inherits history, not execution
+   ownership. Each user thread has its own main agent. The stored and wire
+   value `main` does not mean the original or default thread.
 2. **Identity.** Threads and entries use UUIDv7. A message shares its entry's
    ID. Provider IDs remain message data. UUIDs do not define history order.
    Use standard 16-byte UUIDs directly as SQLite keys and canonical strings

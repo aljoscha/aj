@@ -20,7 +20,7 @@ pub type EntryId = String;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadKind {
-    /// Part of the main thread (root + any branches).
+    /// Part of the user thread (root + any threads).
     #[serde(rename = "user")]
     Main,
     /// Part of a sub-agent exchange. Disambiguated by `agent_id`.
@@ -29,7 +29,7 @@ pub enum ThreadKind {
     /// Log-level metadata that is not part of any agent's thread
     /// (e.g. the [LogEntryKind::SystemPrompt] root entry).
     /// A `Meta` entry is no agent's (see [`LogEntry::agent`]). A thread
-    /// may start under one, and a branch is not followed through one that
+    /// may start under one, and a thread is not followed through one that
     /// itself has a main or sub entry for a parent: no writer produces
     /// that.
     Meta,
@@ -45,7 +45,7 @@ pub enum ThreadKind {
 pub struct LogEntry {
     /// Unique within the file. A random, collision-resistant token, not
     /// an ordered counter: append order is tracked separately (by
-    /// `SessionLog`'s `order`), so ids need not sort.
+    /// `ThreadLog`'s `order`), so ids need not sort.
     pub id: EntryId,
 
     /// The immediate predecessor in this entry's thread. `None` only for
@@ -122,7 +122,7 @@ pub enum LogEntryKind {
         #[serde(default)]
         context_window: u64,
     },
-    /// Oracle model choice on the user branch, keyed into the model catalog.
+    /// Oracle model choice on the user thread, keyed into the model catalog.
     OracleModelChange { provider: String, model_id: String },
     /// Oracle thinking effort, with the same values as [`Self::ThinkingChange`].
     OracleThinkingChange { level: String },
@@ -130,7 +130,7 @@ pub enum LogEntryKind {
     OracleSpeedChange { speed: String },
     /// Oracle output verbosity, with the same values as [`Self::VerbosityChange`].
     OracleVerbosityChange { verbosity: String },
-    /// A session-wide account choice on the user branch. `None` removes the
+    /// A session-wide account choice on the user thread. `None` removes the
     /// provider's pin, `Some("")` pins its unnamed account, and any other label
     /// pins that exact account. Sub-agent snapshots do not store account choices.
     AccountChange {
@@ -155,13 +155,13 @@ pub enum LogEntryKind {
     /// speed. `thinking_display` also affects inference, but remains a
     /// live-only session setting and is deliberately not recorded.
     VerbosityChange { verbosity: String },
-    /// A complete environment replacement on the user branch.
+    /// A complete environment replacement on the user thread.
     ///
     /// An empty map is explicit, distinct from no entry. Legacy root-parented
     /// Meta entries provide a session baseline. Values remain on disk for
     /// restore but are never included in the notice a client shows.
     EnvChange { env: BTreeMap<String, String> },
-    /// The goal of the user branch from here on. `None` explicitly clears it.
+    /// The goal of the user thread from here on. `None` explicitly clears it.
     GoalChange { goal: Option<crate::GoalRecord> },
     /// Committed code-mode writes on this agent's thread. Keys overwrite earlier
     /// values on the selected ancestry, independently of transcript compaction.
@@ -246,7 +246,7 @@ pub enum LogEntryKind {
         /// for the UI ("freed ~N tokens") and telemetry; not used by
         /// projection.
         tokens_before: u64,
-        /// Estimated context tokens once this compaction is the branch's
+        /// Estimated context tokens once this compaction is the thread's
         /// last: its summary, the user messages it retains and the suffix
         /// it keeps. The host estimates it when it compacts, where it has
         /// all of them. Absent on an entry written before it was stored.
@@ -318,7 +318,7 @@ impl LogEntryKind {
     /// compaction, a Code Mode write. Framing and settings (the system
     /// prompt, state entries) are not.
     ///
-    /// Work appended at a draft creates the session or branch with it (see
+    /// Work appended at a draft creates the session or thread with it (see
     /// the module docs of `aj_session::log`). Framing and settings wait in the draft,
     /// so a session the user opens and abandons before submitting anything
     /// stores nothing.

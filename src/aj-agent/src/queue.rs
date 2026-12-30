@@ -2,7 +2,7 @@
 //! busy, and the notifications of its ended background tasks.
 //!
 //! The session's store owns what waits (see
-//! [`crate::store::SessionStore`]). An agent holds no queue. At a drain
+//! [`crate::store::AgentStore`]). An agent holds no queue. At a drain
 //! point it asks the store to take what waits for it, and the store answers
 //! with the message each item became, already stored. This module holds the
 //! plain values the store and its callers pass around, and the rules for

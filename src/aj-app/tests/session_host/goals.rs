@@ -108,7 +108,7 @@ async fn seed_goal(
     last.expect("a goal record")
 }
 
-async fn action(host: &SessionHost, session: &str, action: impl Into<GoalRequest>) -> Option<Goal> {
+async fn action(host: &Host, session: &str, action: impl Into<GoalRequest>) -> Option<Goal> {
     match bounded(
         "goal command",
         host.command(session, Command::Goal(action.into())),
@@ -121,7 +121,7 @@ async fn action(host: &SessionHost, session: &str, action: impl Into<GoalRequest
     }
 }
 
-async fn goal(host: &SessionHost, session: &str) -> Goal {
+async fn goal(host: &Host, session: &str) -> Goal {
     action(host, session, GoalAction::Get)
         .await
         .expect("goal exists")
@@ -546,7 +546,7 @@ async fn goal_checkpoint_write_failure_uses_session_teardown_without_duplicate_e
         )
         .await;
         bounded("failed session releases its lock", async {
-            while SessionLock::is_held(&h.persistence, &session).unwrap() {
+            while WriterLock::is_held(&h.persistence, &session).unwrap() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -594,7 +594,7 @@ async fn a_goal_change_whose_commit_is_refused_leaves_the_old_goal_in_effect() {
     // does not take.
     let rejecting = || {
         let persistence = ProjectSessions::new(h._dir.path().join("refused-creation"));
-        let mut replacement = SessionLog::create(&persistence).unwrap();
+        let mut replacement = ThreadLog::create(&persistence).unwrap();
         aj_session::fail_sqlite_commits(&mut replacement);
         let goal = aj_session::LogEntryKind::GoalChange { goal: None };
         let refused = replacement.append(aj_agent::events::AgentId::Main, goal);
@@ -687,7 +687,7 @@ async fn a_cancel_stops_the_turn_while_the_goals_pause_cannot_be_committed() {
     // `a_goal_change_whose_commit_is_refused_leaves_the_old_goal_in_effect`).
     let rejecting = {
         let persistence = ProjectSessions::new(h._dir.path().join("refused-creation"));
-        let mut replacement = SessionLog::create(&persistence).unwrap();
+        let mut replacement = ThreadLog::create(&persistence).unwrap();
         aj_session::fail_sqlite_commits(&mut replacement);
         replacement
     };
@@ -1463,7 +1463,7 @@ fn bash_results(session: &str, frames: &[Frame]) -> Vec<(Option<i32>, bool)> {
         ),
         "the frames start with the attach block"
     );
-    let mut client = SessionClient::new(session.to_string());
+    let mut client = ThreadClient::new(session.to_string());
     let mut chat = ChatState::new(settings());
     for frame in frames {
         let _ = client.apply(&mut chat, frame.clone());

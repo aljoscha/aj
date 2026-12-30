@@ -5,7 +5,7 @@ use aj_models::types::Usage;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ThreadSettings;
+use crate::RecordedSettings;
 
 /// Raw session facts returned by `GET /v1/sessions/{id}/info`.
 /// Counts and usage span all recorded threads and their ancestry.
@@ -42,7 +42,7 @@ pub struct SessionInfo {
     /// The compaction-summary share of total usage.
     pub compaction_usage: Usage,
     /// Recorded settings at the addressed user thread head, without runtime defaults.
-    pub settings: ThreadSettings,
+    pub settings: RecordedSettings,
     /// Complete addressed-thread environment. None differs from a recorded empty map.
     pub thread_env: Option<BTreeMap<String, String>>,
 }

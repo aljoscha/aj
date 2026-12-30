@@ -73,7 +73,7 @@ pub struct UserEntry {
     /// The authoritative wire content blocks.
     pub content: Vec<UserContent>,
     /// Recorded thread context carried by this message, absent on older hosts.
-    pub branch_settings: Option<aj_wire::ThreadSettings>,
+    pub recorded_settings: Option<aj_wire::RecordedSettings>,
 }
 
 impl UserEntry {
@@ -586,7 +586,7 @@ fn launch_badges(
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl ChatState {
-    /// Build a fresh model seeded with the Main agent's settings snapshot.
+    /// Build a fresh model seeded with the main agent's settings snapshot.
     pub fn new(main_settings: AgentSettings) -> Self {
         let mut transcripts = HashMap::new();
         transcripts.insert(AgentId::Main, Transcript::default());
@@ -941,7 +941,7 @@ impl ChatState {
     /// A live client badges a cell from `TaskStart`, which is transient: a
     /// client that attached after the launch never sees it, so without this
     /// its launch cell would stay unbadged even though it knows the task
-    /// exists. The table is authoritative for this main thread, so a badge
+    /// exists. The table is authoritative for this user thread, so a badge
     /// naming a task it does not list is stale and goes.
     fn rebadge_launch_cells(&mut self) {
         let badges = launch_badges(&self.tasks);
@@ -1411,7 +1411,7 @@ mod tests {
             .append(EntryKind::User(UserEntry {
                 message_id: None,
                 content: Vec::new(),
-                branch_settings: None,
+                recorded_settings: None,
             }));
         assert!(
             chat.has_messages(),

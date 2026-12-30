@@ -733,12 +733,12 @@ fn branch_annotations_are_isolated_and_empty_branches_are_listed() {
     store.set_tag(SESSION, Some("session group")).unwrap();
     let write = store.begin(SESSION, time()).unwrap();
     let branch = write.fork(main, 1).unwrap();
-    write.set_branch_tag(branch, Some("alternative")).unwrap();
-    write.set_branch_archived(branch, true).unwrap();
+    write.set_thread_tag(branch, Some("alternative")).unwrap();
+    write.set_thread_archived(branch, true).unwrap();
     let child = write.start_run(1, main, 1).unwrap();
     write.commit().unwrap();
     let original_metadata = store.session_metadata(SESSION).unwrap();
-    let branches = store.branches(SESSION).unwrap();
+    let branches = store.thread_summaries(SESSION).unwrap();
     assert_eq!(branches.len(), 2, "children are not sidebar branches");
     assert_eq!(branches[0].id, main);
     assert_eq!(branches[0].tag.as_deref(), Some("session group"));
@@ -757,16 +757,16 @@ fn branch_annotations_are_isolated_and_empty_branches_are_listed() {
     );
 
     store
-        .set_branch_tag(SESSION, main, Some("original"))
+        .set_thread_tag(SESSION, main, Some("original"))
         .unwrap();
-    store.set_branch_tag(SESSION, branch, None).unwrap();
-    store.set_branch_archived(SESSION, branch, false).unwrap();
+    store.set_thread_tag(SESSION, branch, None).unwrap();
+    store.set_thread_archived(SESSION, branch, false).unwrap();
     assert_eq!(store.session_metadata(SESSION).unwrap(), original_metadata);
     assert_eq!(
         store.annotations(SESSION).unwrap().tag.as_deref(),
         Some("original")
     );
-    let after = store.branches(SESSION).unwrap();
+    let after = store.thread_summaries(SESSION).unwrap();
     assert_eq!(after[0].tag.as_deref(), Some("original"));
     assert_eq!(after[1].tag, None);
     assert!(!after[1].archived);
@@ -781,37 +781,37 @@ fn branch_annotations_are_isolated_and_empty_branches_are_listed() {
         )
         .unwrap();
     for invalid in [child, ThreadId::nil()] {
-        assert!(store.branch_annotations(SESSION, invalid).is_err());
+        assert!(store.thread_annotations(SESSION, invalid).is_err());
         assert!(
             store
-                .set_branch_tag(SESSION, invalid, Some("wrong"))
+                .set_thread_tag(SESSION, invalid, Some("wrong"))
                 .is_err()
         );
-        assert!(store.set_branch_archived(SESSION, invalid, true).is_err());
+        assert!(store.set_thread_archived(SESSION, invalid, true).is_err());
     }
     assert!(
         store
-            .set_branch_tag(OTHER, main, Some("wrong session"))
+            .set_thread_tag(OTHER, main, Some("wrong session"))
             .is_err()
     );
-    assert!(store.branch_annotations(OTHER, main).is_err());
-    assert!(store.set_branch_archived(OTHER, main, true).is_err());
+    assert!(store.thread_annotations(OTHER, main).is_err());
+    assert!(store.set_thread_archived(OTHER, main, true).is_err());
     assert!(
         store
-            .set_branch_tag(SESSION, main, Some(" not normalized "))
+            .set_thread_tag(SESSION, main, Some(" not normalized "))
             .is_err()
     );
-    assert_eq!(store.branches(SESSION).unwrap(), after);
+    assert_eq!(store.thread_summaries(SESSION).unwrap(), after);
 
     let reader =
         SqliteStore::open_project_read_only(&dir.path().join("sessions.sqlite3"), "p").unwrap();
-    assert_eq!(reader.branches(SESSION).unwrap(), after);
+    assert_eq!(reader.thread_summaries(SESSION).unwrap(), after);
     assert!(matches!(
-        reader.set_branch_tag(SESSION, main, None),
+        reader.set_thread_tag(SESSION, main, None),
         Err(SqliteError::ReadOnly)
     ));
     assert!(matches!(
-        reader.set_branch_archived(SESSION, main, true),
+        reader.set_thread_archived(SESSION, main, true),
         Err(SqliteError::ReadOnly)
     ));
 }
@@ -830,7 +830,7 @@ fn branch_activity_includes_owned_children_without_moving_the_main_head() {
     report.agent_id = Some(1);
     report.timestamp = Some(time() + chrono::Duration::seconds(1));
     append(&store, child, &[&report]).unwrap();
-    let rows = store.branches(SESSION).unwrap();
+    let rows = store.thread_summaries(SESSION).unwrap();
     let owner = rows.iter().find(|row| row.id == main).unwrap();
     let sibling = rows.iter().find(|row| row.id == sibling).unwrap();
     assert_eq!(owner.head, Some(eid("root")));
@@ -848,10 +848,10 @@ fn branch_creation_and_annotations_commit_or_roll_back_together() {
         .unwrap();
     let root = write.root().unwrap();
     write
-        .set_branch_tag(root, Some("named without a prompt"))
+        .set_thread_tag(root, Some("named without a prompt"))
         .unwrap();
     write.commit().unwrap();
-    let branches = store.branches(SESSION).unwrap();
+    let branches = store.thread_summaries(SESSION).unwrap();
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].id, root);
     assert_eq!(branches[0].tag.as_deref(), Some("named without a prompt"));
@@ -863,12 +863,12 @@ fn branch_creation_and_annotations_commit_or_roll_back_together() {
     let mut write = store.begin(SESSION, time()).unwrap();
     write.append(root, &[&plain("root", None)]).unwrap();
     write.commit().unwrap();
-    let before = store.branches(SESSION).unwrap();
+    let before = store.thread_summaries(SESSION).unwrap();
     let write = store.begin(SESSION, time()).unwrap();
     let fork = write.fork(root, 1).unwrap();
-    assert!(write.set_branch_tag(fork, Some("\ninvalid\n")).is_err());
+    assert!(write.set_thread_tag(fork, Some("\ninvalid\n")).is_err());
     drop(write);
-    assert_eq!(store.branches(SESSION).unwrap(), before);
+    assert_eq!(store.thread_summaries(SESSION).unwrap(), before);
     assert_eq!(store.threads(SESSION).unwrap().len(), 1);
 }
 
@@ -880,7 +880,7 @@ fn branch_listing_does_not_follow_sibling_activity_or_write() {
         dir.path().join("legacy"),
         "p".into(),
     );
-    assert!(persistence.branches(SESSION).unwrap().is_empty());
+    assert!(persistence.thread_summaries(SESSION).unwrap().is_empty());
     assert!(!persistence.sqlite_path().exists());
     let mut store = open(dir.path(), "p");
     let mut root = plain("root", None);
@@ -888,24 +888,24 @@ fn branch_listing_does_not_follow_sibling_activity_or_write() {
     let main = create(&mut store, &root);
     let write = store.begin(SESSION, time()).unwrap();
     let fork = write.fork(main, 1).unwrap();
-    write.set_branch_tag(fork, Some("fork")).unwrap();
+    write.set_thread_tag(fork, Some("fork")).unwrap();
     write.commit().unwrap();
-    let original = persistence.branches(SESSION).unwrap()[0].clone();
+    let original = persistence.thread_summaries(SESSION).unwrap()[0].clone();
     assert_eq!(original.last_activity, DateTime::<Utc>::UNIX_EPOCH);
     let mut later = plain("later", Some("root"));
     later.timestamp = Some(time() + chrono::Duration::hours(1));
     append(&store, fork, &[&later]).unwrap();
     let before = std::fs::read(persistence.sqlite_path()).unwrap();
     let metadata = store.session_metadata(SESSION).unwrap();
-    let branches = persistence.branches(SESSION).unwrap();
+    let branches = persistence.thread_summaries(SESSION).unwrap();
     assert_eq!(
         persistence
-            .read_branch_tag(SESSION, fork)
+            .read_thread_tag(SESSION, fork)
             .unwrap()
             .as_deref(),
         Some("fork")
     );
-    assert!(!persistence.read_branch_archived(SESSION, fork).unwrap());
+    assert!(!persistence.read_thread_archived(SESSION, fork).unwrap());
     assert_eq!(branches[0], original);
     assert_eq!(branches[1].last_activity, later.timestamp.unwrap());
     assert_eq!(branches[1].head, Some(eid("later")));
@@ -913,7 +913,7 @@ fn branch_listing_does_not_follow_sibling_activity_or_write() {
     assert_eq!(store.session_metadata(SESSION).unwrap(), metadata);
     assert_eq!(std::fs::read(persistence.sqlite_path()).unwrap(), before);
     assert!(!persistence.sessions_dir().exists());
-    assert!(persistence.branches("../bad").is_err());
+    assert!(persistence.thread_summaries("../bad").is_err());
 }
 
 #[test]
@@ -950,7 +950,7 @@ fn user_threads_distinguishes_absence_from_a_missing_user_thread() {
     let write = store.begin(SESSION, time()).unwrap();
     write.start_run(1, first, 1).unwrap();
     let fork = write.fork(first, 1).unwrap();
-    write.set_branch_archived(first, true).unwrap();
+    write.set_thread_archived(first, true).unwrap();
     assert_eq!(project.user_threads(SESSION).unwrap(), Some(vec![first]));
     write.commit().unwrap();
     assert_eq!(
@@ -1069,16 +1069,16 @@ fn branch_annotation_migration_preserves_existing_threads() {
     drop(connection);
     let store = SqliteStore::open_project(&path, "p").unwrap();
     let name = store.list_sessions().unwrap().remove(0).0.id;
-    let branches = store.branches(&name).unwrap();
+    let branches = store.thread_summaries(&name).unwrap();
     assert_eq!(branches.len(), 1);
     let main = branches[0].id;
     assert_eq!(main.get_version_num(), 7);
     assert_eq!(branches[0].tag, None);
     assert!(!branches[0].archived);
     assert_eq!(branches[0].head, None);
-    store.set_branch_tag(&name, main, Some("migrated")).unwrap();
+    store.set_thread_tag(&name, main, Some("migrated")).unwrap();
     assert_eq!(
-        store.branches(&name).unwrap()[0].tag.as_deref(),
+        store.thread_summaries(&name).unwrap()[0].tag.as_deref(),
         Some("migrated")
     );
 }
@@ -1145,8 +1145,8 @@ fn the_store_appends_where_its_writer_says_and_an_import_files_the_same() {
     let landed = write.append(main, &[&entries[0], &entries[1]]).unwrap();
     assert_eq!(seqs(landed), [1, 2]);
     write.commit().unwrap();
-    // A sub-agent run and a branch both continue from `u1`. An entry
-    // filed beside a thread does not move its end. A branch may
+    // A sub-agent run and a thread both continue from `u1`. An entry
+    // filed beside a thread does not move its end. A thread may
     // continue from the first entry.
     let mut write = store.begin(SESSION, time()).unwrap();
     let sub = write.start_run(1, main, 2).unwrap();
@@ -1466,7 +1466,7 @@ fn asked(text: &str) -> LogEntryKind {
 
 /// Store `SESSION` with what a real one holds: a system prompt, two
 /// turns with a settings change, a response that was cut off, a
-/// sub-agent's run, a branch with a compaction, a label, pending work and
+/// sub-agent's run, a thread with a compaction, a label, pending work and
 /// a task for the main agent and for the sub-agent.
 fn a_session_with_everything(store: &mut SqliteStore) {
     use aj_models::types::StopReason;
@@ -1520,7 +1520,7 @@ fn a_session_with_everything(store: &mut SqliteStore) {
         entry("s1", Some("spawn"), Sub, Some(1), asked("look")),
         entry("s2", Some("s1"), Sub, Some(1), said(5, StopReason::Stop)),
         entry("end", Some("s2"), Sub, Some(1), end),
-        // A branch: `a1` is no longer its thread's last entry.
+        // A thread: `a1` is no longer its thread's last entry.
         entry("b1", Some("a1"), Main, None, asked("instead")),
         entry("b2", Some("b1"), Main, None, said(20, StopReason::Stop)),
         entry("kept", Some("b2"), Main, None, compaction),
@@ -1568,7 +1568,7 @@ fn plan(store: &SqliteStore, sql: &str) -> String {
     steps.join("; ")
 }
 
-/// Each read of a branch goes through the index made for it and none
+/// Each read of a thread goes through the index made for it and none
 /// sorts: a sort would read every row before the first is returned.
 #[test]
 fn the_reads_of_a_branch_use_their_indexes_and_sort_nothing() {
@@ -1921,7 +1921,10 @@ fn thread_tag_migration_preserves_visible_names() {
         let name = store.list_sessions().unwrap().remove(0).0.id;
         assert_eq!(store.annotations(&name).unwrap().tag.as_deref(), expected);
         assert!(store.annotations(&name).unwrap().archived);
-        assert_eq!(store.branches(&name).unwrap()[0].tag.as_deref(), expected);
+        assert_eq!(
+            store.thread_summaries(&name).unwrap()[0].tag.as_deref(),
+            expected
+        );
         let columns: i64 = store
             .connection
             .query_row(

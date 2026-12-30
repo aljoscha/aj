@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 use aj_agent::events::AgentId;
 use aj_agent::tool::TaskId;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, QueueOp,
-    SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, Host, HostError, QueueOp,
+    SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::thinking_display_name;
 use aj_models::types::UserContent;
@@ -30,7 +30,7 @@ use aj_session::ThreadId;
 use aj_wire::{
     AccountList, AccountRequest, ArchiveRequest, CancelRequest, CompactRequest,
     CreateSessionRequest, EnvRequest, Frame, KillAgentRequest, ModelSelection, PromptInput,
-    PromptRequest, QueueOperation, QueueRequest, SessionList, SessionSettings, SettingsRequest,
+    PromptRequest, QueueOperation, QueueRequest, SessionList, SettingsOverrides, SettingsRequest,
     SteerRequest, TagRequest,
 };
 use futures::{FutureExt, StreamExt};
@@ -225,7 +225,7 @@ pub(crate) enum Control {
 /// The in-process host: this process owns the sessions it renders.
 #[derive(Clone)]
 pub(crate) struct LocalControl {
-    host: SessionHost,
+    host: Host,
 }
 
 /// A host reached over the control port.
@@ -235,7 +235,7 @@ pub(crate) struct RemoteControl {
 }
 
 impl Control {
-    pub(crate) fn local(host: SessionHost) -> Self {
+    pub(crate) fn local(host: Host) -> Self {
         Self::Local(LocalControl { host })
     }
 
@@ -321,7 +321,7 @@ impl Control {
     /// over the very host it renders, and the usage read behind the exit
     /// banner. Everything else goes through this type's own surface, so that
     /// both modes share one path.
-    pub(crate) fn host(&self) -> Option<&SessionHost> {
+    pub(crate) fn host(&self) -> Option<&Host> {
         match self {
             Self::Local(local) => Some(&local.host),
             Self::Remote(_) => None,
@@ -860,7 +860,7 @@ impl Control {
     pub(crate) async fn create(
         &self,
         host: Option<String>,
-        settings: Option<SessionSettings>,
+        settings: Option<SettingsOverrides>,
         prompt: Option<Vec<UserContent>>,
         tag: Option<String>,
         session_env: Option<BTreeMap<String, String>>,
@@ -972,7 +972,7 @@ pub(crate) fn settings_request(change: SettingsChange) -> SettingsRequest {
         axis,
         persist,
     } = change;
-    let mut wire = SessionSettings::default();
+    let mut wire = SettingsOverrides::default();
     match axis {
         SettingsAxis::OracleModel(info) => {
             wire.oracle_model = Some(ModelSelection {
@@ -1214,7 +1214,7 @@ pub(crate) mod history_tests {
             None,
         );
         setup.persistence = persistence.clone();
-        let host = aj_app::host::SessionHost::new(setup).unwrap();
+        let host = aj_app::host::Host::new(setup).unwrap();
         let server = RemoteServer::bind(host.clone(), addr("127.0.0.1:0"), IdentityGate::local())
             .await
             .unwrap();
@@ -1305,12 +1305,12 @@ mod preview_tests {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
         use aj_session::log::LogEntryKind;
-        use aj_session::{ProjectSessions, SessionLock, SessionLog};
+        use aj_session::{ProjectSessions, ThreadLog, WriterLock};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let text = format!("{} search-tail", "long prompt ".repeat(1000));
-        let mut log = SessionLog::create(&persistence).expect("log");
+        let mut log = ThreadLog::create(&persistence).expect("log");
         let id = log.session_id().to_string();
         log.append(
             AgentId::Main,
@@ -1322,7 +1322,7 @@ mod preview_tests {
         drop(log);
         persistence.write_tag(&id, Some("label")).expect("tag");
         persistence.write_archived(&id, true).expect("archive");
-        let _lock = SessionLock::try_acquire(&persistence, &id, "other-writer")
+        let _lock = WriterLock::try_acquire(&persistence, &id, "other-writer")
             .expect("lock")
             .expect("not held");
         // Legacy files are invisible to host and client.
@@ -1343,7 +1343,7 @@ mod preview_tests {
         let before = host.sessions().await.expect("directory");
         assert_eq!(before.sessions.len(), 1);
         assert!(before.sessions.iter().all(|row| !row.live));
-        assert!(SessionLock::is_held(&persistence, &id).expect("rival holds the session"));
+        assert!(WriterLock::is_held(&persistence, &id).expect("rival holds the session"));
         let ids: Vec<String> = before.sessions.iter().map(|row| row.id.clone()).collect();
         let local = collect(&Control::local(host.clone()), &ids).await;
         let remote = collect(&Control::remote(client.clone()), &ids).await;
@@ -1546,7 +1546,7 @@ mod context_tests;
 mod task_output_tests;
 
 #[cfg(test)]
-#[path = "control/branch_tests.rs"]
-mod branch_tests;
+#[path = "control/fork_tests.rs"]
+mod fork_tests;
 #[cfg(test)]
 mod goal_tests;

@@ -14,14 +14,14 @@ There are three triggers:
 
 ## 1. Scope
 
-- A compaction is a stored checkpoint. Opening a compacted session gives the
+- A compaction is a stored checkpoint. Opening a compacted thread gives the
   model exactly the post-compaction context.
 - A later compaction folds new history into the previous summary. It does
   not summarize a summary.
-- Main and child threads compact independently. A child's effective context
+- User and sub-agent threads compact independently. A child's effective context
   includes its inherited parent prefix. Its checkpoint changes only that child.
 - A provider's server-side compaction is not surfaced.
-- The summary is generated with the session's active model.
+- The summary is generated with the agent's active model.
 
 ## 2. The checkpoint
 
@@ -33,13 +33,13 @@ end. It changes only the projection. The entry holds:
   exist in the session.
 - `retained_user_entry_ids`: extra original user messages before the cut,
   in chronological order. Each must be a distinct original user message of
-  the branch, strictly before the cut. An append with any other ID is
+  the thread history, strictly before the cut. An append with any other ID is
   refused. Task notifications are not original user messages, even though
   the model sees them in the user role. An absent field retains none.
 - `tokens_before`: estimated context tokens before the compaction. It is
   shown in the UI and not used by projection.
 - `tokens_after`: estimated context tokens once the checkpoint is the
-  branch's last entry. The host estimates it when it compacts, and a
+  thread's last entry. The host estimates it when it compacts, and a
   client shows the stored number. It is absent on a checkpoint written
   before it was stored. A client shows that one without it and estimates
   nothing.
@@ -58,7 +58,7 @@ cancelled compaction stores nothing.
 
 ## 3. Projection
 
-One projection turns the entries of a branch into the message list the model
+One projection turns the entries of a thread into the message list the model
 is sent. It is the only place where compaction affects what the model sees:
 
 1. Find the **last** `Compaction` entry `c`. Without one, project the
@@ -67,9 +67,9 @@ is sent. It is the only place where compaction affects what the model sees:
    missing, as in a corrupt or edited session, use `c` itself and log a
    warning. The suffix then holds only the messages after the checkpoint.
 3. Resolve the retained IDs against original user messages strictly before
-   `K` on this branch. If any resolve, emit the historical-context framing,
+   `K` in this history. If any resolve, emit the historical-context framing,
    then those originals in chronological order with all content blocks
-   intact. An invalid reference cannot import another branch, a task
+   intact. An invalid reference cannot import a sibling’s messages, a task
    notification or a message of the suffix.
 4. Emit the summary message, then every message entry from `K` on.
    Checkpoints themselves are skipped. A selected user message inside the
@@ -130,7 +130,7 @@ the model's context window. A model with no known window never triggers.
 independent of the model's window. Each compaction selects afresh:
 
 1. At most half the budget goes to whole original user messages. They are
-   scanned newest-first across the whole branch, including history before
+   scanned newest-first across the whole history, including history before
    earlier checkpoints. A message is selected only if its estimated cost
    fits what is left of that half. Otherwise it is skipped and the scan goes
    on. Task notifications are ineligible. The first prompt has no special
@@ -239,14 +239,14 @@ is refused while it is busy, which the client shows as a notice. There is no
 
 ## 6. What a client shows
 
-The transcript shows the full branch with a compaction row at the boundary.
+The transcript shows the full thread history with a compaction row at the boundary.
 A client derives the row from the `Compaction` entry, whether it watched the
 compaction or attached later. A `CompactionFailed` entry shows as an error
 row.
 
 The entry does not record the trigger. The context size after a compaction
 is estimated by the client from the entries it holds, so a client that does
-not hold the whole branch shows an estimate for an older compaction.
+not hold the whole history shows an estimate for an older compaction.
 
 ## 7. Configuration
 
@@ -276,6 +276,6 @@ turns follow the same policy. A storage failure is fatal, not an ordinary
 summarizer failure or permission to retry.
 
 Retained original users and the cut may refer to the frozen parent ancestry.
-They cannot refer to later parent work or another branch. Reopening derives the
+They cannot refer to later parent work or a sibling’s history. Reopening derives the
 child's checkpoint and retained context without copying or charging inherited
 history as child work.

@@ -13,7 +13,7 @@ use super::*;
 /// What `host` answers the reads of `session` with, as a client is sent
 /// it. A page's epoch is left out: it names a session a host runs, not
 /// what the session holds.
-async fn answers(host: &SessionHost, session: &str) -> Result<serde_json::Value, HostError> {
+async fn answers(host: &Host, session: &str) -> Result<serde_json::Value, HostError> {
     let page = async |agent| {
         let page = host.history(session, agent, u64::MAX, 50).await?;
         let mut page = serde_json::to_value(page).expect("a page serializes");
@@ -32,7 +32,7 @@ async fn answers(host: &SessionHost, session: &str) -> Result<serde_json::Value,
 }
 
 async fn branch_answers(
-    host: &SessionHost,
+    host: &Host,
     address: &ThreadAddress,
 ) -> Result<serde_json::Value, HostError> {
     let page = async |agent| {
@@ -54,7 +54,7 @@ async fn branch_answers(
 }
 
 /// Whether `host` runs `session`, as its directory says.
-async fn live(host: &SessionHost, session: &str) -> bool {
+async fn live(host: &Host, session: &str) -> bool {
     let list = host.sessions().await.expect("sessions");
     let mut rows = list.sessions.into_iter();
     rows.find(|row| row.id == session).expect("listed").live
@@ -62,7 +62,7 @@ async fn live(host: &SessionHost, session: &str) -> bool {
 
 /// Whether a host could take `session` now: nobody holds its lock.
 fn free(harness: &Harness, session: &str) -> bool {
-    let lock = SessionLock::try_acquire(&harness.persistence, session, "another-host");
+    let lock = WriterLock::try_acquire(&harness.persistence, session, "another-host");
     lock.expect("try_acquire").is_some()
 }
 
@@ -171,13 +171,20 @@ async fn a_read_answers_alike_live_and_from_the_store() {
     let running = branch_answers(&harness.host, &fork)
         .await
         .expect("the reads");
-    assert_eq!(harness.persistence.branches(&session).unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .persistence
+            .thread_summaries(&session)
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(running["info"]["subagents"], 1);
     assert!(!running["sub"]["entries"].as_array().unwrap().is_empty());
     assert!(running["main"].to_string().contains("another way"));
 
     // A second host reads it while the first holds its lock.
-    assert!(SessionLock::is_held(&harness.persistence, &session).unwrap());
+    assert!(WriterLock::is_held(&harness.persistence, &session).unwrap());
     let other = harness.revive(Vec::new());
     let stored = branch_answers(&other.host, &fork).await.expect("the reads");
     for (key, value) in running.as_object().unwrap() {
@@ -232,7 +239,7 @@ async fn a_read_does_not_import_a_session_file() {
 /// registry holds and which is not the provider of its default model.
 #[tokio::test]
 async fn the_accounts_of_a_stored_session_are_those_an_open_gives() {
-    let (harness, session, _heads) = branch_restore_store("elsewhere").await;
+    let (harness, session, _heads) = fork_restore_store("elsewhere").await;
     let before = stored_state(&harness, &session);
 
     let stored = harness.host.accounts(&session, None).await.expect("read");
@@ -261,7 +268,7 @@ async fn navigation_and_cold_metadata_leave_an_open_turn_unrecovered() {
     h.host.shutdown().await;
     let cold = h.revive(Vec::new());
     let before = stored_state(&cold, &session);
-    assert!(cold.persistence.branches(&session).unwrap()[0].has_open_turn);
+    assert!(cold.persistence.thread_summaries(&session).unwrap()[0].has_open_turn);
     assert_eq!(
         cold.host.open_target(&session, None).await.unwrap(),
         Some(original.thread)
@@ -284,6 +291,6 @@ async fn navigation_and_cold_metadata_leave_an_open_turn_unrecovered() {
     assert!(!row.live);
     assert!(row.threads[0].interrupted);
     assert!(!row.threads[0].working);
-    assert!(cold.persistence.branches(&session).unwrap()[0].has_open_turn);
+    assert!(cold.persistence.thread_summaries(&session).unwrap()[0].has_open_turn);
     cold.host.shutdown().await;
 }

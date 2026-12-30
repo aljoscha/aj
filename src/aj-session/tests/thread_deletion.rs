@@ -3,7 +3,7 @@ use aj_agent::{
     message::AgentMessage,
 };
 use aj_models::types::{Message, UserMessage};
-use aj_session::{LogEntryKind, ProjectSessions, SessionError, SessionLock, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, SessionError, ThreadLog, WriterLock};
 
 fn message(text: &str) -> LogEntryKind {
     LogEntryKind::Message {
@@ -15,29 +15,29 @@ fn message(text: &str) -> LogEntryKind {
 fn draft_and_original_have_one_writer_but_forks_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(dir.path().into());
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
-    let acquire = |key: &str, host| SessionLock::try_acquire(&store, key, host).unwrap();
+    let acquire = |key: &str, host| WriterLock::try_acquire(&store, key, host).unwrap();
     let draft = acquire(&id, "first").unwrap();
     let point = log.append(AgentId::Main, message("point")).unwrap().id;
-    let original = log.current_branch_id().unwrap().to_string();
+    let original = log.thread_id().unwrap().to_string();
     assert!(acquire(&original, "other").is_none());
     let fork = log
-        .fork_branch(&point, vec![message("fork")], None)
+        .fork(&point, vec![message("fork")], None)
         .unwrap()
         .to_string();
     let sibling = acquire(&fork, "second").unwrap();
     assert!(acquire(&fork, "other").is_none());
     assert_eq!(
-        SessionLock::holder(&store, &original).unwrap().host_id,
+        WriterLock::holder(&store, &original).unwrap().host_id,
         "first"
     );
     drop(draft);
-    assert!(SessionLock::is_held(&store, &id).unwrap());
-    assert_eq!(SessionLock::holder(&store, &id).unwrap().host_id, "second");
+    assert!(WriterLock::is_held(&store, &id).unwrap());
+    assert_eq!(WriterLock::holder(&store, &id).unwrap().host_id, "second");
     assert!(acquire(&id, "all").is_none());
     assert!(
-        !SessionLock::is_held(&store, &original).unwrap(),
+        !WriterLock::is_held(&store, &original).unwrap(),
         "partial claim released"
     );
     drop(sibling);
@@ -50,13 +50,13 @@ fn draft_and_original_have_one_writer_but_forks_are_independent() {
 fn deletion_preserves_only_the_frozen_prefix_while_a_sibling_writes() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(dir.path().into());
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
-    let _lock = SessionLock::try_acquire(&store, &id, "first")
+    let _lock = WriterLock::try_acquire(&store, &id, "first")
         .unwrap()
         .unwrap();
     let anchor = log.append(AgentId::Main, message("anchor")).unwrap().id;
-    let original = log.current_branch_id().unwrap();
+    let original = log.thread_id().unwrap();
     let settings = AgentSettings {
         context_window: 0,
         provider: "anthropic".to_string(),
@@ -80,26 +80,22 @@ fn deletion_preserves_only_the_frozen_prefix_while_a_sibling_writes() {
     let before = log.append(AgentId::Sub(1), message("before")).unwrap().id;
     let point = log.append(AgentId::Main, message("point")).unwrap().id;
     let late = log.append(AgentId::Sub(1), message("after")).unwrap().id;
-    let fork = log
-        .fork_branch(&point, vec![message("fork")], None)
-        .unwrap();
-    let _sibling = SessionLock::try_acquire(&store, &fork.to_string(), "second")
+    let fork = log.fork(&point, vec![message("fork")], None).unwrap();
+    let _sibling = WriterLock::try_acquire(&store, &fork.to_string(), "second")
         .unwrap()
         .unwrap();
-    let mut sibling = SessionLog::resume_branch(&store, &id, fork).unwrap();
-    let mut stale = SessionLog::fork_source(&store, &id, original).unwrap();
+    let mut sibling = ThreadLog::open_thread(&store, &id, fork).unwrap();
+    let mut stale = ThreadLog::fork_source(&store, &id, original).unwrap();
     let preview = store.delete(&id, Some(original), None).unwrap();
     assert_eq!((preview.entries, preview.agents), (1, 0));
     let during = sibling.append(AgentId::Main, message("during")).unwrap().id;
     store.delete(&id, Some(original), Some(&preview)).unwrap();
     assert!(
-        stale
-            .fork_branch(&point, vec![message("stale")], None)
-            .is_err(),
+        stale.fork(&point, vec![message("stale")], None).is_err(),
         "an anchor retained for history must not resurrect its source"
     );
     assert!(
-        SessionLock::try_acquire(&store, &fork.to_string(), "other")
+        WriterLock::try_acquire(&store, &fork.to_string(), "other")
             .unwrap()
             .is_none()
     );
@@ -115,15 +111,14 @@ fn deletion_preserves_only_the_frozen_prefix_while_a_sibling_writes() {
 fn a_new_fork_invalidates_whole_session_deletion_even_after_locking() {
     let dir = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(dir.path().into());
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
     let point = log.append(AgentId::Main, message("point")).unwrap().id;
-    let _all = SessionLock::try_acquire(&store, &id, "first")
+    let _all = WriterLock::try_acquire(&store, &id, "first")
         .unwrap()
         .unwrap();
     let plan = store.delete(&id, None, None).unwrap();
-    log.fork_branch(&point, vec![message("fork")], None)
-        .unwrap();
+    log.fork(&point, vec![message("fork")], None).unwrap();
     assert!(matches!(
         store.delete(&id, None, Some(&plan)),
         Err(SessionError::DeletionConflict(_))

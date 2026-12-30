@@ -7,7 +7,7 @@ use std::io::{self, Write};
 
 use aj_agent::tool::TaskStatus;
 use aj_app::chat::ChatState;
-use aj_app::client::SessionClient;
+use aj_app::client::ThreadClient;
 use aj_wire::{FinishedTurn, SessionSummary, ThreadAddress, TurnOutcome};
 use base64::Engine as _;
 
@@ -22,7 +22,7 @@ pub(crate) enum Status {
 }
 
 impl Status {
-    pub(crate) fn focused(client: &SessionClient, chat: &ChatState) -> Self {
+    pub(crate) fn focused(client: &ThreadClient, chat: &ChatState) -> Self {
         if client.working()
             || (chat
                 .goal

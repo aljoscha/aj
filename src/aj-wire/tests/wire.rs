@@ -12,9 +12,9 @@ use aj_wire::{
     EnrollHostRequest, EnvRequest, ErrorResponse, ForkRequest, Frame, Hello, HostList,
     HostNameError, HostSource, HostSummary, MAX_HOST_NAME_BYTES, MergedDirectory, ModelSelection,
     PROTOCOL_VERSION, PromptInput, PromptRequest, QueueOperation, QueueOutcome, QueueRequest,
-    QueueState, RawObject, RequestBody, SessionCreated, SessionList, SessionSettings,
-    SessionSummary, SettingsRequest, SteerRequest, TagRequest, TaskTable, ThreadId, decode_request,
-    normalize_host_name,
+    QueueState, RawObject, RequestBody, SessionCreated, SessionList, SessionSummary,
+    SettingsOverrides, SettingsRequest, SteerRequest, TagRequest, TaskTable, ThreadId,
+    decode_request, normalize_host_name,
 };
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -389,8 +389,8 @@ fn selected_model() -> ModelSelection {
     }
 }
 
-fn session_settings() -> SessionSettings {
-    SessionSettings {
+fn session_settings() -> SettingsOverrides {
+    SettingsOverrides {
         model: Some(selected_model()),
         oracle_model: None,
         oracle_thinking: None,
@@ -428,7 +428,7 @@ fn oracle_settings_roundtrip_independent_choices() {
         if let Some(model) = recorded_value.get_mut("oracle_model") {
             model.as_object_mut().unwrap().remove("url");
         }
-        let recorded: aj_wire::ThreadSettings =
+        let recorded: aj_wire::RecordedSettings =
             serde_json::from_value(recorded_value.clone()).unwrap();
         assert_eq!(
             recorded.oracle_model,
@@ -467,7 +467,7 @@ fn oracle_speed_is_not_a_request_axis_but_recorded_history_remains_readable() {
             .is_err()
         );
     }
-    let recorded: aj_wire::ThreadSettings =
+    let recorded: aj_wire::RecordedSettings =
         serde_json::from_value(json!({"oracle_speed": "fast"})).unwrap();
     assert_eq!(recorded.oracle_speed.as_deref(), Some("fast"));
 }
@@ -485,8 +485,8 @@ fn oracle_models_require_concrete_api_and_name() {
         let value = json!({"oracle_model": model});
         let body = serde_json::to_vec(&value).unwrap();
         assert!(decode_request::<SettingsRequest>(&body).is_err());
-        assert!(serde_json::from_value::<SessionSettings>(value.clone()).is_err());
-        assert!(serde_json::from_value::<aj_wire::ThreadSettings>(value.clone()).is_err());
+        assert!(serde_json::from_value::<SettingsOverrides>(value.clone()).is_err());
+        assert!(serde_json::from_value::<aj_wire::RecordedSettings>(value.clone()).is_err());
         assert!(
             decode_request::<CreateSessionRequest>(
                 &serde_json::to_vec(&json!({"settings": value})).unwrap()
@@ -514,14 +514,14 @@ fn oracle_models_require_concrete_api_and_name() {
 
 #[test]
 fn oracle_projection_excludes_main_settings_and_account() {
-    let main = SessionSettings {
+    let main = SettingsOverrides {
         account: Some(AccountSelection {
             name: Some("work".into()),
         }),
         ..session_settings()
     };
-    assert_eq!(main.oracle(), SessionSettings::default());
-    let settings = SessionSettings {
+    assert_eq!(main.oracle(), SettingsOverrides::default());
+    let settings = SettingsOverrides {
         oracle_model: Some(ModelSelection {
             api: "anthropic".into(),
             name: "oracle".into(),
@@ -570,9 +570,9 @@ fn account_creation_distinguishes_unchanged_reset_and_exact_pins() {
         let request = decode_request::<CreateSessionRequest>(&body).unwrap();
         assert_eq!(request.settings.as_ref().unwrap().account, expected);
         assert_public_request_round_trip(request);
-        let settings = SessionSettings {
+        let settings = SettingsOverrides {
             account: expected.clone(),
-            ..SessionSettings::default()
+            ..SettingsOverrides::default()
         };
         let encoded = serde_json::to_value(settings).unwrap();
         match expected {

@@ -1,7 +1,7 @@
 //! Client-side fold of one session's frame stream: attach blocks, epoch
 //! adoption, the entries the client was given, and live application.
 //!
-//! [`SessionClient`] is the consumer contract a session host has to
+//! [`ThreadClient`] is the consumer contract a session host has to
 //! satisfy. A host sends committed state as entries, by position: in an
 //! attach block, in pages of earlier history, and one frame per commit.
 //! The client gives them to a [`ClientView`], which puts what they show into
@@ -100,10 +100,10 @@ struct Block {
 
 /// Client-side bookkeeping for one attached session.
 ///
-/// Frames are applied through [`SessionClient::apply`], which folds them
+/// Frames are applied through [`ThreadClient::apply`], which folds them
 /// into a caller-owned [`ChatState`]. Everything else here is the state a
 /// remote frontend needs and cannot derive from the transcript.
-pub struct SessionClient {
+pub struct ThreadClient {
     session: String,
     thread: Option<aj_session::ThreadId>,
     lifecycle: AgentLifecycle,
@@ -170,7 +170,7 @@ pub struct SessionClient {
     withheld: Option<Refusal>,
 }
 
-impl SessionClient {
+impl ThreadClient {
     /// A client that has attached nothing yet.
     pub fn new(session: String) -> Self {
         Self {
@@ -201,7 +201,7 @@ impl SessionClient {
     }
 
     /// Last completed main reply in loaded history and the settings at that entry.
-    pub fn last_reply(&self) -> Option<(String, aj_wire::ThreadSettings)> {
+    pub fn last_reply(&self) -> Option<(String, aj_wire::RecordedSettings)> {
         self.view.as_ref()?.last_reply()
     }
 
@@ -210,7 +210,7 @@ impl SessionClient {
         &self.session
     }
 
-    /// A fold permanently addressed to one stored Main thread.
+    /// A fold permanently addressed to one stored user thread.
     pub fn for_thread(address: aj_wire::ThreadAddress) -> Self {
         let mut client = Self::new(address.session);
         client.thread = Some(address.thread);
@@ -1002,10 +1002,10 @@ impl SessionClient {
     }
 }
 
-impl std::fmt::Debug for SessionClient {
+impl std::fmt::Debug for ThreadClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The entries held are not worth rendering.
-        f.debug_struct("SessionClient")
+        f.debug_struct("ThreadClient")
             .field("session", &self.session)
             .field("epoch", &self.epoch)
             .field("position", &self.position)
@@ -1057,8 +1057,8 @@ mod tests {
     /// A client that has attached an empty session: the opening `state`,
     /// a block that starts afresh with no entry, and `caught_up` at seq 0.
     /// Every remote client starts here, so the unit tests do too.
-    fn attached() -> (SessionClient, ChatState) {
-        let mut client = SessionClient::new(SESSION.to_string());
+    fn attached() -> (ThreadClient, ChatState) {
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         let _ = client.apply(&mut chat, opening(EPOCH, false));
         let _ = client.apply(&mut chat, fresh(EPOCH));
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn turn_outcomes_require_live_completion_and_acknowledgment_survives_state_refresh() {
-        let mut client = SessionClient::new(SESSION.into());
+        let mut client = ThreadClient::new(SESSION.into());
         let mut chat = chat();
         let completed = |mut frame| {
             if let Frame::State { turn_outcome, .. } = &mut frame {
@@ -1238,7 +1238,7 @@ mod tests {
     #[test]
     fn goal_snapshots_replace_clear_and_ignore_other_sessions() {
         use aj_agent::goal::{Goal, GoalStatus};
-        let mut client = SessionClient::new(SESSION.into());
+        let mut client = ThreadClient::new(SESSION.into());
         let mut chat = chat();
         let goal = Goal {
             id: "g".into(),
@@ -1274,7 +1274,7 @@ mod tests {
     fn goal_runtime_advances_from_host_state_without_changing_reported_usage() {
         use aj_agent::goal::{Goal, GoalStatus};
         use std::time::{Duration, Instant};
-        let mut client = SessionClient::new(SESSION.into());
+        let mut client = ThreadClient::new(SESSION.into());
         let mut chat = chat();
         let state = |opens_block, status, working, seconds| {
             let mut frame = if opens_block {
@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn context_capacity_belongs_to_the_host_snapshot() {
-        let mut client = SessionClient::new(SESSION.into());
+        let mut client = ThreadClient::new(SESSION.into());
         let mut chat = chat();
         let host_settings = serde_json::from_value(serde_json::json!({
             "provider": "scripted", "model_id": "scripted",
@@ -1429,7 +1429,7 @@ mod tests {
 
     #[test]
     fn oracle_settings_follow_each_accepted_state_without_inference() {
-        let mut client = SessionClient::new(SESSION.into());
+        let mut client = ThreadClient::new(SESSION.into());
         let mut chat = chat();
         assert!(client.oracle_settings().is_none());
         let mut oracle = settings();
@@ -2011,7 +2011,7 @@ mod tests {
     #[test]
     fn a_block_without_a_start_is_not_followed_by_a_client_that_holds_nothing() {
         for with_entry in [false, true] {
-            let mut client = SessionClient::new(SESSION.into());
+            let mut client = ThreadClient::new(SESSION.into());
             let mut chat = chat();
             let _ = client.apply(&mut chat, opening(EPOCH, false));
             if with_entry {
@@ -2074,7 +2074,7 @@ mod tests {
             ),
         ];
         for (what, block, reason) in cases {
-            let mut client = SessionClient::new(SESSION.into());
+            let mut client = ThreadClient::new(SESSION.into());
             let mut chat = chat();
             let _ = client.apply(&mut chat, opening(EPOCH, false));
             for frame in block {
@@ -2275,7 +2275,7 @@ mod tests {
         assert_eq!(assistant_rows(&chat), [("the answer".into(), true)]);
 
         // What a client shows that was given the same entries in a block.
-        let mut late = SessionClient::new(SESSION.to_string());
+        let mut late = ThreadClient::new(SESSION.to_string());
         let mut attached_late = self::chat();
         let _ = late.apply(&mut attached_late, opening(EPOCH, false));
         let _ = late.apply(&mut attached_late, fresh(EPOCH));
@@ -2400,7 +2400,7 @@ mod tests {
 
         // A client that was given the same entries in a block and saw
         // none of the live events shows the same cells in the same places.
-        let mut late = SessionClient::new(SESSION.to_string());
+        let mut late = ThreadClient::new(SESSION.to_string());
         let mut late_chat = self::chat();
         let _ = late.apply(&mut late_chat, opening(EPOCH, true));
         let _ = late.apply(&mut late_chat, fresh(EPOCH));
@@ -2625,12 +2625,12 @@ mod tests {
         // Full replay and a page on either side of the fork point must
         // agree, including when a call and its result straddle the page.
         for shown_from in 1..=4 {
-            let mut client = SessionClient::for_thread(aj_wire::ThreadAddress {
+            let mut client = ThreadClient::for_thread(aj_wire::ThreadAddress {
                 session: SESSION.into(),
                 thread: fork,
             });
             let mut chat = chat();
-            let apply = |client: &mut SessionClient, chat: &mut ChatState, mut frame: Frame| {
+            let apply = |client: &mut ThreadClient, chat: &mut ChatState, mut frame: Frame| {
                 frame.set_thread(fork);
                 let _ = client.apply(chat, frame);
             };
@@ -2726,7 +2726,7 @@ mod tests {
         let prompt = crate::test_support::message_entry(SESSION, EPOCH, 2, prompt);
         let history = || vec![prompt.clone(), calling(3, &calls)];
 
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         let _ = client.apply(&mut chat, opening(EPOCH, true));
         let mut held = history();
@@ -2783,7 +2783,7 @@ mod tests {
 
     #[test]
     fn a_first_attach_does_not_quiesce() {
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         // Transient state this client did not build. Having adopted no
         // epoch, a first attach has nothing of its own to quiesce and
@@ -2811,7 +2811,7 @@ mod tests {
     #[test]
     fn the_running_marks_are_what_the_latest_state_says() {
         let (mut client, mut chat) = attached();
-        let marks = |client: &SessionClient| {
+        let marks = |client: &ThreadClient| {
             let life = client.lifecycle();
             (
                 life.is_running(AgentId::Main),
@@ -2849,7 +2849,7 @@ mod tests {
 
     #[test]
     fn state_working_spins_for_a_joiner_mid_turn() {
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
 
         let _ = client.apply(&mut chat, opening(EPOCH, true));
@@ -2862,7 +2862,7 @@ mod tests {
 
     #[test]
     fn first_attach_settings_are_available_once_without_reconnect_duplication() {
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         let _ = client.apply(
             &mut chat,
@@ -2912,7 +2912,7 @@ mod tests {
     /// credential warning ahead of the retry that did.
     #[test]
     fn an_interrupted_first_attach_keeps_the_successful_blocks_presentation() {
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         let _ = client.apply(
             &mut chat,
@@ -2944,7 +2944,7 @@ mod tests {
 
     #[test]
     fn interruption_presentation_requires_a_committed_fresh_block() {
-        let mut client = SessionClient::new(SESSION.to_string());
+        let mut client = ThreadClient::new(SESSION.to_string());
         let mut chat = chat();
         let mut interrupted = opening(EPOCH, false);
         if let Frame::State {
@@ -3081,7 +3081,7 @@ mod tests {
         let _ = client.apply(&mut chat, caught_up(EPOCH, 0));
         assert!(!client.lifecycle().is_running(AgentId::Sub(1)));
 
-        let mut late = SessionClient::new(SESSION.to_string());
+        let mut late = ThreadClient::new(SESSION.to_string());
         let _ = late.apply(&mut chat, running(opening(EPOCH, false), &[1]));
         assert!(late.lifecycle().is_running(AgentId::Sub(1)));
     }
@@ -3102,7 +3102,7 @@ mod tests {
         // draft, and the first message stores it in one commit.
         let dir = tempfile::tempdir().expect("a scratch directory");
         let store = aj_session::ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = aj_session::SessionLog::create(&store).expect("a session");
+        let mut log = aj_session::ThreadLog::create(&store).expect("a session");
         log.set_system_prompt("p".into()).expect("a prompt");
         let context = aj_session::LogEntryKind::Context { context };
         log.append(AgentId::Main, context).expect("the context");
@@ -3128,7 +3128,7 @@ mod tests {
             }
         };
         for state_first in [true, false] {
-            let mut client = SessionClient::new(SESSION.to_string());
+            let mut client = ThreadClient::new(SESSION.to_string());
             let mut chat = chat();
             let _ = client.apply(&mut chat, draft(opening(EPOCH, false)));
             let _ = client.apply(&mut chat, fresh(EPOCH));

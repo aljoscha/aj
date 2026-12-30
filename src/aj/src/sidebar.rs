@@ -254,7 +254,7 @@ pub(crate) struct SidebarRow {
     pub(crate) id: String,
     pub(crate) thread: Option<ThreadId>,
     pub(crate) thread_digits: usize,
-    /// An additional thread, indented beneath its session's original Main row.
+    /// An additional thread, indented beneath its session's original user thread row.
     pub(crate) fork: bool,
     /// The name the user gave the session, shown in place of the id-derived
     /// label.
@@ -745,7 +745,7 @@ pub(crate) fn step_target(state: &SidebarState, forward: bool) -> Option<StripGe
 
 fn row_gesture(row: &SidebarRow) -> StripGesture {
     match row.thread {
-        Some(thread) => StripGesture::FocusBranch(ThreadAddress {
+        Some(thread) => StripGesture::FocusFork(ThreadAddress {
             session: row.id.clone(),
             thread,
         }),
@@ -796,7 +796,7 @@ pub(crate) enum StripLine {
 pub(crate) enum StripGesture {
     /// Focus the session on the row that was clicked.
     Focus(String),
-    FocusBranch(ThreadAddress),
+    FocusFork(ThreadAddress),
     /// Fold or unfold the group whose fold line was clicked, `None` being the
     /// unlabeled group (see [`SidebarState::toggle_fold`]).
     Fold(Option<String>),
@@ -1028,7 +1028,7 @@ impl<'a> Layout<'a> {
                 held_back(rows, &members)
             };
             // A surviving fork needs its session row for context, even when
-            // that quiet Main thread would otherwise fall beyond the cap.
+            // that quiet user thread would otherwise fall beyond the cap.
             let parents: std::collections::HashSet<_> = members
                 .iter()
                 .filter(|at| rows[**at].fork && !held.contains(at))
@@ -2223,14 +2223,14 @@ mod tests {
         let state = state_of(1, 3);
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session-2".into(),
                 thread: ThreadId::from_u128(7)
             }))
         );
         assert_eq!(
             step_target(&state, false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session-0".into(),
                 thread: ThreadId::from_u128(7)
             }))
@@ -2242,7 +2242,7 @@ mod tests {
     fn stepping_wraps_at_both_ends() {
         assert_eq!(
             step_target(&state_of(2, 3), true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session-0".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2250,7 +2250,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state_of(0, 3), false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session-2".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2322,7 +2322,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-5".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2330,7 +2330,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state, false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-1".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2340,7 +2340,7 @@ mod tests {
         let state = stepping_state("s-5");
         assert_eq!(
             step_target(&state, false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-8".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2348,7 +2348,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-4".into(),
                 thread: ThreadId::from_u128(7)
             }))
@@ -2363,7 +2363,7 @@ mod tests {
         state.toggle_fold(None);
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-7".into(),
                 thread: ThreadId::from_u128(7)
             }))
@@ -2371,7 +2371,7 @@ mod tests {
         state.toggle_fold(None);
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-5".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2410,7 +2410,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state, true),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-1".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -2418,7 +2418,7 @@ mod tests {
         );
         assert_eq!(
             step_target(&state, false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "s-2".into(),
                 thread: ThreadId::from_u128(7)
             })),
@@ -4201,14 +4201,14 @@ mod tests {
         let strip = strip(vec![a, b], Vec::new(), 4);
         assert_eq!(
             strip.gesture_at(0),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session".into(),
                 thread: ThreadId::from_u128(11)
             }))
         );
         assert_eq!(
             strip.gesture_at(1),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session".into(),
                 thread: ThreadId::from_u128(12)
             }))
@@ -4236,7 +4236,7 @@ mod tests {
         assert_eq!(&layout.order[..2], &[0, 1]);
         assert_eq!(
             step_target(&state, false),
-            Some(StripGesture::FocusBranch(ThreadAddress {
+            Some(StripGesture::FocusFork(ThreadAddress {
                 session: "session".into(),
                 thread: ThreadId::from_u128(11)
             }))
@@ -4248,7 +4248,7 @@ mod tests {
     }
 
     #[test]
-    fn indented_branch_identifiers_render_without_invented_names() {
+    fn indented_fork_identifiers_render_without_invented_names() {
         let mut main = row(MINTED).tag("auth fix").build();
         main.thread = Some(ThreadId::from_u128(11));
         let mut named = row(MINTED)

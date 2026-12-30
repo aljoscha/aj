@@ -1,6 +1,6 @@
 //! The session's store as an agent sees it.
 //!
-//! An agent that wants something stored asks through [`SessionStore`],
+//! An agent that wants something stored asks through [`AgentStore`],
 //! names the agent whose thread it is for, and waits for the answer. Only
 //! then does it take the thing into its transcript. It announces nothing
 //! of it on its event bus: whoever reads the session is given the entry.
@@ -79,7 +79,7 @@ pub struct SubAgentStarted {
 
 /// What an agent stores, one method per kind. Every method returns once
 /// its commit landed. Positions identify the session's order of commits.
-pub trait SessionStore: Send + Sync {
+pub trait AgentStore: Send + Sync {
     /// Note that `agent` runs a turn from now on. This stores nothing: the
     /// turn's first entry stores it as open.
     fn turn_started(&self, agent: AgentId) -> StoreFuture<'_, ()>;
@@ -139,7 +139,7 @@ mod memory {
 
     use aj_models::types::{Message, ToolResultMessage, UserContent};
 
-    use super::{RunEnd, SessionStore, StoreFuture, SubAgentStart, SubAgentStarted, TurnEnd};
+    use super::{AgentStore, RunEnd, StoreFuture, SubAgentStart, SubAgentStarted, TurnEnd};
     use crate::error::BoxError;
     use crate::events::{AgentId, SubAgentConclusion};
     use crate::message::{AgentMessage, AgentMessageKind, TaskNotification};
@@ -305,7 +305,7 @@ mod memory {
         }
     }
 
-    impl SessionStore for MemoryStore {
+    impl AgentStore for MemoryStore {
         fn turn_started(&self, _: AgentId) -> StoreFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }

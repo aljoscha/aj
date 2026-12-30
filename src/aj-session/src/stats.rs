@@ -6,7 +6,7 @@
 //! usage and dollar cost, a usage breakdown per provider, model, account,
 //! and served speed, and the settings the session is running with. It is
 //! computed in one pass over every entry of the session, so the message,
-//! tool-call, and usage totals include sub-agent activity and branches the
+//! tool-call, and usage totals include sub-agent activity and threads the
 //! user moved off. A log that holds only part of its session reads the
 //! rest from the database for this.
 
@@ -18,7 +18,7 @@ use aj_agent::events::AgentId;
 use aj_models::types::{AssistantContent, Message, Usage};
 use chrono::{DateTime, Utc};
 
-use crate::log::{LogEntryKind, SessionLog, SessionSettings};
+use crate::log::{LogEntryKind, RecordedSettings, ThreadLog};
 use crate::persistence::parse_session_id_created_at;
 
 /// Usage and response counts for one provider, model, account, and served speed.
@@ -51,16 +51,16 @@ fn compare_usage_buckets(a: &UsageBucket, b: &UsageBucket) -> Ordering {
         .then_with(|| a.usage.served_speed.cmp(&b.usage.served_speed))
 }
 
-/// A read-only digest of a [`SessionLog`].
+/// A read-only digest of a [`ThreadLog`].
 ///
-/// All counts span every thread of the session (the main thread plus
+/// All counts span every thread of the session (the user thread plus
 /// any sub-agent threads), so they describe the whole session rather than
 /// a single thread. `settings` is the exception: it reflects the user
 /// thread's current values.
 ///
 /// Counts are session-level. They include entries the projected
 /// thread no longer shows, such as messages a compaction summarized
-/// away or a branch the user moved off. They describe what the store
+/// away or a thread the user moved off. They describe what the store
 /// holds, not what is currently in the model's context.
 #[derive(Debug, Clone)]
 pub struct SessionStats {
@@ -99,7 +99,7 @@ pub struct SessionStats {
     /// Aggregate token usage and dollar cost for the session: every
     /// assistant message in the file, plus the summarizer spend recorded
     /// on its compaction entries. Like the other counts this spans all
-    /// threads and branches, so it reflects total spend on the session
+    /// threads and threads, so it reflects total spend on the session
     /// rather than the cost of the currently projected thread. The
     /// cost figures are the per-response amounts recorded when each
     /// response arrived, so a model whose pricing was unknown
@@ -108,7 +108,7 @@ pub struct SessionStats {
     pub usage: Usage,
     /// Assistant-response usage grouped by provider, model, optional account,
     /// and served speed recorded on each response. Buckets span every thread and
-    /// branch, including sub-agent threads. Compaction spend is excluded
+    /// thread, including sub-agent threads. Compaction spend is excluded
     /// because its entries identify no provider or model. Responses without
     /// an account label or served speed remain in distinct `None` buckets.
     /// Buckets are sorted by cost descending, then tokens descending, then the
@@ -120,13 +120,13 @@ pub struct SessionStats {
     pub compaction_usage: Usage,
     /// Model, thinking, speed, and verbosity currently recorded on the user
     /// thread.
-    pub settings: SessionSettings,
-    /// Complete environment on the active user branch. `None` differs from a
+    pub settings: RecordedSettings,
+    /// Complete environment on the active user thread. `None` differs from a
     /// recorded empty map.
     pub session_env: Option<BTreeMap<String, String>>,
 }
 
-impl SessionLog {
+impl ThreadLog {
     /// Compute the aggregate [`SessionStats`] for this log.
     ///
     /// The whole session is read from the store for this, which is
@@ -145,7 +145,7 @@ impl SessionStats {
     /// One pass over every entry in every thread, so message and
     /// tool-call totals include sub-agent activity. `settings` is read
     /// at the snapshot's head via [`ThreadHistory::settings`], so it
-    /// reflects the selected branch.
+    /// reflects the selected thread.
     ///
     /// [`ThreadHistory::settings`]: crate::log::ThreadHistory::settings
     pub(crate) fn over(
@@ -273,7 +273,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::log::{LogEntryKind, SessionLog, SessionSettings};
+    use crate::log::{LogEntryKind, RecordedSettings, ThreadLog};
     use crate::persistence::ProjectSessions;
 
     fn text(body: &str) -> TextContent {
@@ -325,13 +325,13 @@ mod tests {
         })
     }
 
-    /// Build a small main thread and assert the digest counts
+    /// Build a small user thread and assert the digest counts
     /// each message kind, every tool call, and ranks the per-tool breakdown.
     #[test]
     fn stats_count_messages_and_tool_calls() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
 
         log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
             .unwrap();
@@ -384,7 +384,7 @@ mod tests {
     fn stats_empty_log_is_all_zero() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let log = SessionLog::create(&persistence).unwrap();
+        let log = ThreadLog::create(&persistence).unwrap();
         let stats = log.stats().unwrap();
         assert_eq!(stats.user_messages, 0);
         assert_eq!(stats.assistant_messages, 0);
@@ -400,7 +400,7 @@ mod tests {
     fn stats_preserves_an_explicitly_empty_session_env() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("p".into()).expect("root");
         log.append(
             AgentId::Main,
@@ -417,7 +417,7 @@ mod tests {
     fn stats_reads_session_env_from_active_branch() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         let expected = BTreeMap::from([("BEADS_ACTOR".to_string(), "session-actor".to_string())]);
         let root = log.set_system_prompt("p".into()).expect("root");
         let env = log
@@ -437,16 +437,11 @@ mod tests {
         )
         .expect("message");
         assert_eq!(log.stats().unwrap().session_env, Some(expected.clone()));
-        let stats = log
-            .branch_read_at(&root.id)
-            .unwrap()
-            .unwrap()
-            .stats()
-            .unwrap();
-        assert_eq!(stats.settings, SessionSettings::default());
+        let stats = log.history_at(&root.id).unwrap().unwrap().stats().unwrap();
+        assert_eq!(stats.settings, RecordedSettings::default());
         assert_eq!(stats.session_env, None);
         assert_eq!(
-            log.branch_read_at(&env.id)
+            log.history_at(&env.id)
                 .unwrap()
                 .unwrap()
                 .stats()
@@ -530,10 +525,10 @@ mod tests {
     /// Build a log holding one assistant message and one compaction
     /// checkpoint carrying `usage`, the shape a compacted session has on
     /// disk. Returns the log and the guard owning its directory.
-    fn log_with_compaction(usage: Usage) -> (tempfile::TempDir, SessionLog) {
+    fn log_with_compaction(usage: Usage) -> (tempfile::TempDir, ThreadLog) {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         let first_kept = {
             log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
                 .unwrap();
@@ -635,7 +630,7 @@ mod tests {
     fn stats_aggregate_usage_across_assistant_messages() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
 
         log.append(AgentId::Main, message_entry(AgentMessage::wire(user("hi"))))
             .unwrap();
@@ -668,14 +663,14 @@ mod tests {
         assert!((stats.usage.cost.total - 0.35).abs() < 1e-9);
     }
 
-    /// Usage buckets preserve each response's identity across user branches
+    /// Usage buckets preserve each response's identity across user threads
     /// and sub-agent threads, aggregate every usage dimension, count unpriced
     /// responses, and follow the ruled stable order.
     #[test]
     fn stats_breaks_usage_down_by_recorded_response_identity_across_the_whole_log() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
 
         let root = log
             .append(
@@ -685,7 +680,7 @@ mod tests {
             .unwrap()
             .id;
 
-        // This branch is abandoned below. Its two responses must remain in
+        // This thread is abandoned below. Its two responses must remain in
         // the file-level buckets even though settings follows another head.
         log.append(
             AgentId::Main,
@@ -707,7 +702,7 @@ mod tests {
         .unwrap();
 
         let branch = log
-            .fork_branch(
+            .fork(
                 &root,
                 vec![LogEntryKind::Message {
                     message: AgentMessage::wire(assistant_for(
@@ -719,7 +714,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
+        let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch).unwrap();
         branch
             .append(
                 AgentId::Main,
@@ -911,7 +906,7 @@ mod tests {
     fn resumed_stats_group_by_served_speed_not_requested_speed() {
         let dir = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("p".into()).unwrap();
         log.append(
             AgentId::Main,
@@ -967,7 +962,7 @@ mod tests {
         );
         drop(log);
 
-        let resumed = SessionLog::resume(&persistence, &id).unwrap();
+        let resumed = ThreadLog::resume(&persistence, &id).unwrap();
         let stats = resumed.stats().unwrap();
         assert_eq!(stats.settings.speed.as_deref(), Some("fast"));
         let buckets: Vec<_> = stats

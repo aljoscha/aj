@@ -8,7 +8,7 @@ notification that arrives while the owning agent is idle wakes it, unless
 the agent waits for the user (section 4).
 
 A background `bash` command is a process of its own. It outlives the host and
-is found again by the next host that opens the session (section 7).
+is found again by the next host that opens the thread (section 7).
 
 Code Mode cells use the same task IDs, but a terminal `wait` result replaces
 the completion notification. See [Code Mode](code-mode.md).
@@ -21,11 +21,11 @@ The runner of `bash` commands is described in the module docs of
    There are no separate background tools.
 2. `task_stop` is the task-control tool. There is no task polling, list tool,
    or multi-task wait. IDs arrive in started results and task notifications.
-3. A main thread and its sub-agents share one ID space for bash tasks,
+3. A user thread and its sub-agents share one ID space for bash tasks,
    background agent runs and Code Mode cells. Forks allocate independently,
    even when they display the same historical calls. The store allocates
    and commits each ID before the task is registered or announced. IDs
-   start at 1 and are shown as `#1`, `#2`. That main thread never reuses an
+   start at 1 and are shown as `#1`, `#2`. That user thread never reuses an
    ID, even across restarts. A refused allocation fails the background
    launch.
 4. The tool result of the launching call is the "started" result. A command
@@ -107,7 +107,7 @@ task is not an error. A stopped sub-agent stays retained and can still be
 prompted.
 
 **Authorization.** A main agent can stop its own tasks and those owned
-by its active or finished sub-agents. A task number from another main thread
+by its active or finished sub-agents. A task number from another user thread
 does not identify a task here. Sub-agents can stop only their own
 tasks. Ownership and notification routing do not change when
 the main agent stops a task. The two refusals are error results:
@@ -127,7 +127,7 @@ task:
   `Command failed with exit code: N` for a nonzero status.
 - **It ends with the host**, however the host ends
   ([principles](principles.md), "Work that outlives the host"). A host
-  that lets the session go signals the command and does not wait for it
+  that lets the thread go signals the command and does not wait for it
   (section 5).
 - **Files.** They are removed when the result is built. The output file
   stays when the result names it: as the full output of a truncated tail,
@@ -210,18 +210,18 @@ waits when the user cancelled its turn, when a host that ended cut its turn
 short, when a compaction of its context failed
 ([compaction](compaction-spec.md), section 5), and, for a sub-agent, when its
 run ended failed. Its task notifications and inputs are stored and wait. The
-user's next prompt to it starts a turn that takes them. Session `continue`
-resumes all interrupted agents on the selected branch, including initial
+user's next prompt to it starts a turn that takes them. Thread `continue`
+resumes all interrupted agents on the selected user thread, including initial
 child runs, but does not resume finished or explicitly stopped children.
 It also retains its explicit-resume behavior for a cancelled main-agent turn. The
-wait is stored, so a task that ends after the session was opened again does
+wait is stored, so a task that ends after the thread was opened again does
 not wake such an agent either
 ([session storage](session-storage.md), "Turn state").
 
 Forking does not transfer task or sub-agent ownership. A fork may show their
 historical tool calls, but it does not resume their work or receive their
 notifications. Those stay with the originating thread. Opening an existing
-branch restores its own pending work. Selecting another branch does not stop
+thread restores its own pending work. Selecting another thread does not stop
 the owner or its tasks.
 
 ## 5. Cancellation and shutdown
@@ -235,17 +235,16 @@ tool calls waits for, which writes its own results first
 sub-agent is a task and runs on.
 
 Shutdown is not a cancel. It writes nothing, so it leaves what a host that
-died leaves. At the end of a session, by a shutdown, an idle release or a
-storage failure, the host closes the session for writing, cancels the task
+died leaves. On shutdown, idle release or a storage failure, the host closes the thread for writing, cancels the task
 tree and drops the task drivers, in that order. It waits for none of the
-work it stops, and the session's lock is free as soon as that is done.
-Nothing the stopped work still does is stored, because the session is
+work it stops, and the thread's lock is free as soon as that is done.
+Nothing the stopped work still does is stored, because the thread is
 closed.
 
 - A background `bash` task keeps running under its record. The next open
   takes it up (section 7).
 - A foreground `bash` command is signalled: `SIGTERM` to the process
-  group, then `SIGKILL` after 2 seconds. It may outlive the session's lock
+  group, then `SIGKILL` after 2 seconds. It may outlive the thread's lock
   by that delay. Its call stays without a result, and the next open
   answers it as interrupted.
 - A Code Mode cell ends. The next open delivers its loss (section 7).
@@ -305,7 +304,7 @@ foreground assignments use the same atomic delivery: their reports arrive
 once as task notifications rather than through lost tool calls.
 
 An unfinished child run is preserved without a terminal parent notification.
-Session Continue resumes its interrupted turn, whether it began in the
+Thread continue resumes its interrupted turn, whether it began in the
 foreground or background. Finished and explicitly stopped children are not
 auto-resumed. Preserved background runs do not block parent inference.
 A run is unfinished when it has no end record and its agent's turn is
@@ -325,6 +324,6 @@ collected. Tool calls it had made may or may not have run.
 A cell that never yielded belongs to its `exec` call, which the open answers
 as interrupted.
 
-Selecting another branch does not stop or move a cell, task or pending
+Selecting another thread does not stop or move a cell, task or pending
 notification. Notifications stay with their threads and are delivered when a
 turn next runs there. Forks inherit history, not those owners' live work.

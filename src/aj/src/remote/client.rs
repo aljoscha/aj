@@ -10,7 +10,7 @@
 //! nothing else, either decoded to [`Frame`] for an endpoint client or as
 //! [`aj_wire::DecodedFrame`] for a gateway, which has to forward the kinds it
 //! does not know. Cursors, epochs and reconciliation are the fold's business
-//! ([`aj_app::client::SessionClient`]), which is what keeps the local and the
+//! ([`aj_app::client::ThreadClient`]), which is what keeps the local and the
 //! remote client one implementation.
 
 use std::collections::BTreeMap;

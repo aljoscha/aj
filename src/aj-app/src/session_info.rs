@@ -40,7 +40,7 @@ pub fn to_wire(stats: &SessionStats) -> aj_wire::SessionInfo {
             })
             .collect(),
         compaction_usage: stats.compaction_usage.clone(),
-        settings: aj_wire::ThreadSettings {
+        settings: aj_wire::RecordedSettings {
             oracle_model: stats
                 .settings
                 .oracle_model
@@ -94,7 +94,7 @@ fn kv(key: &str, value: &str) -> InfoRow {
 ///
 /// `tag` is the label the session carries, which lives beside the log rather
 /// than in it, so the caller supplies it. `thread` identifies the viewed
-/// thread and its own optional label. The main thread has no separate label:
+/// thread and its own optional label. The user thread has no separate label:
 /// its session label is already shown above. Totals remain session-wide.
 pub fn digest(
     stats: &SessionInfo,
@@ -331,7 +331,7 @@ mod tests {
     use std::path::PathBuf;
 
     use aj_models::types::{Usage, UsageCost};
-    use aj_session::{SessionSettings, UsageBucket};
+    use aj_session::{RecordedSettings, UsageBucket};
 
     use super::*;
 
@@ -413,7 +413,7 @@ mod tests {
                 },
             ],
             compaction_usage: Usage::default(),
-            settings: SessionSettings {
+            settings: RecordedSettings {
                 accounts: Default::default(),
                 model: Some(("anthropic".to_string(), "claude-sonnet-4-5".to_string())),
                 thinking: Some("medium".to_string()),

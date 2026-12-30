@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_app::cli::args::Args;
-use aj_app::host::{AttachRequest, Command, SessionHost};
+use aj_app::host::{AttachRequest, Command, Host};
 use aj_app::test_support::finalized_text_message;
 use aj_models::types::AssistantContent;
 use aj_wire::{
@@ -67,7 +67,7 @@ fn tuning() -> Tuning {
 /// store under a new process rather than a different host.
 struct Upstream {
     dir: TempDir,
-    host: SessionHost,
+    host: Host,
     server: Option<RemoteServer>,
     addr: SocketAddr,
 }
@@ -97,7 +97,7 @@ impl Upstream {
         dir: &TempDir,
         at: Option<SocketAddr>,
         name: Option<&str>,
-    ) -> (SessionHost, RemoteServer) {
+    ) -> (Host, RemoteServer) {
         let provider = scripted(
             vec![
                 finalized_text_message("done"),
@@ -4346,7 +4346,7 @@ struct EnvlessCreateRequest {
     #[serde(default, rename = "host")]
     _host: Option<String>,
     #[serde(default, rename = "settings")]
-    _settings: Option<aj_wire::SessionSettings>,
+    _settings: Option<aj_wire::SettingsOverrides>,
     #[serde(default, rename = "prompt")]
     _prompt: Option<PromptInput>,
     #[serde(default, rename = "tag")]
@@ -5578,7 +5578,7 @@ async fn a_reattach_after_a_reset_resumes_incrementally_when_the_epoch_survived(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_resumes_incrementally_after_its_host_was_unreachable() {
     use aj_app::chat::ChatState;
-    use aj_app::client::{Refusal, SessionClient};
+    use aj_app::client::{Refusal, ThreadClient};
 
     let mut host = Upstream::start().await;
     let session = host.create().await;
@@ -5604,17 +5604,17 @@ async fn a_client_resumes_incrementally_after_its_host_was_unreachable() {
         .await
         .unwrap()
         .unwrap();
-    let mut client = SessionClient::for_thread(aj_wire::ThreadAddress {
+    let mut client = ThreadClient::for_thread(aj_wire::ThreadAddress {
         session: id.clone(),
         thread,
     });
     let mut chat = ChatState::new(fake_settings());
-    let mut fold = |client: &mut SessionClient, frames: Vec<Frame>| {
+    let mut fold = |client: &mut ThreadClient, frames: Vec<Frame>| {
         for frame in frames {
             let _ = client.apply(&mut chat, frame);
         }
     };
-    let attach_with = |client: &mut SessionClient| {
+    let attach_with = |client: &mut ThreadClient| {
         client.attach_requested();
         AttachRequest {
             thread: client.thread(),

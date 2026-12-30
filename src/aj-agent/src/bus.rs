@@ -5,7 +5,7 @@
 //!
 //! An announcement stores nothing, and nothing that is stored is
 //! announced. What is durable the agent stores through
-//! [`crate::store::SessionStore`], and whoever reads the session is given
+//! [`crate::store::AgentStore`], and whoever reads the session is given
 //! the entry. The bus carries what is in flight: lifecycle, stream deltas,
 //! tool progress, tasks, notices. Which listeners are subscribed, and in
 //! what order, therefore has no bearing on what is stored.

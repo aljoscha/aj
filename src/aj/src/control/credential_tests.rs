@@ -88,7 +88,7 @@ struct Fixture {
     _host_dir: &'static tempfile::TempDir,
     _gateway_dir: &'static tempfile::TempDir,
     auth: AuthStorage,
-    host: SessionHost,
+    host: Host,
     server: RemoteServer,
     gateway: Gateway,
     gateway_server: GatewayServer,
@@ -127,7 +127,7 @@ impl Fixture {
             let message = aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
                 aj_models::types::UserMessage::text("stored"),
             ));
-            let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+            let mut log = aj_session::ThreadLog::create(&persistence).unwrap();
             log.append(
                 aj_agent::events::AgentId::Main,
                 LogEntryKind::Message { message },
@@ -487,7 +487,7 @@ async fn credentials_http_and_gateway_refuse_unknown_fields_and_unknown_sessions
 
 #[tokio::test]
 async fn credentials_cold_and_locked_anchors_never_resume_or_repair_logs() {
-    use aj_session::{ProjectSessions, SessionLock};
+    use aj_session::{ProjectSessions, WriterLock};
     let fixture = Fixture::build(true).await;
     let session = &fixture.controls[0].1;
     let persistence = ProjectSessions::new(fixture._host_dir.path().join("sessions"));
@@ -495,7 +495,7 @@ async fn credentials_cold_and_locked_anchors_never_resume_or_repair_logs() {
     let before = stored();
     for locked in [false, true] {
         let guard = locked.then(|| {
-            SessionLock::try_acquire(&persistence, session, "external")
+            WriterLock::try_acquire(&persistence, session, "external")
                 .unwrap()
                 .unwrap()
         });
@@ -539,7 +539,7 @@ async fn credentials_cold_and_locked_anchors_never_resume_or_repair_logs() {
                 Outcome::Applied
             );
             assert_eq!(stored(), before);
-            assert_eq!(SessionLock::is_held(&persistence, session).unwrap(), locked);
+            assert_eq!(WriterLock::is_held(&persistence, session).unwrap(), locked);
             assert!(!live().await);
         }
         drop(guard);

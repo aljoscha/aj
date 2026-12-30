@@ -102,8 +102,9 @@ thread deletes the session. A session deletion includes archived threads.
 These commands affect the database only. Old JSONL files can still be imported.
 
 A session groups related threads, which can work concurrently. Its sidebar
-row opens the original main thread. Additional threads appear indented below
-it, with identifiers and optional tags.
+row opens the default thread: the original thread unless it was deleted,
+then the first surviving user thread. Additional threads appear indented
+below it, with identifiers and optional tags.
 
 Choose **thread switch** in the command palette to find and view a thread,
 or **session new** to start a new session. Switching views does not restart
@@ -118,8 +119,8 @@ Press `Tab` to focus the transcript and move through earlier user messages.
 Press `b` on a focused message to edit it and fork a new thread from that
 point, preserving the original. Its first prompt or goal creates the thread.
 
-**Thread tag** names the selected thread, including original Main. The
-session row displays Main's tag. Sessions have no separate name.
+**Thread tag** names the selected thread. The session row displays the
+default thread's tag. Sessions have no separate name.
 **Session export** saves one offline HTML file. It opens on the selected
 thread. Choose another thread in the sidebar, follow a fork back to its
 parent, or search across the session. The file includes archived threads

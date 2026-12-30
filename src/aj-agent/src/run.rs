@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{AgentId, SubAgentConclusion};
 use crate::message::{AgentMessage, TaskNotification, TaskNotificationKind, TaskOutcome};
-use crate::store::{RunEnd, SessionStore};
+use crate::store::{AgentStore, RunEnd};
 use crate::tool::{TaskEventSink, TaskKind, TaskNotice, TaskStatus};
 use crate::{BoxError, SubAgentOutcome, TurnError};
 
@@ -233,7 +233,7 @@ impl Run {
     /// message like any other.
     pub(crate) async fn complete(
         &self,
-        store: &dyn SessionStore,
+        store: &dyn AgentStore,
         response: &AgentMessage,
     ) -> Result<(), BoxError> {
         let _ending = self.ending.lock().await;
@@ -253,7 +253,7 @@ impl Run {
 
     /// End an open run that has no report, saying why. Nothing is stored
     /// for a run that ended already.
-    pub async fn fail(&self, store: &dyn SessionStore, reason: &str) -> Result<(), BoxError> {
+    pub async fn fail(&self, store: &dyn AgentStore, reason: &str) -> Result<(), BoxError> {
         let _ending = self.ending.lock().await;
         if self.is_ended() {
             return Ok(());
@@ -283,7 +283,7 @@ impl Run {
     /// other failure ends the run.
     pub async fn turn_ended(
         &self,
-        store: &dyn SessionStore,
+        store: &dyn AgentStore,
         outcome: Result<(), &TurnError>,
     ) -> Result<(), BoxError> {
         let cancelled = self.lifetime.is_cancelled();
@@ -306,7 +306,7 @@ impl Run {
     /// error, nothing would ever end the run, so it ends here.
     pub(crate) async fn first_turn_ended(
         &self,
-        store: &dyn SessionStore,
+        store: &dyn AgentStore,
         outcome: Result<(), &TurnError>,
     ) -> Result<(), BoxError> {
         self.turn_ended(store, outcome).await?;

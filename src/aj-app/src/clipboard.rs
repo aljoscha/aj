@@ -178,7 +178,7 @@ fn read_via_wl_paste() -> Option<(&'static str, Vec<u8>)> {
     // Unsupported source MIME — re-encode through the `image` crate
     // so downstream MIME sniffing in read_file accepts the result.
     // BMP and TIFF features are enabled in the workspace `image`
-    // dep specifically so this branch can decode common Windows-
+    // dep specifically so this thread can decode common Windows-
     // clipboard formats (WSLg surfaces screenshots as BMP).
     let img = match image::load_from_memory(&bytes) {
         Ok(img) => img,
@@ -508,7 +508,7 @@ mod tests {
     /// encodes as PNG. That only works if the workspace `image`
     /// dep includes `bmp` (and `tiff`) features — WSLg surfaces
     /// Windows screenshots as BMP, which is the marquee case for
-    /// this branch. This test fails loudly if those features get
+    /// this thread. This test fails loudly if those features get
     /// stripped from `Cargo.toml` later.
     #[test]
     fn image_crate_decodes_bmp_for_reencode_fallback() {

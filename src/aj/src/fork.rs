@@ -4,17 +4,17 @@
 use aj_agent::events::AgentId;
 use aj_app::host::{SettingsAxis, SettingsChange};
 use aj_app::settings::PersistAction;
-use aj_wire::{ForkPoint, ThreadChanges, ThreadSettings};
+use aj_wire::{ForkPoint, RecordedSettings, ThreadChanges};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ThreadDraft {
     pub(crate) target: ForkPoint,
-    pub(crate) inherited: Option<ThreadSettings>,
+    pub(crate) inherited: Option<RecordedSettings>,
     pub(crate) changes: ThreadChanges,
 }
 
 impl ThreadDraft {
-    pub(crate) fn new(target: ForkPoint, inherited: Option<ThreadSettings>) -> Self {
+    pub(crate) fn new(target: ForkPoint, inherited: Option<RecordedSettings>) -> Self {
         Self {
             target,
             inherited,
@@ -57,7 +57,7 @@ impl ThreadDraft {
 
     /// Recorded choices plus explicit edits. Unrecorded axes stay unknown rather
     /// than borrowing values from the unrelated live thread.
-    pub(crate) fn settings(&self) -> ThreadSettings {
+    pub(crate) fn settings(&self) -> RecordedSettings {
         let mut state = self.inherited.clone().unwrap_or_default();
         let changes = &self.changes.settings;
         if let Some(model) = &changes.oracle_model {

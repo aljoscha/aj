@@ -206,7 +206,7 @@ mod tests {
     use aj_agent::events::AgentId;
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
-    use aj_session::{LogEntryKind, SessionLog};
+    use aj_session::{LogEntryKind, ThreadLog};
     use tempfile::TempDir;
 
     /// A real store in a temp dir, and the directory over it.
@@ -219,7 +219,7 @@ mod tests {
     }
 
     /// Append one message to `log`, which stores the session if it was new.
-    fn append(log: &mut SessionLog) {
+    fn append(log: &mut ThreadLog) {
         let message = AgentMessage::wire(Message::User(UserMessage::text("hello")));
         log.append(AgentId::Main, LogEntryKind::Message { message })
             .expect("append");
@@ -227,7 +227,7 @@ mod tests {
 
     /// A stored session nobody holds. Returns its id.
     fn stored(store: &ProjectSessions) -> String {
-        let mut log = SessionLog::create(store).expect("create");
+        let mut log = ThreadLog::create(store).expect("create");
         append(&mut log);
         log.session_id().to_owned()
     }

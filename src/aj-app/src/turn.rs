@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{CompactionFailure, run_compaction};
-use crate::session::{SessionCore, SubAgentOverrides};
+use crate::session::{SubAgentOverrides, ThreadCore};
 use crate::session_setup::{RunConfigSnapshot, builtin_tool_options};
 
 fn tools_for_turn(
@@ -355,7 +355,7 @@ impl Turns {
     /// that turn uncancellable.
     pub fn spawn(
         &mut self,
-        core: &SessionCore,
+        core: &ThreadCore,
         config: &Arc<std::sync::Mutex<Config>>,
         target: AgentId,
         start: TurnStart,
@@ -1113,7 +1113,7 @@ mod tests {
         );
     }
 
-    /// Compaction follows its immutable branch binding even when a sibling
+    /// Compaction follows its immutable thread binding even when a sibling
     /// contains the session's newest entries.
     #[tokio::test]
     async fn compaction_of_a_bound_branch_excludes_newer_sibling_entries() {
@@ -1127,7 +1127,7 @@ mod tests {
         let (mut agent, log, journal) = build_test_agent(&persistence, &run_config);
 
         // Turn 1 builds the common prefix; its tail is the divergence
-        // point both branches chain from.
+        // point both threads chain from.
         agent
             .prompt("shared question".to_string(), CancellationToken::new())
             .await
@@ -1150,7 +1150,7 @@ mod tests {
         let abandoned = log
             .lock()
             .await
-            .fork_branch(
+            .fork(
                 &common,
                 vec![
                     LogEntryKind::Message {
@@ -1172,7 +1172,7 @@ mod tests {
             .expect("independent sibling");
         let session_id = log.lock().await.session_id().to_owned();
         let abandoned =
-            aj_session::SessionLog::resume_branch(&persistence, &session_id, abandoned).unwrap();
+            aj_session::ThreadLog::open_thread(&persistence, &session_id, abandoned).unwrap();
         let abandoned_head = abandoned.head().cloned().unwrap();
         assert_ne!(active_head, abandoned_head, "branches must diverge");
         assert_eq!(journal.lock().await.head(), Some(&active_head));
@@ -1216,7 +1216,7 @@ mod tests {
         );
 
         // The compaction's `first_kept_entry_id` is an entry on the
-        // active path and not on the abandoned branch.
+        // active path and not on the abandoned thread.
         let first_kept = {
             let guard = log.lock().await;
             guard
@@ -1242,7 +1242,7 @@ mod tests {
         );
 
         // The reseeded transcript carries the summary and the active
-        // branch's kept tail, and nothing from the abandoned branch.
+        // thread's kept tail, and nothing from the abandoned thread.
         let transcript = format!("{:?}", agent.messages());
         assert!(
             transcript.contains("SUMMARY of shared work"),

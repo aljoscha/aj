@@ -14,7 +14,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, ErrorCategory, Message, ServiceTier, StopReason,
     StreamOptions,
 };
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -301,7 +301,7 @@ fn chat_completed(text: &str, usage: Option<(u64, u64)>) -> Vec<String> {
     events
 }
 
-fn persisted_assistants(log: &SessionLog) -> Vec<AssistantMessage> {
+fn persisted_assistants(log: &ThreadLog) -> Vec<AssistantMessage> {
     log.all()
         .entries_in_order()
         .into_iter()

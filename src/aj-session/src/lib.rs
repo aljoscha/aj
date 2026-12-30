@@ -1,12 +1,12 @@
 //! Stored session state for `aj`.
 //!
 //! `aj-session` owns sessions as they are stored: append-only entries in
-//! one SQLite database, with branches and sub-agents. The entry format
+//! one SQLite database, with threads and sub-agents. The entry format
 //! (`LogEntry`, `LogEntryKind`) is `aj-session-format`' and is re-exported here.
 //! The modules:
 //!
-//! - [`log`] owns `SessionLog`, the handle of one open session: its
-//!   branch-bound append API and the read-only `ThreadHistory` used to build
+//! - [`log`] owns `ThreadLog`, the handle of one open session: its
+//!   thread-bound append API and the read-only `ThreadHistory` used to build
 //!   inference requests. The writer holds thread indexes, not stored entries.
 //! - `sqlite` is the store: the schema, its migrations, and every query
 //!   and transaction. Nothing outside this crate sees it.
@@ -62,15 +62,15 @@ pub use compaction::{
 };
 pub use id::is_valid_session_id;
 pub use journal::{Committed, Journal, JournalGuard};
-pub use lock::{LockHolder, SessionLock};
-pub use log::ThreadLog;
+pub use lock::{LockHolder, WriterLock};
+pub use log::LogWriter;
 #[cfg(any(test, feature = "test-support"))]
 pub use log::test_support::{fail_sqlite_commits, jsonl_session, lock_database};
 pub use log::{
     ClientBlock, ContextFileRecord, ContextSkillRecord, DISPLAY_TAIL, Entries, EntryId, EntryRef,
     Found, GoalRecord, GoalUsage, LeftSubAgent, LogEntry, LogEntryKind, LogSnapshot, Page,
-    PersistenceFailure, PersistenceFailureSender, PlacedEntry, SessionContext, SessionEnvError,
-    SessionError, SessionLog, SessionSettings, ThreadHistory, ThreadInfo, ThreadKind, ThreadRead,
+    PersistenceFailure, PersistenceFailureSender, PlacedEntry, RecordedSettings, SessionContext,
+    SessionEnvError, SessionError, ThreadHistory, ThreadInfo, ThreadKind, ThreadLog, ThreadRead,
     UnknownThread, ViewStart, WorkClock, tokens_spent, validate_session_env,
 };
 pub use persistence::{

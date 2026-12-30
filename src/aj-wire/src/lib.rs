@@ -167,7 +167,7 @@ pub struct AccountSelection {
 /// Optional creator overrides for a session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionSettings {
+pub struct SettingsOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,7 +189,7 @@ pub struct SessionSettings {
     pub account: Option<AccountSelection>,
 }
 
-impl SessionSettings {
+impl SettingsOverrides {
     /// Project only Oracle inference overrides onto the ordinary settings axes.
     pub fn oracle(&self) -> Self {
         Self {
@@ -233,10 +233,10 @@ pub struct CreateSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settings: Option<SessionSettings>,
+    pub settings: Option<SettingsOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
-    /// The original Main thread's initial name. Same rules as [`TagRequest`],
+    /// The original user thread's initial name. Same rules as [`TagRequest`],
     /// so a blank one leaves the thread unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -419,7 +419,7 @@ pub struct SettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
     #[serde(flatten)]
-    pub change: SessionSettings,
+    pub change: SettingsOverrides,
 }
 
 /// Selects a provider-local account for one session, without changing auth defaults.
@@ -450,20 +450,20 @@ pub struct AccountList {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadChanges {
-    #[serde(default, skip_serializing_if = "session_settings_empty")]
-    pub settings: SessionSettings,
+    #[serde(default, skip_serializing_if = "overrides_empty")]
+    pub settings: SettingsOverrides,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, Option<String>>,
 }
 
 impl ThreadChanges {
     pub fn is_empty(&self) -> bool {
-        session_settings_empty(&self.settings) && self.accounts.is_empty()
+        overrides_empty(&self.settings) && self.accounts.is_empty()
     }
 }
 
-fn session_settings_empty(settings: &SessionSettings) -> bool {
-    settings == &SessionSettings::default()
+fn overrides_empty(settings: &SettingsOverrides) -> bool {
+    settings == &SettingsOverrides::default()
 }
 
 /// A model identity recorded in session history, not a runtime selection.
@@ -476,7 +476,7 @@ pub struct RecordedModel {
 /// Recorded settings before a main user message. Missing axes are unknown,
 /// not defaults. Environment values and live display preferences are excluded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadSettings {
+pub struct RecordedSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<RecordedModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1073,7 +1073,7 @@ mod request {
         #[serde(default)]
         host: Option<String>,
         #[serde(default)]
-        settings: Option<SessionSettings>,
+        settings: Option<SettingsOverrides>,
         #[serde(default)]
         prompt: Option<StrictPromptInput>,
         #[serde(default)]
@@ -1245,7 +1245,7 @@ mod request {
         |request: StrictSettingsRequest| SettingsRequest {
             persist: request.persist,
             agent: request.agent,
-            change: SessionSettings {
+            change: SettingsOverrides {
                 model: request.model,
                 oracle_model: request.oracle_model,
                 oracle_thinking: request.oracle_thinking,
@@ -1669,7 +1669,7 @@ pub enum Frame {
         /// Attach outcomes describe current state, not fresh completion.
         turn_outcome: Option<TurnOutcome>,
         /// Whether the process that ran Main's last turn ended before the
-        /// turn did. It belongs to the thread the selected branch
+        /// turn did. It belongs to the thread the selected thread
         /// ends in and holds until a turn starts there. A host without the
         /// field decodes as false.
         turn_interrupted: bool,

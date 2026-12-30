@@ -817,7 +817,7 @@ mod tests {
         }
     }
 
-    /// A branch-scoped refusal, reliable-transient like every `error` frame.
+    /// A thread-scoped refusal, reliable-transient like every `error` frame.
     fn refusal(code: &str) -> Frame {
         Frame::Error {
             thread: Some(FIRST),
@@ -889,13 +889,13 @@ mod tests {
     #[test]
     fn late_failure_reports_cannot_detach_a_reopen() {
         use crate::host::ThreadResources;
-        use aj_session::{Journal, ProjectSessions, SessionLock, SessionLog};
+        use aj_session::{Journal, ProjectSessions, ThreadLog, WriterLock};
 
         let dir = tempfile::tempdir().unwrap();
         let store = ProjectSessions::new(dir.path().join("sessions"));
-        let log = SessionLog::create(&store).unwrap();
+        let log = ThreadLog::create(&store).unwrap();
         let id = log.session_id().to_owned();
-        let lock = SessionLock::try_acquire(&store, &id, "host")
+        let lock = WriterLock::try_acquire(&store, &id, "host")
             .unwrap()
             .unwrap();
         let log = Arc::new(tokio::sync::Mutex::new(log));

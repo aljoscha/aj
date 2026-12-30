@@ -2,7 +2,7 @@
 //!
 //! A session's entries are the authoritative account of every prompt a
 //! user submitted in a project, so prompt-history search reads them and
-//! keeps no history of its own. One SQLite query reads main-thread user
+//! keeps no history of its own. One SQLite query reads user
 //! messages across the requested projects at one snapshot. A session file
 //! that was never imported yields no prompts. A session that
 //! cannot be read yields no prompts and does not end the scan.

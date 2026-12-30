@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::{TurnPolicy, TurnStart, drive_turn, turn_policy};
-use crate::session::{SessionCore, SessionEntry, SessionSpec};
+use crate::session::{SessionEntry, SessionSpec, ThreadCore};
 use crate::session_setup::RunConfigSnapshot;
 use crate::test_support::{
     Recording, build_test_agent, finalized_text_message, queue_follow_up, queue_input,
@@ -112,7 +112,7 @@ fn assert_batch(context: &Context) {
 
 async fn assert_replay(
     agent: &aj_agent::Agent,
-    log: &Arc<tokio::sync::Mutex<aj_session::SessionLog>>,
+    log: &Arc<tokio::sync::Mutex<aj_session::ThreadLog>>,
     store: &ProjectSessions,
     config: &Arc<Mutex<RunConfigSnapshot>>,
     checkpoints: usize,
@@ -138,7 +138,7 @@ async fn assert_replay(
     assert_eq!(json(&thread.agent_messages()), json(&persisted));
     let session_id = guard.session_id().to_string();
     drop(guard);
-    let (core, _) = SessionCore::build(
+    let (core, _) = ThreadCore::build(
         &aj_conf::Config::default(),
         config.lock().unwrap().clone(),
         store,

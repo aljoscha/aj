@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use aj_agent::events::AgentId;
 use aj_agent::message::AgentMessage;
-use aj_agent::store::SessionStore;
+use aj_agent::store::AgentStore;
 use aj_agent::tool::{ErasedToolDefinition, ToolDetails, ToolOutcome};
 use aj_app::export::render_session_html;
 use aj_models::types::{Message, ToolResultMessage, UserContent};
-use aj_session::{Journal, ProjectSessions, SessionLog};
+use aj_session::{Journal, ProjectSessions, ThreadLog};
 use aj_tools::ReadFileTool;
 use aj_tools::testing::DummyToolContext;
 use base64::Engine;
@@ -167,7 +167,7 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
     }));
 
     let persistence = ProjectSessions::new(dir.path().join("sessions"));
-    let mut created = SessionLog::create(&persistence).expect("create log");
+    let mut created = ThreadLog::create(&persistence).expect("create log");
     created
         .set_system_prompt("test prompt".to_string())
         .expect("set prompt");
@@ -216,7 +216,7 @@ async fn real_read_file_results_compact_and_preserve_post_hook_bodies() {
 
     drop(journal);
     drop(log);
-    let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+    let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
     let head = resumed.latest_leaf(AgentId::Main).expect("user head");
     let branch = resumed.all().linearize(&head, AgentId::Main);
     let projected = branch.agent_messages();

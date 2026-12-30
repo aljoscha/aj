@@ -1,5 +1,5 @@
 //! One driver per live thread. Its agent, turns, goal and registries stay
-//! bound to that Main thread for their lifetime. Client navigation never
+//! bound to that user thread for their lifetime. Client navigation never
 //! mutates them.
 //!
 //! The user thread's journal serializes writes and synchronously delivers
@@ -49,7 +49,7 @@ pub(crate) struct Driver {
     events: UnboundedReceiver<Committed>,
     requests: UnboundedReceiver<Request>,
     /// Fired once by the session log when a write fails and fuses it
-    /// (see `SessionLog::install_failure_signal`). The log reports from
+    /// (see `ThreadLog::install_failure_signal`). The log reports from
     /// the fuse itself, so a failure inside a detached task's append reaches
     /// this task the same way a foreground turn's does.
     persistence_failure: oneshot::Receiver<PersistenceFailure>,
@@ -552,10 +552,10 @@ impl Driver {
             .journal
             .lock()
             .await
-            .branch_read(AgentId::Sub(n));
+            .read_history(AgentId::Sub(n));
         let read = tokio::task::spawn_blocking(move || read.read()).await??;
         Ok(read
-            .agent_branch(AgentId::Sub(n))
+            .agent_history(AgentId::Sub(n))
             .and_then(|thread| crate::recovery::pending_run(&thread, turn)))
     }
 
@@ -587,7 +587,7 @@ impl Driver {
     /// of the wait (see [`Self::goal_action`]).
     ///
     /// The state is the one the session's store holds for the agent's
-    /// thread on this branch, so a reopen
+    /// thread on this thread, so a reopen
     /// change the answer with it.
     fn may_start_unasked(&self, agent: AgentId) -> bool {
         !self.session.is_draining() && !self.session.core.journal.turn(agent).waits_for_user()
@@ -702,7 +702,7 @@ impl Driver {
             let last_seq = status.last_seq;
             status.last_seq = seq;
             status.last_activity = at;
-            status.branch_activity = entry_at;
+            status.thread_activity = entry_at;
             status.last_work = std::time::Instant::now();
             last_seq
         };
@@ -989,7 +989,7 @@ impl Driver {
         // planned for.
         let (read, system_prompt) = {
             let log = core.journal.lock().await;
-            (log.branch_read(agent), log.system_prompt())
+            (log.read_history(agent), log.system_prompt())
         };
         let system_prompt = system_prompt.map_err(internal)?.unwrap_or_default();
         let runs = tokio::task::spawn_blocking(move || read.read())
@@ -1205,9 +1205,9 @@ impl Driver {
             .journal
             .lock()
             .await
-            .branch_read(AgentId::Main);
+            .read_history(AgentId::Main);
         let thread = match tokio::task::spawn_blocking(move || read.read()).await {
-            Ok(Ok(read)) => read.agent_branch(AgentId::Main),
+            Ok(Ok(read)) => read.agent_history(AgentId::Main),
             Ok(Err(error)) => {
                 tracing::warn!("could not read the main thread: {error}");
                 None
@@ -1594,11 +1594,13 @@ impl Driver {
     /// A child's spawn snapshot and recorded edits, without taking its agent
     /// lock, which may be held for a running turn. Staged overrides take
     /// precedence when applying a setting to that child.
-    async fn sub_settings(&self, n: usize) -> aj_session::SessionSettings {
+    async fn sub_settings(&self, n: usize) -> aj_session::RecordedSettings {
         let read = self.session.core.journal.lock().await;
-        let read = read.branch_read(AgentId::Sub(n));
+        let read = read.read_history(AgentId::Sub(n));
         let settings = match tokio::task::spawn_blocking(move || read.read()).await {
-            Ok(Ok(read)) => read.agent_branch(AgentId::Sub(n)).map(|run| run.settings()),
+            Ok(Ok(read)) => read
+                .agent_history(AgentId::Sub(n))
+                .map(|run| run.settings()),
             Ok(Err(error)) => {
                 tracing::warn!("could not read sub-agent {n}'s run: {error}");
                 None

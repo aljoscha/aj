@@ -79,7 +79,7 @@ impl From<AgentId> for SelectorTarget {
 
 /// A confirmed edit parked by an overlay for the drive loop to apply through
 /// the shared settings core. The overlays cannot reach the async cores or the
-/// `SessionCore`, so they only record intent; the host reconciles.
+/// `ThreadCore`, so they only record intent; the host reconciles.
 pub(crate) enum SelectorActivity {
     /// A session-only Oracle choice, always targeting Main.
     OracleConfirmed {

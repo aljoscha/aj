@@ -35,7 +35,7 @@ fn saved_input(harness: &Harness, session: &str) -> Vec<String> {
     rows.filter(input).collect()
 }
 
-/// The text of every stored user message of the main thread.
+/// The text of every stored user message of the user thread.
 fn stored_prompts(harness: &Harness, session: &str) -> Vec<String> {
     let stored = harness.stored(session);
     let records = stored.as_array().expect("records").iter();
@@ -90,13 +90,16 @@ async fn an_idle_prompt_is_stored_before_it_is_acknowledged() {
     // Refusing the first action leaves no partial thread or pending prompt.
     let (root, tip) = root_and_head(&harness, &session).await;
     let before = harness.stored(&session);
-    let threads = harness.persistence.branches(&session).unwrap();
+    let threads = harness.persistence.thread_summaries(&session).unwrap();
     harness.persistence.refuse_sqlite_entry_writes(true);
     let refused = fork_prompt(&harness, &session, &root, true, "forked").await;
     harness.persistence.refuse_sqlite_entry_writes(false);
     assert!(refused.is_err(), "a refused first action must fail");
     assert_eq!(harness.stored(&session), before);
-    assert_eq!(harness.persistence.branches(&session).unwrap(), threads);
+    assert_eq!(
+        harness.persistence.thread_summaries(&session).unwrap(),
+        threads
+    );
     assert_eq!(handles.journal.lock().await.head(), Some(&tip));
     assert_eq!(queued_kind(&handles.journal, AgentId::Main), None);
     let fork = fork_prompt(&harness, &session, &root, true, "forked")
@@ -300,7 +303,14 @@ async fn the_first_prompt_at_a_fork_point_survives_a_crash() {
     let inference = next(&mut requests).await;
     assert_eq!(said(&inference), ["forked"]);
     let created = harness.stored(&session);
-    assert_eq!(harness.persistence.branches(&session).unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .persistence
+            .thread_summaries(&session)
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(
         harness
             .host
@@ -347,7 +357,7 @@ async fn inspecting_a_fork_point_creates_no_branch() {
     let source = branch_address(&harness.host, &session).await;
     let before = (
         harness.stored(&session),
-        harness.persistence.branches(&session).unwrap(),
+        harness.persistence.thread_summaries(&session).unwrap(),
         harness.persistence.committed_writes(),
     );
     let _history = harness
@@ -359,7 +369,7 @@ async fn inspecting_a_fork_point_creates_no_branch() {
     assert_eq!(
         (
             harness.stored(&session),
-            harness.persistence.branches(&session).unwrap(),
+            harness.persistence.thread_summaries(&session).unwrap(),
             harness.persistence.committed_writes()
         ),
         before

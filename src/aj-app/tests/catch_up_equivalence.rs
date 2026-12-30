@@ -6,7 +6,7 @@
 //! given is what the session's journal published: each commit's entries,
 //! and what the agent announced beside them. What an attaching client is
 //! given is a real block, read from the store for the position it offers.
-//! The fold under test is the real [`SessionClient`], which derives what it
+//! The fold under test is the real [`ThreadClient`], which derives what it
 //! shows from the entries either way.
 //!
 //! What makes this converge is that a client is given each entry once, by

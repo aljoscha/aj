@@ -7,7 +7,7 @@ use super::*;
 /// leave its lazy credential resolvers attached to the live thread.
 pub(super) async fn prepare(
     mut run: RunConfigSnapshot,
-    historical: &aj_session::SessionSettings,
+    historical: &aj_session::RecordedSettings,
     shared: &HostShared,
     changes: &aj_wire::ThreadChanges,
 ) -> Result<RunConfigSnapshot, HostError> {
@@ -30,7 +30,7 @@ pub(super) async fn prepare(
             "thinking_display is a live-only setting".into(),
         ));
     }
-    if changes.settings != SessionSettings::default() {
+    if changes.settings != SettingsOverrides::default() {
         run = apply_settings(run, Some(&changes.settings), &shared.catalog, auth, true)?;
     }
     for (provider, account) in &changes.accounts {
@@ -102,10 +102,10 @@ pub(super) fn entries(
 /// A `before` target answers its entry's parent, which is what makes a thread
 /// replace the message it was taken from rather than continue after it. An
 /// entry the session does not have is a 404, and one with no parent is refused:
-/// branching before a root would leave the session with no history at all,
+/// forking before a root would leave the session with no history at all,
 /// and no transcript gesture can legitimately ask for it.
 pub(super) fn resolve_target(
-    log: &aj_session::SessionLog,
+    log: &aj_session::ThreadLog,
     target: &ForkPoint,
 ) -> Result<String, HostError> {
     let (ForkPoint::Entry(id) | ForkPoint::Before(id)) = target;

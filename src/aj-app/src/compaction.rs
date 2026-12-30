@@ -37,14 +37,14 @@ pub(crate) fn child_context_policy(
                 };
                 // The store's projection knows whether a retained usage anchor
                 // predates the last checkpoint. It must not trigger on stale usage.
-                let read = journal.lock().await.branch_read(agent.agent_id());
+                let read = journal.lock().await.read_history(agent.agent_id());
                 let target = agent.agent_id();
                 let present = agent.notification_presenter();
                 let tokens = tokio::task::spawn_blocking(move || {
                     let read = read.read()?;
                     Ok::<_, aj_session::SessionError>(
-                        read.model_branch(target).map_or(0, |branch| {
-                            planning::estimate_branch_context(&branch, present).tokens
+                        read.model_history(target).map_or(0, |branch| {
+                            planning::estimate_history_context(&branch, present).tokens
                         }),
                     )
                 })
@@ -164,19 +164,19 @@ pub async fn run_compaction(
     // "Compacting…" spinner or disturbs the footer. A missing head and a
     // `None` plan both collapse to "nothing to do".
     // The plan chooses the user messages to keep among all of the
-    // branch's, so the read is of the model context and of those. It is
+    // thread's, so the read is of the model context and of those. It is
     // planned under the log lock and run off it: the agent is idle, so
     // nothing is appended to its thread meanwhile.
     let target = agent.agent_id();
     let present = agent.notification_presenter();
     let read = {
         let log = journal.lock().await;
-        let read = log.branch_read(target).with_user_messages();
+        let read = log.read_history(target).with_user_messages();
         log.head().is_some().then_some(read)
     };
     let planned = match read {
         Some(read) => match tokio::task::spawn_blocking(move || read.read()).await {
-            Ok(Ok(read)) => read.model_branch(target).and_then(|branch| {
+            Ok(Ok(read)) => read.model_history(target).and_then(|branch| {
                 let plan = planning::prepare_compaction(&branch, keep_recent_tokens, present)?;
                 Some((plan, branch))
             }),
@@ -336,8 +336,8 @@ pub async fn run_compaction(
             )?;
             // What the checkpoint leaves is small, so it is read in
             // place: the agent is reseeded in the step that commits.
-            let read = log.branch(target)?;
-            let branch = read.model_branch(target);
+            let read = log.history(target)?;
+            let branch = read.model_history(target);
             let branch = branch.expect("head exists after append");
             let mut messages = branch.agent_messages();
             // Drop a trailing failed-assistant message. The log records the
@@ -548,7 +548,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_keeps_original_requests_across_repeated_compaction_and_session_resume() {
-        use crate::session::{SessionCore, SessionEntry, SessionSpec};
+        use crate::session::{SessionEntry, SessionSpec, ThreadCore};
         use crate::test_support::{
             build_test_agent, finalized_text_message, queue_input, scripted_run_config,
         };
@@ -652,9 +652,9 @@ mod tests {
                 panic!("checkpoint missing")
             };
             // The checkpoint stores what the context holds after it, as
-            // an estimate over the whole stored branch gives it.
+            // an estimate over the whole stored thread gives it.
             let left =
-                planning::estimate_branch_context(&branch, agent.notification_presenter()).tokens;
+                planning::estimate_history_context(&branch, agent.notification_presenter()).tokens;
             assert!(left > 0);
             assert_eq!(*tokens_after, Some(left));
             assert!(
@@ -697,7 +697,7 @@ mod tests {
             ..Default::default()
         };
         let snapshot = run_config.lock().unwrap().clone();
-        let (core, _) = SessionCore::build(
+        let (core, _) = ThreadCore::build(
             &config,
             snapshot,
             &store,
@@ -832,7 +832,7 @@ mod tests {
         // otherwise store it, and fence this one out.
         let ended = journal.set_turn(AgentId::Main, aj_session::TurnState::Idle);
         ended.unwrap();
-        let resumed = aj_session::SessionLog::resume(&store, &session_id).unwrap();
+        let resumed = aj_session::ThreadLog::resume(&store, &session_id).unwrap();
         let branch = resumed
             .all()
             .linearize(resumed.head().unwrap(), AgentId::Main);

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId};
-use aj_app::host::{AttachRequest, Command, HostSetup, SessionHost, SettingsAxis, SettingsChange};
+use aj_app::host::{AttachRequest, Command, Host, HostSetup, SettingsAxis, SettingsChange};
 use aj_app::session_setup::{ModelConfig, RestoreContext, RunConfigDefaults};
 use aj_app::settings::{ConfigLayers, PersistAction};
 use aj_app::test_support::{finalized_text_message, scripted_model_info, scripted_run_config};
@@ -24,9 +24,9 @@ use aj_models::types::{
     AssistantContent, Context, Message, SimpleStreamOptions, Speed, StopReason, StreamOptions,
     ThinkingLevel, ToolCall, UserContent, Verbosity,
 };
-use aj_session::{ProjectSessions, SessionLog};
+use aj_session::{ProjectSessions, ThreadLog};
 use aj_wire::{
-    ForkPoint, ForkRequest, Frame, ModelSelection, SessionSettings, ThreadAddress, ThreadChanges,
+    ForkPoint, ForkRequest, Frame, ModelSelection, SettingsOverrides, ThreadAddress, ThreadChanges,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -113,7 +113,7 @@ impl Store {
         ProjectSessions::new(self.root.path().join("sessions"))
     }
 
-    fn host(&self, oracle: &str) -> (SessionHost, Arc<Mutex<Config>>) {
+    fn host(&self, oracle: &str) -> (Host, Arc<Mutex<Config>>) {
         let mut run = scripted_run_config(vec![]).lock().unwrap().clone();
         run.main = self.bundle("main-a", Some(ThinkingConfig::Low));
         run.main.stream_options.verbosity = Some(Verbosity::Low);
@@ -163,7 +163,7 @@ impl Store {
             )),
             auth: auth.clone(),
         };
-        let host = SessionHost::new(HostSetup {
+        let host = Host::new(HostSetup {
             config: Arc::clone(&config),
             layers: Arc::new(Mutex::new(layers)),
             catalog: Arc::new(catalog),
@@ -198,7 +198,7 @@ impl Store {
 
     async fn consult(
         &self,
-        host: &SessionHost,
+        host: &Host,
         session: &str,
         main_effort: ThinkingLevel,
         oracle_effort: ThinkingLevel,
@@ -326,11 +326,11 @@ fn selection(id: &str) -> ModelSelection {
     }
 }
 
-async fn select(host: &SessionHost, session: &str, axis: SettingsAxis) {
+async fn select(host: &Host, session: &str, axis: SettingsAxis) {
     edit(host, session, axis, PersistAction::None).await;
 }
 
-async fn edit(host: &SessionHost, session: &str, axis: SettingsAxis, persist: PersistAction) {
+async fn edit(host: &Host, session: &str, axis: SettingsAxis, persist: PersistAction) {
     host.command(
         session,
         Command::Settings(SettingsChange {
@@ -343,7 +343,7 @@ async fn edit(host: &SessionHost, session: &str, axis: SettingsAxis, persist: Pe
     .unwrap();
 }
 
-async fn initial_branch(host: &SessionHost, session: &str) -> ThreadAddress {
+async fn initial_branch(host: &Host, session: &str) -> ThreadAddress {
     let handles = host.local_handles(session).await.unwrap();
     ThreadAddress {
         session: session.to_owned(),
@@ -354,7 +354,7 @@ async fn initial_branch(host: &SessionHost, session: &str) -> ThreadAddress {
     }
 }
 
-async fn settle_branch(host: &SessionHost, address: &ThreadAddress) {
+async fn settle_branch(host: &Host, address: &ThreadAddress) {
     let mut stream = host
         .attach(&[AttachRequest {
             session: address.session.clone(),
@@ -382,7 +382,7 @@ async fn settle_branch(host: &SessionHost, address: &ThreadAddress) {
 }
 
 async fn named_fork(
-    host: &SessionHost,
+    host: &Host,
     source: &ThreadAddress,
     at: String,
     changes: ThreadChanges,
@@ -574,9 +574,9 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
     let config_before = format!("{:?}", config.lock().unwrap());
     let defaulted = host
         .create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 oracle_model: Some(selection("max-only")),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -594,10 +594,10 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
     );
     assert!(
         host.create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 oracle_model: Some(selection("max-only")),
                 oracle_thinking: Some("high".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -606,7 +606,7 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         .await
         .is_err()
     );
-    let settings = SessionSettings {
+    let settings = SettingsOverrides {
         oracle_model: Some(ModelSelection {
             url: Some("http://127.0.0.1:1/explicit-oracle".into()),
             ..selection("oracle-b")
@@ -614,7 +614,7 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         oracle_thinking: Some("low".into()),
         speed: Some("fast".into()),
         oracle_verbosity: Some("medium".into()),
-        ..SessionSettings::default()
+        ..SettingsOverrides::default()
     };
     let session = host
         .create_with(Some(settings), None, None, None)
@@ -655,12 +655,12 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
         &source,
         original.clone(),
         ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 oracle_model: Some(selection("oracle-a")),
                 oracle_thinking: Some("high".into()),
                 speed: Some("standard".into()),
                 oracle_verbosity: Some("high".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             },
             ..ThreadChanges::default()
         },
@@ -685,9 +685,9 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
     }
     assert!(
         host.create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 oracle_model: Some(selection("missing-model")),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -713,9 +713,9 @@ async fn creation_and_forks_resolve_oracle_selections_from_the_catalog() {
             ForkRequest {
                 at: ForkPoint::Entry(head.clone().unwrap()),
                 changes: ThreadChanges {
-                    settings: SessionSettings {
+                    settings: SettingsOverrides {
                         oracle_model: Some(selection("missing-model")),
-                        ..SessionSettings::default()
+                        ..SettingsOverrides::default()
                     },
                     ..ThreadChanges::default()
                 },
@@ -861,7 +861,7 @@ async fn captured_defaults_survive_resume_and_forks_restore_each_oracle_axis() {
 #[tokio::test]
 async fn legacy_logs_keep_unknown_oracle_history_and_use_independent_defaults() {
     let store = Store::new();
-    let mut log = SessionLog::create(&store.persistence()).unwrap();
+    let mut log = ThreadLog::create(&store.persistence()).unwrap();
     log.set_system_prompt("Legacy session instructions".into())
         .unwrap();
     log.append(
@@ -997,7 +997,7 @@ async fn separate_model_and_thinking_edits_can_repair_invalid_effort_for_main_an
 #[tokio::test]
 async fn unavailable_recorded_oracle_keeps_fallback_and_restores_request_speed() {
     let store = Store::new();
-    let mut log = SessionLog::create(&store.persistence()).unwrap();
+    let mut log = ThreadLog::create(&store.persistence()).unwrap();
     log.set_system_prompt("Shared engineering instructions".into())
         .unwrap();
     log.append(
@@ -1077,7 +1077,7 @@ async fn unavailable_recorded_oracle_keeps_fallback_and_restores_request_speed()
 #[tokio::test]
 async fn fork_uses_configured_verbosity_when_the_fork_point_records_none() {
     let store = Store::new();
-    let mut log = SessionLog::create(&store.persistence()).unwrap();
+    let mut log = ThreadLog::create(&store.persistence()).unwrap();
     log.set_system_prompt("Shared engineering instructions".into())
         .unwrap();
     log.append(
@@ -1137,7 +1137,7 @@ async fn fork_uses_configured_verbosity_when_the_fork_point_records_none() {
         .await
         .state()
         .unwrap()
-        .agent_branch(AgentId::Main)
+        .agent_history(AgentId::Main)
         .unwrap()
         .settings();
     assert_eq!(

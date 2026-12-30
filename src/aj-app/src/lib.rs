@@ -344,12 +344,12 @@ mod tests {
     fn store_with_two_sessions() -> (TempDir, ProjectSessions, String, String) {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
-        use aj_session::{LogEntryKind, SessionLog};
+        use aj_session::{LogEntryKind, ThreadLog};
 
         let dir = TempDir::new().expect("tempdir");
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let kept = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             // A log with nothing written is not stored, so it is not a
             // session the listing has.
             log.set_system_prompt("system".to_string())

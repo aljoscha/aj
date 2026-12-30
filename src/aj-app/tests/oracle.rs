@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aj_agent::events::{AgentEvent, AgentId};
 use aj_agent::{Agent, AgentSeed};
-use aj_app::host::{AttachRequest, Command, HostSetup, SessionHost, SettingsAxis, SettingsChange};
+use aj_app::host::{AttachRequest, Command, Host, HostSetup, SettingsAxis, SettingsChange};
 use aj_app::model::{ModelSelection, apply_thinking_display, resolve};
 use aj_app::session_setup::{
     ModelConfig, RestoreContext, RunConfigDefaults, RunConfigSnapshot, agent_parts, build_agent,
@@ -1111,7 +1111,7 @@ async fn retained_oracle_settings_use_child_identity_and_fall_back_for_unsupport
             spill_dir: Some(root.path().join("spill").to_string_lossy().into_owned()),
             ..Config::default()
         };
-        let host = SessionHost::new(HostSetup {
+        let host = Host::new(HostSetup {
             config: Arc::new(Mutex::new(config.clone())),
             layers: Arc::new(Mutex::new(ConfigLayers {
                 writes: Default::default(),
@@ -1397,7 +1397,7 @@ async fn shared_speed_survives_resume_and_resolves_independently_on_real_request
             let config = Config { speed: Some(default_speed.as_str().parse().unwrap()),
                 spill_dir: Some(root.path().join("spill").to_string_lossy().into_owned()),
                 ..Config::default() };
-            SessionHost::new(HostSetup {
+            Host::new(HostSetup {
                 config: Arc::new(Mutex::new(config.clone())),
                 layers: Arc::new(Mutex::new(ConfigLayers { user: config, project: ConfigLayer::default(),
                     project_path: None, writes: Default::default() })),

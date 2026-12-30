@@ -1,6 +1,6 @@
 //! The remote-control protocol over HTTP.
 //!
-//! Three pieces: [`server`] serves a [`aj_app::host::SessionHost`] on a
+//! Three pieces: [`server`] serves a [`aj_app::host::Host`] on a
 //! control port, [`client`] speaks to one, and [`identity`] decides which
 //! peers may connect at all. Everything the protocol calls correctness lives
 //! in the host and in the client fold, so this module is transport and

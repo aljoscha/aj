@@ -16,7 +16,7 @@ fn main() {
 fn watch() {
     // Watch Git metadata, not the working tree. Cargo rebuilds dependents
     // whenever this script runs, even if the version string stays the same.
-    // The reflog catches commits that move the branch without changing HEAD
+    // The reflog catches commits that move the thread without changing HEAD
     // itself. If the reflog is absent, Cargo reruns the script each time.
     for path in ["HEAD", "logs/HEAD"] {
         if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", path]) {

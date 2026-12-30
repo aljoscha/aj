@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use aj_app::cli::args::{Args, ConnectLaunch, ConnectSession};
 use aj_conf::{Config, ConfigLayer};
 use aj_models::{speed_name, thinking_config_name, verbosity_name};
-use aj_wire::{DirectoryHost, Hello, ModelSelection, SessionSettings};
+use aj_wire::{DirectoryHost, Hello, ModelSelection, SettingsOverrides};
 use anyhow::{Context, Result, anyhow};
 
 use crate::control::{Control, ControlError};
@@ -150,7 +150,7 @@ async fn resolve_session(
     control: &Control,
     session: ConnectSession<'_>,
     host: Option<String>,
-    settings: Option<SessionSettings>,
+    settings: Option<SettingsOverrides>,
     tag: Option<String>,
     session_env: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<(String, Option<aj_session::ThreadId>, bool)> {
@@ -197,7 +197,7 @@ async fn resolve_session(
 async fn create(
     control: &Control,
     host: Option<String>,
-    settings: Option<SessionSettings>,
+    settings: Option<SettingsOverrides>,
     tag: Option<String>,
     session_env: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<String> {
@@ -252,7 +252,7 @@ impl Stated {
 /// and sending it would ask the host to honor an opinion nobody holds, which a
 /// host serving a narrow-vocabulary model would rightly refuse. What we omit
 /// the host defaults itself, against the model it actually runs.
-fn creator_settings(args: &Args, config: &Config, stated: &Stated) -> Option<SessionSettings> {
+fn creator_settings(args: &Args, config: &Config, stated: &Stated) -> Option<SettingsOverrides> {
     let selection = aj_app::model::ModelSelection::merge(args, config);
     let model_stated = args.model_api.is_some()
         || args.model_name.is_some()
@@ -291,7 +291,7 @@ fn creator_settings(args: &Args, config: &Config, stated: &Stated) -> Option<Ses
         .and_then(|value| aj_models::speed_from_name(&value.to_string()))
         .flatten();
     let thinking = args.thinking.or(config.thinking);
-    let settings = SessionSettings {
+    let settings = SettingsOverrides {
         model,
         account: args.account_selection(),
         oracle_model,
@@ -325,7 +325,7 @@ fn creator_settings(args: &Args, config: &Config, stated: &Stated) -> Option<Ses
             verbosity_name(unified).to_string()
         }),
     };
-    (settings != SessionSettings::default()).then_some(settings)
+    (settings != SettingsOverrides::default()).then_some(settings)
 }
 
 #[cfg(test)]
@@ -333,7 +333,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use aj_app::host::{Command, SessionHost};
+    use aj_app::host::{Command, Host};
     use aj_wire::SessionSummary;
     use tempfile::TempDir;
 
@@ -418,7 +418,7 @@ mod tests {
         );
         assert_eq!(
             creator_settings(&args(&["aj"]), &config, &stated),
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 oracle_model: Some(ModelSelection {
                     api: "openai".into(),
                     name: "advisor".into(),
@@ -440,7 +440,7 @@ mod tests {
         let stated = Stated::new(wrote(&[("speed", "priority_2")]), ConfigLayer::default());
         let settings = creator_settings(&args(&["aj"]), &config, &stated).unwrap();
         assert_eq!(settings.speed.as_deref(), Some("priority_2"));
-        assert_eq!(settings.oracle(), SessionSettings::default());
+        assert_eq!(settings.oracle(), SettingsOverrides::default());
     }
 
     /// The CLI wins over config, and a pinned model travels as the triple the
@@ -567,7 +567,7 @@ mod tests {
     /// so nothing outlives the test.
     struct Peer {
         _dir: TempDir,
-        host: SessionHost,
+        host: Host,
         server: RemoteServer,
         control: Control,
     }
@@ -887,7 +887,7 @@ mod tests {
     async fn bare_connect_skips_other_projects_but_an_explicit_suffix_reaches_them() {
         use aj_agent::{events::AgentId, message::AgentMessage};
         use aj_models::types::{Message, UserMessage};
-        use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+        use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 
         let peer = Peer::start().await;
         let root = peer._dir.path();
@@ -897,7 +897,7 @@ mod tests {
             "other".into(),
         )
         .with_working_directory(root.to_owned());
-        let mut log = SessionLog::create(&other).unwrap();
+        let mut log = ThreadLog::create(&other).unwrap();
         log.append(
             AgentId::Main,
             LogEntryKind::Message {
@@ -906,7 +906,7 @@ mod tests {
         )
         .unwrap();
         let session = log.session_id().to_owned();
-        let thread = log.current_branch_id().unwrap();
+        let thread = log.thread_id().unwrap();
         drop(log);
 
         assert!(peer.row(&session).await.other_project);

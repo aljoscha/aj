@@ -8,7 +8,7 @@ use aj_models::types::{AssistantContent, Message, StopReason};
 
 use crate::log::{LogEntryKind, LogSnapshot, ThreadHistory};
 
-/// The tool calls in the branch's model context that have no
+/// The tool calls in the thread's model context that have no
 /// result, as `(id, tool name)` in call order.
 ///
 /// Calls in errored or aborted assistant responses are abandoned provider
@@ -53,15 +53,15 @@ fn open_calls(branch: &ThreadHistory) -> Vec<(&str, &aj_models::types::ToolCall)
     open
 }
 
-/// The unanswered tool calls of `branch` that spawned a sub-agent,
+/// The unanswered tool calls of `thread` that spawned a sub-agent,
 /// as `(call id, tool name, sub-agent)` in call order. The parent's call
 /// waited for that sub-agent's report and did not get it.
 ///
 /// A spawn record names the call that spawned its sub-agent, which is the
 /// only tie between the two. An entry from before it did names none, and
 /// its call is not found here. `log` holds the spawn records, as the
-/// snapshot `branch` was taken from does (see
-/// [`crate::SessionLog::branch_read`]).
+/// snapshot `thread` was taken from does (see
+/// [`crate::ThreadLog::read_history`]).
 pub fn unanswered_spawns(
     log: &LogSnapshot,
     branch: &ThreadHistory,
@@ -87,7 +87,7 @@ pub fn unanswered_spawns(
         .collect()
 }
 
-/// Whether the branch ends on input the model never answered: its last
+/// Whether the thread ends on input the model never answered: its last
 /// message is not a completed assistant message. That is what a turn cut
 /// short by a crash, a restart, a cancellation or a provider error leaves
 /// behind, including synthesized interruption results. The transcript does
@@ -111,7 +111,7 @@ pub fn turn_unanswered(branch: &ThreadHistory) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::SessionLog;
+    use crate::log::ThreadLog;
     use crate::log::test_support::message_entry;
     use crate::persistence::ProjectSessions;
     use aj_agent::{events::AgentId, message::AgentMessage};
@@ -121,10 +121,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    fn fresh_log() -> (TempDir, SessionLog) {
+    fn fresh_log() -> (TempDir, ThreadLog) {
         let dir = TempDir::new().expect("temp dir");
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("sp");
         (dir, log)
     }
@@ -196,16 +196,16 @@ mod tests {
             .unwrap()
             .id;
         let fork = log
-            .fork_branch(&point, vec![message_entry(user("second")), request()], None)
+            .fork(&point, vec![message_entry(user("second")), request()], None)
             .unwrap();
-        let mut writer = SessionLog::resume_branch(
+        let mut writer = ThreadLog::open_thread(
             &ProjectSessions::new(dir.path().join("sessions")),
             log.session_id(),
             fork,
         )
         .unwrap();
-        let read = writer.branch(main).unwrap();
-        let history = read.agent_branch(main).unwrap();
+        let read = writer.history(main).unwrap();
+        let history = read.agent_history(main).unwrap();
         assert_eq!(
             unanswered_tool_calls(&history),
             vec![("same".into(), "agent".into())]
@@ -224,7 +224,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let read = writer.branch(main).unwrap();
+        let read = writer.history(main).unwrap();
         assert_eq!(
             unanswered_spawns(&read, &history),
             vec![("same".into(), "agent".into(), 2)]

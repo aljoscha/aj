@@ -2,7 +2,7 @@
 //!
 //! [`ProjectSessions`] is the owner of a project's sessions. It
 //! lists them (for `aj list-sessions` and `aj continue`), answers for one
-//! session without opening it, and hands [`crate::log::SessionLog`]
+//! session without opening it, and hands [`crate::log::ThreadLog`]
 //! its connection to the database.
 //!
 //! SQLite alone supplies session discovery and metadata.
@@ -395,13 +395,13 @@ impl ProjectSessions {
         }
     }
 
-    /// Set or clear original Main's tag (the session display tag). Callers hold the session's
+    /// Set or clear original user thread's tag (the session display tag). Callers hold the session's
     /// lock, which is what orders two writers.
     ///
     /// A session the database does not hold is refused with
     /// [`SessionError::NotStored`]. A session
     /// that is not stored yet keeps its label with its log (see
-    /// [`crate::SessionLog::set_tag`]).
+    /// [`crate::ThreadLog::set_tag`]).
     ///
     /// `tag` is expected to have been through [`crate::tag::normalize_tag`]
     /// already, so this writes what it is given.
@@ -479,7 +479,7 @@ impl ProjectSessions {
     ///
     /// Archived sessions are passed over. Archiving puts a session away
     /// without closing it, so an explicit id still resumes one; this is the
-    /// branch that picks a session nobody named, which is where "put away"
+    /// thread that picks a session nobody named, which is where "put away"
     /// has to mean something. Same rule as bare `aj connect`, which filters
     /// the peer's rows for the same reason. The filter belongs here rather
     /// than in [`Self::list_sessions`], because every listing depends on the
@@ -696,7 +696,7 @@ pub struct SessionPreview {
     pub modified: DateTime<Utc>,
     /// Session creation time. Parsed from `session_id` (which is
     /// minted as a millisecond-precision UTC timestamp on
-    /// [`crate::log::SessionLog::create`]). Falls back to
+    /// [`crate::log::ThreadLog::create`]). Falls back to
     /// `modified` when the id doesn't parse, so an id this build doesn't
     /// recognise still produces a structurally complete row.
     pub created_at: DateTime<Utc>,
@@ -710,7 +710,7 @@ pub struct SessionPreview {
     /// contribute; non-message entries (`SystemPrompt`) are
     /// skipped.
     pub message_count: usize,
-    /// Display text from the first nonempty main-thread, user-role textual block,
+    /// Display text from the first nonempty user thread, user-role textual block,
     /// falling back to the first nonempty `GoalChange` objective.
     /// Internal context and delegated task prompts are not user input. Later goal
     /// edits or clears do not replace the fallback. `None` when neither source
@@ -838,7 +838,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::log::SessionLog;
+    use crate::log::ThreadLog;
 
     /// Store a session under `id`: one message.
     fn stored_session(persistence: &ProjectSessions, id: &str) {
@@ -968,7 +968,7 @@ mod tests {
         assert!(persistence.get_latest_session_id().unwrap().is_none());
         assert!(persistence.user_threads(&id).unwrap().is_none());
         assert!(matches!(
-            SessionLog::resume(&persistence, &id),
+            ThreadLog::resume(&persistence, &id),
             Err(SessionError::NotStored(_))
         ));
         assert!(matches!(
@@ -1013,7 +1013,7 @@ mod tests {
             persistence.check_jsonl_migration(&id).unwrap(),
             MigrationResult::AlreadyImported
         );
-        let log = SessionLog::resume(&persistence, &id).expect("open the session");
+        let log = ThreadLog::resume(&persistence, &id).expect("open the session");
         drop(log);
         assert_eq!(files(), before, "the files are never written");
 
@@ -1217,7 +1217,7 @@ mod tests {
 
     /// Append one user-text message and one assistant-text message
     /// through the production append path.
-    fn append_user_then_assistant(log: &mut SessionLog, u: &str, a: &str) {
+    fn append_user_then_assistant(log: &mut ThreadLog, u: &str, a: &str) {
         log.append(AgentId::Main, message_entry(user_msg(u)))
             .expect("append user");
         log.append(AgentId::Main, message_entry(assistant_text(a)))
@@ -1233,7 +1233,7 @@ mod tests {
                 Err(SessionError::InvalidSessionId(_))
             ));
         }
-        let mut log = SessionLog::create(&persistence).expect("log");
+        let mut log = ThreadLog::create(&persistence).expect("log");
         append_user_then_assistant(&mut log, "hello", "reply");
         let polls = std::cell::Cell::new(0);
         let preview = persistence
@@ -1250,10 +1250,10 @@ mod tests {
     fn session_preview_captures_first_user_message_and_count() {
         let (_dir, persistence) = fixture();
 
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         append_user_then_assistant(&mut log, "hello world", "hi there");
 
-        // A second message on the main thread so the count crosses 2.
+        // A second message on the user thread so the count crosses 2.
         log.append(AgentId::Main, message_entry(user_msg("follow-up")))
             .expect("append second user");
 
@@ -1266,7 +1266,7 @@ mod tests {
     #[test]
     fn previews_fall_back_to_first_nonempty_goal_objective() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         for objective in [None, Some(""), Some(" \n ")] {
             log.append(
                 AgentId::Main,
@@ -1344,7 +1344,7 @@ mod tests {
     fn previews_prefer_genuine_user_text_over_goal_objectives_in_either_order() {
         for goal_first in [true, false] {
             let (_dir, persistence) = fixture();
-            let mut log = SessionLog::create(&persistence).expect("create");
+            let mut log = ThreadLog::create(&persistence).expect("create");
             log.append(
                 AgentId::Main,
                 message_entry(AgentMessage::internal_context("Pursue the goal".into())),
@@ -1388,7 +1388,7 @@ mod tests {
     #[test]
     fn enumeration_skips_a_stem_that_is_not_a_session_id() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         append_user_then_assistant(&mut log, "hello", "hi");
         let real = log.session_id().to_string();
         drop(log);
@@ -1496,7 +1496,7 @@ mod tests {
     #[test]
     fn listing_does_not_parse_session_contents() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         append_user_then_assistant(&mut log, "hello", "hi");
         let session_id = log.session_id().to_string();
         drop(log);
@@ -1530,7 +1530,7 @@ mod tests {
         let (_dir, persistence) = fixture();
         let mut ids = Vec::new();
         for i in 0..3 {
-            let mut log = SessionLog::create(&persistence).expect("create");
+            let mut log = ThreadLog::create(&persistence).expect("create");
             append_user_then_assistant(&mut log, &format!("prompt {i}"), &format!("reply {i}"));
             ids.push(log.session_id().to_string());
         }
@@ -1553,7 +1553,7 @@ mod tests {
         let (_dir, persistence) = fixture();
         let mut ids = Vec::new();
         for i in 0..2 {
-            let mut log = SessionLog::create(&persistence).expect("create");
+            let mut log = ThreadLog::create(&persistence).expect("create");
             append_user_then_assistant(&mut log, &format!("prompt {i}"), &format!("reply {i}"));
             ids.push(log.session_id().to_string());
         }
@@ -1569,7 +1569,7 @@ mod tests {
     #[test]
     fn session_preview_ignores_non_user_first_messages() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         // First message is a tool_result (not a user prompt). The
         // preview should leave `first_user_message` at `None`.
         log.append(
@@ -1626,7 +1626,7 @@ mod tests {
     #[test]
     fn session_preview_populates_created_at_from_session_id() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         append_user_then_assistant(&mut log, "hi", "ok");
         let session_id = log.session_id().to_string();
 
@@ -1639,7 +1639,7 @@ mod tests {
     #[test]
     fn session_preview_counts_tool_result_entries() {
         let (_dir, persistence) = fixture();
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         {
             log.append(AgentId::Main, message_entry(user_msg("hi")))
                 .expect("u");

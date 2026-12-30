@@ -17,7 +17,7 @@ use aj_agent::Agent;
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings, CompactionPhase, SubAgentConclusion};
 use aj_agent::message::{TaskNotificationKind, TaskOutcome};
 use aj_agent::queue::{PendingKind, QueueEdit};
-use aj_agent::store::SessionStore;
+use aj_agent::store::AgentStore;
 use aj_agent::tool::{TaskId, TaskKind, TaskStatus};
 use aj_conf::Config;
 use aj_models::provider::Provider;
@@ -28,7 +28,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Context, Message, SimpleStreamOptions, StopReason,
     StreamOptions, TextContent, ToolCall, UserContent,
 };
-use aj_session::{Committed, EntryRef, Journal, LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{Committed, EntryRef, Journal, LogEntryKind, ProjectSessions, ThreadLog};
 use aj_wire::QueueState;
 use serde::Serialize;
 use serde_json::Value;
@@ -38,9 +38,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{ChatState, Entry, EntryId, EntryKind, NoticeLevel, SubAgentStatus, ToolStatus};
-use crate::client::SessionClient;
+use crate::client::ThreadClient;
 use crate::footer::ContextUsage;
-use crate::session::{AgentLifecycle, SessionCore, SessionEntry, SessionSpec};
+use crate::session::{AgentLifecycle, SessionEntry, SessionSpec, ThreadCore};
 use crate::session_setup::RunConfigSnapshot;
 
 /// [`ModelInfo`] consistent with the identity [`ScriptedProvider`]
@@ -531,7 +531,7 @@ pub fn queued_messages(
     Vec<aj_agent::message::AgentMessage>,
     Vec<aj_agent::message::AgentMessage>,
 ) {
-    SessionStore::waiting(journal, agent).queued()
+    AgentStore::waiting(journal, agent).queued()
 }
 
 /// How many steering and follow-up messages wait in the session, for all
@@ -549,25 +549,25 @@ pub fn queued_counts(journal: &Journal) -> (usize, usize) {
 
 /// The kind of `agent`'s pending input, as the session's store holds it.
 pub fn queued_kind(journal: &Journal, agent: AgentId) -> Option<PendingKind> {
-    let input = SessionStore::waiting(journal, agent).input();
+    let input = AgentStore::waiting(journal, agent).input();
     input.map(|(kind, _)| kind)
 }
 
 /// The text of `agent`'s pending input, as the session's store holds it.
 /// Empty when nothing is pending.
 pub fn queued_text(journal: &Journal, agent: AgentId) -> String {
-    let input = SessionStore::waiting(journal, agent).input();
+    let input = AgentStore::waiting(journal, agent).input();
     input.map(|(_, input)| input.text()).unwrap_or_default()
 }
 
 /// How many task notifications wait for `agent`, as the session's store
 /// holds them.
 pub fn waiting_notices(journal: &Journal, agent: AgentId) -> usize {
-    SessionStore::waiting(journal, agent).notifications()
+    AgentStore::waiting(journal, agent).notifications()
 }
 
 /// Build a headless agent over a fresh (`Create`) session by running
-/// the frontend-agnostic session setup through [`SessionCore::build`],
+/// the frontend-agnostic session setup through [`ThreadCore::build`],
 /// then decomposing the core into the owned agent, its shared log and
 /// its journal. This keeps the seeding sequence in one place: the same
 /// path a live interactive session takes. The agent commits every turn it
@@ -575,7 +575,7 @@ pub fn waiting_notices(journal: &Journal, agent: AgentId) -> usize {
 pub fn build_test_agent(
     persistence: &ProjectSessions,
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
-) -> (Agent, Arc<TokioMutex<SessionLog>>, Journal) {
+) -> (Agent, Arc<TokioMutex<ThreadLog>>, Journal) {
     let config = Config::default();
     let spec = SessionSpec::Create {
         entry: SessionEntry::Startup,
@@ -589,8 +589,8 @@ pub fn build_test_agent(
         .lock()
         .expect("run config mutex poisoned")
         .clone();
-    let (core, _seed) = SessionCore::build(&config, snapshot, persistence, &spec, None)
-        .expect("build session core");
+    let (core, _seed) =
+        ThreadCore::build(&config, snapshot, persistence, &spec, None).expect("build session core");
     core.into_test_agent()
 }
 
@@ -602,7 +602,7 @@ pub fn build_tagged_test_agent(
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
 ) -> (
     Agent,
-    Arc<TokioMutex<SessionLog>>,
+    Arc<TokioMutex<ThreadLog>>,
     Journal,
     UnboundedReceiver<Committed>,
 ) {
@@ -706,7 +706,7 @@ pub fn state_frame(
 }
 
 /// Frame one item for the single-thread fixture stream. Branch-addressed
-/// delivery is exercised through SessionHost rather than this adapter.
+/// delivery is exercised through Host rather than this adapter.
 pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Frame {
     match item {
         Committed::Entries(entries, _) => aj_wire::Frame::Entries {
@@ -726,10 +726,10 @@ pub fn stream_frame(session: &str, epoch: &str, item: Committed) -> aj_wire::Fra
 }
 
 /// One client of the fixture session and the model it shows the session
-/// in: a real [`SessionClient`] that is given what a host sends. It
+/// in: a real [`ThreadClient`] that is given what a host sends. It
 /// decides nothing of what is shown.
 pub struct View {
-    pub client: SessionClient,
+    pub client: ThreadClient,
     pub chat: ChatState,
 }
 
@@ -737,7 +737,7 @@ impl View {
     /// A client that has attached nothing, with a model for `settings`.
     pub fn new(settings: AgentSettings) -> Self {
         Self {
-            client: SessionClient::new(FIXTURE_SESSION.to_string()),
+            client: ThreadClient::new(FIXTURE_SESSION.to_string()),
             chat: ChatState::new(settings),
         }
     }
@@ -769,7 +769,7 @@ impl View {
     }
 
     /// A client that attaches to `log` now, to a host that runs nothing.
-    pub fn attaching(log: &SessionLog) -> Self {
+    pub fn attaching(log: &ThreadLog) -> Self {
         let mut view = Self::new(fixture_settings());
         let host = HostState {
             draft_context: log.draft_context(),
@@ -964,7 +964,7 @@ pub fn delegation(child: AgentId, start: SpawnOf) -> (String, [Sent; 2]) {
 /// end of the agent's thread, or, for a sub-agent with no run on the
 /// thread, as the start of its run at the main agent's head.
 pub fn store_as_agent(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     agent: AgentId,
     entry: LogEntryKind,
 ) -> Result<EntryRef, aj_session::SessionError> {
@@ -981,7 +981,7 @@ pub fn store_as_agent(
 /// A session a test writes as an agent does, with the commits a host
 /// sends of it.
 struct Written {
-    log: SessionLog,
+    log: ThreadLog,
     /// Position of the last entry a commit carried.
     sent: u64,
     /// Where the session is stored. Dropped after the log that writes it.
@@ -992,7 +992,7 @@ impl Default for Written {
     fn default() -> Self {
         let dir = ScratchDir::new();
         let persistence = aj_session::ProjectSessions::new(dir.0.clone());
-        let log = SessionLog::create(&persistence).expect("create the session");
+        let log = ThreadLog::create(&persistence).expect("create the session");
         Self {
             log,
             sent: 0,
@@ -1086,8 +1086,8 @@ pub fn commit_frames(session: &str, epoch: &str, entries: Vec<Sent>) -> Vec<aj_w
 }
 
 /// A session a test writes as a host does, and one client that watches
-/// it: every entry the test stores goes to a real [`SessionLog`] and
-/// reaches a real [`SessionClient`] as the commit a read of the store
+/// it: every entry the test stores goes to a real [`ThreadLog`] and
+/// reaches a real [`ThreadClient`] as the commit a read of the store
 /// returns, and every event as the frame a host publishes. The model the
 /// client shows the session in stays with the test, as it stays with a
 /// frontend.
@@ -1107,7 +1107,7 @@ pub fn commit_frames(session: &str, epoch: &str, entries: Vec<Sent>) -> Vec<aj_w
 /// [`Self::note`]).
 pub struct Watcher {
     session: Written,
-    client: SessionClient,
+    client: ThreadClient,
     /// The epoch the host serves under.
     epoch: String,
     /// What the host says of the session now.
@@ -1118,7 +1118,7 @@ impl Default for Watcher {
     fn default() -> Self {
         Self {
             session: Written::default(),
-            client: SessionClient::new(FIXTURE_SESSION.to_string()),
+            client: ThreadClient::new(FIXTURE_SESSION.to_string()),
             epoch: FIXTURE_EPOCH.to_string(),
             host: HostState::default(),
         }
@@ -1292,13 +1292,13 @@ impl Watcher {
         self.client.lifecycle()
     }
 
-    pub fn client(&self) -> &SessionClient {
+    pub fn client(&self) -> &ThreadClient {
         &self.client
     }
 
     /// The session's log, for a write [`Self::store`] has no shape for.
     /// [`Self::deliver`] sends the client what such a write committed.
-    pub fn log(&mut self) -> &mut SessionLog {
+    pub fn log(&mut self) -> &mut ThreadLog {
         &mut self.session.log
     }
 
@@ -1556,7 +1556,7 @@ pub enum CanonicalEntry {
     User {
         message_id: Option<String>,
         content: Value,
-        branch_settings: Option<aj_wire::ThreadSettings>,
+        recorded_settings: Option<aj_wire::RecordedSettings>,
     },
     Assistant {
         message_id: Option<String>,
@@ -1657,7 +1657,7 @@ impl CanonicalState {
     ///
     /// The client supplies lifecycle state. Queue and task snapshots live in
     /// `chat`, where a remote frontend can render them directly.
-    pub fn of(chat: &ChatState, client: &SessionClient) -> Self {
+    pub fn of(chat: &ChatState, client: &ThreadClient) -> Self {
         Self::of_reduced(chat, client.lifecycle())
     }
 
@@ -1665,7 +1665,7 @@ impl CanonicalState {
     /// with no client around it.
     ///
     /// A direct reducer fold only changes the queue if its caller mirrors a
-    /// `QueueUpdate` into `chat`, as [`SessionClient`] does.
+    /// `QueueUpdate` into `chat`, as [`ThreadClient`] does.
     pub fn of_reduced(chat: &ChatState, lifecycle: &AgentLifecycle) -> Self {
         let mut ids: Vec<AgentId> = chat.transcripts.keys().copied().collect();
         ids.sort_by_key(|id| agent_order(*id));
@@ -1940,7 +1940,7 @@ fn canonical_entry(entry: &Entry) -> CanonicalEntry {
         EntryKind::User(u) => CanonicalEntry::User {
             message_id: u.message_id.clone(),
             content: json(&u.content),
-            branch_settings: u.branch_settings.clone(),
+            recorded_settings: u.recorded_settings.clone(),
         },
         EntryKind::Assistant(a) => CanonicalEntry::Assistant {
             message_id: a.message_id.clone(),
@@ -2218,7 +2218,7 @@ mod tests {
         );
     }
 
-    /// Queue snapshots are written by [`SessionClient`], not the reducer. Pin
+    /// Queue snapshots are written by [`ThreadClient`], not the reducer. Pin
     /// the exact payloads after the real client fold so retaining only their
     /// counts cannot satisfy the observer.
     #[test]
@@ -2229,7 +2229,7 @@ mod tests {
             context_window: 200_000,
             ..agent_settings()
         });
-        let mut client = SessionClient::new(session.to_string());
+        let mut client = ThreadClient::new(session.to_string());
         let _ = client.apply(
             &mut chat,
             Frame::State {

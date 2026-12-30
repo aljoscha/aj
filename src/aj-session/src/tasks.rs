@@ -6,7 +6,7 @@
 //!
 //! A task's row is removed when the command is seen to end, in the
 //! transaction that saves its task notification. A crash before that
-//! transaction leaves the row, and the next process to select its branch
+//! transaction leaves the row, and the next process to select its thread
 //! looks at the command again. A crash after it leaves the notification,
 //! which is delivered once as other pending work is (see
 //! [`crate::pending`]). From that commit on the notification waits for its
@@ -33,7 +33,7 @@ use crate::sqlite::{SqliteError, TaskRow, ThreadId};
 /// A task record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRecord {
-    /// The task id users see, unique within one Main thread and its sub-agents.
+    /// The task id users see, unique within one user thread and its sub-agents.
     pub id: usize,
     /// The agent that started the command and receives its notification.
     pub owner: AgentId,
@@ -51,7 +51,7 @@ pub struct TaskRecord {
 }
 
 impl crate::log::StoreHandle {
-    /// Highest task ID minted on the selected Main thread.
+    /// Highest task ID minted on the selected user thread.
     pub(crate) fn last_task_id(&self) -> Result<usize, SessionError> {
         let main = self.held().main;
         self.last_task_id_for(main)

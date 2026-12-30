@@ -32,7 +32,7 @@ impl TaskOutputSource for Spill {
 }
 
 // A task can only belong to a durable session, as after a real tool launch.
-async fn task_registry(host: &aj_app::host::SessionHost, session: &str) -> aj_agent::TaskRegistry {
+async fn task_registry(host: &aj_app::host::Host, session: &str) -> aj_agent::TaskRegistry {
     let handles = host.local_handles(session).await.unwrap();
     handles
         .journal
@@ -146,7 +146,7 @@ async fn sibling_task_numbers_never_redirect_reads_or_kills() {
             .log
             .lock()
             .await
-            .fork_branch(
+            .fork(
                 &point,
                 vec![aj_session::LogEntryKind::EnvChange {
                     env: Default::default(),

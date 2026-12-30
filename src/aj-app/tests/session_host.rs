@@ -2,7 +2,7 @@
 //!
 //! Every test drives the real host over the scripted provider, so the
 //! frames asserted on are the ones a network server would serialize and
-//! the client fold ([`SessionClient`]) would receive.
+//! the client fold ([`ThreadClient`]) would receive.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings, CompactionPhase};
 use aj_agent::tool::{TaskKind, TaskOutputSource, TaskRead, TaskStatus};
 use aj_app::chat::ChatState;
-use aj_app::client::SessionClient;
+use aj_app::client::ThreadClient;
 use aj_app::host::{
-    AttachRequest, Attachment, Command, CommandOutcome, CreateError, HostError, HostSetup, QueueOp,
-    SessionHost, SettingsAxis, SettingsChange,
+    AttachRequest, Attachment, Command, CommandOutcome, CreateError, Host, HostError, HostSetup,
+    QueueOp, SettingsAxis, SettingsChange,
 };
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::{ConfigLayers, PersistAction};
@@ -34,9 +34,9 @@ use aj_models::types::{
     AssistantContent, AssistantError, AssistantMessage, ErrorCategory, StopReason, ToolCall,
     UserContent,
 };
-use aj_session::{ProjectSessions, SessionLock, SessionLog, fail_sqlite_commits};
+use aj_session::{ProjectSessions, ThreadLog, WriterLock, fail_sqlite_commits};
 use aj_wire::{
-    ForkPoint, ForkRequest, ForkStart, Frame, ModelSelection, SessionSettings, SessionSummary,
+    ForkPoint, ForkRequest, ForkStart, Frame, ModelSelection, SessionSummary, SettingsOverrides,
     ThreadAddress, ThreadChanges,
 };
 use tempfile::TempDir;
@@ -103,7 +103,7 @@ struct Harness {
     /// The effective config the host's sessions read, so a test can tune
     /// what a turn does (the compaction budget, say).
     config: Arc<StdMutex<Config>>,
-    host: SessionHost,
+    host: Host,
 }
 
 /// Kill the process group a recorded background command leads.
@@ -208,7 +208,7 @@ impl Harness {
         let persistence = ProjectSessions::new(dir.path().join("sessions"))
             .with_working_directory(dir.path().to_owned());
         let config = Arc::new(StdMutex::new(harness_config(&dir)));
-        let host = SessionHost::new(HostSetup {
+        let host = Host::new(HostSetup {
             config: Arc::clone(&config),
             layers: Arc::new(StdMutex::new(ConfigLayers {
                 user: Config::default(),
@@ -340,7 +340,7 @@ impl Harness {
     ) -> Harness {
         let dir = TempDir::new().expect("tempdir");
         let config = Arc::new(StdMutex::new(harness_config(&dir)));
-        let host = SessionHost::new(HostSetup {
+        let host = Host::new(HostSetup {
             config: Arc::clone(&config),
             layers: Arc::new(StdMutex::new(ConfigLayers {
                 user: Config::default(),
@@ -1024,7 +1024,7 @@ fn epoch_of(frames: &[Frame]) -> String {
 }
 
 async fn initial_command(
-    host: &SessionHost,
+    host: &Host,
     session: &str,
     command: Command,
 ) -> Result<CommandOutcome, HostError> {
@@ -1036,7 +1036,7 @@ async fn initial_command(
 }
 
 /// Resolve an initial/default view once, then address its stored owner explicitly.
-async fn branch_address(host: &SessionHost, session: &str) -> ThreadAddress {
+async fn branch_address(host: &Host, session: &str) -> ThreadAddress {
     let handles = host.local_handles(session).await.expect("initial runtime");
     ThreadAddress {
         session: session.to_owned(),
@@ -1045,7 +1045,7 @@ async fn branch_address(host: &SessionHost, session: &str) -> ThreadAddress {
 }
 
 async fn fork_with_prompt(
-    host: &SessionHost,
+    host: &Host,
     source: &ThreadAddress,
     at: ForkPoint,
     changes: ThreadChanges,
@@ -1068,7 +1068,7 @@ async fn fork_with_prompt(
     created.address
 }
 
-async fn branch_prompt(host: &SessionHost, address: &ThreadAddress, text: &str) {
+async fn branch_prompt(host: &Host, address: &ThreadAddress, text: &str) {
     host.thread_command(
         address.thread,
         Command::Prompt {
@@ -1082,8 +1082,8 @@ async fn branch_prompt(host: &SessionHost, address: &ThreadAddress, text: &str) 
 
 /// One attached client: the real fold plus the chat model it folds into.
 struct Client {
-    host: Option<SessionHost>,
-    client: SessionClient,
+    host: Option<Host>,
+    client: ThreadClient,
     chat: ChatState,
     stream: Attachment,
     /// Every frame applied so far, in order.
@@ -1092,16 +1092,16 @@ struct Client {
 
 impl Client {
     /// Attach `session` with no cursor and apply the whole attach block.
-    async fn attach(host: &SessionHost, session: &str) -> Self {
+    async fn attach(host: &Host, session: &str) -> Self {
         Self::attach_target(host, session, None).await
     }
 
-    async fn attach_branch(host: &SessionHost, address: &ThreadAddress) -> Self {
+    async fn attach_branch(host: &Host, address: &ThreadAddress) -> Self {
         Self::attach_target(host, &address.session, Some(address.thread)).await
     }
 
     async fn attach_target(
-        host: &SessionHost,
+        host: &Host,
         session: &str,
         thread: Option<aj_session::ThreadId>,
     ) -> Self {
@@ -1114,11 +1114,11 @@ impl Client {
             .await
             .expect("attach");
         let client = match thread {
-            Some(thread) => SessionClient::for_thread(ThreadAddress {
+            Some(thread) => ThreadClient::for_thread(ThreadAddress {
                 session: session.to_owned(),
                 thread,
             }),
-            None => SessionClient::new(session.to_owned()),
+            None => ThreadClient::new(session.to_owned()),
         };
         let mut this = Self {
             host: Some(host.clone()),
@@ -1152,7 +1152,7 @@ impl Client {
     /// The old stream is dropped only once the new one has been served, so
     /// nothing is lost in between: this is a client re-attaching to reconcile
     /// an older cursor, not one recovering from a disconnect.
-    async fn reattach(&mut self, host: &SessionHost, cursor: aj_wire::Cursor) -> Vec<Frame> {
+    async fn reattach(&mut self, host: &Host, cursor: aj_wire::Cursor) -> Vec<Frame> {
         self.stream = host
             .attach(&[AttachRequest {
                 thread: self.client.thread(),
@@ -1234,7 +1234,7 @@ impl Client {
 }
 
 /// The thinking effort one live session's run config stages.
-async fn thinking(host: &SessionHost, session: &str) -> Option<aj_models::ThinkingConfig> {
+async fn thinking(host: &Host, session: &str) -> Option<aj_models::ThinkingConfig> {
     let handles = host.local_handles(session).await.expect("live session");
     let cfg = handles
         .run_config
@@ -1409,7 +1409,7 @@ async fn explicit_creation_applies_settings_before_its_first_prompt() {
     let session = harness
         .host
         .create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 account: None,
                 model: Some(ModelSelection {
                     api: "scripted".into(),
@@ -1847,7 +1847,7 @@ async fn a_legacy_session_without_a_recorded_prompt_gets_one_on_every_open() {
     use aj_models::types::{Message, UserMessage};
 
     let mut harness = Harness::new(Vec::new());
-    let mut log = SessionLog::create(&harness.persistence).unwrap();
+    let mut log = ThreadLog::create(&harness.persistence).unwrap();
     let session = log.session_id().to_owned();
     log.append(
         AgentId::Main,
@@ -1907,7 +1907,7 @@ async fn explicit_migration_keeps_legacy_sources_unchanged_across_resumes() {
     );
     let before = client.canonical();
     harness.host.shutdown().await;
-    let written = SessionLog::resume(&harness.persistence, &session).expect("written log");
+    let written = ThreadLog::resume(&harness.persistence, &session).expect("written log");
     let legacy_entries = serde_json::to_value(written.all().entries_in_order()).unwrap();
     let legacy_head = written.head().cloned();
     let legacy_seq = written.last_seq();
@@ -2028,9 +2028,9 @@ async fn an_unstated_axis_defaults_against_the_model_the_session_runs() {
     let session = harness
         .host
         .create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 speed: Some("fast".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -2047,9 +2047,9 @@ async fn an_unstated_axis_defaults_against_the_model_the_session_runs() {
     let refused = harness
         .host
         .create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 thinking: Some("xhigh".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -2074,21 +2074,21 @@ async fn refused_creation_leaves_no_discoverable_session() {
     let harness = Harness::new(Vec::new());
     for (settings, prompt, tag) in [
         (
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 speed: Some("warp!".into()),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
         ),
         (
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 model: Some(ModelSelection {
                     api: "missing".into(),
                     url: None,
                     name: "missing".into(),
                 }),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -2209,13 +2209,13 @@ async fn creation_resolves_real_models_from_the_host_catalog_with_lazy_auth() {
     let session = harness
         .host
         .create_with(
-            Some(SessionSettings {
+            Some(SettingsOverrides {
                 model: Some(ModelSelection {
                     api: "openai".into(),
                     url: Some("https://override.example/v1".into()),
                     name: "gpt-catalog".into(),
                 }),
-                ..SessionSettings::default()
+                ..SettingsOverrides::default()
             }),
             None,
             None,
@@ -2574,7 +2574,7 @@ async fn a_refused_session_stays_off_the_streams_attach_set() {
     drop(writer);
     harness.host.shutdown().await;
 
-    let held = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let held = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("the lock is free once the host tore the session down");
     let host = harness.revive(vec![finalized_text_message("after the lock")]);
@@ -2765,7 +2765,7 @@ async fn the_host_id_is_claimed_not_written_over() {
     // A blank file is a crashed mint. Overwriting it would reopen the race
     // the claim closes, so it is refused loudly instead.
     std::fs::write(&path, "\n").expect("blank the id");
-    let err = SessionHost::new(HostSetup {
+    let err = Host::new(HostSetup {
         config: Arc::new(StdMutex::new(Config::default())),
         layers: Arc::new(StdMutex::new(ConfigLayers {
             user: Config::default(),
@@ -2813,7 +2813,7 @@ async fn a_host_reports_the_name_it_was_given_or_derives_one() {
     );
 
     let named = |name: Option<&str>, working_directory: PathBuf| {
-        SessionHost::new(HostSetup {
+        Host::new(HostSetup {
             config: Arc::new(StdMutex::new(Config::default())),
             layers: Arc::new(StdMutex::new(ConfigLayers {
                 user: Config::default(),
@@ -3159,7 +3159,7 @@ async fn fork_changes_are_visible_only_on_the_new_branch() {
         &source,
         ForkPoint::Entry(head),
         ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 thinking: Some("off".into()),
                 ..Default::default()
             },
@@ -3203,7 +3203,7 @@ async fn fork_changes_are_visible_only_on_the_new_branch() {
 async fn environment_edits_are_refused_while_branch_work_is_live() {
     async fn assert_env_edit_refused(harness: &Harness, session: &str) {
         let handles = harness.host.local_handles(session).await.unwrap();
-        let env_entries = |log: &aj_session::SessionLog| {
+        let env_entries = |log: &aj_session::ThreadLog| {
             log.all()
                 .entries_in_order()
                 .iter()
@@ -3298,7 +3298,7 @@ async fn invalid_fork_points_create_no_branch() {
         .unwrap()
         .id
         .clone();
-    let before = harness.persistence.branches(&session).unwrap();
+    let before = harness.persistence.thread_summaries(&session).unwrap();
     for (at, unknown) in [
         (ForkPoint::Entry("no-such-entry".into()), true),
         (ForkPoint::Entry(sub_entry), false),
@@ -3324,7 +3324,10 @@ async fn invalid_fork_points_create_no_branch() {
         } else {
             assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
         }
-        assert_eq!(harness.persistence.branches(&session).unwrap(), before);
+        assert_eq!(
+            harness.persistence.thread_summaries(&session).unwrap(),
+            before
+        );
     }
     harness.host.shutdown().await;
 }
@@ -3401,7 +3404,7 @@ async fn forking_before_a_message_uses_its_parent() {
         .await
         .unwrap();
     let log = handles.journal.lock().await;
-    let thread = log.branch().branch(AgentId::Main).unwrap();
+    let thread = log.log().history(AgentId::Main).unwrap();
     let ids: Vec<_> = thread
         .entries_in_order()
         .iter()
@@ -3465,7 +3468,7 @@ async fn a_fork_refusal_names_the_entry_the_request_sent() {
             .map(|entry| &entry.id)
             .collect();
         // A sub-agent entry whose parent is also one, so the resolved head
-        // is itself off the main thread and the switch refuses. A spawn
+        // is itself off the user thread and the switch refuses. A spawn
         // root's parent is the assistant message that spawned it, which is
         // a legal head, so it would be accepted.
         let entry = entries
@@ -3612,11 +3615,11 @@ async fn a_fork_inherits_committed_code_mode_values_without_moving_the_source_st
             .journal
             .lock()
             .await
-            .branch_read(AgentId::Main)
+            .read_history(AgentId::Main)
             .read()
             .unwrap();
         let messages = snapshot
-            .agent_branch(AgentId::Main)
+            .agent_history(AgentId::Main)
             .unwrap()
             .messages(aj_tools::present_notification);
         let result = messages
@@ -3640,12 +3643,12 @@ async fn a_fork_inherits_committed_code_mode_values_without_moving_the_source_st
         .journal
         .lock()
         .await
-        .branch_read(AgentId::Main)
+        .read_history(AgentId::Main)
         .read()
         .unwrap();
     assert_eq!(
         original
-            .agent_branch(AgentId::Main)
+            .agent_history(AgentId::Main)
             .unwrap()
             .code_mode_store()["value"],
         "abandoned"
@@ -3738,7 +3741,7 @@ async fn a_live_session_holds_its_lock_until_teardown() {
     drop(client);
 
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "the host holds the session's lock while it is live",
@@ -3779,7 +3782,7 @@ async fn a_live_session_holds_its_lock_until_teardown() {
     drop(stream);
 
     harness.host.shutdown().await;
-    let reacquired = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let reacquired = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("the lock is free once the host tore the session down");
     drop(reacquired);
@@ -3800,7 +3803,7 @@ async fn a_refused_materialization_leaves_the_log_untouched() {
     let before = harness.stored(&session);
 
     // Another writer holds the session, so every attempt below is refused.
-    let held = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let held = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("the lock is free once the host tore the session down");
 
@@ -3912,7 +3915,7 @@ async fn requests_after_shutdown_are_refused() {
         assert!(refusal.contains("shut down"), "got {refusal}");
     }
 
-    let free = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let free = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("no request re-took the session's lock");
     drop(free);
@@ -3934,7 +3937,7 @@ const IDLE_GRACE: Duration = Duration::from_millis(200);
 /// 6.8). Checking it on the way past is what makes it hold for every
 /// directory any test in this file ever looks at, rather than for the handful
 /// a dedicated test would build.
-async fn summary(host: &SessionHost, session: &str) -> Option<aj_wire::SessionSummary> {
+async fn summary(host: &Host, session: &str) -> Option<aj_wire::SessionSummary> {
     let sessions = host.sessions().await.expect("sessions").sessions;
     assert_rows_well_formed(&sessions);
     sessions.into_iter().find(|entry| entry.id == session)
@@ -3942,7 +3945,7 @@ async fn summary(host: &SessionHost, session: &str) -> Option<aj_wire::SessionSu
 
 /// How many of a live session's background tasks the host's task registry
 /// reports as still running.
-async fn running_tasks(host: &SessionHost, session: &str) -> usize {
+async fn running_tasks(host: &Host, session: &str) -> usize {
     host.local_handles(session)
         .await
         .expect("live session")
@@ -3966,7 +3969,7 @@ fn assert_rows_well_formed(sessions: &[aj_wire::SessionSummary]) {
 
 /// Wait until the host reports `session` as no longer live, and answer the
 /// summary it reports for it.
-async fn until_released(host: &SessionHost, session: &str) -> aj_wire::SessionSummary {
+async fn until_released(host: &Host, session: &str) -> aj_wire::SessionSummary {
     bounded("the session to be released", async {
         loop {
             let entry = summary(host, session)
@@ -3982,7 +3985,7 @@ async fn until_released(host: &SessionHost, session: &str) -> aj_wire::SessionSu
 }
 
 /// Assert `session` stays live for `windows` grace periods.
-async fn stays_live(host: &SessionHost, session: &str, windows: u32) {
+async fn stays_live(host: &Host, session: &str, windows: u32) {
     for _ in 0..windows {
         tokio::time::sleep(IDLE_GRACE).await;
         assert!(
@@ -4030,7 +4033,7 @@ async fn an_idle_unattached_session_is_released() {
         live.last_activity,
     );
     assert!(!released.working);
-    let lock = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let lock = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("the release freed the session's lock");
     drop(lock);
@@ -4052,7 +4055,7 @@ async fn until_only_thread_released(
     }).await;
 }
 
-/// Neither original Main nor a fork owns the shared writer's lifetime. Each
+/// Neither original user thread nor a fork owns the shared writer's lifetime. Each
 /// can retire and reopen without restarting or preventing writes by a sibling.
 #[tokio::test]
 #[cfg_attr(
@@ -4119,7 +4122,7 @@ async fn main_and_fork_runtimes_retire_and_reopen_independently() {
             "retirement writes nothing"
         );
         assert!(
-            SessionLock::try_acquire(&harness.persistence, &session, "rival")
+            WriterLock::try_acquire(&harness.persistence, &session, "rival")
                 .unwrap()
                 .is_none(),
             "a surviving runtime retains the session's writer lock"
@@ -4155,7 +4158,7 @@ async fn main_and_fork_runtimes_retire_and_reopen_independently() {
         );
         drop((reopened, survivor));
         until_released(&harness.host, &session).await;
-        let lock = SessionLock::try_acquire(&harness.persistence, &session, "rival")
+        let lock = WriterLock::try_acquire(&harness.persistence, &session, "rival")
             .unwrap()
             .expect("the final runtime releases the session writer");
         drop(lock);
@@ -4280,7 +4283,7 @@ async fn an_unwatched_working_fork_survives_main_retirement_and_shutdown_stops_b
         "Main's retirement leaves fork inference alive"
     );
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "rival")
+        WriterLock::try_acquire(&harness.persistence, &session, "rival")
             .unwrap()
             .is_none()
     );
@@ -4301,7 +4304,7 @@ async fn an_unwatched_working_fork_survives_main_retirement_and_shutdown_stops_b
         main_request.cancel.is_cancelled() && fork_request.cancel.is_cancelled(),
         "session shutdown cancels both independent runtimes"
     );
-    let lock = SessionLock::try_acquire(&harness.persistence, &session, "rival")
+    let lock = WriterLock::try_acquire(&harness.persistence, &session, "rival")
         .unwrap()
         .expect("shutdown releases the shared writer after all runtimes stop");
     drop(lock);
@@ -4607,7 +4610,7 @@ async fn an_attached_session_is_never_released() {
 
     stays_live(&harness.host, &session, 5).await;
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "and it still holds the session's lock",
@@ -7653,7 +7656,7 @@ async fn a_goal_changed_during_backfill_reaches_the_attaching_client() {
     .await;
     // The first live frame fences the post-block refresh.
     frames.extend(drained(&mut stream));
-    let mut client = SessionClient::new(session);
+    let mut client = ThreadClient::new(session);
     let mut chat = ChatState::new(settings());
     for frame in std::iter::once(opening).chain(frames) {
         let _ = client.apply(&mut chat, frame);
@@ -7738,7 +7741,7 @@ async fn compaction_usage_crosses_the_real_attach_hold_and_release_boundary() {
         .attach(&[attach_request(&session)])
         .await
         .expect("attach");
-    let mut client = SessionClient::new(session.clone());
+    let mut client = ThreadClient::new(session.clone());
     let mut chat = ChatState::new(aj_agent::events::AgentSettings {
         context_window: 200_000,
         ..settings()
@@ -7953,7 +7956,7 @@ async fn failed_checkpoint_append_leaves_every_usage_surface_unchanged() {
         message
     }
 
-    fn durable_usage(log: &SessionLog) -> [u64; 4] {
+    fn durable_usage(log: &ThreadLog) -> [u64; 4] {
         let usage = &log.stats().unwrap().usage;
         [
             usage.input,
@@ -8212,7 +8215,7 @@ async fn a_turn_end_that_cannot_be_stored_ends_the_session() {
     }
     harness.persistence.refuse_sqlite_turn_end_writes(false);
     bounded("the failed owner to let go of the session", async {
-        while SessionLock::is_held(&harness.persistence, &session).expect("probe lock") {
+        while WriterLock::is_held(&harness.persistence, &session).expect("probe lock") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -8318,7 +8321,7 @@ async fn a_persistence_failure_ends_the_materialization_and_a_reopen_rebuilds_it
     );
 
     bounded("advisory-lock release after the failed owner ends", async {
-        while SessionLock::is_held(&harness.persistence, &session).expect("probe lock") {
+        while WriterLock::is_held(&harness.persistence, &session).expect("probe lock") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -8343,7 +8346,7 @@ async fn a_persistence_failure_ends_the_materialization_and_a_reopen_rebuilds_it
     );
     drop(reopened_handles);
     assert!(
-        SessionLock::is_held(&harness.persistence, &session).expect("probe lock"),
+        WriterLock::is_held(&harness.persistence, &session).expect("probe lock"),
         "the rematerialization holds the ordinary session lock"
     );
 
@@ -8435,8 +8438,8 @@ async fn a_detached_writers_persistence_failure_ends_only_its_session() {
                 .snapshot()
                 .iter()
                 .all(|task| task.status != TaskStatus::Running);
-            let unlocked = !SessionLock::is_held(&harness.persistence, &affected)
-                .expect("probe affected lock");
+            let unlocked =
+                !WriterLock::is_held(&harness.persistence, &affected).expect("probe affected lock");
             if reaped && unlocked {
                 return;
             }
@@ -8608,7 +8611,7 @@ async fn a_commit_that_lands_while_a_block_is_served_reaches_the_client_once() {
 
     let mut joined = Client {
         host: Some(harness.host.clone()),
-        client: SessionClient::new(session.clone()),
+        client: ThreadClient::new(session.clone()),
         chat: ChatState::new(aj_agent::events::AgentSettings {
             context_window: 200_000,
             ..settings()
@@ -8710,7 +8713,7 @@ async fn an_entry_committed_before_a_block_is_read_reaches_the_client_once() {
 
     let mut joined = Client {
         host: Some(harness.host.clone()),
-        client: SessionClient::new(session.clone()),
+        client: ThreadClient::new(session.clone()),
         chat: ChatState::new(aj_agent::events::AgentSettings {
             context_window: 200_000,
             ..settings()
@@ -8754,7 +8757,7 @@ async fn a_history_page_read_while_commits_land_joins_without_gap_or_duplicate()
     use aj_models::types::{Message, UserMessage};
 
     let harness = Harness::new(vec![finalized_text_message("live answer")]);
-    let mut log = SessionLog::create(&harness.persistence).unwrap();
+    let mut log = ThreadLog::create(&harness.persistence).unwrap();
     for turn in 0..250 {
         for message in [
             Message::User(UserMessage::text(format!("prompt {turn}"))),
@@ -10784,7 +10787,7 @@ async fn stored_session(harness: &Harness) -> String {
 
 /// The label a session's row carries, or `None` when the host names no such
 /// session.
-async fn tag_of(host: &SessionHost, session: &str) -> Option<String> {
+async fn tag_of(host: &Host, session: &str) -> Option<String> {
     summary(host, session).await.and_then(|row| row.tag)
 }
 
@@ -11093,7 +11096,7 @@ async fn an_unreadable_sidecar_refuses_the_import_rather_than_losing_the_label()
 }
 
 /// A fork owns its name and archive marker. Changing them preserves
-/// original Main's name and the separate session-group archive marker.
+/// original user thread's name and the separate session-group archive marker.
 #[tokio::test]
 async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
     let harness = Harness::new(vec![
@@ -11153,7 +11156,7 @@ async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
         .thread_command(fork.thread, Command::Archive { archived: true })
         .await
         .unwrap();
-    let threads = harness.persistence.branches(&session).unwrap();
+    let threads = harness.persistence.thread_summaries(&session).unwrap();
     let original = threads
         .iter()
         .find(|thread| thread.id == source.thread)
@@ -11200,7 +11203,7 @@ async fn fork_metadata_leaves_the_original_name_and_group_archive_unchanged() {
 
 /// Whether the host's directory reports `session` as archived, `None` when it
 /// names no such session.
-async fn archived_of(host: &SessionHost, session: &str) -> Option<bool> {
+async fn archived_of(host: &Host, session: &str) -> Option<bool> {
     summary(host, session).await.map(|row| row.archived)
 }
 
@@ -11432,7 +11435,7 @@ async fn reads_do_not_materialize_a_cold_session() {
         "the read did not materialize the session",
     );
     assert!(
-        SessionLock::try_acquire(&revived.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&revived.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_some(),
         "and did not take its advisory lock",
@@ -11521,7 +11524,7 @@ async fn the_directory_follows_the_store_it_caches() {
             .modified_at
     };
     assert_eq!(stamp(&session).await, Some(modified()));
-    let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
+    let mut log = ThreadLog::resume(&revived.persistence, &session).unwrap();
     log.append(
         AgentId::Main,
         aj_session::LogEntryKind::Message {
@@ -11644,7 +11647,7 @@ async fn shutdown_stops_a_turn_without_writing_its_end() {
 
     // Read the log back the way a resume would, so the assertions are
     // about entries rather than about substrings of a file.
-    let reopened = aj_session::SessionLog::resume(&harness.persistence, &session).expect("resume");
+    let reopened = aj_session::ThreadLog::resume(&harness.persistence, &session).expect("resume");
     let all = reopened.all();
     let kinds: Vec<&aj_session::LogEntryKind> = all
         .entries_in_order()
@@ -11691,7 +11694,7 @@ async fn shutdown_stops_a_turn_without_writing_its_end() {
     );
     drop(reopened);
 
-    let reacquired = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let reacquired = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("shutdown released the session lock");
     drop(reacquired);
@@ -11733,7 +11736,7 @@ async fn a_settings_change_is_stored_when_its_command_answers() {
 
 /// Every thinking level the store holds, in append order.
 fn thinking_levels_on_disk(harness: &Harness, session: &str) -> Vec<String> {
-    let log = SessionLog::resume(&harness.persistence, session).expect("read persisted log");
+    let log = ThreadLog::resume(&harness.persistence, session).expect("read persisted log");
     log.all()
         .entries_in_order()
         .into_iter()
@@ -12115,7 +12118,7 @@ async fn host_drop_closes_the_session_and_lets_go_of_recorded_bash() {
     let rival = bounded("host drop to release the session lock", async {
         loop {
             if let Some(lock) =
-                SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+                WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
                     .expect("try_acquire")
             {
                 return lock;
@@ -12217,7 +12220,7 @@ async fn shutdown_stops_detached_tasks_only_once_the_session_is_closed() {
     );
     assert!(!handles.journal.is_closed());
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "the session owner holds the lock"
@@ -12323,7 +12326,7 @@ async fn host_drop_kills_its_foreground_bash() {
     let rival = bounded("host drop to release the session lock", async {
         loop {
             if let Some(lock) =
-                SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+                WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
                     .expect("try_acquire")
             {
                 return lock;
@@ -12401,7 +12404,7 @@ async fn background_agent_cannot_append_after_a_rival_takes_the_lock() {
         handles.journal.is_closed(),
         "the session was closed for writing before its lock was released"
     );
-    let rival = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let rival = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("a rival takes the lock as soon as shutdown returns");
     drop(held);
@@ -12418,7 +12421,7 @@ async fn background_agent_cannot_append_after_a_rival_takes_the_lock() {
         tokio::task::yield_now().await;
     }
     drop(rival);
-    let resumed = SessionLog::resume(&harness.persistence, &session).expect("resume log");
+    let resumed = ThreadLog::resume(&harness.persistence, &session).expect("resume log");
     assert_eq!(
         resumed.len(),
         old_len,
@@ -12590,7 +12593,7 @@ async fn cancelling_a_shutdown_caller_leaves_the_owned_reaper_and_waiters_intact
         "a later shutdown caller waits for the owned teardown"
     );
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "the owned reaper retains the advisory lock while teardown is blocked"
@@ -12614,7 +12617,7 @@ async fn cancelling_a_shutdown_caller_leaves_the_owned_reaper_and_waiters_intact
     bounded("the owned reaper to release its advisory lock", async {
         loop {
             if let Some(lock) =
-                SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+                WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
                     .expect("try_acquire")
             {
                 drop(lock);
@@ -12686,7 +12689,7 @@ async fn shutdown_closes_an_attach_block_waiting_on_the_log() {
         "the attachment stopped before the held log let driver teardown finish"
     );
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "the driver still owns the advisory lock when block production stops"
@@ -12700,7 +12703,7 @@ async fn shutdown_closes_an_attach_block_waiting_on_the_log() {
     bounded("host shutdown", shutdown)
         .await
         .expect("shutdown task");
-    let rival = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+    let rival = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
         .expect("try_acquire")
         .expect("shutdown released the advisory lock after stopping the block");
     drop(rival);
@@ -12818,7 +12821,7 @@ async fn shutdown_waits_for_every_driver_blocked_in_a_command() {
     assert!(commands.iter().all(|command| !command.is_finished()));
     for session in &sessions {
         assert!(
-            SessionLock::try_acquire(&harness.persistence, session, "a-rival-writer")
+            WriterLock::try_acquire(&harness.persistence, session, "a-rival-writer")
                 .expect("try_acquire")
                 .is_none(),
             "a blocked command retains its session lock"
@@ -12836,7 +12839,7 @@ async fn shutdown_waits_for_every_driver_blocked_in_a_command() {
         .await
         .expect("shutdown task");
     for session in &sessions {
-        let lock = SessionLock::try_acquire(&harness.persistence, session, "a-rival-writer")
+        let lock = WriterLock::try_acquire(&harness.persistence, session, "a-rival-writer")
             .expect("try_acquire")
             .expect("completed shutdown released every session lock");
         drop(lock);
@@ -12931,7 +12934,7 @@ async fn shutdown_waits_for_a_session_reserved_by_idle_release() {
         "shutdown remains pending while idle release holds the reservation"
     );
     assert!(
-        SessionLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
+        WriterLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
             .expect("try_acquire")
             .is_none(),
         "the retiring session retains its advisory lock"
@@ -12956,7 +12959,7 @@ async fn shutdown_waits_for_a_session_reserved_by_idle_release() {
         .await
         .expect("lookup task")
         .expect_err("shutdown refuses the waiting lookup");
-    let lock = SessionLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
+    let lock = WriterLock::try_acquire(&harness.persistence, &stuck, "a-rival-writer")
         .expect("try_acquire")
         .expect("shutdown joined the session owner and released its advisory lock");
     drop(lock);
@@ -12992,7 +12995,7 @@ async fn shutdown_of_idle_sessions_is_fast_and_releases_every_lock() {
         began.elapsed()
     );
     for session in sessions {
-        let lock = SessionLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
+        let lock = WriterLock::try_acquire(&harness.persistence, &session, "a-rival-writer")
             .expect("try_acquire")
             .expect("healthy shutdown released every session lock");
         drop(lock);
@@ -13120,17 +13123,17 @@ async fn every_published_frame_round_trips_through_the_wire_codec() {
 
 /// A real registry-backed restore path, with different recorded axes on the
 /// historical and active threads. No inference request is needed to restore it.
-async fn branch_restore_harness() -> (Harness, String, String, String) {
-    let (harness, session, mut heads) = branch_restore_store("openai").await;
+async fn fork_restore_harness() -> (Harness, String, String, String) {
+    let (harness, session, mut heads) = fork_restore_store("openai").await;
     harness.host.local_handles(&session).await.unwrap();
     (harness, session, heads.remove(0), heads.remove(0))
 }
 
-/// The stored session of [`branch_restore_harness`] and a host that has
+/// The stored session of [`fork_restore_harness`] and a host that has
 /// not opened it, with the heads of its two threads. The host's default
 /// model is of `default_provider`, which the registry holds only for
 /// `openai`.
-async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<String>) {
+async fn fork_restore_store(default_provider: &str) -> (Harness, String, Vec<String>) {
     use aj_models::registry::{Catalog, ModelRegistry, OverridesFile, ReasoningOption};
     use aj_models::types::ThinkingLevel;
     let dir = TempDir::new().unwrap();
@@ -13217,7 +13220,7 @@ async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<S
         OverridesFile { overrides: vec![] },
         "fixture",
     ));
-    let mut log = SessionLog::create(&persistence).unwrap();
+    let mut log = ThreadLog::create(&persistence).unwrap();
     log.set_system_prompt("fixture".into()).unwrap();
     let mut heads = Vec::new();
     for (id, thinking, speed, verbosity) in [
@@ -13298,7 +13301,7 @@ async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<S
     model.provider = default_provider.into();
     let bundle = aj_app::model::from_model_info(&auth, model, None).unwrap();
     let config = Arc::new(StdMutex::new(harness_config(&dir)));
-    let host = SessionHost::new(HostSetup {
+    let host = Host::new(HostSetup {
         config: Arc::clone(&config),
         layers: Arc::new(StdMutex::new(ConfigLayers {
             user: Config::default(),
@@ -13348,7 +13351,7 @@ async fn branch_restore_store(default_provider: &str) -> (Harness, String, Vec<S
     (harness, session, heads)
 }
 
-fn non_message_entries(log: &SessionLog) -> usize {
+fn non_message_entries(log: &ThreadLog) -> usize {
     log.all()
         .entries_in_order()
         .iter()
@@ -13358,7 +13361,7 @@ fn non_message_entries(log: &SessionLog) -> usize {
 
 #[tokio::test]
 async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
-    let (harness, session, historical, original) = branch_restore_harness().await;
+    let (harness, session, historical, original) = fork_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     assert_eq!(
         handles.run_config.lock().unwrap().settings().model_id,
@@ -13374,7 +13377,7 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
         .cloned()
         .collect::<Vec<_>>();
     let changes = aj_wire::ThreadChanges {
-        settings: SessionSettings {
+        settings: SettingsOverrides {
             model: Some(ModelSelection {
                 api: "openai".into(),
                 name: "active".into(),
@@ -13463,9 +13466,9 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
         .unwrap()
         .id;
     harness.host.shutdown().await;
-    let reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
+    let reopened = ThreadLog::resume(&harness.persistence, &session).unwrap();
     assert_eq!(reopened.head(), Some(&original));
-    let reopened = SessionLog::resume_branch(&harness.persistence, &session, fork.thread).unwrap();
+    let reopened = ThreadLog::open_thread(&harness.persistence, &session, fork.thread).unwrap();
     assert_eq!(reopened.head(), Some(&first));
     assert_eq!(reopened.all().parent_of(&first), Some(&new_head));
     let replayed = reopened
@@ -13480,7 +13483,7 @@ async fn named_fork_restores_then_overrides_and_replays_only_on_the_new_path() {
     assert_eq!(reopened.all().session_env(), Some(&expected_env));
 }
 
-async fn attached_epoch(host: &SessionHost, session: &str) -> String {
+async fn attached_epoch(host: &Host, session: &str) -> String {
     let mut stream = host
         .attach(&[AttachRequest {
             thread: None,
@@ -13499,7 +13502,7 @@ async fn attached_epoch(host: &SessionHost, session: &str) -> String {
 
 #[tokio::test]
 async fn fork_refusals_leave_live_and_durable_state_unchanged() {
-    let (harness, session, historical, original) = branch_restore_harness().await;
+    let (harness, session, historical, original) = fork_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     queue_follow_up(&handles.journal, AgentId::Main, "keep queued draft").await;
     let queue = serde_json::to_value(queued_messages(&handles.journal, AgentId::Main)).unwrap();
@@ -13508,7 +13511,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
     let before = serde_json::to_value(handles.log.lock().await.all().entries_in_order()).unwrap();
     let env = harness.host.environment(&session).await.unwrap();
     let bad_settings = [
-        SessionSettings {
+        SettingsOverrides {
             model: Some(ModelSelection {
                 api: "openai".into(),
                 name: "limited".into(),
@@ -13516,7 +13519,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
             }),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             model: Some(ModelSelection {
                 api: "openai".into(),
                 name: "missing".into(),
@@ -13524,23 +13527,23 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
             }),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             thinking: Some("unknown".into()),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             speed: Some("unknown!".into()),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             verbosity: Some("unknown".into()),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             thinking_display: Some("omitted".into()),
             ..Default::default()
         },
-        SessionSettings {
+        SettingsOverrides {
             account: Some(aj_wire::AccountSelection { name: None }),
             ..Default::default()
         },
@@ -13558,7 +13561,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
         ..Default::default()
     });
     let source = branch_address(&harness.host, &session).await;
-    let branches_before = harness.persistence.branches(&session).unwrap();
+    let branches_before = harness.persistence.thread_summaries(&session).unwrap();
     for changes in changes {
         assert!(
             harness
@@ -13579,7 +13582,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
                 .is_err()
         );
         assert_eq!(
-            harness.persistence.branches(&session).unwrap(),
+            harness.persistence.thread_summaries(&session).unwrap(),
             branches_before
         );
         let run = handles.run_config.lock().unwrap().clone();
@@ -13616,7 +13619,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
         assert_eq!(attached_epoch(&harness.host, &session).await, epoch);
     }
     harness.host.shutdown().await;
-    let reopened = SessionLog::resume(&harness.persistence, &session).unwrap();
+    let reopened = ThreadLog::resume(&harness.persistence, &session).unwrap();
     assert_eq!(reopened.head(), Some(&original));
     assert_eq!(
         serde_json::to_value(reopened.all().entries_in_order()).unwrap(),
@@ -13626,7 +13629,7 @@ async fn fork_refusals_leave_live_and_durable_state_unchanged() {
 
 #[tokio::test]
 async fn named_forks_override_effort_speed_and_account_without_changing_other_axes() {
-    let (harness, session, historical, _) = branch_restore_harness().await;
+    let (harness, session, historical, _) = fork_restore_harness().await;
     let baseline_env = BTreeMap::from([
         ("KEEP".into(), "historical".into()),
         ("REMOVE".into(), "historical".into()),
@@ -13637,7 +13640,7 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
         &source,
         ForkPoint::Entry(historical.clone()),
         ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 thinking: Some("low".into()),
                 speed: Some("standard".into()),
                 ..Default::default()
@@ -13712,11 +13715,11 @@ async fn named_forks_override_effort_speed_and_account_without_changing_other_ax
 
 #[tokio::test]
 async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
-    let (harness, session, historical, _original) = branch_restore_harness().await;
+    let (harness, session, historical, _original) = fork_restore_harness().await;
     let source = branch_address(&harness.host, &session).await;
-    let thread = SessionLog::fork_source(&harness.persistence, &session, source.thread)
+    let thread = ThreadLog::fork_source(&harness.persistence, &session, source.thread)
         .unwrap()
-        .fork_branch(
+        .fork(
             &historical,
             vec![
                 aj_session::LogEntryKind::ModelChange {
@@ -13735,8 +13738,7 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
             None,
         )
         .unwrap();
-    let mut unavailable =
-        SessionLog::resume_branch(&harness.persistence, &session, thread).unwrap();
+    let mut unavailable = ThreadLog::open_thread(&harness.persistence, &session, thread).unwrap();
     let point = unavailable.head().unwrap().clone();
     // A sibling entry is not a valid target, even if its parent is shared.
     let first = unavailable
@@ -13806,14 +13808,14 @@ async fn fork_with_unavailable_recorded_model_uses_the_project_default() {
     harness.host.shutdown().await;
 }
 
-fn user_branch_settings(chat: &ChatState) -> BTreeMap<String, Option<aj_wire::ThreadSettings>> {
+fn user_branch_settings(chat: &ChatState) -> BTreeMap<String, Option<aj_wire::RecordedSettings>> {
     chat.transcript(AgentId::Main)
         .unwrap()
         .entries()
         .iter()
         .filter_map(|entry| match &entry.kind {
             aj_app::chat::EntryKind::User(user) => {
-                Some((user.joined_text(), user.branch_settings.clone()))
+                Some((user.joined_text(), user.recorded_settings.clone()))
             }
             _ => None,
         })
@@ -13822,7 +13824,7 @@ fn user_branch_settings(chat: &ChatState) -> BTreeMap<String, Option<aj_wire::Th
 
 #[tokio::test]
 async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_branches() {
-    let (harness, session, historical, _) = branch_restore_harness().await;
+    let (harness, session, historical, _) = fork_restore_harness().await;
     let handles = harness.host.local_handles(&session).await.unwrap();
     let mut client = Client::attach(&harness.host, &session).await;
     let users = user_branch_settings(&client.chat);
@@ -13843,10 +13845,10 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
     scripts[1].model = "sub-model".into();
     handles.run_config.lock().unwrap().main.provider = scripted(scripts, 1, Duration::ZERO);
     // What each of the main agent's prompt rows keeps, in order.
-    let prompt_rows = |chat: &ChatState| -> Vec<Option<aj_wire::ThreadSettings>> {
+    let prompt_rows = |chat: &ChatState| -> Vec<Option<aj_wire::RecordedSettings>> {
         let rows = chat.transcript(AgentId::Main).unwrap().entries().iter();
         rows.filter_map(|row| match &row.kind {
-            aj_app::chat::EntryKind::User(user) => Some(user.branch_settings.clone()),
+            aj_app::chat::EntryKind::User(user) => Some(user.recorded_settings.clone()),
             _ => None,
         })
         .collect()
@@ -13895,7 +13897,7 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
         &source,
         ForkPoint::Entry(historical),
         ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 thinking: Some("low".into()),
                 ..Default::default()
             },
@@ -13931,7 +13933,7 @@ async fn transcript_settings_follow_recorded_messages_live_backfill_and_across_b
 #[tokio::test]
 async fn transcript_settings_keep_unrecorded_axes_unknown_after_materialization() {
     let harness = Harness::new(Vec::new());
-    let mut log = SessionLog::create(&harness.persistence).unwrap();
+    let mut log = ThreadLog::create(&harness.persistence).unwrap();
     log.set_system_prompt("old session".into()).unwrap();
     log.append(
         AgentId::Main,
@@ -13947,7 +13949,7 @@ async fn transcript_settings_keep_unrecorded_axes_unknown_after_materialization(
     let client = Client::attach(&harness.host, &session).await;
     assert_eq!(
         user_branch_settings(&client.chat)["old prompt"],
-        Some(aj_wire::ThreadSettings::default())
+        Some(aj_wire::RecordedSettings::default())
     );
     let handles = harness.host.local_handles(&session).await.unwrap();
     assert_eq!(
@@ -14129,7 +14131,7 @@ async fn branch_speed_fallback_is_reported_after_the_new_state() {
         &source,
         ForkPoint::Entry(head),
         ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 speed: Some("ultrafast".into()),
                 ..Default::default()
             },
@@ -14168,7 +14170,7 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
     use aj_models::types::{AssistantContent, Message, ToolCall, ToolResultMessage, UserMessage};
 
     let harness = Harness::new(Vec::new());
-    let mut log = SessionLog::create(&harness.persistence).unwrap();
+    let mut log = ThreadLog::create(&harness.persistence).unwrap();
     let mut early_head = String::new();
     for turn in 0..200 {
         let call = ToolCall {
@@ -14242,7 +14244,7 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
     }
     // The second thread inherits a short prefix ending at turn 20.
     let fork = log
-        .fork_branch(
+        .fork(
             &early_head,
             vec![aj_session::LogEntryKind::Message {
                 message: AgentMessage::wire(Message::User(UserMessage::text("thread prompt"))),
@@ -14250,7 +14252,7 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
             None,
         )
         .unwrap();
-    let branch_tip = SessionLog::resume_branch(&harness.persistence, log.session_id(), fork)
+    let branch_tip = ThreadLog::open_thread(&harness.persistence, log.session_id(), fork)
         .unwrap()
         .head()
         .cloned()
@@ -14344,7 +14346,7 @@ async fn a_fresh_attach_shows_the_tail_and_pages_fill_in_the_earlier_history() {
     // Selecting an existing thread shows its own tail without changing others.
     let branch_id = harness
         .persistence
-        .branches(&session)
+        .thread_summaries(&session)
         .unwrap()
         .into_iter()
         .find(|thread| thread.head.as_ref() == Some(&branch_tip))
@@ -14405,8 +14407,8 @@ async fn a_reopened_session_sends_the_model_its_whole_context() {
     {
         let answer = vec![finalized_text_message("answer")];
         let (harness, provider) = goals::recorded(answer);
-        let mut log = SessionLog::create(&harness.persistence).unwrap();
-        let add = |log: &mut SessionLog, message| {
+        let mut log = ThreadLog::create(&harness.persistence).unwrap();
+        let add = |log: &mut ThreadLog, message| {
             let message = AgentMessage::wire(message);
             let entry = aj_session::LogEntryKind::Message { message };
             let appended = log.append(AgentId::Main, entry);
@@ -14514,7 +14516,7 @@ fn recovery_answers_only_unfinished_executions_and_is_idempotent() {
     for case in ["text", "resolved", "open", "error", "aborted"] {
         let root = tempfile::tempdir().unwrap();
         let persistence = ProjectSessions::new(root.path().join("sessions"));
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         let mut add = |message| {
             log.append(
                 AgentId::Main,
@@ -14574,8 +14576,8 @@ fn recovery_answers_only_unfinished_executions_and_is_idempotent() {
         let id = log.session_id().to_owned();
         let before = persistence.read_entries(&id).unwrap();
         drop(log);
-        let mut log = SessionLog::resume(&persistence, &id).unwrap();
-        aj_app::recovery::recover(&mut log).unwrap();
+        let mut log = ThreadLog::resume(&persistence, &id).unwrap();
+        aj_app::recovery::settle(&mut log).unwrap();
         let after = persistence.read_entries(&id).unwrap();
         let expected = usize::from(matches!(case, "open" | "error" | "aborted"));
         assert_eq!(after.len(), before.len() + expected, "{case}");
@@ -14597,10 +14599,10 @@ fn recovery_answers_only_unfinished_executions_and_is_idempotent() {
             assert!(result.is_error);
         }
         // Reopening the explicit thread converges with initial resume.
-        let main = log.current_branch_id().unwrap();
+        let main = log.thread_id().unwrap();
         drop(log);
-        let mut log = SessionLog::resume_branch(&persistence, &id, main).unwrap();
-        aj_app::recovery::recover(&mut log).unwrap();
+        let mut log = ThreadLog::open_thread(&persistence, &id, main).unwrap();
+        aj_app::recovery::settle(&mut log).unwrap();
         assert_eq!(
             serde_json::to_value(persistence.read_entries(&id).unwrap()).unwrap(),
             serde_json::to_value(after).unwrap(),

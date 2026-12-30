@@ -65,8 +65,8 @@ and commits only writes made before it was called.
 
 Cells can survive an answer and be collected in a later turn. Each sub-agent
 has its own evaluator. Running cells are not restored after a restart.
-Selecting another branch leaves its evaluator and cells running with their
-owner. A fork inherits no live cells.
+Switching threads leaves each evaluator and its cells with their owner.
+A fork inherits no live cells.
 
 A cell that was running when its host ended is lost. A cell still inside its
 `exec` call has that call answered as interrupted by the next open. Nothing
@@ -74,14 +74,14 @@ is stored for a cell that had yielded: a `wait` for it in a later host fails
 and says the cell was lost
 ([background tasks](background-tasks-spec.md), section 7).
 
-`store()` and `load()` keep JSON values on the agent's branch.
+`store()` and `load()` keep JSON values on the agent's thread.
 Committed values survive a restart, a compaction, and disabling Code Mode.
 A fork inherits values committed before its fork point. Later writes belong
-only to the branch that made them. Sub-agent stores are separate from the
+only to the thread that made them. Sub-agent stores are separate from the
 main agent's and from each other.
 
 When a script finishes, its writes are stored as one `code_mode_store` entry
-of the session, including if the script ends with an ordinary error.
+on the agent's thread, including if the script ends with an ordinary error.
 The entry is committed before the new values or completed result become visible.
 No `wait` collection is required to save a completed script's writes. No entry
 is added for scripts that make no writes. Values are execution state, not model

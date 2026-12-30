@@ -9,8 +9,8 @@ use super::interruptions::{Inference, command, held, next};
 use super::sub_agents::{crashed, said};
 use super::tasks::{delivered, eventually, gated};
 use super::*;
-use aj_app::recovery::recover;
-use aj_session::SessionLog;
+use aj_app::recovery::settle;
+use aj_session::ThreadLog;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Everything the store holds for `session`: its entries and the rows
@@ -86,8 +86,8 @@ async fn a_second_recovery_equals_the_first() {
 
     // An open that settles the session and dies before it installs.
     let settle = || {
-        let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
-        let recovered = recover(&mut log).expect("recover");
+        let mut log = ThreadLog::resume(&revived.persistence, &session).unwrap();
+        let recovered = settle(&mut log).expect("recover");
         // What waits for the main agent, as the open read it and the
         // settling left it.
         let waiting = log.waiting(AgentId::Main);
@@ -411,12 +411,12 @@ async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
     client.pump_until_idle().await;
     client.drain_into_fold();
     let before = stored_state(&harness, &session);
-    let threads = harness.persistence.branches(&session).unwrap();
+    let threads = harness.persistence.thread_summaries(&session).unwrap();
     let epoch = epoch_of(&client.applied);
     let request = || ForkRequest {
         at: ForkPoint::Entry(point.clone()),
         changes: ThreadChanges {
-            settings: SessionSettings {
+            settings: SettingsOverrides {
                 thinking: Some("off".into()),
                 ..Default::default()
             },
@@ -433,9 +433,12 @@ async fn a_failed_fork_commit_leaves_its_source_runtime_and_store_unchanged() {
     harness.persistence.refuse_sqlite_entry_writes(false);
     assert!(refused.is_err());
     assert_eq!(stored_state(&harness, &session), before);
-    assert_eq!(harness.persistence.branches(&session).unwrap(), threads);
+    assert_eq!(
+        harness.persistence.thread_summaries(&session).unwrap(),
+        threads
+    );
     assert!(!handles.journal.is_closed());
-    assert!(SessionLock::is_held(&harness.persistence, &session).unwrap());
+    assert!(WriterLock::is_held(&harness.persistence, &session).unwrap());
     assert!(
         !client
             .drain_into_fold()

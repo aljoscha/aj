@@ -105,11 +105,11 @@ impl Entries<SentEntry> {
     }
 }
 
-/// What a reader of a window of a branch needs and cannot derive from
+/// What a reader of a window of a thread needs and cannot derive from
 /// the window's entries.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewStart {
-    /// Position the window starts at. Of the branch before it the
+    /// Position the window starts at. Of the thread before it the
     /// reader is given the state entries and the main agent's last
     /// response, and of a sub-agent's run that reaches into the window
     /// what stands in for its entries before it.
@@ -120,13 +120,13 @@ pub struct ViewStart {
     /// sub-agent whose run reaches into the window, by its number.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sub_usage: BTreeMap<usize, Usage>,
-    /// Position the reader shows the branch from, at or after `from`. A
+    /// Position the reader shows the thread from, at or after `from`. A
     /// host's block starts where it shows from, so there the two are
     /// equal.
     pub shown_from: u64,
 }
 
-/// One page of one agent's earlier history on a branch.
+/// One page of one agent's earlier history on a thread.
 #[derive(Clone, Debug, Serialize)]
 pub struct Page<E = Arc<LogEntry>> {
     pub agent: AgentId,

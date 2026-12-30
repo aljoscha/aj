@@ -88,11 +88,11 @@ async fn settled(control: &Control, address: &ThreadAddress) -> String {
 }
 
 #[tokio::test]
-async fn named_branch_operations_match_local_and_remote_without_switching_source() {
+async fn named_fork_operations_match_local_and_remote_without_switching_source() {
     let root = aj_agent::test_scratch::process_lifetime_root();
     let dir = Box::leak(Box::new(tempfile::TempDir::new_in(root).unwrap()));
     let provider = scripted(vec![finalized_text_message("reply"); 8], 0, Duration::ZERO);
-    let host = SessionHost::new(host_setup(
+    let host = Host::new(host_setup(
         dir,
         snapshot(provider),
         HostHandles::new(dir),
@@ -296,7 +296,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
     use crate::gateway::{Gateway, GatewayServer, GatewaySetup, Tuning};
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
-    use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+    use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 
     let root = aj_agent::test_scratch::process_lifetime_root();
     let dir = Box::leak(Box::new(tempfile::TempDir::new_in(&root).unwrap()));
@@ -305,12 +305,12 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
     let entry = |text| LogEntryKind::Message {
         message: AgentMessage::wire(Message::User(UserMessage::text(text))),
     };
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let session = log.session_id().to_owned();
     let anchor = log.append(AgentId::Main, entry("original")).unwrap().id;
-    let main = log.branch_ids()[0];
+    let main = log.user_thread_ids()[0];
     let fork = log
-        .fork_branch(&anchor, vec![entry("latest branch")], None)
+        .fork(&anchor, vec![entry("latest branch")], None)
         .unwrap();
     assert_ne!(main, fork);
     drop(log);
@@ -319,7 +319,7 @@ async fn open_target_matches_local_direct_and_gateway_without_starting_cold_thre
     });
     store.migrate_jsonl(&legacy).unwrap();
     let (empty, _) = aj_session::jsonl_session(&store, |_| {});
-    let host = SessionHost::new(host_setup(
+    let host = Host::new(host_setup(
         dir,
         snapshot(scripted(Vec::new(), 0, Duration::ZERO)),
         HostHandles::new(dir),
@@ -646,12 +646,12 @@ async fn open_target_rejects_missing_or_misdirected_response_identity() {
 async fn deletion_confirms_only_the_previewed_target_locally_and_remotely() {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
-    use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+    use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 
     let root = aj_agent::test_scratch::process_lifetime_root();
     let dir = Box::leak(Box::new(tempfile::TempDir::new_in(root).unwrap()));
     let store = ProjectSessions::new(dir.path().join("sessions"));
-    let host = SessionHost::new(host_setup(
+    let host = Host::new(host_setup(
         dir,
         snapshot(scripted(Vec::new(), 0, Duration::ZERO)),
         HostHandles::new(dir),
@@ -668,14 +668,12 @@ async fn deletion_confirms_only_the_previewed_target_locally_and_remotely() {
         Control::local(host.clone()),
         Control::remote(RemoteClient::new(&server.url()).unwrap()),
     ] {
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         let session = log.session_id().to_owned();
         let shared = log.append(AgentId::Main, entry("shared")).unwrap().id;
         log.append(AgentId::Main, entry("original only")).unwrap();
-        let main = log.branch_ids()[0];
-        let fork = log
-            .fork_branch(&shared, vec![entry("fork only")], None)
-            .unwrap();
+        let main = log.user_thread_ids()[0];
+        let fork = log.fork(&shared, vec![entry("fork only")], None).unwrap();
         drop(log);
 
         let plan = control.delete(&session, Some(main), None).await.unwrap();

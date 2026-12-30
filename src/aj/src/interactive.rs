@@ -6,7 +6,7 @@
 //! host's first client, attached in process. Prompts and
 //! every other mutation go out as host commands, the frames the host
 //! publishes fold into the [`ChatState`] model through
-//! [`SessionClient`](aj_app::client::SessionClient), and the
+//! [`ThreadClient`](aj_app::client::ThreadClient), and the
 //! [`TranscriptView`] renders it with follow-tail.
 
 use std::cell::{Cell, RefCell};
@@ -24,7 +24,7 @@ use aj_app::chat::{ChatState, NoticeLevel, NoticeRow};
 use aj_app::cli::args::{
     Args, Command as CliCommand, ENV_WITHOUT_A_CREATE, HOST_WITHOUT_A_CREATE, TAG_WITHOUT_A_CREATE,
 };
-use aj_app::client::{Attach, Refusal, SessionClient};
+use aj_app::client::{Attach, Refusal, ThreadClient};
 use aj_app::commands::CommandAction;
 use aj_app::composer::{ImageAttachments, PreparedPrompt};
 use aj_app::directory::SessionDirectory;
@@ -684,12 +684,12 @@ impl World {
 
     /// The focused session's fold, and the owner of its agent lifecycle,
     /// cursor, and settings view.
-    fn client(&self) -> &SessionClient {
+    fn client(&self) -> &ThreadClient {
         self.directory.client()
     }
 
     /// The focused session's fold, mutably.
-    fn client_mut(&mut self) -> &mut SessionClient {
+    fn client_mut(&mut self) -> &mut ThreadClient {
         self.directory.client_mut()
     }
 
@@ -733,7 +733,7 @@ impl World {
 
     /// The in-process host, for the tests that drive it directly (shutting it
     /// down, reading its session list).
-    fn host(&self) -> &aj_app::host::SessionHost {
+    fn host(&self) -> &aj_app::host::Host {
         self.control
             .host()
             .expect("a local run holds the session host")
@@ -1245,7 +1245,7 @@ async fn apply_focus_request(
             Focus::Moved
         }
         FocusRequest::Fork { target, prompt } => {
-            branch_focused_session(app, shell, world, target, prompt).await;
+            fork_focused_thread(app, shell, world, target, prompt).await;
             // A thread stays inside its session, so the banner keeps
             // counting it as the live one.
             Focus::Same
@@ -1352,7 +1352,7 @@ fn settle_create_host(
 /// changes the world's active handles and the shell's displayed tree, without
 /// moving model contents or editing state between sessions.
 ///
-/// Resolve original Main before changing selection. A refused resolution keeps
+/// Resolve original user thread before changing selection. A refused resolution keeps
 /// the current view. Once its address is known, selection precedes attachment:
 /// a refused or stalled attach keeps that target's cached transcript selected.
 /// Returning to the prior session is an ordinary later switch.
@@ -1394,7 +1394,7 @@ async fn focus_session(
     };
     // A stale directory may omit Main even when this client already shows it.
     // Resolution proves its identity without resetting that view. An unlisted
-    // fork must still switch to the resolved original Main.
+    // fork must still switch to the resolved original user thread.
     if session == world.session()
         && thread == world.client().thread()
         && world.client().withheld().is_none()
@@ -1412,7 +1412,7 @@ async fn focus_target(
     thread: Option<ThreadId>,
     transition: PendingTransition,
 ) {
-    shell.borrow().adopt_parked_branches();
+    shell.borrow().adopt_parked_forks();
     shell.borrow().view().thread.set(world.client().thread());
     // Navigation drops a wait on the prior focus's block. The block itself, if
     // the stream stays, keeps folding into that session's own client.
@@ -1503,7 +1503,7 @@ async fn focus_target(
         world.connection = Connection::Connected;
     }
     world.transition = Some(transition);
-    shell.borrow().disarm_branch();
+    shell.borrow().disarm_fork();
     shell.borrow_mut().select_session(world);
     world.status = Rc::clone(&shell.borrow().view().status);
     sync_status(world);
@@ -1729,7 +1729,7 @@ fn fail_pending_transition(
 /// Commit an edited prompt on a new thread and focus its returned address.
 /// A refusal restores the unsent draft. A committed partial creation stays
 /// selected and reports what could not start, without resubmitting its prompt.
-async fn branch_focused_session(
+async fn fork_focused_thread(
     app: &mut AsyncApp,
     shell: &Rc<RefCell<Shell>>,
     world: &mut World,
@@ -1751,7 +1751,7 @@ async fn branch_focused_session(
     let changes = shell
         .borrow()
         .view()
-        .branch_anchor
+        .fork_draft
         .borrow()
         .as_ref()
         .map(|draft| draft.changes.clone())
@@ -1774,7 +1774,7 @@ async fn branch_focused_session(
                     .show_toast(format!("Thread saved, but not started: {reason}"));
             }
             let address = created.address;
-            shell.borrow().disarm_branch();
+            shell.borrow().disarm_fork();
             let transition = PendingTransition::Switch {
                 session: address.session.clone(),
                 tag: Some(format!("thread #{}", address.thread)),
@@ -2056,7 +2056,7 @@ fn process_notice_events(notices: ProcessNotices, fresh_env: Option<&AgentEnv>) 
 ///
 /// It goes through the client rather than straight to the reducer so the
 /// client's lifecycle sets stay the only ones (see
-/// [`SessionClient::apply_local`]).
+/// [`ThreadClient::apply_local`]).
 fn fold_event(world: &mut World, event: AgentEvent) {
     let _ = world
         .directory
@@ -2201,7 +2201,7 @@ fn open_credential_picker(world: &World, shell: &Rc<RefCell<Shell>>, action: Com
         },
     );
     let control = world.control.clone();
-    let thread = branch_settings(shell);
+    let thread = recorded_settings(shell);
     let mut additional_providers: Vec<String> = thread
         .as_ref()
         .map(|state| state.accounts.keys().cloned().collect())
@@ -2789,9 +2789,9 @@ async fn start_auth_request(
             }
             if session == world.session()
                 && thread == world.client().thread()
-                && shell.borrow().view().branch_anchor.borrow().is_some()
+                && shell.borrow().view().fork_draft.borrow().is_some()
             {
-                if let Some(draft) = shell.borrow().view().branch_anchor.borrow_mut().as_mut() {
+                if let Some(draft) = shell.borrow().view().fork_draft.borrow_mut().as_mut() {
                     draft.changes.accounts.insert(provider, account);
                 }
                 shell.borrow().show_toast(
@@ -3124,7 +3124,7 @@ fn sync_status(world: &World) -> bool {
 /// than seeded once, so a width changed in the settings window is the width
 /// the next frame draws.
 fn sync_sidebar(world: &World, shell: &Rc<RefCell<Shell>>) {
-    shell.borrow().adopt_parked_branches();
+    shell.borrow().adopt_parked_forks();
     // A peer that has sent no `list` frame yet leaves the strip empty rather
     // than inventing a row for the focused session: the next frame fills it,
     // and a fabricated row would carry no status.
@@ -3175,18 +3175,18 @@ fn park_session_request(
     ctx.redraw = true;
 }
 
-fn branch_settings(shell: &Rc<RefCell<Shell>>) -> Option<aj_wire::ThreadSettings> {
+fn recorded_settings(shell: &Rc<RefCell<Shell>>) -> Option<aj_wire::RecordedSettings> {
     shell
         .borrow()
         .view()
-        .branch_anchor
+        .fork_draft
         .borrow()
         .as_ref()
-        .map(crate::branch::ThreadDraft::settings)
+        .map(crate::fork::ThreadDraft::settings)
 }
 
 fn editing_target(world: &World, shell: &Rc<RefCell<Shell>>) -> AgentId {
-    if shell.borrow().view().branch_anchor.borrow().is_some() {
+    if shell.borrow().view().fork_draft.borrow().is_some() {
         AgentId::Main
     } else {
         world.chat.borrow().active_view()
@@ -3199,7 +3199,7 @@ fn editing_model(
     target: AgentId,
 ) -> Option<(String, String)> {
     if target == AgentId::Main
-        && let Some(state) = branch_settings(shell)
+        && let Some(state) = recorded_settings(shell)
     {
         return state.model.map(|model| (model.api, model.name));
     }
@@ -3208,7 +3208,7 @@ fn editing_model(
 
 fn editing_thinking(world: &World, shell: &Rc<RefCell<Shell>>, target: AgentId) -> Option<String> {
     if target == AgentId::Main
-        && let Some(state) = branch_settings(shell)
+        && let Some(state) = recorded_settings(shell)
     {
         return state.thinking;
     }
@@ -3217,7 +3217,7 @@ fn editing_thinking(world: &World, shell: &Rc<RefCell<Shell>>, target: AgentId) 
 
 fn editing_speed(world: &World, shell: &Rc<RefCell<Shell>>, target: AgentId) -> Option<String> {
     if target == AgentId::Main
-        && let Some(state) = branch_settings(shell)
+        && let Some(state) = recorded_settings(shell)
     {
         return state.speed;
     }
@@ -3235,14 +3235,14 @@ fn editing_speed(world: &World, shell: &Rc<RefCell<Shell>>, target: AgentId) -> 
 /// thread's submission while `save`, an editor row's config edit, is written
 /// to the host right away. Cancelling the thread discards the staged effect,
 /// not the saved config.
-async fn stage_branch_setting(
+async fn stage_fork_setting(
     owner: &SettingsOwner,
     save: Option<aj_wire::ConfigEdit>,
     axis: SettingsAxis,
 ) -> String {
     let staged = if let Some(thread) = &owner.fork
         && let Some(draft) = thread.borrow_mut().as_mut()
-        && owner.branch_target.as_ref() == Some(&draft.target)
+        && owner.fork_target.as_ref() == Some(&draft.target)
     {
         draft.set(axis);
         true
@@ -3293,7 +3293,7 @@ fn replace_editor_preserving_draft(editor: &Rc<RefCell<TextArea>>, message: &str
 /// the mode does. A toast would expire under a user still deciding what to
 /// type, and a transcript fold would put a fact about this client's editor
 /// into a transcript that has nothing to do with it.
-fn branch_armed_hint() -> String {
+fn fork_armed_hint() -> String {
     format!(
         "forking \u{00b7} type a message \u{00b7} {} cancels",
         close_key_label()
@@ -3307,7 +3307,7 @@ fn branch_armed_hint() -> String {
 /// so it toasts rather than folding: the gesture never reached the
 /// transcript, and the mode it collided with is already named in the
 /// editor's chrome.
-fn branch_armed_refusal(what: &str) -> String {
+fn fork_armed_refusal(what: &str) -> String {
     format!(
         "Can't {what} while forking. Press {} to cancel the fork first.",
         close_key_label()
@@ -3628,8 +3628,8 @@ async fn handle_host_action(
             // Steering is incoherent with an armed thread anchor: it would
             // consume the thread prompt as steering for the thread being
             // abandoned. Refuse and keep the anchor and editor text intact.
-            if shell.borrow().view().branch_anchor.borrow().is_some() {
-                shell.borrow().show_toast(branch_armed_refusal("steer"));
+            if shell.borrow().view().fork_draft.borrow().is_some() {
+                shell.borrow().show_toast(fork_armed_refusal("steer"));
                 return true;
             }
             handle_steer(world, shell).await;
@@ -3639,10 +3639,10 @@ async fn handle_host_action(
             // Dequeueing is incoherent with an armed thread anchor: it would
             // splice queued text into the prefilled thread prompt. Refuse and
             // keep the anchor and editor text intact.
-            if shell.borrow().view().branch_anchor.borrow().is_some() {
+            if shell.borrow().view().fork_draft.borrow().is_some() {
                 shell
                     .borrow()
-                    .show_toast(branch_armed_refusal("dequeue a message"));
+                    .show_toast(fork_armed_refusal("dequeue a message"));
                 return true;
             }
             yank_pending_into_editor(world, shell).await
@@ -3731,14 +3731,14 @@ async fn submit_with_armed_anchor(
     // for a prompt that would be dropped. Nothing is said about it: the mode
     // is still armed, and the standing hint in the editor's chrome is already
     // asking for the message this submit did not carry (see
-    // [`branch_armed_hint`]).
+    // [`fork_armed_hint`]).
     if text.trim().is_empty() {
         return ArmedSubmit::Stay;
     }
     let target = shell
         .borrow()
         .view()
-        .branch_anchor
+        .fork_draft
         .borrow()
         .as_ref()
         .map(|draft| draft.target.clone());
@@ -3968,7 +3968,7 @@ async fn apply_command_action(
         CommandAction::OpenThreadEnv => Some("edit the thread environment"),
         _ => None,
     };
-    let local_choice = shell.borrow().view().branch_anchor.borrow().is_some()
+    let local_choice = shell.borrow().view().fork_draft.borrow().is_some()
         && matches!(
             action,
             CommandAction::OpenThinkingSelector
@@ -3986,7 +3986,7 @@ async fn apply_command_action(
                 shell.borrow().overlay_handles(),
                 world.control.clone(),
                 world.view_key(),
-                shell.borrow().view().branch_anchor.borrow().clone(),
+                shell.borrow().view().fork_draft.borrow().clone(),
                 Rc::clone(&world.chat),
                 redraw_tx.clone(),
                 false,
@@ -3998,7 +3998,7 @@ async fn apply_command_action(
             let Some(thread) = world
                 .client()
                 .thread()
-                .filter(|_| shell.borrow().view().branch_anchor.borrow().is_none())
+                .filter(|_| shell.borrow().view().fork_draft.borrow().is_none())
             else {
                 shell
                     .borrow()
@@ -4161,12 +4161,12 @@ async fn apply_command_action(
 
         CommandAction::ForkThread => {
             let shell = shell.borrow();
-            if shell.view().branch_anchor.borrow().is_some() {
+            if shell.view().fork_draft.borrow().is_some() {
                 shell.show_toast("Finish or cancel the current fork first.");
             } else if world.chat.borrow().active_view() != AgentId::Main {
                 shell.show_toast("Return to the main conversation to fork this thread.");
             } else if let Some((id, settings)) = world.client().last_reply() {
-                *shell.view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
+                *shell.view().fork_draft.borrow_mut() = Some(crate::fork::ThreadDraft::new(
                     ForkPoint::Entry(id),
                     Some(settings),
                 ));
@@ -4181,7 +4181,7 @@ async fn apply_command_action(
         // prefilled from, so a local and a connected session start from the
         // label the sidebar is showing.
         CommandAction::OpenThreadTag => {
-            let drafting = shell.borrow().view().branch_anchor.borrow().is_some();
+            let drafting = shell.borrow().view().fork_draft.borrow().is_some();
             if drafting {
                 shell.borrow().show_toast(
                     "Name the thread after sending its first prompt or setting a goal.",
@@ -4210,7 +4210,7 @@ async fn apply_command_action(
             // A thread being drafted has no environment of its own yet. Its
             // first message creates it with the environment at the fork
             // point, and the editor changes that from then on.
-            if shell.borrow().view().branch_anchor.borrow().is_some() {
+            if shell.borrow().view().fork_draft.borrow().is_some() {
                 shell.borrow().show_toast(
                     "The thread environment can be changed after the first message of the \
                      new thread."
@@ -4286,7 +4286,7 @@ async fn apply_command_action(
             if shell
                 .borrow()
                 .view()
-                .branch_anchor
+                .fork_draft
                 .borrow()
                 .as_ref()
                 .is_some_and(|draft| draft.inherited.is_none())
@@ -4560,9 +4560,9 @@ pub(crate) struct SettingsOwner {
     session: String,
     thread: Option<ThreadId>,
     models: Arc<Vec<ModelInfo>>,
-    fork: Option<Rc<RefCell<Option<crate::branch::ThreadDraft>>>>,
+    fork: Option<Rc<RefCell<Option<crate::fork::ThreadDraft>>>>,
     // A rearmed anchor must not redirect a queued choice to another thread.
-    branch_target: Option<ForkPoint>,
+    fork_target: Option<ForkPoint>,
     // Callbacks own this context, so the return link must not keep the list alive.
     rows: std::rc::Weak<RefCell<crate::settings_ui::SettingList>>,
 }
@@ -4601,7 +4601,7 @@ impl SettingsOwner {
             client_config,
             models,
             fork: None,
-            branch_target: None,
+            fork_target: None,
             rows: std::rc::Weak::new(),
         }
     }
@@ -4615,9 +4615,9 @@ impl SettingsOwner {
             Arc::clone(&world.config_layers),
             Arc::clone(&world.config),
         );
-        let thread = Rc::clone(&shell.borrow().view().branch_anchor);
+        let thread = Rc::clone(&shell.borrow().view().fork_draft);
         if thread.borrow().is_some() {
-            owner.branch_target = thread.borrow().as_ref().map(|draft| draft.target.clone());
+            owner.fork_target = thread.borrow().as_ref().map(|draft| draft.target.clone());
             owner.fork = Some(Rc::clone(&thread));
         }
         owner
@@ -4680,7 +4680,7 @@ async fn dispatch_selector_activity(
             | SelectorActivity::SettingClear { id, .. } => aj_app::settings::is_axis(id),
             SelectorActivity::SkillToggle { .. } => false,
         };
-        let draft_choice = shell.borrow().view().branch_anchor.borrow().is_some()
+        let draft_choice = shell.borrow().view().fork_draft.borrow().is_some()
             && match &item {
                 SelectorActivity::OracleConfirmed { .. } => true,
                 SelectorActivity::ThinkingConfirmed { target, .. }
@@ -4727,7 +4727,7 @@ async fn dispatch_selector_activity(
         match item {
             SelectorActivity::OracleConfirmed { owner, axis } => {
                 if owner.fork.is_some() {
-                    let notice = stage_branch_setting(&owner, None, axis).await;
+                    let notice = stage_fork_setting(&owner, None, axis).await;
                     shell.borrow().show_toast(notice);
                 } else {
                     match command_settings(&owner, AgentId::Main, PersistAction::None, axis).await {
@@ -4745,7 +4745,7 @@ async fn dispatch_selector_activity(
             } => {
                 if owner.fork.is_some() {
                     let notice =
-                        stage_branch_setting(&owner, None, SettingsAxis::Thinking(level)).await;
+                        stage_fork_setting(&owner, None, SettingsAxis::Thinking(level)).await;
                     shell.borrow().show_toast(notice);
                     continue;
                 }
@@ -4766,7 +4766,7 @@ async fn dispatch_selector_activity(
             } => {
                 let axis = SettingsAxis::Speed(speed);
                 if owner.fork.is_some() {
-                    let notice = stage_branch_setting(&owner, None, axis).await;
+                    let notice = stage_fork_setting(&owner, None, axis).await;
                     shell.borrow().show_toast(notice);
                 } else {
                     match command_settings(&owner, target, PersistAction::None, axis).await {
@@ -4783,8 +4783,7 @@ async fn dispatch_selector_activity(
                 info,
             } => {
                 if owner.fork.is_some() {
-                    let notice =
-                        stage_branch_setting(&owner, None, SettingsAxis::Model(*info)).await;
+                    let notice = stage_fork_setting(&owner, None, SettingsAxis::Model(*info)).await;
                     shell.borrow().show_toast(notice);
                     continue;
                 }
@@ -5022,7 +5021,7 @@ async fn apply_host_setting_change(
                 value: (persist != PersistAction::ProjectClear).then(|| value.to_string()),
                 persist,
             });
-            let notice = stage_branch_setting(owner, save, axis).await;
+            let notice = stage_fork_setting(owner, save, axis).await;
             return Some(notice);
         }
         let change = SettingsChange {
@@ -5486,7 +5485,7 @@ fn open_host_selector(
             editing_thinking(world, shell, agent),
         ),
         SelectorTarget::Oracle => {
-            if let Some(settings) = branch_settings(shell) {
+            if let Some(settings) = recorded_settings(shell) {
                 (
                     settings.oracle_model.map(|m| (m.api, m.name)),
                     settings.oracle_thinking,
@@ -6135,7 +6134,7 @@ struct SessionView {
     pending: Rc<RefCell<PendingBox>>,
     footer: Rc<RefCell<FooterLine>>,
     focus_mode: Rc<Cell<bool>>,
-    branch_anchor: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
+    fork_draft: Rc<RefCell<Option<crate::fork::ThreadDraft>>>,
     submitted: Rc<RefCell<Option<String>>>,
     image_store: Rc<RefCell<ImageStore>>,
     image_generation: Cell<u64>,
@@ -6169,7 +6168,7 @@ impl SessionView {
         ));
         editor.borrow_mut().set_autocomplete_max_visible(20);
         let focus_mode = Rc::new(Cell::new(false));
-        let branch_anchor = Rc::new(RefCell::new(None));
+        let fork_draft = Rc::new(RefCell::new(None));
         let image_store = Rc::new(RefCell::new(ImageStore::default()));
         let image_generation = Cell::new(chat.borrow().generation());
         let t = theme.read();
@@ -6178,7 +6177,7 @@ impl SessionView {
             Rc::clone(&chat),
             &t,
             Rc::clone(&focus_mode),
-            Rc::clone(&branch_anchor),
+            Rc::clone(&fork_draft),
             Rc::clone(toasts),
             Rc::clone(&image_store),
             Rc::clone(display),
@@ -6237,7 +6236,7 @@ impl SessionView {
             pending,
             footer,
             focus_mode,
-            branch_anchor,
+            fork_draft,
             submitted,
             image_store,
             image_generation,
@@ -6554,7 +6553,7 @@ impl Shell {
                 let transcript_widget = to_widget_ref(Rc::clone(&view.transcript));
                 let editor_for_actions = &view.editor;
                 let transcript_for_actions = &view.transcript;
-                let branch_anchor_for_actions = &view.branch_anchor;
+                let fork_draft_for_actions = &view.fork_draft;
                 match action {
                     AjAction::SidebarToggle => {
                         let mut state = sidebar_for_actions.borrow_mut();
@@ -6597,7 +6596,7 @@ impl Shell {
                                 ctx,
                                 match target {
                                     StripGesture::Focus(session) => SessionRequest::Resume(session),
-                                    StripGesture::FocusBranch(address) => {
+                                    StripGesture::FocusFork(address) => {
                                         SessionRequest::ResumeThread(address)
                                     }
                                     _ => return,
@@ -6711,10 +6710,10 @@ impl Shell {
                             // and move focus to the editor so the user edits the
                             // thread prompt. The focus move's `FocusOut` exits
                             // transcript focus, but the transcript keeps the
-                            // highlight box on the branched-from message by reading
+                            // highlight box on the forked-from message by reading
                             // the armed anchor.
                             replace_editor_preserving_draft(editor_for_actions, &text);
-                            *branch_anchor_for_actions.borrow_mut() = Some(draft);
+                            *fork_draft_for_actions.borrow_mut() = Some(draft);
                             ctx.request_focus(Rc::clone(&editor_widget));
                             ctx.redraw = true;
                         }
@@ -6745,7 +6744,7 @@ impl Shell {
                 .set_on_gesture(Box::new(move |ctx, gesture| {
                     let request = match gesture {
                         StripGesture::Focus(session) => SessionRequest::Resume(session),
-                        StripGesture::FocusBranch(address) => SessionRequest::ResumeThread(address),
+                        StripGesture::FocusFork(address) => SessionRequest::ResumeThread(address),
                         StripGesture::Fold(group) => {
                             sidebar_for_gesture
                                 .borrow_mut()
@@ -6818,8 +6817,8 @@ impl Shell {
     }
 
     /// Clear the armed thread anchor.
-    fn disarm_branch(&self) {
-        *self.view().branch_anchor.borrow_mut() = None;
+    fn disarm_fork(&self) {
+        *self.view().fork_draft.borrow_mut() = None;
     }
 
     /// Raise a transient bottom-right toast with `body`. Live toasts
@@ -7031,7 +7030,7 @@ impl Shell {
         }
     }
 
-    /// Use the already-loaded main-thread tail once per model incarnation.
+    /// Use the already-loaded user thread tail once per model incarnation.
     /// Reconnects that keep the model and scrolling older pages do not reorder
     /// recall. Replayed text is never written to the client's history file.
     fn seed_session_recall(&self) {
@@ -7090,7 +7089,7 @@ impl Shell {
     }
 
     /// A parked draft keeps its editor when another client materializes it.
-    fn adopt_parked_branches(&self) {
+    fn adopt_parked_forks(&self) {
         let mut views = self.views.borrow_mut();
         let bound: Vec<_> = views
             .parked
@@ -7473,8 +7472,8 @@ impl Widget for Shell {
             && !self.overlays.borrow().is_open()
             && !self.view().transcript.borrow().in_focus_mode()
         {
-            if self.view().branch_anchor.borrow().is_some() {
-                self.disarm_branch();
+            if self.view().fork_draft.borrow().is_some() {
+                self.disarm_fork();
                 // A cancel is a client action that has completed: the mode is
                 // gone, nothing is pending, and the session was never
                 // part of it. That is a toast, not a fold.
@@ -7520,7 +7519,7 @@ fn sync_keymap_ctx(world: &World, shell: &Rc<RefCell<Shell>>) {
 /// thinking-change path has to remember to retint.
 fn sync_editor_chrome(world: &World, shell: &Rc<RefCell<Shell>>) {
     let active = world.chat.borrow().active_view();
-    let thread = branch_settings(shell);
+    let thread = recorded_settings(shell);
     let level = if let Some(state) = &thread {
         state
             .thinking
@@ -7535,12 +7534,12 @@ fn sync_editor_chrome(world: &World, shell: &Rc<RefCell<Shell>>) {
     // A pending thread overrides the agent marker: while composing the thread
     // prompt the mode matters more than which view is behind it.
     let label = if let Some(state) = thread {
-        Some(if state == aj_wire::ThreadSettings::default() {
-            branch_armed_hint()
+        Some(if state == aj_wire::RecordedSettings::default() {
+            fork_armed_hint()
         } else {
             format!(
                 "{} · {} · thinking {} · {} · verbosity {}",
-                branch_armed_hint(),
+                fork_armed_hint(),
                 state
                     .model
                     .as_ref()
@@ -8343,7 +8342,7 @@ async fn drive(
                     shell.borrow().overlay_handles(),
                     world.control.clone(),
                     world.view_key(),
-                    shell.borrow().view().branch_anchor.borrow().clone(),
+                    shell.borrow().view().fork_draft.borrow().clone(),
                     Rc::clone(&world.chat),
                     redraw_tx.clone(),
                     true,
@@ -8574,7 +8573,7 @@ async fn drive(
                             // thread instead of starting a turn: a refusal
                             // stays in the session, a resolution breaks out
                             // with `SessionExit::Fork`.
-                            let armed = shell.borrow().view().branch_anchor.borrow().is_some();
+                            let armed = shell.borrow().view().fork_draft.borrow().is_some();
                             if armed {
                                 match submit_with_armed_anchor(world, shell, text).await {
                                     ArmedSubmit::Stay => app.request_redraw(),
@@ -9213,7 +9212,7 @@ impl ExitBanner {
                 )),
             };
         }
-        // Offer local resume once there is persisted main-thread state.
+        // Offer local resume once there is persisted user thread state.
         let resume_eligible = match world.local.as_ref() {
             Some(handles) => handles
                 .log
@@ -9400,14 +9399,14 @@ mod tests {
         None
     }
 
-    fn arm_branch(anchor: &Rc<RefCell<Option<crate::branch::ThreadDraft>>>, message_id: String) {
-        *anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
+    fn arm_fork(anchor: &Rc<RefCell<Option<crate::fork::ThreadDraft>>>, message_id: String) {
+        *anchor.borrow_mut() = Some(crate::fork::ThreadDraft::new(
             ForkPoint::Before(message_id),
             None,
         ));
     }
 
-    fn arm_recorded_branch(world: &World, shell: &Rc<RefCell<Shell>>, message: &str) {
+    fn arm_recorded_fork(world: &World, shell: &Rc<RefCell<Shell>>, message: &str) {
         let chat = world.chat.borrow();
         let user = chat
             .transcript(AgentId::Main)
@@ -9425,12 +9424,12 @@ mod tests {
             })
             .expect("message is in the client transcript");
         assert!(
-            user.branch_settings.is_some(),
+            user.recorded_settings.is_some(),
             "host supplied recorded settings"
         );
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
+        *shell.borrow().view().fork_draft.borrow_mut() = Some(crate::fork::ThreadDraft::new(
             ForkPoint::Before(message.to_string()),
-            user.branch_settings.clone(),
+            user.recorded_settings.clone(),
         ));
     }
 
@@ -9440,12 +9439,12 @@ mod tests {
     /// with a bare `create` would read empty for reasons that have nothing to
     /// do with what a test is asking about.
     fn seed_session(persistence: &ProjectSessions) -> String {
-        let mut log = aj_session::SessionLog::create(persistence).expect("create");
+        let mut log = aj_session::ThreadLog::create(persistence).expect("create");
         seed(&mut log);
         log.session_id().to_string()
     }
 
-    fn seed(log: &mut aj_session::SessionLog) {
+    fn seed(log: &mut aj_session::ThreadLog) {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
         use aj_session::LogEntryKind;
@@ -9997,7 +9996,7 @@ mod tests {
         );
     }
 
-    /// setup path (`build_initial_run_config` + `SessionCore::build`),
+    /// setup path (`build_initial_run_config` + `ThreadCore::build`),
     /// with persistence and auth confined to a tempdir. The config layers
     /// default to empty with no project path (persistence is unavailable).
     async fn scripted_world(dir: &TempDir, demo: &str) -> World {
@@ -11606,7 +11605,7 @@ mod tests {
         let held = released_disk_session(&dir, Some("fix-auth")).await;
         // NOTE: `flock` belongs to the open file description, so this second
         // acquire conflicts with the host's exactly as another process would.
-        let rival = aj_session::SessionLock::try_acquire(&store_of(&dir), &held, "a-rival-writer")
+        let rival = aj_session::WriterLock::try_acquire(&store_of(&dir), &held, "a-rival-writer")
             .expect("try_acquire")
             .expect("nobody holds the released session");
 
@@ -11762,7 +11761,7 @@ mod tests {
             .collect();
         assert!(asked.contains(&fresh));
         assert!(!asked.contains(&held));
-        let unclaimed = aj_session::SessionLock::try_acquire(&store_of(&dir), &held, "probe")
+        let unclaimed = aj_session::WriterLock::try_acquire(&store_of(&dir), &held, "probe")
             .expect("probe released lock")
             .expect("connection recovery did not silently acquire the session");
         drop(unclaimed);
@@ -13256,7 +13255,7 @@ mod tests {
         assert_eq!(world.session(), failed_session);
         assert!(
             !Arc::ptr_eq(&failed_log, &world.handles().log),
-            "the rejoin reused the fused SessionLog"
+            "the rejoin reused the fused ThreadLog"
         );
         install_unpaced_demo(&world, "streaming-text");
         handle_submit(&mut world, "again".to_string()).await;
@@ -14595,7 +14594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_branch_prompt_uses_prepared_bytes_after_the_file_disappears() {
+    async fn image_fork_prompt_uses_prepared_bytes_after_the_file_disappears() {
         let dir = TempDir::new().unwrap();
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
@@ -14613,7 +14612,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        arm_branch(&shell.borrow().view().branch_anchor, message_id);
+        arm_fork(&shell.borrow().view().fork_draft, message_id);
         let path = dir.path().join("image.png");
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG_2X2_B64)
             .unwrap();
@@ -18059,7 +18058,7 @@ mod tests {
                     .unwrap()
                     .contains(sentinel)
             );
-            let stored = aj_session::SessionLog::resume(&store_in(&dir), &session).unwrap();
+            let stored = aj_session::ThreadLog::resume(&store_in(&dir), &session).unwrap();
             let all = stored.all();
             let focused = aj_app::export::render_session_html_at(&all, Some(fork.thread));
             assert_ne!(focused, aj_app::export::render_session_html(&all));
@@ -18326,7 +18325,7 @@ mod tests {
     /// Branch cancellation owns the first Esc and leaves a detached viewport
     /// untouched. A later Esc can resume following.
     #[tokio::test]
-    async fn armed_branch_escape_cancels_before_resuming_follow_tail() {
+    async fn armed_fork_escape_cancels_before_resuming_follow_tail() {
         let chat = empty_chat();
         fold_lines(&chat, 80);
         let (mut app, mut writer, shell, _root) = init_app_with_chat(chat).await;
@@ -18338,14 +18337,14 @@ mod tests {
         let _ = shell.borrow_mut().draw(&full_draw_ctx());
         {
             let shell = shell.borrow();
-            arm_branch(&shell.view().branch_anchor, "m1".to_string());
+            arm_fork(&shell.view().fork_draft, "m1".to_string());
         }
 
         writer.write_all(b"\x1b").expect("write first esc");
         let event = app.next_input().await.expect("first input event");
         app.handle_input(event);
         let _ = shell.borrow_mut().draw(&full_draw_ctx());
-        assert!(shell.borrow().view().branch_anchor.borrow().is_none());
+        assert!(shell.borrow().view().fork_draft.borrow().is_none());
         assert_eq!(toast_lines(&shell), vec!["Fork cancelled."]);
         assert!(
             !transcript.borrow().is_following_tail(),
@@ -18533,7 +18532,7 @@ mod tests {
             ..aj_app::test_support::scripted_model_info()
         }]);
         let persistence = setup.persistence.clone();
-        let host = aj_app::host::SessionHost::new(setup).expect("reasoning-capable host");
+        let host = aj_app::host::Host::new(setup).expect("reasoning-capable host");
         let session = host.create().await.expect("create session");
         let connected = Connected {
             control: Control::local(host),
@@ -19647,7 +19646,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oracle_selectors_allow_repair_without_live_state_and_keep_unknown_branch_history() {
+    async fn oracle_selectors_allow_repair_without_live_state_and_keep_unknown_fork_history() {
         let dir = TempDir::new().unwrap();
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         fold_ready_frames(&mut world);
@@ -19679,7 +19678,7 @@ mod tests {
             assert!(!top_overlay_rows(&shell).join("\n").contains("(current)"));
             shell.borrow().overlays.borrow_mut().close_all();
         }
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
+        *shell.borrow().view().fork_draft.borrow_mut() = Some(crate::fork::ThreadDraft::new(
             ForkPoint::Before("historical-message".into()),
             None,
         ));
@@ -19693,7 +19692,7 @@ mod tests {
             ActionEffect::OpenedOverlay
         ));
         assert!(!top_overlay_rows(&shell).join("\n").contains("(current)"));
-        assert!(branch_settings(&shell).unwrap().oracle_thinking.is_none());
+        assert!(recorded_settings(&shell).unwrap().oracle_thinking.is_none());
         shut_down(&world).await;
     }
 
@@ -19734,7 +19733,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oracle_selectors_use_independent_settings_and_branch_history() {
+    async fn oracle_selectors_use_independent_settings_and_fork_history() {
         let dir = TempDir::new().unwrap();
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
@@ -19782,9 +19781,9 @@ mod tests {
             api: info.provider.clone(),
             name: info.id.clone(),
         };
-        *shell.borrow().view().branch_anchor.borrow_mut() = Some(crate::branch::ThreadDraft::new(
+        *shell.borrow().view().fork_draft.borrow_mut() = Some(crate::fork::ThreadDraft::new(
             ForkPoint::Before("historical-message".into()),
-            Some(aj_wire::ThreadSettings {
+            Some(aj_wire::RecordedSettings {
                 oracle_model: Some(selection.clone()),
                 oracle_thinking: Some("high".into()),
                 ..Default::default()
@@ -19802,7 +19801,7 @@ mod tests {
         assert_eq!(activity.len(), 1);
         apply_selector_activity(&mut world, &shell, &mut inert_theme_watch(), activity).await;
         assert_eq!(
-            branch_settings(&shell).unwrap().oracle_model,
+            recorded_settings(&shell).unwrap().oracle_model,
             Some(selection)
         );
         assert_eq!(
@@ -19918,11 +19917,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speed_confirmation_stages_only_on_its_opening_branch() {
+    async fn speed_confirmation_stages_only_on_its_opening_fork() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         let before = world.handles().run_config.lock().unwrap().clone();
-        arm_branch(&shell.borrow().view().branch_anchor, "m1".into());
+        arm_fork(&shell.borrow().view().fork_draft, "m1".into());
         let owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
         let mut watch = inert_theme_watch();
         apply_selector_activity(
@@ -19936,10 +19935,10 @@ mod tests {
             }],
         )
         .await;
-        let staged = branch_settings(&shell).unwrap();
+        let staged = recorded_settings(&shell).unwrap();
         assert_eq!(staged.speed.as_deref(), Some("standard"));
         assert_eq!(staged.oracle_speed.as_deref(), Some("standard"));
-        arm_branch(&shell.borrow().view().branch_anchor, "m2".into());
+        arm_fork(&shell.borrow().view().fork_draft, "m2".into());
         apply_selector_activity(
             &mut world,
             &shell,
@@ -19951,7 +19950,7 @@ mod tests {
             }],
         )
         .await;
-        assert_eq!(branch_settings(&shell).unwrap().speed, None);
+        assert_eq!(recorded_settings(&shell).unwrap().speed, None);
         let handles = world.handles();
         let run = handles.run_config.lock().unwrap();
         assert_eq!(run.main.speed, before.main.speed);
@@ -21407,11 +21406,11 @@ mod tests {
     /// paint rather than the widget, so a hint the layout does not draw fails
     /// here too.
     #[tokio::test]
-    async fn the_drive_loop_paints_the_branch_hint() {
+    async fn the_drive_loop_paints_the_fork_hint() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
+        arm_fork(&shell.borrow().view().fork_draft, "m1".to_string());
 
         let mut theme_watch = inert_theme_watch();
         let mut prompt_history_rx: Option<UnboundedReceiver<Vec<String>>> = None;
@@ -21446,12 +21445,12 @@ mod tests {
     /// the chrome, and the transcript gained nothing. Every wire in the
     /// path is live here, from the key bytes to the composed frame.
     #[tokio::test]
-    async fn a_typed_escape_cancels_the_branch_and_toasts_it() {
+    async fn a_typed_escape_cancels_the_fork_and_toasts_it() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, mut writer, root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         let folded = main_notices(&world);
-        arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
+        arm_fork(&shell.borrow().view().fork_draft, "m1".to_string());
         let editor = Rc::clone(&shell.borrow().view().editor);
         editor.borrow_mut().set_text("edited draft");
 
@@ -21474,7 +21473,7 @@ mod tests {
 
         assert_eq!(editor.borrow().text(), "edited draft");
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_none(),
+            shell.borrow().view().fork_draft.borrow().is_none(),
             "the typed Esc disarmed the thread",
         );
         let painted = painted_rows(&shell, 100, 40).join("\n");
@@ -22062,7 +22061,7 @@ mod tests {
         let main = world.directory.focused_address().unwrap();
         let head = world.handles().journal.lock().await.head().unwrap().clone();
         install_unpaced_demo(&world, "streaming-text");
-        branch_focused_session(
+        fork_focused_thread(
             &mut app,
             &shell,
             &mut world,
@@ -22159,7 +22158,7 @@ mod tests {
         assert_eq!(focused_tag(&world).as_deref(), Some("auth fix"));
         let head = world.handles().journal.lock().await.head().unwrap().clone();
         install_unpaced_demo(&world, "streaming-text");
-        branch_focused_session(
+        fork_focused_thread(
             &mut app,
             &shell,
             &mut world,
@@ -22388,7 +22387,7 @@ mod tests {
         run_prompt(&mut world, "source prompt").await;
         let before = world.control.sessions().await.unwrap().sessions;
         let head = world.handles().journal.lock().await.head().unwrap().clone();
-        arm_branch(&shell.borrow().view().branch_anchor, head);
+        arm_fork(&shell.borrow().view().fork_draft, head);
         let effect = apply_command(&mut world, &shell, CommandAction::OpenThreadTag).await;
         assert!(matches!(effect, ActionEffect::Redraw));
         assert!(!shell.borrow().overlays.borrow().is_open());
@@ -23023,7 +23022,7 @@ mod tests {
     // --- Branch flow (Phase 3) ---
 
     #[tokio::test]
-    async fn branch_arming_editing_and_cancel_do_not_wait_for_the_host() {
+    async fn fork_arming_editing_and_cancel_do_not_wait_for_the_host() {
         for connected in [false, true] {
             let dir = TempDir::new().unwrap();
             let remote = if connected {
@@ -23062,7 +23061,7 @@ mod tests {
                         observed
                             .borrow()
                             .view()
-                            .branch_anchor
+                            .fork_draft
                             .borrow()
                             .as_ref()
                             .and_then(|draft| draft.inherited.as_ref())
@@ -23091,7 +23090,7 @@ mod tests {
                         );
                         writer.write_all(b"high\r").unwrap();
                         settled(Duration::from_secs(3), || {
-                            branch_settings(&observed)
+                            recorded_settings(&observed)
                                 .is_some_and(|settings| {
                                     settings.thinking.as_deref() == Some("high")
                                 })
@@ -23116,7 +23115,7 @@ mod tests {
                                 observed
                                     .borrow()
                                     .view()
-                                    .branch_anchor
+                                    .fork_draft
                                     .borrow()
                                     .is_none()
                                     .then_some(())
@@ -23148,7 +23147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_refusal_retains_edits_and_cancel_or_rearm_discards_only_the_draft() {
+    async fn fork_refusal_retains_edits_and_cancel_or_rearm_discards_only_the_draft() {
         let dir = TempDir::new().expect("tempdir");
         let project_path = dir.path().join(".aj/config.toml");
         let mut layers = default_layers();
@@ -23166,7 +23165,7 @@ mod tests {
             )).unwrap().id.clone();
             (message, log.head().unwrap().clone())
         };
-        arm_recorded_branch(&world, &shell, &message);
+        arm_recorded_fork(&world, &shell, &message);
         let mut watch = inert_theme_watch();
         let owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
         apply_selector_activity(
@@ -23182,7 +23181,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            branch_settings(&shell).unwrap().thinking.as_deref(),
+            recorded_settings(&shell).unwrap().thinking.as_deref(),
             Some("high")
         );
         assert_eq!(
@@ -23200,7 +23199,7 @@ mod tests {
             ArmedSubmit::Stay
         ));
         assert_eq!(
-            branch_settings(&shell).unwrap().thinking.as_deref(),
+            recorded_settings(&shell).unwrap().thinking.as_deref(),
             Some("high")
         );
         let ArmedSubmit::Fork { target, prompt } =
@@ -23211,23 +23210,23 @@ mod tests {
         // Work can begin after the client's idle check but before the host
         // accepts the head change. A refused command must retain both edits.
         let task = register_bash_task(&mut world, "sleep 100").await;
-        branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
+        fork_focused_thread(&mut app, &shell, &mut world, target, prompt).await;
         assert_eq!(world.handles().log.lock().await.head(), Some(&old_head));
         assert_eq!(
             shell.borrow().view().editor.borrow().text(),
             "keep my prompt"
         );
         assert_eq!(
-            branch_settings(&shell).unwrap().thinking.as_deref(),
+            recorded_settings(&shell).unwrap().thinking.as_deref(),
             Some("high")
         );
         world
             .handles()
             .task_registry
             .set_status(task, aj_agent::tool::TaskStatus::Killed);
-        arm_recorded_branch(&world, &shell, &message);
+        arm_recorded_fork(&world, &shell, &message);
         assert_eq!(
-            branch_settings(&shell).unwrap().thinking.as_deref(),
+            recorded_settings(&shell).unwrap().thinking.as_deref(),
             Some(original.thinking.as_str()),
             "rearm inherits rather than carrying the discarded edit"
         );
@@ -23253,7 +23252,7 @@ mod tests {
             }),
         );
         assert!(ctx.consume_event);
-        assert!(branch_settings(&shell).is_none());
+        assert!(recorded_settings(&shell).is_none());
         assert_eq!(
             world.handles().run_config.lock().unwrap().settings(),
             original
@@ -23277,7 +23276,7 @@ mod tests {
     /// than expiring like a toast or settling into the transcript. Disarming
     /// restores the agent marker (empty on the main view).
     #[tokio::test]
-    async fn editor_chrome_shows_the_branch_hint_while_armed() {
+    async fn editor_chrome_shows_the_fork_hint_while_armed() {
         let dir = TempDir::new().expect("tempdir");
         let (world, shell) = world_and_shell(&dir, "streaming-text").await;
         let folded = main_notices(&world);
@@ -23288,7 +23287,7 @@ mod tests {
             "no hint before arming"
         );
 
-        arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
+        arm_fork(&shell.borrow().view().fork_draft, "m1".to_string());
         sync_editor_chrome(&world, &shell);
         let armed = editor_top_bar_text(&shell);
         for part in ["forking", "type a message", "cancels"] {
@@ -23303,7 +23302,7 @@ mod tests {
             "and arming folds nothing of its own",
         );
 
-        shell.borrow().disarm_branch();
+        shell.borrow().disarm_fork();
         sync_editor_chrome(&world, &shell);
         assert!(
             !editor_top_bar_text(&shell).contains("forking"),
@@ -23311,11 +23310,11 @@ mod tests {
         );
     }
 
-    /// Arming prefills the editor with the branched-from message but preserves
+    /// Arming prefills the editor with the forked-from message but preserves
     /// the user's in-progress draft on the recall history, so clearing the
     /// prefill and pressing up brings the draft back rather than losing it.
     #[tokio::test]
-    async fn branch_prefill_preserves_the_draft_for_recall() {
+    async fn fork_prefill_preserves_the_draft_for_recall() {
         let dir = TempDir::new().expect("tempdir");
         let (_world, shell) = world_and_shell(&dir, "streaming-text").await;
         let editor = Rc::clone(&shell.borrow().view().editor);
@@ -23362,7 +23361,7 @@ mod tests {
             .set_text("kept draft");
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
+            arm_fork(&sh.view().fork_draft, "m1".to_string());
         }
         let mut ctx = EventContext::new();
         shell.borrow_mut().handle_event(
@@ -23375,7 +23374,7 @@ mod tests {
         );
         assert!(ctx.consume_event, "Esc is consumed");
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_none(),
+            shell.borrow().view().fork_draft.borrow().is_none(),
             "anchor cleared"
         );
         assert_eq!(
@@ -23400,7 +23399,7 @@ mod tests {
     /// pending thread). The refusal is a completed client gesture, so it
     /// toasts rather than folding into a transcript it never reached.
     #[tokio::test]
-    async fn steer_and_dequeue_refused_while_branch_armed() {
+    async fn steer_and_dequeue_refused_while_fork_armed() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         let folded = main_notices(&world);
@@ -23412,16 +23411,16 @@ mod tests {
             .set_text("thread draft");
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
+            arm_fork(&sh.view().fork_draft, "m1".to_string());
         }
         // Steer is refused: the editor keeps its draft and the anchor stays.
         assert!(handle_host_action(&mut world, &shell, AjAction::Steer).await);
         assert_eq!(shell.borrow().view().editor.borrow().text(), "thread draft");
-        assert!(shell.borrow().view().branch_anchor.borrow().is_some());
+        assert!(shell.borrow().view().fork_draft.borrow().is_some());
         // Dequeue is refused the same way.
         assert!(handle_host_action(&mut world, &shell, AjAction::Dequeue).await);
         assert_eq!(shell.borrow().view().editor.borrow().text(), "thread draft");
-        assert!(shell.borrow().view().branch_anchor.borrow().is_some());
+        assert!(shell.borrow().view().fork_draft.borrow().is_some());
 
         let toasts = toast_lines(&shell);
         for what in ["steer", "dequeue a message"] {
@@ -23447,12 +23446,12 @@ mod tests {
         let folded = main_notices(&world);
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
+            arm_fork(&sh.view().fork_draft, "m1".to_string());
         }
         let outcome = submit_with_armed_anchor(&mut world, &shell, "   ".to_string()).await;
         assert!(matches!(outcome, ArmedSubmit::Stay));
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
+            shell.borrow().view().fork_draft.borrow().is_some(),
             "the anchor is kept on an empty submit"
         );
         assert_eq!(
@@ -23477,7 +23476,7 @@ mod tests {
         let editor = Rc::clone(&shell.borrow().view().editor);
         editor.borrow_mut().set_text("unfinished");
         apply_command(&mut world, &shell, CommandAction::ForkThread).await;
-        assert!(shell.borrow().view().branch_anchor.borrow().is_none());
+        assert!(shell.borrow().view().fork_draft.borrow().is_none());
         assert_eq!(editor.borrow().text(), "unfinished");
 
         install_unpaced_demo(&world, "streaming-text");
@@ -23510,7 +23509,7 @@ mod tests {
             panic!("expected a fork");
         };
         assert_eq!(target, ForkPoint::Entry(reply.clone()));
-        branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
+        fork_focused_thread(&mut app, &shell, &mut world, target, prompt).await;
         assert_eq!(
             settle_pending_transition(&mut app, &shell, &mut world).await,
             CatchUp::Caught
@@ -23532,7 +23531,7 @@ mod tests {
     /// host moves the head to its parent, carrying the edited prompt. The
     /// anchor remains client-owned until the host accepts the switch.
     #[tokio::test]
-    async fn armed_submit_branches_before_the_anchored_message() {
+    async fn armed_submit_forks_before_the_anchored_message() {
         use aj_models::types::Message;
         use aj_session::LogEntryKind;
 
@@ -23569,7 +23568,7 @@ mod tests {
         let anchored = message_id.clone();
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, message_id);
+            arm_fork(&sh.view().fork_draft, message_id);
         }
         match submit_with_armed_anchor(&mut world, &shell, "edited prompt".to_string()).await {
             ArmedSubmit::Fork { target, prompt } => {
@@ -23579,11 +23578,11 @@ mod tests {
                 assert_eq!(named, anchored, "the anchor's own message travels");
                 assert_eq!(prompt.draft, "edited prompt");
                 assert!(
-                    shell.borrow().view().branch_anchor.borrow().is_some(),
+                    shell.borrow().view().fork_draft.borrow().is_some(),
                     "submission alone does not consume the draft"
                 );
                 // And the host resolves that to the message's parent.
-                branch_focused_session(
+                fork_focused_thread(
                     &mut app,
                     &shell,
                     &mut world,
@@ -23619,7 +23618,7 @@ mod tests {
                     .journal
                     .lock()
                     .await
-                    .branch_read(AgentId::Main)
+                    .read_history(AgentId::Main)
                     .read()
                     .unwrap();
                 assert!(
@@ -23629,7 +23628,7 @@ mod tests {
                 assert!(
                     serde_json::to_string(
                         &snapshot
-                            .agent_branch(AgentId::Main)
+                            .agent_history(AgentId::Main)
                             .unwrap()
                             .agent_messages()
                     )
@@ -23640,14 +23639,14 @@ mod tests {
             ArmedSubmit::Stay => panic!("expected a thread exit"),
         }
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_none(),
+            shell.borrow().view().fork_draft.borrow().is_none(),
             "acceptance consumes the draft"
         );
         shut_down(&world).await;
     }
 
     #[tokio::test]
-    async fn branch_edits_use_recorded_context_and_commit_without_changing_the_original() {
+    async fn fork_edits_use_recorded_context_and_commit_without_changing_the_original() {
         for connected in [false, true] {
             let dir = TempDir::new().expect("tempdir");
             let argv = [
@@ -23749,8 +23748,8 @@ mod tests {
                         .settings(),
                 )
             };
-            arm_recorded_branch(&world, &shell, &message);
-            let inherited = branch_settings(&shell).unwrap();
+            arm_recorded_fork(&world, &shell, &message);
+            let inherited = recorded_settings(&shell).unwrap();
             assert_ne!(
                 inherited.model.as_ref().unwrap().name,
                 info.id,
@@ -23823,7 +23822,7 @@ mod tests {
                 "{toasts:?}"
             );
 
-            let preview = branch_settings(&shell).unwrap();
+            let preview = recorded_settings(&shell).unwrap();
             assert_eq!(preview.model.as_ref().unwrap().name, info.id);
             assert_eq!(preview.thinking.as_deref(), Some("high"));
             assert_eq!(preview.speed.as_deref(), Some("fast"));
@@ -23868,9 +23867,9 @@ mod tests {
             else {
                 panic!("thread submit")
             };
-            branch_focused_session(&mut app, &shell, &mut world, target, prompt).await;
+            fork_focused_thread(&mut app, &shell, &mut world, target, prompt).await;
             assert!(
-                shell.borrow().view().branch_anchor.borrow().is_none(),
+                shell.borrow().view().fork_draft.borrow().is_none(),
                 "accepted thread consumes its draft"
             );
             let address = world.directory.focused_address().unwrap();
@@ -23889,10 +23888,10 @@ mod tests {
                     .journal
                     .lock()
                     .await
-                    .branch_read(AgentId::Main)
+                    .read_history(AgentId::Main)
                     .read()
                     .unwrap();
-                let new = snapshot.agent_branch(AgentId::Main).unwrap();
+                let new = snapshot.agent_history(AgentId::Main).unwrap();
                 assert!(
                     !new.entries().iter().any(|entry| entry.id == message),
                     "the thread replaces the anchored message"
@@ -24764,14 +24763,14 @@ mod tests {
     async fn armed_submit_refused_at_root_message() {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
-        use aj_session::{LogEntryKind, SessionLog};
+        use aj_session::{LogEntryKind, ThreadLog};
 
         let dir = TempDir::new().expect("tempdir");
         // Hand-build an ancient-file fixture: a single root user message with
         // no system prompt and no seeded settings, so its `parent_id` is None.
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
         let (session_id, root_id) = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             let root_id = log
                 .append(
                     AgentId::Main,
@@ -24787,7 +24786,7 @@ mod tests {
         let shell = shell_for(&world);
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, root_id);
+            arm_fork(&sh.view().fork_draft, root_id);
         }
         let outcome =
             submit_with_armed_anchor(&mut world, &shell, "edited root prompt".to_string()).await;
@@ -24795,7 +24794,7 @@ mod tests {
             panic!("the submit hands the anchor to the host");
         };
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
+            shell.borrow().view().fork_draft.borrow().is_some(),
             "the host has not accepted the draft"
         );
         sync_editor_chrome(&world, &shell);
@@ -24828,7 +24827,7 @@ mod tests {
             "the edited prompt is restored into the editor on a root refusal"
         );
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
+            shell.borrow().view().fork_draft.borrow().is_some(),
             "a refusal retains the draft until the user cancels or rearms"
         );
         shut_down(&world).await;
@@ -24836,7 +24835,7 @@ mod tests {
 
     /// A real session change (here onto a fresh session) clears the armed
     /// thread anchor, so it can never resolve against a different session's
-    /// log. This drives `focus_session` rather than calling `disarm_branch`
+    /// log. This drives `focus_session` rather than calling `disarm_fork`
     /// directly, so a regression removing the clear fails here.
     #[tokio::test]
     async fn focusing_a_session_clears_the_armed_anchor() {
@@ -24845,10 +24844,10 @@ mod tests {
             world_shell_app(&dir, "streaming-text", default_layers()).await;
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, "m1".to_string());
+            arm_fork(&sh.view().fork_draft, "m1".to_string());
         }
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_some(),
+            shell.borrow().view().fork_draft.borrow().is_some(),
             "armed before the change"
         );
 
@@ -24862,7 +24861,7 @@ mod tests {
         assert!(matches!(moved, Focus::Moved));
 
         assert!(
-            shell.borrow().view().branch_anchor.borrow().is_none(),
+            shell.borrow().view().fork_draft.borrow().is_none(),
             "the change clears the armed anchor"
         );
         shut_down(&world).await;
@@ -24878,7 +24877,7 @@ mod tests {
         ignore = "slow: paced streaming-text demo"
     )]
     #[tokio::test]
-    async fn a_branch_submits_the_handed_off_prompt() {
+    async fn a_fork_submits_the_handed_off_prompt() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
@@ -24932,7 +24931,7 @@ mod tests {
     /// tests: the same composition a local run builds, reached over the real
     /// HTTP stack.
     struct RemoteHost {
-        host: aj_app::host::SessionHost,
+        host: aj_app::host::Host,
         server: crate::remote::RemoteServer,
     }
 
@@ -25102,7 +25101,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let world = scripted_world(&dir, "streaming-text").await;
         let store = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = aj_session::SessionLog::create(&store).unwrap();
+        let mut log = aj_session::ThreadLog::create(&store).unwrap();
         let entry = |text| aj_session::LogEntryKind::Message {
             message: aj_agent::message::AgentMessage::wire(aj_models::types::Message::User(
                 aj_models::types::UserMessage::text(text),
@@ -25110,10 +25109,8 @@ mod tests {
         };
         let session = log.session_id().to_owned();
         let anchor = log.append(AgentId::Main, entry("original")).unwrap().id;
-        let main = log.branch_ids()[0];
-        let fork = log
-            .fork_branch(&anchor, vec![entry("latest")], None)
-            .unwrap();
+        let main = log.user_thread_ids()[0];
+        let fork = log.fork(&anchor, vec![entry("latest")], None).unwrap();
         drop(log);
         let directory = startup_directory(
             None,
@@ -25863,7 +25860,7 @@ mod tests {
         // Punctuate the log: a session with nothing on disk is never released.
         run_prompt(&mut world, "seed").await;
         let home = world.session().to_string();
-        let home_branch = world.client().thread().unwrap();
+        let home_fork = world.client().thread().unwrap();
         let other = world
             .control
             .create(None, None, None, None, None)
@@ -25920,7 +25917,7 @@ mod tests {
             poll_directory_row(&mut world, &home, |row| row
                 .threads
                 .iter()
-                .any(|thread| thread.id == home_branch && thread.archived))
+                .any(|thread| thread.id == home_fork && thread.archived))
             .await,
             "the peer never published the bit",
         );
@@ -25978,7 +25975,7 @@ mod tests {
             poll_directory_row(&mut world, &home, |row| !row
                 .threads
                 .iter()
-                .any(|thread| thread.id == home_branch && thread.archived))
+                .any(|thread| thread.id == home_fork && thread.archived))
             .await,
             "the bit is still set on the peer",
         );
@@ -26019,7 +26016,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_group_archive_is_separate_from_branch_archive() {
+    async fn session_group_archive_is_separate_from_fork_archive() {
         let dir = TempDir::new().unwrap();
         let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
         install_unpaced_demo(&world, "streaming-text");
@@ -26728,7 +26725,7 @@ mod tests {
             .await
             .latest_leaf(AgentId::Main)
             .expect("a persisted user message");
-        arm_branch(&shell.borrow().view().branch_anchor, head.clone());
+        arm_fork(&shell.borrow().view().fork_draft, head.clone());
         // Main resolution must preserve this view even without a directory row.
         let _ = world.apply_frame(aj_wire::Frame::List {
             sessions: Vec::new(),
@@ -26766,7 +26763,7 @@ mod tests {
             shell
                 .borrow()
                 .view()
-                .branch_anchor
+                .fork_draft
                 .borrow()
                 .as_ref()
                 .map(|draft| draft.target.clone()),
@@ -27349,7 +27346,7 @@ mod tests {
                 *world.chat.borrow_mut() = replacement;
                 press(&mut app, &mut writer, &chord_bytes(AjAction::ForkMessage)).await;
                 assert!(
-                    view.branch_anchor.borrow().is_none(),
+                    view.fork_draft.borrow().is_none(),
                     "an unseen replacement cannot become a thread anchor"
                 );
                 assert_eq!(view.editor.borrow().text(), "private draft");
@@ -27422,7 +27419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_submission_leaves_scroll_back_for_the_new_response() {
+    async fn fork_submission_leaves_scroll_back_for_the_new_response() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
@@ -27446,7 +27443,7 @@ mod tests {
                 _ => None,
             })
             .expect("persisted fork point");
-        arm_branch(&shell.borrow().view().branch_anchor, message);
+        arm_fork(&shell.borrow().view().fork_draft, message);
         let transcript = Rc::clone(&shell.borrow().view().transcript);
         painted_rows(&shell, 100, 30);
         transcript
@@ -27502,7 +27499,7 @@ mod tests {
         ignore = "slow: paced parallel-agents replay fixture"
     )]
     #[tokio::test]
-    async fn replay_falls_back_to_main_when_the_observed_agent_is_not_on_the_selected_branch() {
+    async fn replay_falls_back_to_main_when_the_observed_agent_is_not_on_the_selected_fork() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "parallel-agents", default_layers()).await;
@@ -32385,10 +32382,10 @@ mod tests {
         // Observe the queue and transcript under the same lock. Delivery
         // moves the prompt from one to the other in one commit.
         let guard = handles.journal.lock().await;
-        let snapshot = guard.branch_read(AgentId::Main).read().unwrap();
+        let snapshot = guard.read_history(AgentId::Main).read().unwrap();
         let recorded = serde_json::to_string(
             &snapshot
-                .agent_branch(AgentId::Main)
+                .agent_history(AgentId::Main)
                 .unwrap()
                 .agent_messages(),
         )
@@ -33109,7 +33106,7 @@ mod tests {
             world
                 .directory
                 .client_for(&first)
-                .is_some_and(SessionClient::holds_attachment),
+                .is_some_and(ThreadClient::holds_attachment),
             "the background session holds an attachment, which is what makes \
              this a swap rather than a first attach",
         );
@@ -33751,10 +33748,10 @@ mod tests {
     fn store_holding_a_prompt(persistence: &ProjectSessions, prompt: &str) {
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
-        use aj_session::{LogEntryKind, SessionLog};
+        use aj_session::{LogEntryKind, ThreadLog};
 
         {
-            let mut log = SessionLog::create(persistence).expect("create log");
+            let mut log = ThreadLog::create(persistence).expect("create log");
             log.set_system_prompt("system".to_string())
                 .expect("system prompt");
             log.append(
@@ -33797,7 +33794,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+        let mut log = aj_session::ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("system".into()).unwrap();
         let earlier = (0..40)
             .map(|i| format!("earlier line {i}\n"))
@@ -33935,7 +33932,7 @@ mod tests {
     async fn local_and_remote_resume_seed_only_the_loaded_session_tail() {
         let dir = TempDir::new().unwrap();
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
-        let mut log = aj_session::SessionLog::create(&persistence).unwrap();
+        let mut log = aj_session::ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("system".into()).unwrap();
         for i in 0..450 {
             log.append(
@@ -34795,7 +34792,7 @@ mod tests {
             "connect backfilled the existing session log"
         );
         let resumed =
-            aj_session::SessionLog::resume(&persistence, &session).expect("resume host log");
+            aj_session::ThreadLog::resume(&persistence, &session).expect("resume host log");
         assert_eq!(resumed.all().session_env(), None);
         assert_eq!(
             resumed
@@ -35286,7 +35283,7 @@ mod tests {
 
     /// Every entry from `entry` up to the log's root, `entry` included.
     async fn ancestors(
-        host: &aj_app::host::SessionHost,
+        host: &aj_app::host::Host,
         address: &aj_wire::ThreadAddress,
         entry: &str,
     ) -> Vec<String> {
@@ -35368,7 +35365,7 @@ mod tests {
         // which is the seam a connect-mode refusal would sit at.
         {
             let sh = shell.borrow();
-            arm_branch(&sh.view().branch_anchor, message.clone());
+            arm_fork(&sh.view().fork_draft, message.clone());
         }
         let outcome =
             submit_with_armed_anchor(&mut world, &shell, "edited prompt".to_string()).await;

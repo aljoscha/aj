@@ -27,7 +27,7 @@ impl FakeUsage {
         })
     }
 
-    pub(crate) async fn host(self: &Arc<Self>, dir: &TempDir) -> SessionHost {
+    pub(crate) async fn host(self: &Arc<Self>, dir: &TempDir) -> Host {
         let auth = AuthStorage::with_providers(dir.path().join("auth.json"), Default::default());
         auth.register_oauth_provider(Arc::<Self>::clone(self)).await;
         for account in ["personal", "work"] {
@@ -50,7 +50,7 @@ impl FakeUsage {
             Some(&self.name),
         );
         setup.auth = auth;
-        SessionHost::with_usage_sources(
+        Host::with_usage_sources(
             setup,
             aj_app::usage::UsageSources {
                 usage: vec![Arc::<Self>::clone(self)],

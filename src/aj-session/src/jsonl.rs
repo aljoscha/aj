@@ -157,7 +157,7 @@ impl Interchange {
             return Err(bad("session history has no Main thread"));
         }
         // Parents always precede children. Every retained Main must still be
-        // needed by a selectable branch, possibly through another ancestor.
+        // needed by a selectable thread, possibly through another ancestor.
         let mut ancestors = HashSet::new();
         for thread in self.header.threads.iter().rev() {
             let inherited = ancestors.contains(&thread.id);
@@ -841,7 +841,7 @@ fn read(path: &Path, tolerant: bool) -> Result<Vec<LogEntry>, SessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SessionLock, SessionLog};
+    use crate::{ThreadLog, WriterLock};
     use aj_agent::events::AgentId;
 
     #[test]
@@ -988,22 +988,22 @@ mod tests {
         };
         let source = project("source");
         let target = project("target");
-        let mut log = SessionLog::create(&source).unwrap();
+        let mut log = ThreadLog::create(&source).unwrap();
         let id = log.session_id().to_owned();
         let change = || LogEntryKind::CodeModeStore {
             writes: Default::default(),
         };
         let shared = log.append(AgentId::Main, change()).unwrap().id;
         let deleted = log.append(AgentId::Main, change()).unwrap().id;
-        log.fork_branch(&shared, vec![change()], None).unwrap();
-        let branches = source.branches(&id).unwrap();
+        log.fork(&shared, vec![change()], None).unwrap();
+        let branches = source.thread_summaries(&id).unwrap();
         let at = branches[1].head.as_ref().unwrap();
-        SessionLog::fork_source(&source, &id, branches[1].id)
+        ThreadLog::fork_source(&source, &id, branches[1].id)
             .unwrap()
-            .fork_branch(at, vec![change()], None)
+            .fork(at, vec![change()], None)
             .unwrap();
         drop(log);
-        let _lock = SessionLock::try_acquire(&source, &id, "test")
+        let _lock = WriterLock::try_acquire(&source, &id, "test")
             .unwrap()
             .unwrap();
         let main = Some(branches[0].id);
@@ -1021,7 +1021,7 @@ mod tests {
         assert_eq!(&data.entries[1].entry.id, at);
         assert!(!data.entries.iter().any(|e| e.entry.id == deleted));
         target.import_jsonl(&file).unwrap();
-        assert_eq!(target.branches(&id).unwrap().len(), 2);
+        assert_eq!(target.thread_summaries(&id).unwrap().len(), 2);
         let again = target
             .export_jsonl(&id, &root.path().join("again"))
             .unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
         fs::write(&file, bytes).unwrap();
         let old = project("v2");
         old.import_jsonl(&file).unwrap();
-        assert_eq!(old.branches(&id).unwrap().len(), 2);
+        assert_eq!(old.thread_summaries(&id).unwrap().len(), 2);
         assert!(
             old.user_threads(&id)
                 .unwrap()

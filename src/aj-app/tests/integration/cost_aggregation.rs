@@ -12,7 +12,7 @@ use aj_models::registry::{ModelCost, calculate_cost};
 use aj_models::types::{
     AssistantContent, AssistantMessage, Message, StopReason, TextContent, Usage, UserMessage,
 };
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 use tempfile::TempDir;
 
 /// Dollars per million tokens, the shape the catalog stores rates in.
@@ -63,13 +63,13 @@ fn priced(
     })
 }
 
-/// A persisted log carrying `responses` on the main thread, preceded by
+/// A persisted log carrying `responses` on the user thread, preceded by
 /// a prompt. The `TempDir` owns the scratch directory the log writes
 /// into and is returned so it outlives the log.
-fn log_with(responses: Vec<Message>) -> (TempDir, SessionLog) {
+fn log_with(responses: Vec<Message>) -> (TempDir, ThreadLog) {
     let dir = tempfile::tempdir().expect("scratch dir");
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("system".to_string())
         .expect("system prompt");
     log.append(

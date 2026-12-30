@@ -3,7 +3,7 @@
 //! Each entry belongs to a thread. A user thread and its sub-agents
 //! share one sequence. The timeline projects the sequences for readers.
 //!
-//! A branch is read by thread: [`SqliteStore::entries`] reads a
+//! A thread is read by thread: [`SqliteStore::entries`] reads a
 //! stretch of one, and [`SqliteStore::walk`] visits stretches of several
 //! in append order without reading them. Neither passes over a row of a
 //! thread it was not asked for. Reading a whole session in append
@@ -310,7 +310,7 @@ END;
 
 /// Session, thread and entry identities are UUIDs. The ordinal, not
 /// the UUID, records thread creation order. Fork anchors name the
-/// entry a thread continues from (a branch) or was spawned at (a sub-agent
+/// entry a thread continues from (a thread) or was spawned at (a sub-agent
 /// run): its thread and its `seq`. `last_seq` is the `seq` of the thread's
 /// last entry, not counting the meta entries filed beside it (see
 /// [`threads::ends_thread`]). A thread may hold no entry: it is created with
@@ -324,7 +324,7 @@ END;
 /// - `(thread, seq)` addresses an entry within the Main's sequence
 /// - `(thread, entry_id)` finds an entry on its owning thread
 /// - `entries_path` reads one thread over a range of positions, which is
-///   how a branch is read: its thread, then the one it continues from up
+///   how a thread is read: its thread, then the one it continues from up
 ///   to the fork point, and so on. It carries the row type, so choosing
 ///   entries reads none of them.
 /// - `entries_run_end` finds a run's completion without reading its messages.
@@ -347,7 +347,7 @@ END;
 ///
 /// `tasks` holds the task records of the running commands that outlive
 /// the process (see [`TaskRow`]). A row is deleted when its task ends, in
-/// the transaction that saves the task notification. The Main thread
+/// the transaction that saves the task notification. The user thread
 /// allocates task IDs for itself and its sub-agents (see [`THREAD_TASKS_008`]).
 const INITIAL_001: &str = r#"
 CREATE TABLE sessions (
@@ -535,7 +535,7 @@ pub(crate) struct TaskRow {
     pub started_at: DateTime<Utc>,
 }
 
-/// Session-scoped display state, independent of branch selection and history.
+/// Session-scoped display state, independent of thread selection and history.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionAnnotations {
     /// Original root thread tag, projected for session-level callers.
@@ -1426,21 +1426,21 @@ impl SqliteStore {
         Ok(threads)
     }
 
-    /// Main threads only, including named branches without messages. This
+    /// user threads only, including named threads without messages. This
     /// reads each tip's timestamp, not the transcript or sibling activity.
-    pub(crate) fn branches(
+    pub(crate) fn thread_summaries(
         &self,
         session_id: &str,
     ) -> Result<Vec<crate::ThreadSummary>, SqliteError> {
         validate_session_id(session_id)?;
         Ok(self
-            .branch_directory(Some(session_id))?
+            .thread_directory_rows(Some(session_id))?
             .into_iter()
             .map(|(_, branch)| branch)
             .collect())
     }
 
-    pub(crate) fn branch_directory(
+    pub(crate) fn thread_directory_rows(
         &self,
         session_id: Option<&str>,
     ) -> Result<Vec<(String, crate::ThreadSummary)>, SqliteError> {
@@ -1515,8 +1515,8 @@ impl SqliteStore {
         Ok(branches)
     }
 
-    /// Read one Main thread's metadata, refusing foreign or sub-agent threads.
-    pub(crate) fn branch_annotations(
+    /// Read one user thread's metadata, refusing foreign or sub-agent threads.
+    pub(crate) fn thread_annotations(
         &self,
         session_id: &str,
         branch: ThreadId,
@@ -1547,7 +1547,7 @@ impl SqliteStore {
 
     /// Set thread metadata without changing activity. Original Main also
     /// supplies the session display tag.
-    pub(crate) fn set_branch_tag(
+    pub(crate) fn set_thread_tag(
         &self,
         session: &str,
         branch: ThreadId,
@@ -1555,19 +1555,19 @@ impl SqliteStore {
     ) -> Result<(), SqliteError> {
         validate_tag(tag)?;
         let (tx, id) = self.write(session)?;
-        annotate_branch(&tx, id, branch, "label", &tag)?;
+        annotate_thread(&tx, id, branch, "label", &tag)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub(crate) fn set_branch_archived(
+    pub(crate) fn set_thread_archived(
         &self,
         session: &str,
         branch: ThreadId,
         archived: bool,
     ) -> Result<(), SqliteError> {
         let (tx, id) = self.write(session)?;
-        annotate_branch(&tx, id, branch, "archived", &archived)?;
+        annotate_thread(&tx, id, branch, "archived", &archived)?;
         tx.commit()?;
         Ok(())
     }
@@ -2191,7 +2191,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The highest task ID allocated for a Main thread and its agents.
+    /// The highest task ID allocated for a user thread and its agents.
     pub(crate) fn last_task(&self, session_id: &str, main: ThreadId) -> Result<u64, SqliteError> {
         let Some(session) = self.session(session_id)? else {
             return Ok(0);
@@ -2742,7 +2742,7 @@ fn pending_migrations(
         .get(applied..)
         .ok_or(SqliteError::Version(version))?;
     // The count alone cannot tell this build's migrations from another
-    // lineage's: a build of a branch whose migration of the same number
+    // lineage's: a build of a thread whose migration of the same number
     // has other text leaves the count right and the tables wrong. A test
     // pins this build's own migrations. Only this check sees a database
     // that such a build wrote.
@@ -2916,8 +2916,8 @@ fn thread_kind(owner: AgentId) -> (&'static str, Option<usize>) {
 
 /// The thread `owner`'s work belongs to, `None` when the session has no
 /// such thread. A pending row or a task record is for an agent and names
-/// the thread it belongs to: the main thread the agent's writer is on,
-/// or a sub-agent's run on the branch its writer is on. Run inside the
+/// the thread it belongs to: the user thread the agent's writer is on,
+/// or a sub-agent's run on the thread its writer is on. Run inside the
 /// caller's write transaction.
 fn owner_thread(
     connection: &Connection,
@@ -2944,7 +2944,7 @@ fn owner_thread(
 
 /// A command recorded without a preceding allocation also reserves its
 /// number. A sub-agent draws from its spawning Main, not the fork parent
-/// of a Main thread.
+/// of a user thread.
 fn reserve_task(connection: &Connection, thread: ThreadId, id: u64) -> Result<(), SqliteError> {
     let count = connection.execute(
         "UPDATE threads SET last_task = MAX(last_task, ?2)
@@ -3165,7 +3165,7 @@ fn serialize(entries: &[&LogEntry]) -> Result<Vec<String>, SqliteError> {
     Ok(entries.collect::<Result<_, _>>()?)
 }
 
-fn annotate_branch(
+fn annotate_thread(
     tx: &Connection,
     session: Uuid,
     branch: ThreadId,
@@ -3189,28 +3189,28 @@ fn annotate_branch(
 }
 
 impl Write<'_> {
-    /// Name a Main thread, including one created by this transaction.
+    /// Name a user thread, including one created by this transaction.
     #[cfg(test)]
-    pub(crate) fn set_branch_tag(
+    pub(crate) fn set_thread_tag(
         &self,
         branch: ThreadId,
         tag: Option<&str>,
     ) -> Result<(), SqliteError> {
         validate_tag(tag)?;
-        annotate_branch(&self.tx, self.session, branch, "label", &tag)
+        annotate_thread(&self.tx, self.session, branch, "label", &tag)
     }
 
-    /// Archive a Main thread, including one created by this transaction.
+    /// Archive a user thread, including one created by this transaction.
     #[cfg(test)]
-    pub(crate) fn set_branch_archived(
+    pub(crate) fn set_thread_archived(
         &self,
         branch: ThreadId,
         archived: bool,
     ) -> Result<(), SqliteError> {
-        annotate_branch(&self.tx, self.session, branch, "archived", &archived)
+        annotate_thread(&self.tx, self.session, branch, "archived", &archived)
     }
 
-    /// Create a main thread that continues from no entry: the first
+    /// Create a user thread that continues from no entry: the first
     /// thread of a session. It holds no entry yet.
     #[cfg(test)]
     pub(crate) fn root(&self) -> Result<ThreadId, SqliteError> {
@@ -3236,7 +3236,7 @@ impl Write<'_> {
         Ok(())
     }
 
-    /// Create a main thread that continues from the entry at position
+    /// Create a user thread that continues from the entry at position
     /// `at` of `thread`. It holds no entry yet.
     pub(crate) fn fork(&self, thread: ThreadId, at: u64) -> Result<ThreadId, SqliteError> {
         self.start_thread(AgentId::Main, thread, at)
@@ -3508,13 +3508,13 @@ struct Parent {
 /// A meta entry is filed beside the entries of the first thread.
 /// Any other entry continues its parent's thread when that has the
 /// entry's owner and the parent is its last entry. Otherwise it starts
-/// a thread that continues from the parent: a branch or a sub-agent's
+/// a thread that continues from the parent: a thread or a sub-agent's
 /// run.
 ///
 /// The system prompt stays the first thread's last entry until a
 /// entry follows it, whatever meta entries are filed beside it. So the
 /// first entry after the prompt continues the first thread, and a
-/// later one that starts over at the prompt is a branch.
+/// later one that starts over at the prompt is a thread.
 fn place(
     connection: &Connection,
     session: Uuid,

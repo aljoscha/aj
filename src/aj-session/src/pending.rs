@@ -8,9 +8,9 @@
 //!
 //! Pending work belongs to the thread of the agent it is for: the one
 //! the main agent is on, a sub-agent's own for that sub-agent. The main
-//! agent has none on a draft, a session or branch the store does not have.
+//! agent has none on a draft, a session or thread the store does not have.
 //! Its first input there creates the thread and is saved with it, in one
-//! transaction (see [`crate::SessionLog::edit_input`]). So every save here
+//! transaction (see [`crate::ThreadLog::edit_input`]). So every save here
 //! finds a thread, and one that does not is an error, not a state to wait
 //! out.
 //!
@@ -126,7 +126,7 @@ impl crate::log::StoreHandle {
     /// without a thread is an error (see the module docs).
     ///
     /// An input is only saved under the log lock (see
-    /// [`crate::SessionLog::edit_input`]), which is what keeps an edit
+    /// [`crate::ThreadLog::edit_input`]), which is what keeps an edit
     /// from landing between a drain's read of the input and its commit.
     pub(crate) fn save_pending(&self, owner: AgentId, item: Waiting) -> Result<(), SessionError> {
         let owner = self.held().owner(owner)?;

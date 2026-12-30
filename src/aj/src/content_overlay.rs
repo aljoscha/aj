@@ -869,7 +869,7 @@ mod tests {
     use aj_app::keybindings::ACTION_PALETTE_OPEN;
     use aj_app::theme::ColorMode;
     use aj_models::types::{Usage, UsageCost};
-    use aj_wire::{RecordedModel, ThreadSettings, UsageBucket};
+    use aj_wire::{RecordedModel, RecordedSettings, UsageBucket};
     use vaxis::cell::Color;
     use vaxis::gwidth::Method;
 
@@ -1713,13 +1713,13 @@ mod tests {
                 unpriced_responses: 0,
             }],
             compaction_usage: Usage::default(),
-            settings: ThreadSettings {
+            settings: RecordedSettings {
                 model: Some(RecordedModel {
                     api: "anthropic".to_string(),
                     name: "claude-sonnet-4-5".to_string(),
                 }),
                 thinking: Some("medium".to_string()),
-                ..ThreadSettings::default()
+                ..RecordedSettings::default()
             },
             thread_env: None,
         }

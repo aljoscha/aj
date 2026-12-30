@@ -17,7 +17,7 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Context, ErrorCategory, Message, SimpleStreamOptions,
     StopReason, StreamOptions, TextContent, Usage, UsageCost,
 };
-use aj_session::{ProjectSessions, SessionLog};
+use aj_session::{ProjectSessions, ThreadLog};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -107,7 +107,7 @@ fn partial(text: &str) -> AssistantMessage {
 }
 
 fn persisted_assistants(persistence: &ProjectSessions, session_id: &str) -> Vec<AssistantMessage> {
-    let log = SessionLog::resume(persistence, session_id).expect("resume persisted session");
+    let log = ThreadLog::resume(persistence, session_id).expect("resume persisted session");
     let head = log
         .latest_leaf(aj_agent::events::AgentId::Main)
         .expect("persisted main-thread head");

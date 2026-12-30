@@ -9,11 +9,11 @@
 //!
 //! Every store entry point that accepts an id from a caller enforces this:
 //! [`ProjectSessions::session_metadata`],
-//! [`SessionLog::resume`], and the lock path itself, which is the one
+//! [`ThreadLog::resume`], and the lock path itself, which is the one
 //! join whose callers do not already hold an enumerated id.
 //!
 //! [`ProjectSessions::session_metadata`]: crate::persistence::ProjectSessions::session_metadata
-//! [`SessionLog::resume`]: crate::log::SessionLog::resume
+//! [`ThreadLog::resume`]: crate::log::ThreadLog::resume
 
 /// Longest session id the store accepts.
 ///
@@ -23,13 +23,13 @@ const MAX_LEN: usize = 128;
 /// Whether `id` is a well-formed session id.
 ///
 /// The grammar is non-empty, at most [`MAX_LEN`] bytes, ASCII alphanumerics
-/// plus `-` and `_`. That admits every id [`SessionLog::create`] mints
+/// plus `-` and `_`. That admits every id [`ThreadLog::create`] mints
 /// (a canonical UUIDv7) and rules
 /// out path traversal categorically rather than by enumerating the sequences
 /// that would be dangerous: with no `.`, no `/` and no `\` in the alphabet,
 /// there is no `..`, no separator, and no second extension to smuggle.
 ///
-/// [`SessionLog::create`]: crate::log::SessionLog::create
+/// [`ThreadLog::create`]: crate::log::ThreadLog::create
 pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_LEN
@@ -41,8 +41,8 @@ pub fn is_valid_session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::SessionLock;
-    use crate::log::{SessionError, SessionLog};
+    use crate::lock::WriterLock;
+    use crate::log::{SessionError, ThreadLog};
     use crate::persistence::ProjectSessions;
 
     /// Whatever the minting path produces is, by construction, a valid id.
@@ -51,7 +51,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         for _ in 0..4 {
-            let log = SessionLog::create(&persistence).expect("create");
+            let log = ThreadLog::create(&persistence).expect("create");
             assert!(
                 is_valid_session_id(log.session_id()),
                 "minted {:?} is not a valid id",
@@ -116,7 +116,7 @@ mod tests {
         std::fs::create_dir_all(&sessions).expect("the store");
         let persistence = ProjectSessions::new(sessions.clone());
 
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("sys".into()).unwrap();
         log.append(
             aj_agent::events::AgentId::Main,
@@ -141,9 +141,9 @@ mod tests {
                 .expect("stat")
                 .is_some(),
         );
-        SessionLog::resume(&persistence, &control).expect("the control log resumes");
+        ThreadLog::resume(&persistence, &control).expect("the control log resumes");
         drop(
-            SessionLock::try_acquire(&persistence, &control, "host-under-test")
+            WriterLock::try_acquire(&persistence, &control, "host-under-test")
                 .expect("acquire")
                 .expect("the control id locks"),
         );
@@ -159,14 +159,14 @@ mod tests {
             );
             assert!(
                 matches!(
-                    SessionLog::resume(&persistence, id),
+                    ThreadLog::resume(&persistence, id),
                     Err(SessionError::InvalidSessionId(named)) if named == id,
                 ),
                 "resume opened the file {id:?} names",
             );
             assert!(
                 matches!(
-                    SessionLock::try_acquire(&persistence, id, "host-under-test"),
+                    WriterLock::try_acquire(&persistence, id, "host-under-test"),
                     Err(SessionError::InvalidSessionId(named)) if named == id,
                 ),
                 "try_acquire built a lock path for {id:?}",

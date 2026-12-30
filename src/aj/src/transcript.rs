@@ -525,8 +525,8 @@ enum EntryBorder {
     None,
     /// The transcript-focus highlight, with the copy / thread key hint.
     Focus,
-    /// The armed-thread highlight, with the branching / cancel hint.
-    Branch,
+    /// The armed-thread highlight, with the forking / cancel hint.
+    Fork,
 }
 
 struct EntryBuilder {
@@ -539,16 +539,16 @@ struct EntryBuilder {
     /// mode. The transcript is the single writer.
     focus_mode: Rc<std::cell::Cell<bool>>,
     /// The armed-thread message id, shared with the Shell (its single writer).
-    /// Read live so the thread border stays on the branched-from message while
+    /// Read live so the thread border stays on the forked-from message while
     /// the editor, not the transcript, holds focus. `Some` iff a thread is
     /// armed.
-    branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
+    fork_armed: Rc<RefCell<Option<crate::fork::ThreadDraft>>>,
     /// The pre-styled focus hint (`y to copy  •  b to fork`) and the
     /// fork hint (`forking  •  Esc to cancel`), resolved once through the
     /// keybinding data. Shared by `Rc` so each `CachingEntry` clones a handle
     /// rather than the spans.
     copy_label: Rc<Vec<TextSpan>>,
-    branch_label: Rc<Vec<TextSpan>>,
+    fork_label: Rc<Vec<TextSpan>>,
     /// The per-session image store, shared with [`TranscriptView`] and the
     /// host loop. `item_at_idx` reads it for a tool-result image's transmitted
     /// id and records visible-but-untransmitted images as pending; the host
@@ -561,18 +561,18 @@ struct EntryBuilder {
 impl EntryBuilder {
     /// The border an entry carries this frame. The armed-thread highlight wins
     /// over the focus highlight: arming moves focus off the transcript, but the
-    /// box must stay on the branched-from message. Only user bubbles border.
+    /// box must stay on the forked-from message. Only user bubbles border.
     fn border_for(&self, entry: &Entry, idx: usize, cursor: usize) -> EntryBorder {
         let EntryKind::User(user) = &entry.kind else {
             return EntryBorder::None;
         };
         if self
-            .branch_armed
+            .fork_armed
             .borrow()
             .as_ref()
             .is_some_and(|draft| matches!(&draft.target, aj_wire::ForkPoint::Before(id) if user.message_id.as_ref() == Some(id)))
         {
-            EntryBorder::Branch
+            EntryBorder::Fork
         } else if self.focus_mode.get() && idx == cursor {
             EntryBorder::Focus
         } else {
@@ -681,7 +681,7 @@ impl Builder for EntryBuilder {
             border,
             bypass_cache,
             copy_label: Rc::clone(&self.copy_label),
-            branch_label: Rc::clone(&self.branch_label),
+            fork_label: Rc::clone(&self.fork_label),
             image,
         })))
     }
@@ -716,10 +716,10 @@ struct CachingEntry {
     /// and so cannot be served from a fingerprint-keyed surface.
     bypass_cache: bool,
     /// The hint spans shown on the border's bottom edge: `copy_label` for a
-    /// focus border, `branch_label` for a thread border. Both are held so the
+    /// focus border, `fork_label` for a thread border. Both are held so the
     /// miss-path build picks by `border` without another lookup.
     copy_label: Rc<Vec<TextSpan>>,
-    branch_label: Rc<Vec<TextSpan>>,
+    fork_label: Rc<Vec<TextSpan>>,
     /// How this entry's tool-result image renders this frame. Already folded
     /// into `fingerprint` via its transmitted id, so the cached surface flips
     /// when the id arrives. `Disabled` (images off or non-image) and `Pending`
@@ -766,7 +766,7 @@ impl Widget for CachingEntry {
             let label = match self.border {
                 EntryBorder::None => None,
                 EntryBorder::Focus => Some(self.copy_label.as_slice()),
-                EntryBorder::Branch => Some(self.branch_label.as_slice()),
+                EntryBorder::Fork => Some(self.fork_label.as_slice()),
             };
             self.activity.borrow_mut().draw(
                 entry,
@@ -1325,7 +1325,7 @@ fn task_outcome_tag(outcome: &TaskOutcome) -> u8 {
 /// the one line (`y to copy  •  b to fork`).
 fn copy_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
     let copy_key = action_shortcut(ACTION_COPY_MESSAGE).unwrap_or_default();
-    let branch_key = action_shortcut(ACTION_FORK_MESSAGE).unwrap_or_default();
+    let fork_key = action_shortcut(ACTION_FORK_MESSAGE).unwrap_or_default();
     let key_span = |text: String| TextSpan {
         text,
         style: styles.accent,
@@ -1340,7 +1340,7 @@ fn copy_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
         key_span(copy_key),
         dim_span(" to copy"),
         dim_span("  •  "),
-        key_span(branch_key),
+        key_span(fork_key),
         dim_span(" to fork"),
     ]
 }
@@ -1350,7 +1350,7 @@ fn copy_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
 /// Cancelling a thread is the bare Esc key (no bound action), so we spell its
 /// label through `format_keybinding` rather than a raw literal, keeping it
 /// coherent with every other Esc hint.
-fn branch_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
+fn fork_label_spans(styles: &TranscriptStyles) -> Vec<TextSpan> {
     let accent_span = |text: &str| TextSpan {
         text: text.into(),
         style: styles.accent,
@@ -1841,7 +1841,7 @@ pub struct TranscriptView {
     /// (so the thread border tracks the armed message) and the Shell (its
     /// single writer). Kept so [`set_styles`](Self::set_styles) can rebuild the
     /// builder on a theme swap without losing the handle.
-    branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
+    fork_armed: Rc<RefCell<Option<crate::fork::ThreadDraft>>>,
     /// Called when Esc exits transcript-focus mode to hand focus
     /// back to the editor. `None` until the host wires it in `Shell::new`.
     /// The resulting `FocusOut` clears the focus flag, exiting the mode.
@@ -2056,7 +2056,7 @@ impl TranscriptView {
     /// Build the view over `chat`. `focused` is the transcript-focus flag,
     /// shared with the keymap host context so the copy chord and the focus
     /// border read the same state (this view is its single writer).
-    /// `branch_armed` is the armed-thread message id, shared with the Shell
+    /// `fork_armed` is the armed-thread message id, shared with the Shell
     /// (its single writer) so the thread border tracks the armed message.
     /// `image_store` is the per-session image store, shared with the host loop
     /// so the builder records pending images the host then transmits.
@@ -2066,7 +2066,7 @@ impl TranscriptView {
         chat: Rc<RefCell<ChatState>>,
         theme: &Theme,
         focused: Rc<std::cell::Cell<bool>>,
-        branch_armed: Rc<RefCell<Option<crate::branch::ThreadDraft>>>,
+        fork_armed: Rc<RefCell<Option<crate::fork::ThreadDraft>>>,
         toasts: crate::toasts::ToastStack,
         image_store: Rc<RefCell<ImageStore>>,
         display: Rc<RefCell<TranscriptDisplay>>,
@@ -2083,9 +2083,9 @@ impl TranscriptView {
             styles: Rc::clone(&styles),
             cache: Rc::clone(&cache),
             focus_mode: Rc::clone(&focused),
-            branch_armed: Rc::clone(&branch_armed),
+            fork_armed: Rc::clone(&fork_armed),
             copy_label: Rc::new(copy_label_spans(&styles)),
-            branch_label: Rc::new(branch_label_spans(&styles)),
+            fork_label: Rc::new(fork_label_spans(&styles)),
             image_store: Rc::clone(&image_store),
             display: Rc::clone(&display),
         };
@@ -2137,7 +2137,7 @@ impl TranscriptView {
             history_layout: None,
             follow_tail: true,
             focused,
-            branch_armed,
+            fork_armed,
             on_exit_focus: None,
             on_observe_agent: None,
             agent_click: None,
@@ -2792,10 +2792,10 @@ impl TranscriptView {
     /// `Some` only when the transcript is shown in focus mode, the cursor sits
     /// on an `EntryKind::User` entry, and the active view is Main. A sub-agent user message is not a
     /// fork point: its parent chain lives on a sub thread, so anchoring the
-    /// main-thread head there would splice the main thread onto a
+    /// user thread head there would splice the user thread onto a
     /// sub-agent thread. We gate the Main-view check here (rather than in the
     /// caller) because `chat.active_view()` is already in hand.
-    pub(crate) fn focused_thread(&self) -> Option<(crate::branch::ThreadDraft, String)> {
+    pub(crate) fn focused_thread(&self) -> Option<(crate::fork::ThreadDraft, String)> {
         if !self.in_focus_mode() || self.last_view.height == 0 {
             return None;
         }
@@ -2810,9 +2810,9 @@ impl TranscriptView {
             // one, but the type allows it) is not a thread anchor: there
             // is no log entry to fork from.
             EntryKind::User(user) => Some((
-                crate::branch::ThreadDraft::new(
+                crate::fork::ThreadDraft::new(
                     aj_wire::ForkPoint::Before(user.message_id.clone()?),
-                    user.branch_settings.clone(),
+                    user.recorded_settings.clone(),
                 ),
                 user.joined_text(),
             )),
@@ -3031,9 +3031,9 @@ impl TranscriptView {
             styles: Rc::clone(&styles),
             cache: Rc::clone(&self.cache),
             focus_mode: Rc::clone(&self.focused),
-            branch_armed: Rc::clone(&self.branch_armed),
+            fork_armed: Rc::clone(&self.fork_armed),
             copy_label: Rc::new(copy_label_spans(&styles)),
-            branch_label: Rc::new(branch_label_spans(&styles)),
+            fork_label: Rc::new(fork_label_spans(&styles)),
             image_store: Rc::clone(&self.image_store),
             display: Rc::clone(&self.display),
         };
@@ -4267,7 +4267,7 @@ mod tests {
         // User entries render through `build_user_bubble`, so the
         // span path only carries the spacer.
         let t = transcript_with(EntryKind::User(UserEntry {
-            branch_settings: None,
+            recorded_settings: None,
             content: vec![UserContent::text("hello")],
             message_id: None,
         }));
@@ -4307,7 +4307,7 @@ mod tests {
     #[test]
     fn user_bubble_paints_the_tint_and_drops_the_prefix() {
         let user = UserEntry {
-            branch_settings: None,
+            recorded_settings: None,
             content: vec![UserContent::text("hello world")],
             message_id: None,
         };
@@ -4403,7 +4403,7 @@ mod tests {
     #[test]
     fn focus_border_reuses_the_padding_and_keeps_the_bubble_size() {
         let user = UserEntry {
-            branch_settings: None,
+            recorded_settings: None,
             content: vec![UserContent::text("ciao?")],
             message_id: None,
         };
@@ -4450,9 +4450,9 @@ mod tests {
     /// The focus hint renders BOTH the copy and thread shortcuts, each resolved
     /// from the shared keybinding data rather than a hardcoded letter.
     #[test]
-    fn focus_hint_renders_both_copy_and_branch_shortcuts_from_binding_data() {
+    fn focus_hint_renders_both_copy_and_fork_shortcuts_from_binding_data() {
         let user = UserEntry {
-            branch_settings: None,
+            recorded_settings: None,
             content: vec![UserContent::text("ciao?")],
             message_id: None,
         };
@@ -4465,9 +4465,9 @@ mod tests {
         let row = crate::test_support::rows(&bordered)[last_row].clone();
 
         let copy_key = action_shortcut(ACTION_COPY_MESSAGE).expect("copy chord bound");
-        let branch_key = action_shortcut(ACTION_FORK_MESSAGE).expect("thread chord bound");
+        let fork_key = action_shortcut(ACTION_FORK_MESSAGE).expect("thread chord bound");
         assert!(
-            row.contains(&format!("{copy_key} to copy  •  {branch_key} to fork")),
+            row.contains(&format!("{copy_key} to copy  •  {fork_key} to fork")),
             "copy and fork shortcuts separated by a bullet: {row:?}",
         );
     }
@@ -4476,7 +4476,7 @@ mod tests {
     fn long_user_message_is_never_folded() {
         let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
         let user = UserEntry {
-            branch_settings: None,
+            recorded_settings: None,
             content: vec![UserContent::text(lines.join("\n"))],
             message_id: None,
         };
@@ -5537,16 +5537,16 @@ mod tests {
 
     /// `b` is inert in a sub-agent view: `focused_thread` returns `None`
     /// even with the cursor on a sub-agent user row, so no thread anchor can be
-    /// armed there. Anchoring the main-thread head at a sub-agent user message
-    /// would splice the main thread onto a sub thread, the data-
+    /// armed there. Anchoring the user thread head at a sub-agent user message
+    /// would splice the user thread onto a sub thread, the data-
     /// corruption path the Main-view gate guards. `focused_message_text` still
     /// resolves, proving the `None` comes from the view gate and not from an
     /// empty or non-user cursor.
     #[test]
-    fn focused_branch_is_none_in_a_sub_agent_view() {
+    fn focused_fork_is_none_in_a_sub_agent_view() {
         let chat = empty_chat();
         let mut host = Watcher::default();
-        // A real Main thread point, so the None below is the sub-view gate, not
+        // A real user thread point, so the None below is the sub-view gate, not
         // an empty session.
         apply(&chat, &mut host, user_end("main message"));
         apply(
@@ -6652,12 +6652,12 @@ mod tests {
         );
     }
 
-    /// While a thread is armed the highlight box stays on the branched-from
+    /// While a thread is armed the highlight box stays on the forked-from
     /// message even though focus mode is off (the editor holds focus), and its
-    /// bottom edge shows the branching hint rather than the copy / thread keys.
+    /// bottom edge shows the forking hint rather than the copy / thread keys.
     /// Clearing the anchor drops the box.
     #[test]
-    fn armed_branch_border_marks_the_message_without_focus_mode() {
+    fn armed_fork_border_marks_the_message_without_focus_mode() {
         // Three turns ("user 0", "user 1", "user 2"); the middle one's
         // prompt is the thread target.
         let chat = chat_with_user_messages(3);
@@ -6669,9 +6669,9 @@ mod tests {
                 _ => panic!("the second turn starts with its user message"),
             }
         };
-        let branch_armed =
+        let fork_armed =
             Rc::new(RefCell::new(armed_id.map(|id| {
-                crate::branch::ThreadDraft::new(aj_wire::ForkPoint::Before(id), None)
+                crate::fork::ThreadDraft::new(aj_wire::ForkPoint::Before(id), None)
             })));
         let theme = Theme::bundled_dark_with_mode(aj_app::theme::ColorMode::Truecolor);
         // Tall viewport so the whole transcript fits and the assertions are
@@ -6680,7 +6680,7 @@ mod tests {
             Rc::clone(&chat),
             &theme,
             Rc::new(std::cell::Cell::new(false)),
-            Rc::clone(&branch_armed),
+            Rc::clone(&fork_armed),
             Rc::default(),
             Rc::new(RefCell::new(ImageStore::default())),
             Rc::default(),
@@ -6715,7 +6715,7 @@ mod tests {
         );
 
         // Clearing the anchor drops the box.
-        *branch_armed.borrow_mut() = None;
+        *fork_armed.borrow_mut() = None;
         let rows = crate::test_support::rows(&view.draw(&ctx));
         assert_eq!(
             rows.join("\n").matches('\u{250f}').count(),
@@ -6910,16 +6910,16 @@ mod tests {
     fn caching_builder(chat: &Rc<RefCell<ChatState>>) -> EntryBuilder {
         let styles = Rc::new(styles());
         let copy_label = Rc::new(copy_label_spans(&styles));
-        let branch_label = Rc::new(branch_label_spans(&styles));
+        let fork_label = Rc::new(fork_label_spans(&styles));
         EntryBuilder {
             activity: Rc::new(RefCell::new(FocusedTranscript::default())),
             chat: Rc::clone(chat),
             styles,
             cache: Rc::new(RefCell::new(EntryRenderCache::new())),
             focus_mode: Rc::new(std::cell::Cell::new(false)),
-            branch_armed: Rc::new(RefCell::new(None)),
+            fork_armed: Rc::new(RefCell::new(None)),
             copy_label,
-            branch_label,
+            fork_label,
             image_store: Rc::new(RefCell::new(ImageStore::default())),
 
             display: Rc::default(),
@@ -6940,16 +6940,16 @@ mod tests {
             },
         ));
         let copy_label = Rc::new(copy_label_spans(&styles));
-        let branch_label = Rc::new(branch_label_spans(&styles));
+        let fork_label = Rc::new(fork_label_spans(&styles));
         EntryBuilder {
             activity: Rc::new(RefCell::new(FocusedTranscript::default())),
             chat: Rc::clone(chat),
             styles,
             cache: Rc::new(RefCell::new(EntryRenderCache::new())),
             focus_mode: Rc::new(std::cell::Cell::new(false)),
-            branch_armed: Rc::new(RefCell::new(None)),
+            fork_armed: Rc::new(RefCell::new(None)),
             copy_label,
-            branch_label,
+            fork_label,
             image_store: Rc::clone(store),
 
             display: Rc::default(),
@@ -10610,7 +10610,7 @@ mod tests {
     /// One client of a session and the chat it folds into, for rendering
     /// what the real fold shows.
     struct Seat {
-        client: aj_app::client::SessionClient,
+        client: aj_app::client::ThreadClient,
         chat: Rc<RefCell<ChatState>>,
     }
 
@@ -10626,7 +10626,7 @@ mod tests {
         /// agent has a turn open or not.
         fn attached(working: bool, entries: Vec<aj_wire::Frame>) -> Self {
             let mut seat = Self {
-                client: aj_app::client::SessionClient::new(SEAT_SESSION.into()),
+                client: aj_app::client::ThreadClient::new(SEAT_SESSION.into()),
                 chat: empty_chat(),
             };
             seat.apply(aj_wire::Frame::State {

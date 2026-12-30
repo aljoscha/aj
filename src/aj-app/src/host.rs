@@ -43,12 +43,12 @@ use aj_models::types::{Speed, UserContent};
 use aj_models::{speed_from_name, thinking_config_from_name, verbosity_from_name};
 use aj_session::ThreadId;
 use aj_session::{
-    LockHolder, PersistenceFailure, ProjectSessions, SessionLock, SessionLog, ThreadRead,
-    TurnState, normalize_tag, validate_session_env,
+    LockHolder, PersistenceFailure, ProjectSessions, ThreadLog, ThreadRead, TurnState, WriterLock,
+    normalize_tag, validate_session_env,
 };
 use aj_wire::{
     AgentQueue, Cursor, ForkPoint, Frame, Hello, MAX_HOST_NAME_BYTES, ModelSelection,
-    PROTOCOL_VERSION, QueueState, SessionList, SessionSettings, SessionSummary, TaskSummary,
+    PROTOCOL_VERSION, QueueState, SessionList, SessionSummary, SettingsOverrides, TaskSummary,
     TaskTable, normalize_host_name,
 };
 use chrono::{DateTime, Utc};
@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 use crate::host::driver::Driver;
 use crate::host::live::{ReleaseOutcome, Request, ThreadRuntime, ThreadStatus, settings_of};
 use crate::host::store::ColdSessions;
-use crate::session::{SessionCore, SessionEntry, SessionSpec, SubAgentOverrides};
+use crate::session::{SessionEntry, SessionSpec, SubAgentOverrides, ThreadCore};
 use crate::session_setup::{
     RestoreContext, RunConfigDefaults, RunConfigSnapshot, thinking_display_from_name,
     thinking_level_for,
@@ -374,7 +374,7 @@ pub enum Command {
         key: String,
         value: Option<String>,
     },
-    /// Name the addressed thread, or the original Main for internal
+    /// Name the addressed thread, or the original user thread for internal
     /// session creation and captured drafts. `None` clears the label.
     /// The host normalizes and validates the label before opening a writer.
     Tag {
@@ -453,7 +453,7 @@ pub enum CommandOutcome {
 #[derive(Clone)]
 pub struct AttachRequest {
     pub session: String,
-    /// Explicit Main-thread identity. None is the legacy initial-session open.
+    /// Explicit user thread identity. None is the legacy initial-session open.
     pub thread: Option<aj_session::ThreadId>,
     /// The position of the last entry the client was given. A cursor from
     /// another epoch, or beyond the session's last position, gets a block
@@ -497,7 +497,7 @@ enum Serving {
 /// because the handles it hands out (the log, the run config) are
 /// the real ones and carry their own mutators. Breaking the convention is
 /// invisible rather than loud: a change that bypasses
-/// [`SessionHost::command`] is published to no client, so every other
+/// [`Host::command`] is published to no client, so every other
 /// client's view silently goes stale, and the local and the remote path
 /// stop being one path.
 ///
@@ -513,7 +513,7 @@ pub struct LocalHandles {
     pub session_id: String,
     pub task_registry: TaskRegistry,
     pub registry: SubAgentRegistry,
-    pub log: Arc<TokioMutex<SessionLog>>,
+    pub log: Arc<TokioMutex<ThreadLog>>,
     pub run_config: Arc<StdMutex<RunConfigSnapshot>>,
     pub sub_overrides: Arc<StdMutex<HashMap<usize, SubAgentOverrides>>>,
     pub env: AgentEnv,
@@ -526,7 +526,7 @@ pub struct LocalHandles {
     /// Legacy in-process restoration diagnostics.
     ///
     /// New frontends render one local summary from
-    /// [`crate::client::SessionClient::take_first_attach_settings`]. The host
+    /// [`crate::client::ThreadClient::take_first_attach_settings`]. The host
     /// never publishes these lines, which prevents reconnect duplication.
     pub restore_notices: Vec<String>,
 }
@@ -628,7 +628,7 @@ impl Drop for Reservation {
     }
 }
 
-impl SessionHost {
+impl Host {
     async fn reserve(&self, id: &str, key: ThreadId) -> Result<Reservation, HostError> {
         loop {
             let gate = {
@@ -701,10 +701,10 @@ struct ThreadEntry {
 /// Keep one writer and its lock alive through recovery and driver cleanup.
 struct ThreadResources {
     journal: aj_session::Journal,
-    log: Arc<TokioMutex<SessionLog>>,
+    log: Arc<TokioMutex<ThreadLog>>,
     // Blocking recovery and driver owners retain this same resource owner.
     owner: ProjectSessions,
-    _lock: Arc<SessionLock>,
+    _lock: Arc<WriterLock>,
     stopped: CancellationToken,
     failure: std::sync::Once,
 }
@@ -806,11 +806,11 @@ struct HostInner {
     idle_grace: Duration,
     list_coalesce: Duration,
     /// How many directories the list publisher has composed, see
-    /// [`SessionHost::list_builds`].
+    /// [`Host::list_builds`].
     list_builds: AtomicU64,
-    /// Set by [`SessionHost::shutdown`], and never cleared: a host is torn
+    /// Set by [`Host::shutdown`], and never cleared: a host is torn
     /// down once. Every operation refuses afterwards (see
-    /// [`SessionHost::alive`]).
+    /// [`Host::alive`]).
     shut_down: AtomicBool,
     /// One owned teardown task serves every shutdown caller. Cancelling a
     /// caller cannot transfer join ownership or make a later caller report
@@ -822,11 +822,11 @@ struct HostInner {
 /// Owns every live session in this process and serves attachments and
 /// commands against them.
 #[derive(Clone)]
-pub struct SessionHost {
+pub struct Host {
     inner: Arc<HostInner>,
 }
 
-impl SessionHost {
+impl Host {
     /// Build a host over `setup`'s session store, minting or reading back
     /// the store's stable host id.
     pub fn new(setup: HostSetup) -> Result<Self, HostError> {
@@ -1239,7 +1239,7 @@ impl SessionHost {
     /// session. A minted session is never deleted to make an error tidier.
     pub async fn create_with(
         &self,
-        settings: Option<SessionSettings>,
+        settings: Option<SettingsOverrides>,
         prompt: Option<Vec<UserContent>>,
         tag: Option<String>,
         session_env: Option<BTreeMap<String, String>>,
@@ -1275,7 +1275,7 @@ impl SessionHost {
     /// validates anything.
     async fn mint(
         &self,
-        settings: Option<&SessionSettings>,
+        settings: Option<&SettingsOverrides>,
         session_env: Option<BTreeMap<String, String>>,
         tag: Option<String>,
     ) -> Result<String, HostError> {
@@ -1697,12 +1697,12 @@ impl SessionHost {
             }
             match &command {
                 Command::Tag { tag } => match target {
-                    Some(target) => log.set_branch_tag(target, tag.as_deref()),
+                    Some(target) => log.set_thread_tag(target, tag.as_deref()),
                     None => log.set_tag(tag.as_deref()),
                 },
                 Command::Archive { archived } if thread.is_none() => log.set_archived(*archived),
                 Command::Archive { archived } => {
-                    log.set_branch_archived(target.expect("validated thread"), *archived)
+                    log.set_thread_archived(target.expect("validated thread"), *archived)
                 }
                 _ => unreachable!(),
             }
@@ -1728,7 +1728,7 @@ impl SessionHost {
                 let _permit = permit;
                 let _lock = lock;
                 match command {
-                    Command::Tag { tag } => store.write_branch_tag(
+                    Command::Tag { tag } => store.write_thread_tag(
                         &session,
                         target.expect("validated thread"),
                         tag.as_deref(),
@@ -1736,7 +1736,7 @@ impl SessionHost {
                     Command::Archive { archived } if thread.is_none() => {
                         store.write_archived(&session, archived)
                     }
-                    Command::Archive { archived } => store.write_branch_archived(
+                    Command::Archive { archived } => store.write_thread_archived(
                         &session,
                         target.expect("validated thread"),
                         archived,
@@ -1774,16 +1774,16 @@ impl SessionHost {
         let origin = session.clone();
         let point = request.at;
         let (mut log, at, settings) = tokio::task::spawn_blocking(move || {
-            let log = SessionLog::fork_source(&store, &origin, source).map_err(internal)?;
+            let log = ThreadLog::fork_source(&store, &origin, source).map_err(internal)?;
             let at = head::resolve_target(&log, &point)?;
             let settings = log
-                .branch_read_at(&at)
+                .history_at(&at)
                 .map_err(internal)?
                 .ok_or_else(|| HostError::Invalid("a fork needs a committed entry".into()))?
                 .state_only()
                 .read()
                 .map_err(internal)?
-                .agent_branch(AgentId::Main)
+                .agent_history(AgentId::Main)
                 .map(|thread| thread.settings())
                 .unwrap_or_default();
             Ok::<_, HostError>((log, at, settings))
@@ -1829,7 +1829,7 @@ impl SessionHost {
         let host = self.clone();
 
         tokio::spawn(async move {
-            let thread = tokio::task::spawn_blocking(move || log.fork_branch(&at, entries, input))
+            let thread = tokio::task::spawn_blocking(move || log.fork(&at, entries, input))
                 .await
                 .map_err(internal)?
                 .map_err(internal)?;
@@ -1930,7 +1930,7 @@ impl SessionHost {
                         Ok(read
                             .state_only()
                             .read()?
-                            .agent_branch(AgentId::Main)
+                            .agent_history(AgentId::Main)
                             .map(|t| t.settings())
                             .unwrap_or_default())
                     })
@@ -2838,7 +2838,7 @@ impl SessionHost {
             ReadTarget::Live(live) => {
                 let (plan, epoch) = {
                     let log = live.core.journal.lock().await;
-                    (log.branch_read(AgentId::Main), live.status().epoch.clone())
+                    (log.read_history(AgentId::Main), live.status().epoch.clone())
                 };
                 let value = tokio::task::spawn_blocking(move || answer(plan))
                     .await
@@ -2852,7 +2852,7 @@ impl SessionHost {
                     let session = host.session_of(thread)?;
                     let store = host.store_for(&session)?;
                     let plan =
-                        ThreadRead::of_stored_branch(&store, &session, thread).map_err(internal)?;
+                        ThreadRead::of_stored_thread(&store, &session, thread).map_err(internal)?;
                     Ok((answer(plan).map_err(internal)?, String::new()))
                 })
                 .await
@@ -2898,14 +2898,14 @@ impl SessionHost {
     }
 
     /// Refuse a writer that another process owns.
-    fn acquire(&self, store: &ProjectSessions, id: &str) -> Result<SessionLock, HostError> {
-        let taken = SessionLock::try_acquire(store, id, &self.inner.host_id)
+    fn acquire(&self, store: &ProjectSessions, id: &str) -> Result<WriterLock, HostError> {
+        let taken = WriterLock::try_acquire(store, id, &self.inner.host_id)
             .map_err(|err| HostError::Internal(Box::new(err)))?;
         taken.ok_or_else(|| HostError::Locked {
             session: id.to_string(),
             // Read only on the refusal path, and the record is cleared on
             // release, so what it names is a holder that has the lock now.
-            holder: SessionLock::holder(store, id),
+            holder: WriterLock::holder(store, id),
         })
     }
 
@@ -2915,7 +2915,7 @@ impl SessionHost {
         &self,
         id: &str,
         thread: Option<aj_session::ThreadId>,
-    ) -> Result<(ProjectSessions, Arc<SessionLock>), HostError> {
+    ) -> Result<(ProjectSessions, Arc<WriterLock>), HostError> {
         let store = self.store_for(id)?;
         let key = thread.map(|id| id.to_string());
         let lock = self.acquire(&store, key.as_deref().unwrap_or(id))?;
@@ -2933,7 +2933,7 @@ impl SessionHost {
     /// Resolves creator overrides into a complete per-session run config.
     fn resolve_creator_settings(
         &self,
-        settings: Option<&SessionSettings>,
+        settings: Option<&SettingsOverrides>,
         config: &Config,
         project: &ProjectContext,
     ) -> Result<RunConfigSnapshot, HostError> {
@@ -2967,10 +2967,10 @@ impl SessionHost {
     async fn materialize(
         &self,
         permit: Option<&Reservation>,
-        requested_branch: Option<aj_session::ThreadId>,
+        requested_thread: Option<aj_session::ThreadId>,
         prepared: Option<RunConfigSnapshot>,
         (create_settings, create_session_env, create_tag): (
-            Option<SessionSettings>,
+            Option<SettingsOverrides>,
             Option<BTreeMap<String, String>>,
             Option<String>,
         ),
@@ -2988,7 +2988,7 @@ impl SessionHost {
         // so no other writer can be holding the lock it takes below.
         let (store, claimed) = match id {
             Some(id) => {
-                let (store, lock) = self.claim(id, requested_branch)?;
+                let (store, lock) = self.claim(id, requested_thread)?;
                 (store, Some(lock))
             }
             None => (self.inner.persistence.clone(), None),
@@ -3004,7 +3004,7 @@ impl SessionHost {
             },
         };
         let (project, cwd) = match id {
-            Some(id) => self.project_context(id, requested_branch).await?,
+            Some(id) => self.project_context(id, requested_thread).await?,
             None => (
                 Arc::clone(&self.inner.launch),
                 self.inner.working_directory.clone(),
@@ -3038,13 +3038,13 @@ impl SessionHost {
         let (persistence, restore) = (store.clone(), self.inner.shared.restore.clone());
         // Once per session opening, regardless of which thread opens first.
         crate::session_setup::sweep_task_files_in(&config, &persistence, &cwd);
-        let core = if let Some(thread) = requested_branch {
+        let core = if let Some(thread) = requested_thread {
             let session = id.expect("a thread belongs to a stored session").to_owned();
             let store = persistence.clone();
             let guard = claimed.clone();
             let log = tokio::task::spawn_blocking(move || {
                 let _guard = guard;
-                SessionLog::resume_branch(&store, &session, thread)
+                ThreadLog::open_thread(&store, &session, thread)
             })
             .await
             .map_err(internal)?
@@ -3058,7 +3058,7 @@ impl SessionHost {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 let _guard = guard;
-                handle.block_on(SessionCore::build_branch(
+                handle.block_on(ThreadCore::build_thread(
                     &config,
                     run,
                     log,
@@ -3074,7 +3074,7 @@ impl SessionHost {
             let guard = claimed.clone();
             tokio::task::spawn_blocking(move || {
                 let _guard = guard;
-                SessionCore::build(&config, run_config, &persistence, &spec, restore.as_ref())
+                ThreadCore::build(&config, run_config, &persistence, &spec, restore.as_ref())
             })
             .await
             .map_err(internal)?
@@ -3126,7 +3126,7 @@ impl SessionHost {
             failure: std::sync::Once::new(),
         });
         let runtime = self
-            .drive_branch(
+            .drive_thread(
                 core,
                 tag,
                 archived,
@@ -3150,12 +3150,12 @@ impl SessionHost {
         Ok(session)
     }
 
-    async fn drive_branch(
+    async fn drive_thread(
         &self,
-        mut core: SessionCore,
+        mut core: ThreadCore,
         tag: Option<String>,
         archived: bool,
-        (last_seq, branch_activity, last_activity): (u64, DateTime<Utc>, DateTime<Utc>),
+        (last_seq, thread_activity, last_activity): (u64, DateTime<Utc>, DateTime<Utc>),
         resources: Arc<ThreadResources>,
         project: Arc<ProjectContext>,
         other_project: bool,
@@ -3183,7 +3183,7 @@ impl SessionHost {
             oracle_settings,
             goal,
             last_activity,
-            branch_activity,
+            thread_activity,
             tag,
             archived,
             last_work: Instant::now(),
@@ -3715,12 +3715,12 @@ fn resolve_model_selection(
 /// for its chosen model instead.
 fn apply_settings(
     mut run: RunConfigSnapshot,
-    settings: Option<&SessionSettings>,
+    settings: Option<&SettingsOverrides>,
     catalog: &[ModelInfo],
     auth: &AuthStorage,
     inherit_unstated: bool,
 ) -> Result<RunConfigSnapshot, HostError> {
-    let default_settings = SessionSettings::default();
+    let default_settings = SettingsOverrides::default();
     let settings = settings.unwrap_or(&default_settings);
     apply_model_settings(&mut run.main, settings, catalog, auth, inherit_unstated)?;
     let mut oracle = settings.oracle();
@@ -3737,7 +3737,7 @@ fn apply_settings(
 
 fn apply_model_settings(
     run: &mut crate::session_setup::ModelConfig,
-    settings: &SessionSettings,
+    settings: &SettingsOverrides,
     catalog: &[ModelInfo],
     auth: &AuthStorage,
     inherit_unstated: bool,
@@ -3908,7 +3908,7 @@ fn summarize(
         thread.last_turn = status.last_turn;
         thread.interrupted = interrupted;
         thread.last_seq = Some(status.last_seq);
-        thread.last_activity = status.branch_activity;
+        thread.last_activity = status.thread_activity;
     }
     SessionSummary {
         other_project: session.other_project,
@@ -4040,7 +4040,7 @@ fn spawn_idle_sweeper(inner: &Arc<HostInner>) {
         loop {
             tokio::time::sleep(tick).await;
             let Some(inner) = weak.upgrade() else { return };
-            let host = SessionHost { inner };
+            let host = Host { inner };
             if host.alive().is_err() {
                 return;
             }
@@ -4110,7 +4110,7 @@ fn spawn_list_publisher(inner: &Arc<HostInner>) {
                 }
             }
             let Some(inner) = weak.upgrade() else { return };
-            let host = SessionHost { inner };
+            let host = Host { inner };
             // A shut-down host has drained its session map, so a directory
             // composed from it would report every torn-down session from its
             // cold row, dropping its position and walking its stamp backwards
@@ -4129,13 +4129,13 @@ fn spawn_list_publisher(inner: &Arc<HostInner>) {
 mod tests {
     use super::*;
 
-    fn test_host(dir: &std::path::Path) -> SessionHost {
+    fn test_host(dir: &std::path::Path) -> Host {
         host_in(dir, ProjectSessions::new(dir.join("sessions")))
     }
 
-    fn host_in(dir: &Path, persistence: ProjectSessions) -> SessionHost {
+    fn host_in(dir: &Path, persistence: ProjectSessions) -> Host {
         let config = crate::test_support::harness_config(dir);
-        SessionHost::new(HostSetup {
+        Host::new(HostSetup {
             config: Arc::new(StdMutex::new(config.clone())),
             layers: Arc::new(StdMutex::new(crate::settings::ConfigLayers {
                 user: config,
@@ -4182,15 +4182,13 @@ mod tests {
         let (a, store_a) = project("a");
         let (b, store_b) = project("b");
         std::fs::write(b.join(".aj/config.toml"), "compact_keep_recent = 2317\n").unwrap();
-        let mut log = SessionLog::create(&store_b).unwrap();
+        let mut log = ThreadLog::create(&store_b).unwrap();
         let id = log.session_id().to_owned();
         let point = log
             .append(AgentId::Main, message("remote project"))
             .unwrap();
-        let thread = log.current_branch_id().unwrap();
-        let fork = log
-            .fork_branch(&point.id, vec![message("fork")], None)
-            .unwrap();
+        let thread = log.thread_id().unwrap();
+        let fork = log.fork(&point.id, vec![message("fork")], None).unwrap();
         drop(log);
         let host = host_in(&a, store_a.clone());
         let sibling = host_in(&b, store_b.clone());
@@ -4229,7 +4227,7 @@ mod tests {
                 .contains("2399")
         );
         assert!(!a.join(".aj/config.toml").exists());
-        assert!(!SessionLock::is_held(&store_b, &id).unwrap());
+        assert!(!WriterLock::is_held(&store_b, &id).unwrap());
         let runtime = host.live(&id).await.unwrap();
         assert_eq!(runtime.core.env.working_directory, b);
         assert_eq!(
@@ -4237,8 +4235,8 @@ mod tests {
             2399
         );
         assert_eq!(runtime.thread(), Some(thread));
-        assert!(SessionLock::is_held(&store_b, &id).unwrap());
-        assert!(!SessionLock::is_held(&store_a, &id).unwrap());
+        assert!(WriterLock::is_held(&store_b, &id).unwrap());
+        assert!(!WriterLock::is_held(&store_a, &id).unwrap());
         assert!(matches!(
             sibling.live(&id).await,
             Err(HostError::Locked { .. })
@@ -4304,11 +4302,10 @@ mod tests {
         let stale = host.delete(&session, Some(original), None).await.unwrap();
         assert!(stale.session_deleted);
         let point = journal.lock().await.head().cloned().unwrap();
-        let fork =
-            SessionLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
-                .unwrap()
-                .fork_branch(&point, vec![message("fork")], None)
-                .unwrap();
+        let fork = ThreadLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
+            .unwrap()
+            .fork(&point, vec![message("fork")], None)
+            .unwrap();
         let mut attached = host
             .attach_with(
                 &[AttachRequest {
@@ -4406,9 +4403,9 @@ mod tests {
             .unwrap()
             .id;
         let id = original.thread().unwrap();
-        let fork = SessionLog::fork_source(&host.inner.persistence, &session, id)
+        let fork = ThreadLog::fork_source(&host.inner.persistence, &session, id)
             .unwrap()
-            .fork_branch(&point, vec![message("fork")], None)
+            .fork(&point, vec![message("fork")], None)
             .unwrap();
         let held = host.reserve(&session, id).await.unwrap();
         let mut same = Box::pin(host.local_handles(&session));
@@ -4439,11 +4436,10 @@ mod tests {
             .await
             .unwrap();
         let point = journal.lock().await.head().cloned().unwrap();
-        let fork =
-            SessionLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
-                .unwrap()
-                .fork_branch(&point, vec![message("fork")], None)
-                .unwrap();
+        let fork = ThreadLog::fork_source(&host.inner.persistence, &session, journal.id().unwrap())
+            .unwrap()
+            .fork(&point, vec![message("fork")], None)
+            .unwrap();
         let address = aj_wire::ThreadAddress {
             session,
             thread: fork,

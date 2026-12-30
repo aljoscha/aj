@@ -25,7 +25,7 @@ renders in a box directly above the editor, for the viewed agent only.
   input back and resubmit it.
 - A prompt with an attachment is refused while the agent is busy, because the
   box shows text and a pull-back returns text.
-- Alt+Enter is refused while a branch anchor is armed, and so is Alt+Up.
+- Alt+Enter is refused while a fork point is armed, and so is Alt+Up.
 
 **Editing an input**
 
@@ -112,15 +112,14 @@ and an input stays.
 
 An input is stored before it is acknowledged and delivered once. An open
 shows each agent's input in its box and starts no turn. The `continue` action
-delivers the main agent's, and a sub-agent's is delivered by its next turn. A
-head switch is refused while an input waits, until it is delivered or
-withdrawn.
+delivers the main agent's, and a sub-agent's is delivered by its next turn.
+Switching threads leaves pending inputs with their owners.
 
 An input with an attachment cannot be pulled back into the editor. `continue`
 delivers it and clearing the queue discards it.
 
-The first prompt of a new session and of a new branch creates the session or
-the branch in the commit that stores the prompt.
+A first prompt creates the user thread and stores the prompt in the same
+commit. For an original thread, that commit also creates the session.
 
 ## 5. Limits
 

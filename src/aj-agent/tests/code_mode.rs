@@ -7,7 +7,7 @@ use aj_agent::events::AgentEvent;
 use aj_agent::events::AgentId;
 use aj_agent::hooks::BeforeToolCallOutcome;
 use aj_agent::message::{AgentMessage, AgentMessageKind};
-use aj_agent::store::{SessionStore, StoreFuture, SubAgentStart};
+use aj_agent::store::{AgentStore, StoreFuture, SubAgentStart};
 use aj_agent::tool::{
     ErasedToolDefinition, TaskKind, TaskStatus, ToolContext, ToolDefinition, ToolDetails,
     ToolOutcome,
@@ -149,7 +149,7 @@ impl Harness {
     /// A harness whose agent stores into `store`. Its task registry is
     /// on `waiting`.
     fn on(
-        store: Arc<dyn aj_agent::store::SessionStore>,
+        store: Arc<dyn aj_agent::store::AgentStore>,
         waiting: aj_agent::store::MemoryStore,
         model: ModelInfo,
         tools: Vec<ErasedToolDefinition>,
@@ -889,7 +889,7 @@ async fn committed_store_survives_disabling_and_reenabling_code_mode() {
 /// with what `code_mode_store` returns.
 struct CodeModeWrites<F>(F);
 
-impl<F, Fut> SessionStore for CodeModeWrites<F>
+impl<F, Fut> AgentStore for CodeModeWrites<F>
 where
     F: Fn() -> Fut + Send + Sync,
     Fut: Future<Output = Result<u64, BoxError>> + Send + 'static,

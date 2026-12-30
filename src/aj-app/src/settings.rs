@@ -23,13 +23,13 @@ use aj_models::auth::AuthStorage;
 use aj_models::registry::{ModelInfo, validate_thinking_level};
 use aj_models::types::Speed;
 use aj_models::{ThinkingConfig, speed_name, verbosity_name};
-use aj_session::{EntryRef, LogEntryKind, SessionError, ThreadLog};
+use aj_session::{EntryRef, LogEntryKind, LogWriter, SessionError};
 
 use crate::commands::thinking_level_name;
 use crate::model::{
     ResolvedModel, apply_thinking_display, config_verbosity_to_unified, from_model_info,
 };
-use crate::session::SessionCore;
+use crate::session::ThreadCore;
 use crate::session_setup::{
     ModelConfig, RunConfigSnapshot, thinking_display_name, thinking_level_for,
 };
@@ -567,7 +567,7 @@ impl crate::host::SettingsAxis {
 /// Save an axis choice as a config default, refreshing `config` from the layers.
 ///
 /// Does not change runtime settings or append to the session log, so a frontend
-/// can save defaults while keeping a branch choice pending. Returns a save
+/// can save defaults while keeping a thread choice pending. Returns a save
 /// failure notice, or `None` on success (including [`PersistAction::None`]).
 pub fn persist_axis(
     layers: &Arc<Mutex<ConfigLayers>>,
@@ -706,7 +706,7 @@ impl ConfirmOutcome {
 }
 
 /// Apply a confirmed thinking pick to the selected model: stage it into the
-/// run config, record it on the session log's main thread, and persist
+/// run config, record it on the session log's user thread, and persist
 /// it per `persist`.
 pub async fn confirm_thinking(
     target: ModelTarget,
@@ -715,10 +715,10 @@ pub async fn confirm_thinking(
     run_config: &Arc<Mutex<RunConfigSnapshot>>,
     config: &Arc<Mutex<Config>>,
     layers: &Arc<Mutex<ConfigLayers>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let name = thinking_level_name(&level);
-    // Record the change on the session log's main thread so a later
+    // Record the change on the session log's user thread so a later
     // resume restores this level.
     let notice = target.notice(format!("Thinking effort set to {name}."));
     let recorded = record_change(core, |log| match target {
@@ -786,8 +786,8 @@ fn unrecorded(what: &str, error: aj_session::SessionError) -> ConfirmOutcome {
 /// change whose entry is not stored is confirmed to the client that asked
 /// for it, in the command's answer (see [`ConfirmOutcome::unstored`]).
 async fn record_change(
-    core: &SessionCore,
-    mut append: impl FnMut(&mut ThreadLog<'_>) -> Result<EntryRef, SessionError>,
+    core: &ThreadCore,
+    mut append: impl FnMut(&mut LogWriter<'_>) -> Result<EntryRef, SessionError>,
 ) -> Result<EntryRef, SessionError> {
     core.journal.record(|log| append(log)).await
 }
@@ -807,7 +807,7 @@ pub async fn confirm_thinking_for_sub(
     level: Option<ThinkingConfig>,
     n: usize,
     tracked_model: Option<Arc<ModelInfo>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let name = thinking_level_name(&level);
     // Validate the chosen level (including off) against the target's
@@ -883,7 +883,7 @@ pub async fn confirm_model(
     run_config: &Arc<Mutex<RunConfigSnapshot>>,
     config: &Arc<Mutex<Config>>,
     layers: &Arc<Mutex<ConfigLayers>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let previous = {
         let run = run_config.lock().expect("run config mutex poisoned");
@@ -903,7 +903,7 @@ pub async fn confirm_model(
     });
     match replacement {
         Ok(mut model) => {
-            // Record the change on the session log's main thread so a
+            // Record the change on the session log's user thread so a
             // later resume restores this model.
             let notice = target.notice(format!(
                 "Model set to {} ({}/{}).",
@@ -983,7 +983,7 @@ pub async fn confirm_model_for_sub(
     n: usize,
     auth: &AuthStorage,
     recorded_speed: Option<Speed>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let effective_speed = core
         .sub_overrides
@@ -1075,7 +1075,7 @@ pub async fn confirm_model_for_sub(
 
 /// Apply a confirmed output-verbosity pick to the selected model: stage it
 /// onto the run config's stream options, persist per `persist`, and
-/// record it on the session log's main thread. Verbosity is a plain
+/// record it on the session log's user thread. Verbosity is a plain
 /// stream-option field (no headers, no bundle rebuild), so unlike
 /// [`confirm_speed`] this never rebuilds the provider. Providers gate the
 /// field on per-model support, so on a model that ignores verbosity this
@@ -1089,11 +1089,11 @@ pub async fn confirm_verbosity(
     run_config: &Arc<Mutex<RunConfigSnapshot>>,
     config: &Arc<Mutex<Config>>,
     layers: &Arc<Mutex<ConfigLayers>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let unified = verbosity.map(config_verbosity_to_unified);
     let name = verbosity_name(unified);
-    // Record on the main thread so a later resume restores this value.
+    // Record on the user thread so a later resume restores this value.
     let notice = target.notice(format!(
         "Output verbosity set to {name}. Takes effect next turn."
     ));
@@ -1178,7 +1178,7 @@ pub async fn confirm_speed(
     run_config: &Arc<Mutex<RunConfigSnapshot>>,
     config: &Arc<Mutex<Config>>,
     layers: &Arc<Mutex<ConfigLayers>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let name = speed_name(speed.as_ref());
     let notice = format!("Speed set to {name} for Main and Oracle. Takes effect next turn.");
@@ -1246,7 +1246,7 @@ pub async fn confirm_speed_for_sub(
     speed: Option<Speed>,
     n: usize,
     tracked_model: Option<Arc<ModelInfo>>,
-    core: &SessionCore,
+    core: &ThreadCore,
 ) -> ConfirmOutcome {
     let info = core
         .sub_overrides

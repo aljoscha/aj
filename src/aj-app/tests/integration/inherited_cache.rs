@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aj_agent::events::AgentId;
-use aj_app::session::{SessionCore, SessionEntry, SessionSpec};
+use aj_app::session::{SessionEntry, SessionSpec, ThreadCore};
 use aj_app::session_setup::{ModelConfig, RunConfigSnapshot};
 use aj_models::provider::provider_for;
 use aj_models::registry::ModelRegistry;
@@ -218,7 +218,7 @@ async fn exercise(api: &str, code_mode: bool, inherit: bool) {
         auto_compact: false,
         ..Default::default()
     };
-    let (core, _) = SessionCore::build(
+    let (core, _) = ThreadCore::build(
         &config,
         run,
         &store,
@@ -241,7 +241,7 @@ async fn exercise(api: &str, code_mode: bool, inherit: bool) {
         .prompt("Delegate the check.".into(), CancellationToken::new())
         .await
         .unwrap();
-    let thread = core.log.lock().await.current_branch_id().unwrap();
+    let thread = core.log.lock().await.thread_id().unwrap();
     let parent_id = thread.to_string();
     let child_id = format!("{parent_id}:sub:1");
     let requests = server.await.unwrap();
@@ -326,12 +326,12 @@ async fn exercise(api: &str, code_mode: bool, inherit: bool) {
     );
     assert!(
         entries
-            .agent_branch(AgentId::Sub(1))
+            .agent_history(AgentId::Sub(1))
             .unwrap()
             .agent_messages()
             .len()
             < entries
-                .model_branch(AgentId::Sub(1))
+                .model_history(AgentId::Sub(1))
                 .unwrap()
                 .agent_messages()
                 .len()

@@ -14,8 +14,8 @@ use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolResultMessage, UserContent, UserMessage,
 };
 use aj_session::{
-    Journal, LogEntryKind, MigrationResult, ProjectSessions, SessionError, SessionLock, SessionLog,
-    ThreadId, fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
+    Journal, LogEntryKind, MigrationResult, ProjectSessions, SessionError, ThreadId, ThreadLog,
+    WriterLock, fail_sqlite_commits, jsonl_session, migrate_all_jsonl,
 };
 
 fn uuid7(id: &str) -> uuid::Uuid {
@@ -25,7 +25,7 @@ fn uuid7(id: &str) -> uuid::Uuid {
     parsed
 }
 
-fn add_as(log: &mut SessionLog, id: &str, text: &str) -> String {
+fn add_as(log: &mut ThreadLog, id: &str, text: &str) -> String {
     let mut message = AgentMessage::wire(Message::User(UserMessage::text(text)));
     message.set_id(id.to_owned());
     let entry = LogEntryKind::Message { message };
@@ -41,19 +41,19 @@ fn turn_lines(n: usize) -> [String; 3] {
 }
 
 /// What the main agent's transcript is built from at `head`, as a host
-/// reads it from the store: the stored branch from where its model
+/// reads it from the store: the stored thread from where its model
 /// context starts, then the draft the agent is on when `head` is part of
 /// it.
-fn branch_at(log: &SessionLog, head: &String) -> aj_session::LogSnapshot {
-    match log.branch_read_at(head).unwrap() {
+fn history_at_position(log: &ThreadLog, head: &String) -> aj_session::LogSnapshot {
+    match log.history_at(head).unwrap() {
         Some(read) => read.read().unwrap(),
-        None => log.branch(AgentId::Main).unwrap(),
+        None => log.history(AgentId::Main).unwrap(),
     }
 }
 
-/// The model context of the branch ending at `head`, one line per message.
-fn context(log: &SessionLog, head: &String) -> Vec<String> {
-    context_lines(&branch_at(log, head), head)
+/// The model context of the thread ending at `head`, one line per message.
+fn context(log: &ThreadLog, head: &String) -> Vec<String> {
+    context_lines(&history_at_position(log, head), head)
 }
 
 fn context_lines(read: &aj_session::LogSnapshot, head: &String) -> Vec<String> {
@@ -115,11 +115,11 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
     let root = tempfile::tempdir().unwrap();
     let (one, two) = (project(root.path(), "one"), project(root.path(), "two"));
 
-    let mut log = SessionLog::create(&one).unwrap();
+    let mut log = ThreadLog::create(&one).unwrap();
     let id = log.session_id().to_owned();
     // A label and an archive marker may precede the first entry. They wait
     // with the log, and nothing is stored for a session that is abandoned.
-    let mut abandoned = SessionLog::create(&one).unwrap();
+    let mut abandoned = ThreadLog::create(&one).unwrap();
     let abandoned_id = abandoned.session_id().to_owned();
     for log in [&mut log, &mut abandoned] {
         log.set_tag(Some("label")).unwrap();
@@ -135,7 +135,10 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
     );
 
     append(&mut log, "one prompt");
-    assert_eq!(one.branches(&id).unwrap()[0].tag.as_deref(), Some("label"));
+    assert_eq!(
+        one.thread_summaries(&id).unwrap()[0].tag.as_deref(),
+        Some("label")
+    );
     assert!(!one.in_database(&abandoned_id).unwrap());
     assert!(
         one.listing()
@@ -157,7 +160,7 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
     log.set_tag(Some("renamed")).unwrap();
     assert_eq!(one.read_tag(&id).unwrap().as_deref(), Some("renamed"));
     log.set_tag(Some("label")).unwrap();
-    append(&mut SessionLog::create(&two).unwrap(), "two prompt");
+    append(&mut ThreadLog::create(&two).unwrap(), "two prompt");
     drop(log);
 
     assert!(one.in_database(&id).unwrap());
@@ -168,7 +171,7 @@ fn new_sessions_share_one_database_and_stay_project_scoped() {
     assert!(one.read_archived(&id).unwrap());
     assert!(two.session_metadata(&id).unwrap().is_none());
     assert_eq!(two.read_tag(&id).unwrap(), None);
-    assert_eq!(SessionLog::resume(&one, &id).unwrap().last_seq(), 1);
+    assert_eq!(ThreadLog::resume(&one, &id).unwrap().last_seq(), 1);
     // Nothing is written to the legacy per-project layout.
     assert!(!one.sessions_dir().join(format!("{id}.jsonl")).exists());
     assert!(!one.sessions_dir().join("meta").exists());
@@ -194,7 +197,7 @@ fn empty_legacy_files_and_sidecars_cannot_create_a_session() {
 
     assert!(store.check_jsonl_migration(id).is_err());
     assert!(store.migrate_jsonl(id).is_err());
-    assert!(SessionLog::resume(&store, id).is_err());
+    assert!(ThreadLog::resume(&store, id).is_err());
     assert!(!store.in_database(id).unwrap());
     assert_eq!(store.read_tag(id).unwrap(), None);
     assert!(!store.read_archived(id).unwrap());
@@ -271,14 +274,14 @@ fn migration_preserves_history_and_makes_sqlite_authoritative() {
         let first = append(log, "root");
         append(log, "abandoned branch");
         let branch = log
-            .fork_branch(&first, vec![message("selected branch")], None)
+            .fork(&first, vec![message("selected branch")], None)
             .unwrap();
         let source = ProjectSessions::for_project(
             log.path().into(),
             store.sessions_dir().into(),
             log.project_id().into(),
         );
-        let mut writer = SessionLog::resume_branch(&source, log.session_id(), branch).unwrap();
+        let mut writer = ThreadLog::open_thread(&source, log.session_id(), branch).unwrap();
         let chosen = writer.head().cloned().unwrap();
         child = writer.start_run(7, chosen, message("child")).unwrap().id;
         entries = serde_json::to_value(source.read_entries(log.session_id()).unwrap()).unwrap();
@@ -290,7 +293,7 @@ fn migration_preserves_history_and_makes_sqlite_authoritative() {
     assert!(store.listing().unwrap().is_empty());
     assert!(store.session_metadata(&id).unwrap().is_none());
     assert!(store.export_jsonl(&id, &root.path().join("out")).is_err());
-    assert!(SessionLog::resume(&store, &id).is_err());
+    assert!(ThreadLog::resume(&store, &id).is_err());
     assert!(!store.in_database(&id).unwrap());
 
     assert_eq!(store.migrate_jsonl(&id).unwrap(), MigrationResult::Imported);
@@ -298,26 +301,29 @@ fn migration_preserves_history_and_makes_sqlite_authoritative() {
     assert_eq!(store.list_sessions().unwrap().len(), 1);
     assert_eq!(store.read_tag(&id).unwrap().as_deref(), Some("label"));
     assert!(store.read_archived(&id).unwrap());
-    let mut restored = SessionLog::resume(&store, &id).unwrap();
+    let mut restored = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(
         serde_json::to_value(store.read_entries(&id).unwrap()).unwrap(),
         entries
     );
-    // Reopening selects original Main. The fork's child remains stored,
-    // but does not belong to the default branch.
-    let branch = restored.branch(AgentId::Main).unwrap();
-    let run = restored.branch(AgentId::Sub(7)).unwrap();
+    // Reopening selects original user thread. The fork's child remains stored,
+    // but does not belong to the default thread.
+    let branch = restored.history(AgentId::Main).unwrap();
+    let run = restored.history(AgentId::Sub(7)).unwrap();
     assert_eq!((branch.held(), run.held()), (2, 0));
     let fork = store.user_threads(&id).unwrap().unwrap()[1];
-    let child = SessionLog::resume_branch(&store, &id, fork)
+    let child = ThreadLog::open_thread(&store, &id, fork)
         .unwrap()
-        .branch_read_at(&child)
+        .history_at(&child)
         .unwrap()
         .unwrap()
         .read()
         .unwrap();
     assert_eq!(
-        child.agent_branch(AgentId::Sub(7)).unwrap().message_count(),
+        child
+            .agent_history(AgentId::Sub(7))
+            .unwrap()
+            .message_count(),
         1
     );
     // The exported history contains the original entries in order.
@@ -351,7 +357,7 @@ fn migration_refuses_busy_and_damaged_sources_without_touching_them() {
     let store = project(root.path(), "p");
 
     let (busy, _) = legacy_session(&store, "busy");
-    let lock = SessionLock::try_acquire(&store, &busy, "another host")
+    let lock = WriterLock::try_acquire(&store, &busy, "another host")
         .unwrap()
         .unwrap();
     for attempt in [
@@ -442,7 +448,7 @@ fn bulk_migration_covers_every_project_and_continues_past_failures() {
     assert!(two.thread_directory(&other_id, thread).unwrap().is_none());
     let foreign = one.owning_project(&other_id).unwrap().unwrap();
     assert!(
-        SessionLog::resume(&foreign, &other_id).is_err(),
+        ThreadLog::resume(&foreign, &other_id).is_err(),
         "bulk migration must not assign the invoking directory"
     );
     assert_eq!(prompts(&one), ["one prompt"]);
@@ -466,10 +472,10 @@ fn export_and_import_carry_history_and_labels_between_projects() {
         project(root.path(), "one"),
         project(&root.path().join("destination"), "two"),
     );
-    let mut log = SessionLog::create(&one).unwrap();
+    let mut log = ThreadLog::create(&one).unwrap();
     let first = append(&mut log, "root");
     append(&mut log, "abandoned branch");
-    log.fork_branch(&first, vec![message("selected branch")], None)
+    log.fork(&first, vec![message("selected branch")], None)
         .unwrap();
     let id = log.session_id().to_owned();
     drop(log);
@@ -502,10 +508,10 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
     let source = project(root.path(), "one");
     let sibling = project(root.path(), "two");
     let target = project(&root.path().join("elsewhere"), "target");
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     let entry = append(&mut log, "original");
     let id = log.session_id().to_owned();
-    let thread = log.current_branch_id().unwrap();
+    let thread = log.thread_id().unwrap();
     follow_up(&mut log, AgentId::Main, "not yet delivered");
     let pending = input_id(&log);
     drop(log);
@@ -553,17 +559,14 @@ fn interchange_identity_survives_renaming_and_collisions_are_atomic() {
         header["session"].as_str().unwrap()
     );
     assert_eq!(source.read_entries(&id).unwrap()[0].id, entry);
-    assert_eq!(
-        input_id(&SessionLog::resume(&source, &id).unwrap()),
-        pending
-    );
+    assert_eq!(input_id(&ThreadLog::resume(&source, &id).unwrap()), pending);
 }
 
 /// An export names every entry's parent, and an import of the export
 /// files the same threads from those links.
 ///
 /// The expected links are noted as the session is appended to: what each
-/// entry follows. The session has three main threads, two sub-agent runs
+/// entry follows. The session has three user threads, two sub-agent runs
 /// that interleave with them, a compaction and a meta entry filed late.
 #[test]
 fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
@@ -579,9 +582,8 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
             skills: Vec::new(),
         },
     };
-    let sub =
-        |log: &mut SessionLog, n, text| log.append(AgentId::Sub(n), message(text)).unwrap().id;
-    let mut log = SessionLog::create(&one).unwrap();
+    let sub = |log: &mut ThreadLog, n, text| log.append(AgentId::Sub(n), message(text)).unwrap().id;
+    let mut log = ThreadLog::create(&one).unwrap();
     let mut links: Vec<(String, Option<String>)> = Vec::new();
     let mut follows = |id: &String, before: Option<&String>| {
         links.push((id.clone(), before.cloned()));
@@ -626,13 +628,11 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
         .id;
     let compaction = follows(&compaction, Some(&u2));
     let u3 = follows(&append(&mut log, "three"), Some(&compaction));
-    // A branch names the entry it continues from. The run it shows goes
+    // A thread names the entry it continues from. The run it shows goes
     // on from its own last entry, and a run started there names the
-    // branch's entry.
-    let branch = log
-        .fork_branch(&r1, vec![message("instead")], None)
-        .unwrap();
-    let mut branch = SessionLog::resume_branch(&one, log.session_id(), branch).unwrap();
+    // thread's entry.
+    let branch = log.fork(&r1, vec![message("instead")], None).unwrap();
+    let mut branch = ThreadLog::open_thread(&one, log.session_id(), branch).unwrap();
     let b1 = follows(branch.head().unwrap(), Some(&r1));
     let more = log.append(AgentId::Sub(1), message("more")).unwrap().id;
     follows(&more, Some(&s1));
@@ -641,13 +641,11 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
         .unwrap()
         .id;
     follows(&other, Some(&b1));
-    // The first thread goes on, and a branch starts over at the prompt.
+    // The first thread goes on, and a thread starts over at the prompt.
     follows(&append(&mut log, "four"), Some(&u3));
-    let branch = log
-        .fork_branch(&prompt, vec![message("restart")], None)
-        .unwrap();
+    let branch = log.fork(&prompt, vec![message("restart")], None).unwrap();
     follows(
-        SessionLog::resume_branch(&one, log.session_id(), branch)
+        ThreadLog::open_thread(&one, log.session_id(), branch)
             .unwrap()
             .head()
             .unwrap(),
@@ -696,7 +694,7 @@ fn an_export_links_every_entry_and_its_import_files_the_same_threads() {
 fn a_failed_commit_fuses_the_log_and_reopening_sees_only_committed_records() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     append(&mut log, "committed");
     let (id, head) = (log.session_id().to_owned(), log.head().cloned());
 
@@ -711,7 +709,7 @@ fn a_failed_commit_fuses_the_log_and_reopening_sees_only_committed_records() {
     // Every later mutation refuses with that first failure.
     let first = log.write_failure();
     let refused = [
-        log.fork_branch(head.as_ref().unwrap(), vec![message("refused fork")], None)
+        log.fork(head.as_ref().unwrap(), vec![message("refused fork")], None)
             .map(drop),
         log.set_tag(Some("after-failure")),
         log.set_archived(true),
@@ -726,7 +724,7 @@ fn a_failed_commit_fuses_the_log_and_reopening_sees_only_committed_records() {
         assert_eq!(result.unwrap_err().persistence_failure(), first.as_ref());
     }
     drop(log);
-    let reopened = SessionLog::resume(&store, &id).unwrap();
+    let reopened = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(reopened.last_seq(), 1);
     assert_eq!(
         reopened.turn(AgentId::Main),
@@ -745,7 +743,7 @@ fn a_failed_commit_fuses_the_log_and_reopening_sees_only_committed_records() {
 fn an_append_waits_out_another_writer_and_a_busy_one_changes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     append(&mut log, "first");
 
     // Another process holds the shared database, as a bulk import does,
@@ -779,7 +777,7 @@ fn an_append_waits_out_another_writer_and_a_busy_one_changes_nothing() {
     assert_eq!((log.head(), log.last_seq()), (Some(&third), 3));
     let id = log.session_id().to_owned();
     drop(log);
-    assert_eq!(SessionLog::resume(&store, &id).unwrap().last_seq(), 3);
+    assert_eq!(ThreadLog::resume(&store, &id).unwrap().last_seq(), 3);
 }
 
 /// The first commit of a session creates it. One the database is too busy
@@ -790,11 +788,11 @@ fn a_busy_first_commit_leaves_the_session_to_be_created_by_the_next() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     // The database exists, as it does once any session was stored.
-    let mut earlier = SessionLog::create(&store).unwrap();
+    let mut earlier = ThreadLog::create(&store).unwrap();
     append(&mut earlier, "earlier");
     drop(earlier);
 
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     log.set_system_prompt("prompt".into()).unwrap();
     log.set_busy_wait(std::time::Duration::from_millis(10))
         .unwrap();
@@ -812,7 +810,7 @@ fn a_busy_first_commit_leaves_the_session_to_be_created_by_the_next() {
     assert_eq!((log.head(), log.last_seq()), (Some(&first), 2));
     let id = log.session_id().to_owned();
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!((log.head(), log.last_seq()), (Some(&first), 2));
 }
 
@@ -820,14 +818,14 @@ fn a_busy_first_commit_leaves_the_session_to_be_created_by_the_next() {
 fn a_session_reopens_while_another_process_holds_the_write_lock() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     append(&mut log, "first");
     let id = log.session_id().to_owned();
     drop(log);
 
     let other = rusqlite::Connection::open(store.sqlite_path()).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.last_seq(), 1);
     // The open read what waits, and that read waits for no write lock.
     assert!(log.waiting(AgentId::Main).is_empty());
@@ -841,7 +839,7 @@ fn an_empty_file_at_the_database_path_becomes_the_database() {
     std::fs::File::create(store.sqlite_path()).unwrap();
     for text in ["first", "second"] {
         // The second session finds what the first left.
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         append(&mut log, text);
     }
     assert_eq!(store.list_sessions().unwrap().len(), 2);
@@ -876,7 +874,7 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     ));
 
     // A session that is not stored has nowhere to record a task.
-    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+    let (journal, log) = journaled(ThreadLog::create(&store).unwrap());
     let mut log = log.try_lock().unwrap();
     assert!(journal.start_task(&task(3)).is_err());
     assert_eq!(log.last_task_id().unwrap(), 0);
@@ -925,7 +923,7 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     assert_eq!(journal.allocate_task().unwrap(), 6);
 
     journal.start_task(&task(8)).unwrap();
-    let read = |log: &SessionLog| {
+    let read = |log: &ThreadLog| {
         let listed = store.task_records().unwrap();
         let listed: Vec<_> = listed.into_iter().map(|(_, _, task)| task).collect();
         assert_eq!(listed, vec![task(8)]);
@@ -935,7 +933,7 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
 
     drop(log);
     drop(journal);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.last_task_id().unwrap(), 8);
     read(&log);
     assert_eq!(
@@ -946,7 +944,7 @@ fn a_task_record_is_replaced_by_its_notification_in_one_transaction() {
     assert_eq!(reopened.allocate_task().unwrap(), 9);
     assert_eq!(reopened.allocate_task().unwrap(), 10);
     drop(reopened);
-    let (again, _) = journaled(SessionLog::resume(&store, &id).unwrap());
+    let (again, _) = journaled(ThreadLog::resume(&store, &id).unwrap());
     assert_eq!(
         again.allocate_task().unwrap(),
         11,
@@ -962,7 +960,7 @@ fn pending_work_is_retired_only_by_the_append_that_delivers_it() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let prompt = append(&mut log, "prompt");
     let id = log.session_id().to_owned();
 
@@ -1015,7 +1013,7 @@ fn pending_work_is_retired_only_by_the_append_that_delivers_it() {
 
     // A new process finds both by opening the session, delivers them, and
     // they are gone for good.
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(waiting(&log, Main), before);
     // The sub-agent's is found on the sub-agent's thread.
     let left = log.sub_agents_with_work().unwrap();
@@ -1044,34 +1042,29 @@ fn pending_work_is_retired_only_by_the_append_that_delivers_it() {
     assert_eq!(withdrawn.as_deref(), Some("no"));
     assert!(log.waiting(Main).is_empty());
     drop(log);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert!(log.waiting(Main).is_empty(), "the store holds none either");
     assert!(matches!(
         log.waiting(sub).iter().next(),
         Some(Waiting::Input(PendingKind::FollowUp, _))
     ));
 
-    // Pending work stays with the branch it was accepted on.
+    // Pending work stays with the thread it was accepted on.
     follow_up(&mut log, Main, "for this branch");
     let tip = log.head().cloned().unwrap();
     let branch = log
-        .fork_branch(&prompt, vec![message("another branch")], None)
+        .fork(&prompt, vec![message("another branch")], None)
         .unwrap();
-    let branch = SessionLog::resume_branch(&store, &id, branch).unwrap();
+    let branch = ThreadLog::open_thread(&store, &id, branch).unwrap();
     assert!(branch.waiting(Main).is_empty());
     let other = branch.head().cloned().unwrap();
     assert_eq!(input_texts(&log, Main), ["for this branch"]);
-    // Neither fork activity nor waiting work changes the original Main default.
+    // Neither fork activity nor waiting work changes the original user thread default.
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert_eq!(input_texts(&log, Main), ["for this branch"]);
-    let branch = branch
-        .branch_read_at(&other)
-        .unwrap()
-        .unwrap()
-        .read()
-        .unwrap();
+    let branch = branch.history_at(&other).unwrap().unwrap().read().unwrap();
     assert_eq!(branch.head(), Some(&other));
 }
 
@@ -1086,7 +1079,7 @@ fn concurrent_first_use_never_exposes_a_partly_initialized_database() {
                 let store = project(root, "p");
                 barrier.wait();
                 if worker < 4 {
-                    append(&mut SessionLog::create(&store).unwrap(), "prompt");
+                    append(&mut ThreadLog::create(&store).unwrap(), "prompt");
                 }
                 store.list_sessions().unwrap();
             });
@@ -1097,8 +1090,8 @@ fn concurrent_first_use_never_exposes_a_partly_initialized_database() {
 
 /// What a host reads from the store for a client that attaches to `log`
 /// without a cursor: where its view starts, and the recent tail of the
-/// selected branch.
-fn tail_block(log: &SessionLog) -> (aj_session::ViewStart, aj_session::Entries) {
+/// selected thread.
+fn tail_block(log: &ThreadLog) -> (aj_session::ViewStart, aj_session::Entries) {
     let block = log.client_read().block(None).unwrap();
     (
         block.start.expect("a block that starts afresh"),
@@ -1112,7 +1105,7 @@ fn tail_block(log: &SessionLog) -> (aj_session::ViewStart, aj_session::Entries) 
 fn a_long_session_reopens_partially() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let mut turn_starts = Vec::new();
     for turn in 0..300 {
         turn_starts.push(tool_turn(&mut log, turn));
@@ -1131,13 +1124,13 @@ fn a_long_session_reopens_partially() {
         }
     }
     let id = log.session_id().to_owned();
-    // A branch from before the compaction, whose context reaches turn 0.
+    // A thread from before the compaction, whose context reaches turn 0.
     let early = turn_starts[50].clone();
     let last = log.last_seq();
     drop(log);
 
-    let log = SessionLog::resume(&store, &id).unwrap();
-    let snapshot = log.branch(AgentId::Main).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
+    let snapshot = log.history(AgentId::Main).unwrap();
     // The compaction keeps from turn 100, further back than the display
     // tail. Of the first hundred turns the read holds the prompt the
     // compaction kept and the last call. The rest stays in the store.
@@ -1155,18 +1148,18 @@ fn a_long_session_reopens_partially() {
     assert_eq!(u64::try_from(log.all().len()).ok(), Some(log.last_seq()));
     drop(log);
 
-    // A historical read fetches the early branch from the store without
-    // changing original Main.
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    // A historical read fetches the early thread from the store without
+    // changing original user thread.
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     let head = log.head().unwrap().clone();
     let selected = context(&log, &head);
-    let read = log.branch_read_at(&early).unwrap();
+    let read = log.history_at(&early).unwrap();
     let read = read.expect("the early entry is stored").read().unwrap();
     // Turns 0 to 49 and the prompt of turn 50. The compaction is on the
-    // branch that was left.
+    // thread that was left.
     assert_eq!(read.held(), 50 * 3 + 1);
     assert_eq!(read.window_start(), 1);
-    // Reading a branch moves nothing.
+    // Reading a thread moves nothing.
     assert_eq!(log.head(), Some(&head));
     let expected: Vec<String> = (0..50)
         .flat_map(turn_lines)
@@ -1176,10 +1169,10 @@ fn a_long_session_reopens_partially() {
 
     // A read holds what the session held when it was planned, whatever
     // is committed before it runs.
-    let stale = log.branch_read_at(&head).unwrap().expect("left behind");
+    let stale = log.history_at(&head).unwrap().expect("left behind");
     let whole = log.whole();
     let meanwhile = append(&mut log, "meanwhile");
-    let now = log.branch(AgentId::Main).unwrap();
+    let now = log.history(AgentId::Main).unwrap();
     assert!(now.contains(&meanwhile));
     assert!(log.all().contains(&meanwhile));
     assert!(!whole.read().unwrap().contains(&meanwhile));
@@ -1196,7 +1189,7 @@ fn a_block_and_its_pages_reach_back_to_the_first_entry() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     let id = a_long_compacted_session(&store);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     let last = log.last_seq();
     let read = log.client_read();
     let block = read.block(None).unwrap();
@@ -1225,8 +1218,8 @@ fn a_block_and_its_pages_reach_back_to_the_first_entry() {
     assert!(pages > 2, "the history took {pages} pages");
 }
 
-/// A fresh block of a long branch that was never compacted holds about a
-/// display tail of entries, not the branch. A sub-agent's run that
+/// A fresh block of a long thread that was never compacted holds about a
+/// display tail of entries, not the thread. A sub-agent's run that
 /// reaches into the tail from far back adds what its box and its
 /// transcript there are made from, not the run.
 #[test]
@@ -1235,7 +1228,7 @@ fn a_fresh_block_of_a_long_uncompacted_branch_holds_a_display_tail() {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
         let id = sessions::a_long_uncompacted_session(&store, helper);
-        let log = SessionLog::resume(&store, &id).unwrap();
+        let log = ThreadLog::resume(&store, &id).unwrap();
         let last = log.last_seq();
         assert!(last >= 5_000);
         let block = log.client_read().block(None).unwrap();
@@ -1254,7 +1247,7 @@ fn a_fresh_block_of_a_long_uncompacted_branch_holds_a_display_tail() {
 fn a_client_with_a_position_is_given_only_what_follows_it() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     tool_turn(&mut log, 0);
     let parent = log.head().cloned().unwrap();
     // A sub-agent's run that is going on when the first client attaches.
@@ -1286,13 +1279,13 @@ fn a_client_with_a_position_is_given_only_what_follows_it() {
     assert!(nothing.entries.entries.is_empty());
 }
 
-/// A transcript and what the model is to be given for it: branch heads with
+/// A transcript and what the model is to be given for it: thread heads with
 /// the context each has, the reopened session's own head first.
-type Scenario = fn(&mut SessionLog) -> Vec<(String, Vec<String>)>;
+type Scenario = fn(&mut ThreadLog) -> Vec<(String, Vec<String>)>;
 
 /// Only what the model said and was told is context: not a tool's nested
 /// activity, and not a sub-agent's thread.
-fn a_short_session(log: &mut SessionLog) -> Vec<(String, Vec<String>)> {
+fn a_short_session(log: &mut ThreadLog) -> Vec<(String, Vec<String>)> {
     tool_turn(log, 0);
     let parent = log.head().cloned().unwrap();
     for message in [call("nested"), result("nested", "inner")] {
@@ -1307,9 +1300,9 @@ fn a_short_session(log: &mut SessionLog) -> Vec<(String, Vec<String>)> {
     vec![(head, [turns, vec!["user: thanks".into()]].concat())]
 }
 
-/// Without a compaction the context is the whole branch, however long, and
-/// a branch forked early has its own.
-fn a_long_session_with_a_fork(log: &mut SessionLog) -> Vec<(String, Vec<String>)> {
+/// Without a compaction the context is the whole thread, however long, and
+/// a thread forked early has its own.
+fn a_long_session_with_a_fork(log: &mut ThreadLog) -> Vec<(String, Vec<String>)> {
     let mut fork = String::new();
     for turn in 0..300 {
         tool_turn(log, turn);
@@ -1318,11 +1311,11 @@ fn a_long_session_with_a_fork(log: &mut SessionLog) -> Vec<(String, Vec<String>)
         }
     }
     let branch = log
-        .fork_branch(&fork, vec![message("branch prompt")], None)
+        .fork(&fork, vec![message("branch prompt")], None)
         .unwrap();
     let branch = log
         .all()
-        .branches()
+        .thread_summaries()
         .iter()
         .find(|t| t.id == branch)
         .unwrap()
@@ -1344,9 +1337,9 @@ fn a_long_session_with_a_fork(log: &mut SessionLog) -> Vec<(String, Vec<String>)
 }
 
 /// A compaction replaces what precedes its first kept entry with the users
-/// it retained and its summary. A branch from before it is not compacted,
+/// it retained and its summary. A thread from before it is not compacted,
 /// and one from after it shares it.
-fn a_session_compacted_long_ago(log: &mut SessionLog) -> Vec<(String, Vec<String>)> {
+fn a_session_compacted_long_ago(log: &mut ThreadLog) -> Vec<(String, Vec<String>)> {
     let mut prompts = Vec::new();
     let mut later = String::new();
     for turn in 0..300 {
@@ -1387,7 +1380,7 @@ fn a_session_compacted_long_ago(log: &mut SessionLog) -> Vec<(String, Vec<String
 }
 
 /// The model context read back from a store is the one the transcript
-/// defines, for every branch, including after explicit JSONL migration.
+/// defines, for every thread, including after explicit JSONL migration.
 #[test]
 fn the_model_context_read_back_is_what_the_transcript_says() {
     let scenarios: [Scenario; 3] = [
@@ -1402,7 +1395,7 @@ fn the_model_context_read_back_is_what_the_transcript_says() {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
         let mut expected = Vec::new();
-        let mut write = |log: &mut SessionLog| {
+        let mut write = |log: &mut ThreadLog| {
             expected = scenario(log);
             let whole = log.all();
             for (head, lines) in &expected {
@@ -1417,25 +1410,25 @@ fn the_model_context_read_back_is_what_the_transcript_says() {
             assert_eq!(store.migrate_jsonl(&id).unwrap(), MigrationResult::Imported);
             id
         } else {
-            let mut log = SessionLog::create(&store).unwrap();
+            let mut log = ThreadLog::create(&store).unwrap();
             write(&mut log);
             log.session_id().to_owned()
         };
 
-        let log = SessionLog::resume(&store, &id).unwrap();
+        let log = ThreadLog::resume(&store, &id).unwrap();
         assert_eq!(log.head(), Some(&expected[0].0));
         for (index, (head, lines)) in expected.iter().enumerate() {
-            let read_back = if log.branch_read_at(head).unwrap().is_some() {
+            let read_back = if log.history_at(head).unwrap().is_some() {
                 context(&log, head)
             } else {
                 let thread = store
-                    .branches(&id)
+                    .thread_summaries(&id)
                     .unwrap()
                     .into_iter()
                     .find(|t| t.head.as_ref() == Some(head))
                     .unwrap();
                 context(
-                    &SessionLog::resume_branch(&store, &id, thread.id).unwrap(),
+                    &ThreadLog::open_thread(&store, &id, thread.id).unwrap(),
                     head,
                 )
             };
@@ -1451,10 +1444,10 @@ fn the_model_context_read_back_is_what_the_transcript_says() {
     }
 }
 
-/// What a host reads for the main agent on a draft is the stored branch up
+/// What a host reads for the main agent on a draft is the stored thread up
 /// to the entry the draft continues from, then the draft's entries: its
 /// transcript, and the settings, goal and environment at its head. The
-/// branch reads the same once the draft is stored, and after a reopen.
+/// thread reads the same once the draft is stored, and after a reopen.
 #[tokio::test]
 async fn a_fork_reads_its_inherited_context_and_committed_state() {
     use aj_agent::goal::GoalStatus;
@@ -1462,7 +1455,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     log.set_system_prompt("system".into()).unwrap();
     let env =
         |value: &str| std::collections::BTreeMap::from([("KEY".to_owned(), value.to_owned())]);
@@ -1497,7 +1490,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
     assert_eq!(model(&state, &head).as_deref(), Some("first"));
     assert!(context(&log, &head).is_empty());
 
-    // A branch with a compaction behind its fork point, which sits
+    // A thread with a compaction behind its fork point, which sits
     // between a tool call and its result.
     let mut prompts = Vec::new();
     for turn in 0..40 {
@@ -1536,7 +1529,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
         .collect();
     assert_eq!(context(&log, &fork), before_fork, "the inherited context");
     let empty = log
-        .branch_read_at(&fork)
+        .history_at(&fork)
         .unwrap()
         .unwrap()
         .state_only()
@@ -1546,7 +1539,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
     assert_eq!(empty.goal_at(&fork), Some(goal("stored")));
 
     let branch_id = log
-        .fork_branch(
+        .fork(
             &fork,
             vec![
                 LogEntryKind::Message {
@@ -1570,7 +1563,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
         u64::try_from(store.read_entries(log.session_id()).unwrap().len()).unwrap(),
         stored + 4
     );
-    let mut branch = SessionLog::resume_branch(&store, log.session_id(), branch_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&store, log.session_id(), branch_id).unwrap();
     let on_fork: Vec<String> = [before_fork, vec!["result open: interrupted".to_owned()]].concat();
     // Everything a host reads at the head, three ways: the read for the
     // agent, the read of the state alone and the whole session.
@@ -1592,7 +1585,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
         (context_lines(&branch, head), of(&branch), usage)
     };
     let forked = read(
-        branch.branch(AgentId::Main).unwrap(),
+        branch.history(AgentId::Main).unwrap(),
         branch.state().unwrap(),
         branch.all(),
     );
@@ -1617,14 +1610,14 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
         (false, branch),
         (
             true,
-            SessionLog::resume_branch(&store, &id, branch_id).unwrap(),
+            ThreadLog::open_thread(&store, &id, branch_id).unwrap(),
         ),
     ] {
         let (branch, _) = journaled(writer);
         let guard = branch.lock().await;
         assert_eq!(guard.head(), Some(&first));
         let stored = read(
-            guard.branch_read(AgentId::Main).read().unwrap(),
+            guard.read_history(AgentId::Main).read().unwrap(),
             guard.state().unwrap(),
             guard.whole().read().unwrap(),
         );
@@ -1635,7 +1628,7 @@ async fn a_fork_reads_its_inherited_context_and_committed_state() {
 
 /// A host reads part of a session for its agents. Everything read through
 /// it is what the whole session says: the model context and the state at
-/// the head, and the same again after a switch to another branch.
+/// the head, and the same again after a switch to another thread.
 #[test]
 fn a_partly_held_session_reads_like_the_whole_one() {
     use aj_session::LogSnapshot;
@@ -1649,20 +1642,20 @@ fn a_partly_held_session_reads_like_the_whole_one() {
             "{what}: {lengths:?}, first difference {at:#?}"
         );
     }
-    /// Compare what the model reads of the selected branch through what a
-    /// host reads of the branch for its agents. Returns how many entries
+    /// Compare what the model reads of the selected thread through what a
+    /// host reads of the thread for its agents. Returns how many entries
     /// the host's read and the whole session hold.
     fn compare(
         seed: u64,
-        log: &SessionLog,
+        log: &ThreadLog,
         whole: &LogSnapshot,
         subs: &std::collections::BTreeSet<usize>,
     ) -> (usize, usize) {
-        let held = &log.branch(AgentId::Main).unwrap();
+        let held = &log.history(AgentId::Main).unwrap();
         let head = whole.head().unwrap();
         assert_eq!(held.head(), Some(head));
         let context = |log: &LogSnapshot, agent: AgentId| {
-            let branch = log.agent_branch(agent).expect("the agent has a thread");
+            let branch = log.agent_history(agent).expect("the agent has a thread");
             // A synthesized message has a fresh id on every read.
             let messages = branch.agent_messages();
             let wire = messages
@@ -1695,16 +1688,16 @@ fn a_partly_held_session_reads_like_the_whole_one() {
             format!("{:?}", whole.usage_reported(main)),
             "{seed}"
         );
-        // Each sub-agent of the branch, as a host reads its runs.
+        // Each sub-agent of the thread, as a host reads its runs.
         for &n in subs {
             let sub = AgentId::Sub(n);
-            let runs = log.branch(sub).unwrap();
+            let runs = log.history(sub).unwrap();
             assert_eq!(
-                runs.agent_branch(sub).is_some(),
-                whole.agent_branch(sub).is_some(),
+                runs.agent_history(sub).is_some(),
+                whole.agent_history(sub).is_some(),
                 "{seed} sub-agent {n}"
             );
-            if whole.agent_branch(sub).is_none() {
+            if whole.agent_history(sub).is_none() {
                 continue;
             }
             let what = format!("{seed} sub-agent {n}");
@@ -1722,14 +1715,14 @@ fn a_partly_held_session_reads_like_the_whole_one() {
         (held.held(), whole.held())
     }
 
-    /// The next compaction of the selected branch keeps and summarizes
+    /// The next compaction of the selected thread keeps and summarizes
     /// the same messages. It chooses among every message the user sent,
     /// which a host reads when one is planned. Returns whether there was
     /// something to compact and whether a message from before the model
     /// context was kept.
-    fn plan(seed: u64, held: &SessionLog, whole: &LogSnapshot) -> (bool, bool) {
-        let window = held.branch(AgentId::Main).unwrap().window_start();
-        let read = held.branch_read(AgentId::Main).with_user_messages();
+    fn plan(seed: u64, held: &ThreadLog, whole: &LogSnapshot) -> (bool, bool) {
+        let window = held.history(AgentId::Main).unwrap().window_start();
+        let read = held.read_history(AgentId::Main).with_user_messages();
         let held = read.read().unwrap();
         let head = whole.head().unwrap();
         let plan = |log: &LogSnapshot| {
@@ -1758,7 +1751,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
     for seed in 1..=4 {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         log.set_system_prompt("system".into()).unwrap();
         let left = a_generated_session(&mut log, seed);
         let id = log.session_id().to_owned();
@@ -1767,7 +1760,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
         assert_eq!(written.len(), store.read_entries(&id).unwrap().len());
         drop(log);
 
-        let held = SessionLog::resume(&store, &id).unwrap();
+        let held = ThreadLog::resume(&store, &id).unwrap();
         let before = held.all();
         assert_eq!(
             serde_json::to_value(before.entries_in_order()).unwrap(),
@@ -1784,13 +1777,13 @@ fn a_partly_held_session_reads_like_the_whole_one() {
 
         if let Some(head) = left.last() {
             let branch_id = store
-                .branches(&id)
+                .thread_summaries(&id)
                 .unwrap()
                 .into_iter()
                 .find(|branch| branch.head.as_ref() == Some(head))
                 .unwrap()
                 .id;
-            let branch = SessionLog::resume_branch(&store, &id, branch_id).unwrap();
+            let branch = ThreadLog::open_thread(&store, &id, branch_id).unwrap();
             let whole = branch.all();
             compare(seed, &branch, &whole, &subs);
             let (some, kept_early) = plan(seed, &branch, &whole);
@@ -1816,7 +1809,7 @@ fn a_partly_held_session_reads_like_the_whole_one() {
 fn a_reopen_lands_on_the_original_main_thread() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let a = append(&mut log, "a");
     let b = append(&mut log, "b");
     let settings = aj_agent::events::AgentSettings {
@@ -1830,10 +1823,8 @@ fn a_reopen_lands_on_the_original_main_thread() {
     };
     log.append_subagent_spawn(1, b.clone(), "task", "agent", None, true, &settings, false)
         .unwrap();
-    let branch_id = log
-        .fork_branch(&a, vec![message("a branch")], None)
-        .unwrap();
-    let mut branch = SessionLog::resume_branch(&store, log.session_id(), branch_id).unwrap();
+    let branch_id = log.fork(&a, vec![message("a branch")], None).unwrap();
+    let mut branch = ThreadLog::open_thread(&store, log.session_id(), branch_id).unwrap();
     let last = branch.head().cloned().unwrap();
     // The session's last entry is a sub-agent's.
     branch
@@ -1850,7 +1841,7 @@ fn a_reopen_lands_on_the_original_main_thread() {
         .unwrap();
     let id = log.session_id().to_owned();
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&b));
     let stored = aj_session::ThreadRead::of_stored(&store, &id)
         .unwrap()
@@ -1859,7 +1850,7 @@ fn a_reopen_lands_on_the_original_main_thread() {
     assert_eq!(stored.head(), Some(&b));
 }
 
-/// An original Main with no messages remains the default even when a
+/// An original user thread with no messages remains the default even when a
 /// fork has committed work and a newer empty fork has a pending input.
 #[test]
 fn a_message_less_original_main_remains_the_default() {
@@ -1868,15 +1859,13 @@ fn a_message_less_original_main_remains_the_default() {
     let (mut log, prompt, _) = a_prompted_session(&store);
     let id = log.session_id().to_owned();
     follow_up(&mut log, AgentId::Main, "original input");
-    let original = log.current_branch_id().unwrap();
-    let written_id = log
-        .fork_branch(&prompt, vec![message("fork work")], None)
-        .unwrap();
+    let original = log.thread_id().unwrap();
+    let written_id = log.fork(&prompt, vec![message("fork work")], None).unwrap();
     let pending = aj_agent::queue::Waiting::Input(
         aj_agent::queue::PendingKind::FollowUp,
         aj_agent::queue::PendingInput::new(vec![UserContent::text("fork input")]),
     );
-    let minted = log.fork_branch(&prompt, vec![], Some(pending)).unwrap();
+    let minted = log.fork(&prompt, vec![], Some(pending)).unwrap();
     drop(log);
 
     // Give the last fork a UUIDv7 from the distant past, as if its clock
@@ -1903,9 +1892,9 @@ fn a_message_less_original_main_remains_the_default() {
         .read()
         .unwrap();
     assert_eq!(stored.head(), None);
-    assert!(stored.agent_branch(AgentId::Main).is_none());
-    let log = SessionLog::resume(&store, &id).unwrap();
-    assert_eq!(log.current_branch_id(), Some(original));
+    assert!(stored.agent_history(AgentId::Main).is_none());
+    let log = ThreadLog::resume(&store, &id).unwrap();
+    assert_eq!(log.thread_id(), Some(original));
     assert_eq!(log.head(), None);
     assert_eq!(input_texts(&log, AgentId::Main), ["original input"]);
     assert_eq!(
@@ -1913,7 +1902,7 @@ fn a_message_less_original_main_remains_the_default() {
         before,
         "reading defaults wrote state"
     );
-    let waiting = SessionLog::resume_branch(&store, &id, waiting_id).unwrap();
+    let waiting = ThreadLog::open_thread(&store, &id, waiting_id).unwrap();
     assert_eq!(
         waiting.waiting(AgentId::Main).input().unwrap().1.text(),
         "fork input"
@@ -1921,7 +1910,7 @@ fn a_message_less_original_main_remains_the_default() {
 }
 
 /// A task notification that waits on a thread the user has left does not
-/// decide where a reopen lands: that is the original Main thread. The
+/// decide where a reopen lands: that is the original user thread. The
 /// notification stays stored on its own thread and is delivered there.
 #[test]
 fn a_notification_on_a_left_thread_does_not_move_where_a_reopen_lands() {
@@ -1931,12 +1920,11 @@ fn a_notification_on_a_left_thread_does_not_move_where_a_reopen_lands() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let a = append(&mut log, "a");
     let left = append(&mut log, "left");
     let id = log.session_id().to_owned();
-    log.fork_branch(&a, vec![message("a branch")], None)
-        .unwrap();
+    log.fork(&a, vec![message("a branch")], None).unwrap();
     // The notification is filed on the thread the user left, after the
     // last entry was appended to the other one.
     let notice = AgentMessage::task_notification(TaskNotification::new(
@@ -1950,7 +1938,7 @@ fn a_notification_on_a_left_thread_does_not_move_where_a_reopen_lands() {
     assert_eq!(waiting(&log, Main), waits);
     drop(log);
 
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&left));
 
     // The notification remains on its original owner and is delivered there.
@@ -1972,7 +1960,7 @@ fn a_notification_on_a_left_thread_does_not_move_where_a_reopen_lands() {
 fn a_database_is_not_created_beside_another_ones_log() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     append(&mut log, "old database");
     let wal = std::path::PathBuf::from(format!("{}-wal", store.sqlite_path().display()));
     // The database is moved aside while a process still has it open.
@@ -1980,7 +1968,7 @@ fn a_database_is_not_created_beside_another_ones_log() {
     std::fs::rename(store.sqlite_path(), &aside).unwrap();
     assert!(wal.exists());
 
-    let mut new = SessionLog::create(&store).unwrap();
+    let mut new = ThreadLog::create(&store).unwrap();
     let error = new
         .append(AgentId::Main, message("new database"))
         .unwrap_err();
@@ -2005,7 +1993,7 @@ fn a_reader_answers_from_the_database_now_at_its_path() {
         }
     };
 
-    let mut first = SessionLog::create(&store).unwrap();
+    let mut first = ThreadLog::create(&store).unwrap();
     append(&mut first, "first");
     let first = first.session_id().to_owned();
     for _ in 0..3 {
@@ -2015,7 +2003,7 @@ fn a_reader_answers_from_the_database_now_at_its_path() {
     // Replaced with no read in between, so a connection to the old file
     // is still idle when the next reader comes.
     remove_database();
-    let mut second = SessionLog::create(&store).unwrap();
+    let mut second = ThreadLog::create(&store).unwrap();
     append(&mut second, "second");
     assert_eq!(listed(&store), [second.session_id().to_owned()]);
 
@@ -2026,20 +2014,20 @@ fn a_reader_answers_from_the_database_now_at_its_path() {
 /// `log` behind the journal a host writes its task records through. The
 /// journal's task writes take the store, not the log, so a test holds the
 /// log locked while it makes them.
-fn journaled(log: SessionLog) -> (Journal, std::sync::Arc<tokio::sync::Mutex<SessionLog>>) {
+fn journaled(log: ThreadLog) -> (Journal, std::sync::Arc<tokio::sync::Mutex<ThreadLog>>) {
     let log = std::sync::Arc::new(tokio::sync::Mutex::new(log));
     (Journal::new(std::sync::Arc::clone(&log)), log)
 }
 
 /// Queue `text` for `agent` as a host does for a busy agent.
-fn follow_up(log: &mut SessionLog, agent: AgentId, text: &str) {
+fn follow_up(log: &mut ThreadLog, agent: AgentId, text: &str) {
     let content = [aj_models::types::UserContent::text(text)];
     let edit = aj_agent::queue::QueueEdit::FollowUp(&content);
     log.edit_input(agent, edit).expect("the input is saved");
 }
 
 /// What waits for `agent`, oldest first: what each item is, and its id.
-fn waiting(log: &SessionLog, agent: AgentId) -> Vec<(&'static str, String)> {
+fn waiting(log: &ThreadLog, agent: AgentId) -> Vec<(&'static str, String)> {
     let label = |item: &aj_agent::queue::Waiting| match item {
         aj_agent::queue::Waiting::Input(..) => ("input", item.id().to_owned()),
         aj_agent::queue::Waiting::TaskNotification(_) => ("notification", item.id().to_owned()),
@@ -2049,7 +2037,7 @@ fn waiting(log: &SessionLog, agent: AgentId) -> Vec<(&'static str, String)> {
 
 /// The texts of the inputs that wait for `agent`. Panics when anything
 /// else waits for it.
-fn input_texts(log: &SessionLog, agent: AgentId) -> Vec<String> {
+fn input_texts(log: &ThreadLog, agent: AgentId) -> Vec<String> {
     let text = |item: &aj_agent::queue::Waiting| match item {
         aj_agent::queue::Waiting::Input(_, input) => input.text(),
         other => panic!("unexpected {other:?}"),
@@ -2058,7 +2046,7 @@ fn input_texts(log: &SessionLog, agent: AgentId) -> Vec<String> {
 }
 
 /// The id of the input that waits for the main agent.
-fn input_id(log: &SessionLog) -> String {
+fn input_id(log: &ThreadLog) -> String {
     let input = log.waiting(AgentId::Main).input();
     input.expect("an input waits").1.id
 }
@@ -2073,7 +2061,7 @@ fn a_pending_input_is_saved_or_the_save_fails() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
     let text = [aj_models::types::UserContent::text("for a sub-agent")];
 
@@ -2110,7 +2098,7 @@ fn a_pending_input_is_saved_or_the_save_fails() {
     assert!(log.edit_input(Sub(7), QueueEdit::FollowUp(&text)).is_err());
     drop(log);
 
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(input_texts(&log, Main), ["kept\nand more"]);
     assert_eq!(input_id(&log), saved);
 }
@@ -2124,7 +2112,7 @@ fn a_delivery_that_cannot_retire_its_pending_row_stores_nothing() {
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     append(&mut log, "first");
     let id = log.session_id().to_owned();
     follow_up(&mut log, Main, "queued");
@@ -2139,7 +2127,7 @@ fn a_delivery_that_cannot_retire_its_pending_row_stores_nothing() {
     assert_eq!(input_id(&log), saved, "it still waits in this process");
     drop(log);
 
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.last_seq(), 1, "the message was stored without retiring");
     assert_eq!(input_id(&log), saved);
     // The refused append left the session's version alone, so the next
@@ -2149,7 +2137,7 @@ fn a_delivery_that_cannot_retire_its_pending_row_stores_nothing() {
     assert_eq!(log.last_seq(), 2);
     assert!(log.waiting(Main).is_empty());
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.last_seq(), 2, "the message is stored once");
     assert!(log.waiting(Main).is_empty(), "and its row is gone");
 }
@@ -2161,11 +2149,11 @@ fn a_session_is_created_with_what_waited_for_it_or_not_at_all() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     // The database exists before the fault below is installed in it.
-    append(&mut SessionLog::create(&store).unwrap(), "another");
+    append(&mut ThreadLog::create(&store).unwrap(), "another");
 
     // The label and the archive marker are part of the row the session is
     // created as, not a write that follows it.
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
     log.set_tag(Some("label")).unwrap();
     log.set_archived(true).unwrap();
@@ -2219,8 +2207,8 @@ fn threads(store: &ProjectSessions, id: &str) -> Threads {
 
 /// A session with a system prompt and the entry of what it was assembled
 /// from, as a host creates one. Returns the IDs of the two entries.
-fn a_prompted_session(store: &ProjectSessions) -> (SessionLog, String, String) {
-    let mut log = SessionLog::create(store).unwrap();
+fn a_prompted_session(store: &ProjectSessions) -> (ThreadLog, String, String) {
+    let mut log = ThreadLog::create(store).unwrap();
     let prompt = log.set_system_prompt("be brief".into()).unwrap().id;
     let context = aj_session::SessionContext {
         system_prompt: None,
@@ -2236,7 +2224,7 @@ fn a_prompted_session(store: &ProjectSessions) -> (SessionLog, String, String) {
 
 /// A session is one thread from the system prompt on. Starting over
 /// at the prompt starts a second one that continues from the prompt, and
-/// each branch reads back with its own model context.
+/// each thread reads back with its own model context.
 #[test]
 fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
     let root = tempfile::tempdir().unwrap();
@@ -2244,7 +2232,7 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
     let (mut log, prompt, context_record) = a_prompted_session(&store);
     let id = log.session_id().to_owned();
     assert!(store.list_sessions().unwrap().is_empty(), "not stored yet");
-    let ids = |log: &SessionLog| -> Vec<String> {
+    let ids = |log: &ThreadLog| -> Vec<String> {
         let entries = log.all();
         let entries = entries.entries_in_order();
         entries.iter().map(|entry| entry.id.clone()).collect()
@@ -2258,7 +2246,7 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
 
     // A reopened session goes on in the same thread.
     drop(log);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     tool_turn(&mut log, 1);
     let tip = log.head().unwrap().clone();
     let mut first = ids(&log);
@@ -2269,14 +2257,12 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
 
     // The prompt can be a head. The entry beside it cannot.
     assert!(matches!(
-        log.fork_branch(&context_record, vec![message("invalid")], None),
+        log.fork(&context_record, vec![message("invalid")], None),
         Err(SessionError::InvalidHead(_))
     ));
     assert!(context(&log, &prompt).is_empty());
-    let branch_id = log
-        .fork_branch(&prompt, vec![message("prompt 2")], None)
-        .unwrap();
-    let mut branch = SessionLog::resume_branch(&store, log.session_id(), branch_id).unwrap();
+    let branch_id = log.fork(&prompt, vec![message("prompt 2")], None).unwrap();
+    let mut branch = ThreadLog::open_thread(&store, log.session_id(), branch_id).unwrap();
     for wire in [call("call-2"), result("call-2", "output 2")] {
         branch
             .append(
@@ -2298,11 +2284,11 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
     let mut expected = one(&first);
     expected.push(("main".to_owned(), Some((0, 1)), second.clone()));
     assert_eq!(threads(&store, &id), expected);
-    // A second start over is another branch from the prompt.
+    // A second start over is another thread from the prompt.
     let third = log
-        .fork_branch(&prompt, vec![message("third start")], None)
+        .fork(&prompt, vec![message("third start")], None)
         .unwrap();
-    let third = SessionLog::resume_branch(&store, &id, third)
+    let third = ThreadLog::open_thread(&store, &id, third)
         .unwrap()
         .head()
         .cloned()
@@ -2311,12 +2297,12 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
     assert_eq!(threads(&store, &id), expected);
     drop(log);
 
-    // A reopen is on original Main. Each branch has the model context it
+    // A reopen is on original user thread. Each thread has the model context it
     // had, and a client of
-    // the branch from the prompt is given the session's context entry.
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    // the thread from the prompt is given the session's context entry.
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
-    let tail = SessionLog::resume_branch(&store, &id, branch_id)
+    let tail = ThreadLog::open_thread(&store, &id, branch_id)
         .unwrap()
         .client_read()
         .block(None)
@@ -2339,7 +2325,7 @@ fn a_session_begins_in_one_thread_and_starting_over_branches_from_the_prompt() {
             "the branch ending at {head}"
         );
     }
-    // Historical reads created no extra branches.
+    // Historical reads created no extra threads.
     assert_eq!(threads(&store, &id), expected);
     // The next message on the first thread still continues it.
     first.push(append(&mut log, "on"));
@@ -2365,12 +2351,12 @@ fn selection(store: &ProjectSessions, id: &str) -> (u64, i64) {
 }
 
 /// Fork creation commits the owner and all initial entries once. Reading
-/// history and binding a stored branch do not change the default Main.
+/// history and binding a stored thread do not change the default Main.
 #[test]
 fn a_fork_commits_its_initial_entries_together_and_binding_is_not_stored() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let first = append(&mut log, "first");
     let tip = append(&mut log, "second");
     let id = log.session_id().to_owned();
@@ -2381,11 +2367,11 @@ fn a_fork_commits_its_initial_entries_together_and_binding_is_not_stored() {
         Ok(1)
     );
     let before = selection(&store, &id);
-    let read = log.branch_read_at(&first).unwrap().unwrap().read().unwrap();
+    let read = log.history_at(&first).unwrap().unwrap().read().unwrap();
     assert_eq!(read.head(), Some(&first));
     assert_eq!(selection(&store, &id), before);
     let branch_id = log
-        .fork_branch(
+        .fork(
             &first,
             vec![
                 LogEntryKind::ModelChange {
@@ -2404,34 +2390,34 @@ fn a_fork_commits_its_initial_entries_together_and_binding_is_not_stored() {
     assert_eq!(filed[1].2.len(), 2);
     assert_eq!(log.last_seq(), 2);
     let written = selection(&store, &id);
-    let branch = SessionLog::resume_branch(&store, &id, branch_id).unwrap();
+    let branch = ThreadLog::open_thread(&store, &id, branch_id).unwrap();
     assert_eq!(branch.head(), filed[1].2.last());
     assert_eq!(selection(&store, &id), written);
     assert_eq!(log.head(), Some(&tip));
     drop(log);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     let later = append(&mut log, "third");
     drop(log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&later));
     assert_eq!(selection(&store, &id).1, 2);
 }
 
 /// A creation the store refuses writes nothing and leaves the draft as it
-/// was, for a session and for a branch. The same action then creates it
+/// was, for a session and for a thread. The same action then creates it
 /// with every entry that waited.
 #[tokio::test]
 async fn a_refused_creation_leaves_the_draft_as_it_was() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let shown = |log: &SessionLog| -> Vec<String> {
+    let shown = |log: &ThreadLog| -> Vec<String> {
         let all = log.all();
         let entries = all.entries_in_order().into_iter();
         entries.map(|entry| entry.id.clone()).collect()
     };
     // Each first action a draft can get, refused: an input and work.
-    let refused = |log: &mut SessionLog| {
+    let refused = |log: &mut ThreadLog| {
         let before = (shown(log), log.head().cloned(), log.last_seq());
         store.refuse_sqlite_entry_writes(true);
         let content = [aj_models::types::UserContent::text("refused")];
@@ -2478,24 +2464,24 @@ async fn a_refused_creation_leaves_the_draft_as_it_was() {
     let before = (shown(&log), log.head().cloned(), log.last_seq());
     store.refuse_sqlite_entry_writes(true);
     assert!(
-        log.fork_branch(&first, vec![setting.clone()], Some(input.clone()))
+        log.fork(&first, vec![setting.clone()], Some(input.clone()))
             .is_err()
     );
     store.refuse_sqlite_entry_writes(false);
     assert_eq!((shown(&log), log.head().cloned(), log.last_seq()), before);
     assert!(log.write_failure().is_none());
     assert_eq!(threads(&store, &id).len(), 1);
-    let branch_id = log.fork_branch(&first, vec![setting], Some(input)).unwrap();
-    let branch = SessionLog::resume_branch(&store, &id, branch_id).unwrap();
+    let branch_id = log.fork(&first, vec![setting], Some(input)).unwrap();
+    let branch = ThreadLog::open_thread(&store, &id, branch_id).unwrap();
     let setting = branch.head().cloned().unwrap();
     assert_eq!(
         threads(&store, &id)[1],
         ("main".to_owned(), Some((0, 4)), vec![setting])
     );
     drop(log);
-    let (main, _) = journaled(SessionLog::resume(&store, &id).unwrap());
+    let (main, _) = journaled(ThreadLog::resume(&store, &id).unwrap());
     assert!(main.waiting(AgentId::Main).is_empty());
-    let (branch, _) = journaled(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
+    let (branch, _) = journaled(ThreadLog::open_thread(&store, &id, branch_id).unwrap());
     assert_eq!(
         branch.waiting(AgentId::Main).input().unwrap().1.text(),
         "accepted"
@@ -2504,13 +2490,13 @@ async fn a_refused_creation_leaves_the_draft_as_it_was() {
 
 /// The first input accepted on a draft creates what it is for and is
 /// saved with it, in one write: a session with the entries that waited,
-/// or a branch. A process that ends before the input's message is appended
-/// leaves the input pending on its owner. Reopening selects original Main.
+/// or a thread. A process that ends before the input's message is appended
+/// leaves the input pending on its owner. Reopening selects original user thread.
 #[tokio::test]
 async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let restored = |log: &SessionLog| input_texts(log, AgentId::Main);
+    let restored = |log: &ThreadLog| input_texts(log, AgentId::Main);
 
     // A session: its prompt, context and label are stored with the input.
     let (mut log, prompt, context_record) = a_prompted_session(&store);
@@ -2525,7 +2511,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     assert_eq!(threads(&store, &id), [("main".to_owned(), None, created)]);
     assert_eq!(restored(&log), ["hello"]);
     drop(log);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(restored(&log), ["hello"]);
     assert_eq!(store.read_tag(&id).unwrap().as_deref(), Some("kept"));
     // The message the input becomes continues the thread and takes
@@ -2535,7 +2521,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     let pending_id: uuid::Uuid = db
         .query_row(
             "SELECT id FROM pending WHERE thread = ?1",
-            [log.current_branch_id().unwrap()],
+            [log.thread_id().unwrap()],
             |row| row.get(0),
         )
         .unwrap();
@@ -2546,13 +2532,13 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     assert_eq!(threads(&store, &id)[0].2.last(), Some(&hello));
     let tip = append(&mut log, "second");
 
-    // A branch: the thread row and the first input commit together.
+    // A thread: the thread row and the first input commit together.
     let before = selection(&store, &id);
     let input = aj_agent::queue::Waiting::Input(
         aj_agent::queue::PendingKind::FollowUp,
         aj_agent::queue::PendingInput::new(vec![UserContent::text("at the fork")]),
     );
-    let fork_id = log.fork_branch(&hello, vec![], Some(input)).unwrap();
+    let fork_id = log.fork(&hello, vec![], Some(input)).unwrap();
     assert_eq!(selection(&store, &id), (before.0 + 1, 2));
     assert_eq!(
         threads(&store, &id)[1],
@@ -2562,7 +2548,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
 
     // Default readers stay on Main. Explicitly opening the empty fork
     // recovers its pending input and appends the first message there.
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert!(restored(&log).is_empty());
     let stored = aj_session::ThreadRead::of_stored(&store, &id)
@@ -2570,7 +2556,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
         .read()
         .unwrap();
     assert_eq!(stored.head(), Some(&tip));
-    let (fork, _) = journaled(SessionLog::resume_branch(&store, &id, fork_id).unwrap());
+    let (fork, _) = journaled(ThreadLog::open_thread(&store, &id, fork_id).unwrap());
     let waiting = fork.waiting(AgentId::Main);
     let saved = waiting.input().unwrap().1;
     assert_eq!(saved.text(), "at the fork");
@@ -2592,8 +2578,8 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
         aj_agent::queue::PendingInput::new(vec![UserContent::text("withdrawn")]),
     );
     let mut log = log;
-    let empty_id = log.fork_branch(&hello, vec![], Some(input)).unwrap();
-    let mut empty = SessionLog::resume_branch(&store, &id, empty_id).unwrap();
+    let empty_id = log.fork(&hello, vec![], Some(input)).unwrap();
+    let mut empty = ThreadLog::open_thread(&store, &id, empty_id).unwrap();
     empty
         .edit_input(AgentId::Main, aj_agent::queue::QueueEdit::Withdraw)
         .unwrap();
@@ -2601,7 +2587,7 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     drop(empty);
     drop(fork);
     drop(log);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert!(restored(&log).is_empty());
     assert_eq!(store.read_entries(&id).unwrap().len(), 5);
@@ -2611,10 +2597,8 @@ async fn the_first_input_creates_its_session_or_fork_and_is_saved_with_it() {
     assert_eq!(threads(&copy, &id), threads(&store, &id));
 
     // Another fork at the same entry is a distinct owner.
-    let again = log
-        .fork_branch(&hello, vec![message("again")], None)
-        .unwrap();
-    let again = SessionLog::resume_branch(&store, &id, again)
+    let again = log.fork(&hello, vec![message("again")], None).unwrap();
+    let again = ThreadLog::open_thread(&store, &id, again)
         .unwrap()
         .head()
         .cloned()
@@ -2639,8 +2623,8 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
     let (original, shared_log) = journaled(log);
     let mut log = shared_log.try_lock().unwrap();
     let id = log.session_id().to_owned();
-    let restored = |log: &SessionLog| input_texts(log, Main);
-    let recorded = |log: &SessionLog| log.restore_tasks(AgentId::Main).unwrap();
+    let restored = |log: &ThreadLog| input_texts(log, Main);
+    let recorded = |log: &ThreadLog| log.restore_tasks(AgentId::Main).unwrap();
     let task = TaskRecord {
         id: 1,
         owner: Main,
@@ -2680,10 +2664,10 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
     assert!(restored(&log).is_empty() && recorded(&log).is_empty());
     let tip = append(&mut log, "first");
     let branch_id = log
-        .fork_branch(&prompt, vec![message("start over")], None)
+        .fork(&prompt, vec![message("start over")], None)
         .unwrap();
     drop(log);
-    let (branch, _) = journaled(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
+    let (branch, _) = journaled(ThreadLog::open_thread(&store, &id, branch_id).unwrap());
     let started = branch.lock().await.head().cloned().unwrap();
     branch
         .edit_input(
@@ -2713,11 +2697,11 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
     drop(branch);
     drop(original);
     drop(shared_log);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert!(restored(&log).is_empty() && recorded(&log).is_empty());
     let (main, _) = journaled(log);
-    let (branch, _) = journaled(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
+    let (branch, _) = journaled(ThreadLog::open_thread(&store, &id, branch_id).unwrap());
     assert_eq!(branch.lock().await.head(), Some(&started));
     assert_eq!(
         branch.waiting(Main).input().unwrap().1.text(),
@@ -2742,7 +2726,7 @@ async fn work_accepted_at_an_earlier_entry_belongs_to_the_branch_that_starts_the
     );
 }
 
-/// Binding another branch does not redirect a recorded task's completion:
+/// Binding another thread does not redirect a recorded task's completion:
 /// its record is removed and its notification waits on the original owner.
 #[test]
 fn a_recorded_task_ends_on_its_thread_while_another_branch_is_bound() {
@@ -2778,9 +2762,9 @@ fn a_recorded_task_ends_on_its_thread_while_another_branch_is_bound() {
     assert_eq!(store.task_records().unwrap().len(), 1);
 
     let fork = log
-        .fork_branch(&prompt, vec![message("other branch")], None)
+        .fork(&prompt, vec![message("other branch")], None)
         .unwrap();
-    let branch = SessionLog::resume_branch(&store, &id, fork).unwrap();
+    let branch = ThreadLog::open_thread(&store, &id, fork).unwrap();
     journal.finish_task(1, Main, &notice).unwrap();
     assert!(store.task_records().unwrap().is_empty());
     assert!(branch.waiting(Main).is_empty());
@@ -2788,13 +2772,13 @@ fn a_recorded_task_ends_on_its_thread_while_another_branch_is_bound() {
     assert_eq!(waiting(&log, Main), waits);
     drop(log);
     drop(journal);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.head(), Some(&tip));
     assert_eq!(waiting(&log, Main), waits);
 }
 
 /// An export is the entries in append order as they were written, also
-/// for a session with a branch from the system prompt, and importing it
+/// for a session with a thread from the system prompt, and importing it
 /// files them under the same threads.
 #[test]
 fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
@@ -2805,10 +2789,8 @@ fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
     );
     let (mut log, prompt, _) = a_prompted_session(&live);
     tool_turn(&mut log, 0);
-    let fork = log
-        .fork_branch(&prompt, vec![message("prompt 1")], None)
-        .unwrap();
-    let mut branch = SessionLog::resume_branch(&live, log.session_id(), fork).unwrap();
+    let fork = log.fork(&prompt, vec![message("prompt 1")], None).unwrap();
+    let mut branch = ThreadLog::open_thread(&live, log.session_id(), fork).unwrap();
     for wire in [call("call-1"), result("call-1", "output 1")] {
         branch
             .append(
@@ -2844,10 +2826,10 @@ fn a_session_with_a_branch_from_the_prompt_exports_what_was_appended() {
     assert_eq!(filed.len(), 2);
     assert_eq!(filed[1].1, Some((0, 1)));
     assert_eq!(threads(&copy, &id), filed);
-    let log = SessionLog::resume(&copy, &id).unwrap();
+    let log = ThreadLog::resume(&copy, &id).unwrap();
     let head = log.head().unwrap().clone();
     assert_eq!(context(&log, &head), turn_lines(0));
-    let writer = SessionLog::resume_branch(&copy, &id, fork).unwrap();
+    let writer = ThreadLog::open_thread(&copy, &id, fork).unwrap();
     assert_eq!(context(&writer, filed[1].2.last().unwrap()), turn_lines(1));
 }
 
@@ -2869,19 +2851,19 @@ fn stored_turns(store: &ProjectSessions, id: &str) -> Vec<String> {
 /// working, the assistant message that ends the turn stores it as idle,
 /// each in the transaction that appends the entry. A log that comes to be
 /// on a thread whose turn it does not run reads a working turn as
-/// interrupted while the branch is unanswered. Interrupted is never stored.
+/// interrupted while the thread is unanswered. Interrupted is never stored.
 #[tokio::test]
 async fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
     use aj_session::TurnState::{Idle, Interrupted, Working};
 
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let reopened = |id: &str| SessionLog::resume(&store, id).unwrap();
+    let reopened = |id: &str| ThreadLog::resume(&store, id).unwrap();
     let answer = || Message::Assistant(AssistantMessage::empty());
 
     // On a draft the main agent has no thread to hold a turn, and a turn
     // that starts there stores nothing until its first entry.
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
     let unheld = log.set_turn(AgentId::Main, Working);
     let unheld = unheld.expect_err("no thread").to_string();
@@ -2918,12 +2900,7 @@ async fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
         assert_eq!(stored_turns(&store, &id), ["working"]);
         // It stays with its thread: an earlier entry ends none, and
         // coming back reads it again.
-        let historical = log
-            .branch_read_at(&answered)
-            .unwrap()
-            .unwrap()
-            .read()
-            .unwrap();
+        let historical = log.history_at(&answered).unwrap().unwrap().read().unwrap();
         assert_eq!(historical.head(), Some(&answered));
         assert_eq!(log.head(), Some(&tip));
         assert_eq!(log.turn(AgentId::Main), Interrupted);
@@ -2950,11 +2927,9 @@ async fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
 
     // An append that is not at the head starts a thread with a turn of
     // its own, and the other's stays.
-    let branch_id = log
-        .fork_branch(&first, vec![message("branch")], None)
-        .unwrap();
+    let branch_id = log.fork(&first, vec![message("branch")], None).unwrap();
     let branch = store
-        .branches(&id)
+        .thread_summaries(&id)
         .unwrap()
         .into_iter()
         .find(|t| t.id == branch_id)
@@ -2967,7 +2942,7 @@ async fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
     assert_eq!(log.head(), Some(&tip_cancelled));
     assert_eq!(log.turn(AgentId::Main), Idle);
     let (main, _) = journaled(log);
-    let (fork, _) = journaled(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
+    let (fork, _) = journaled(ThreadLog::open_thread(&store, &id, branch_id).unwrap());
     assert_eq!(fork.lock().await.head(), Some(&branch));
     assert_eq!(fork.turn(AgentId::Main), Interrupted);
     assert_eq!(main.turn(AgentId::Main), Idle);
@@ -2978,7 +2953,7 @@ async fn a_turn_is_stored_on_its_thread_by_the_entries_of_the_turn() {
 #[tokio::test]
 async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     use aj_agent::events::AgentId::Sub;
-    use aj_agent::store::{SessionStore, TurnEnd};
+    use aj_agent::store::{AgentStore, TurnEnd};
     use aj_session::TurnState::{Idle, Interrupted, Working};
 
     let root = tempfile::tempdir().unwrap();
@@ -2995,7 +2970,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     let answer = || LogEntryKind::Message {
         message: AgentMessage::wire(Message::Assistant(AssistantMessage::empty())),
     };
-    let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+    let (journal, log) = journaled(ThreadLog::create(&store).unwrap());
     let mut log = log.try_lock().unwrap();
     let id = log.session_id().to_owned();
     let prompt = append(&mut log, "prompt");
@@ -3046,7 +3021,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
 
     // A later log is told which runs were left working, and reads one when
     // it picks the run up: interrupted while its task is unanswered.
-    let (journal, log) = journaled(SessionLog::resume(&store, &id).unwrap());
+    let (journal, log) = journaled(ThreadLog::resume(&store, &id).unwrap());
     let mut log = log.try_lock().unwrap();
     let left = log.sub_agents_with_work().unwrap();
     assert_eq!(
@@ -3065,7 +3040,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
     log.append(AgentId::Sub(2), answer()).unwrap();
     drop(log);
     drop(journal);
-    let mut log = SessionLog::resume(&store, &id).unwrap();
+    let mut log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(log.pick_up_turn(2).unwrap(), Idle);
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "idle"]);
     assert!(log.sub_agents_with_work().unwrap().is_empty());
@@ -3076,7 +3051,7 @@ async fn a_sub_agents_turn_is_stored_on_its_own_thread() {
 
     // A log that has not read the run's turn does not know it, so ending
     // the turn is written and not taken for the idle it has in memory.
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "working"]);
     log.set_turn(Sub(2), Idle).unwrap();
     assert_eq!(stored_turns(&store, &id), ["working", "idle", "idle"]);
@@ -3125,15 +3100,15 @@ fn sub_agent_rows(
     rows.collect()
 }
 
-/// Imported history can reuse a child number on different branches. Every
-/// write must use the run owned by the journal's immutable Main thread.
+/// Imported history can reuse a child number on different threads. Every
+/// write must use the run owned by the journal's immutable user thread.
 #[tokio::test]
 async fn a_sub_agents_writes_go_to_its_bound_branch() {
     use aj_agent::events::{
         AgentId::{Main, Sub},
         SubAgentConclusion,
     };
-    use aj_agent::store::SessionStore;
+    use aj_agent::store::AgentStore;
     use aj_session::{Journal, TaskRecord, TurnState};
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
@@ -3146,19 +3121,19 @@ async fn a_sub_agents_writes_go_to_its_bound_branch() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let mut initial = SessionLog::create(&store).unwrap();
+    let mut initial = ThreadLog::create(&store).unwrap();
     let id = initial.session_id().to_owned();
     let fork = append(&mut initial, "prompt");
     let first = append(&mut initial, "the first branch");
-    let first_id = initial.current_branch_id().unwrap();
+    let first_id = initial.thread_id().unwrap();
     initial
         .append_subagent_spawn(1, first, "task", "agent", None, true, &settings, false)
         .unwrap();
     initial.set_turn(Sub(1), TurnState::Idle).unwrap();
     let second_id = initial
-        .fork_branch(&fork, vec![message("the second branch")], None)
+        .fork(&fork, vec![message("the second branch")], None)
         .unwrap();
-    let mut second = SessionLog::resume_branch(&store, &id, second_id).unwrap();
+    let mut second = ThreadLog::open_thread(&store, &id, second_id).unwrap();
     let head = second.head().cloned().unwrap();
     second
         .append_subagent_spawn(1, head, "task", "agent", None, true, &settings, false)
@@ -3252,10 +3227,10 @@ async fn a_sub_agents_writes_go_to_its_bound_branch() {
         round(&first, &store, &id, 2, "first").await,
         [wrote("first", 4), ("idle".to_owned(), vec![], vec![], 5)]
     );
-    let first_view = first.record(|log| log.branch(Sub(1))).await.unwrap();
-    let second_view = second.record(|log| log.branch(Sub(1))).await.unwrap();
+    let first_view = first.record(|log| log.history(Sub(1))).await.unwrap();
+    let second_view = second.record(|log| log.history(Sub(1))).await.unwrap();
     for view in [first_view, second_view] {
-        assert_eq!(view.agent_branch(Sub(1)).unwrap().entries().len(), 5);
+        assert_eq!(view.agent_history(Sub(1)).unwrap().entries().len(), 5);
     }
     assert_eq!(
         sub_agent_rows(&store, &id)
@@ -3281,10 +3256,10 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
     for with_message in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
-        let (journal, log) = journaled(SessionLog::create(&store).unwrap());
+        let (journal, log) = journaled(ThreadLog::create(&store).unwrap());
         let mut log = log.try_lock().unwrap();
         let fork_at = append(&mut log, "delegate here");
-        let original_branch = log.current_branch_id().unwrap();
+        let original_branch = log.thread_id().unwrap();
         let settings = AgentSettings {
             context_window: 0,
             provider: "p".into(),
@@ -3327,12 +3302,12 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
             aj_agent::queue::PendingInput::new(vec![UserContent::text("fork input")]),
         );
         let fork_id = if with_message {
-            log.fork_branch(&fork_at, vec![message("independent fork")], None)
+            log.fork(&fork_at, vec![message("independent fork")], None)
                 .unwrap()
         } else {
-            log.fork_branch(&fork_at, vec![], Some(input)).unwrap()
+            log.fork(&fork_at, vec![], Some(input)).unwrap()
         };
-        let mut branch = SessionLog::resume_branch(&store, log.session_id(), fork_id).unwrap();
+        let mut branch = ThreadLog::open_thread(&store, log.session_id(), fork_id).unwrap();
         branch
             .edit_input(Main, aj_agent::queue::QueueEdit::Withdraw)
             .unwrap();
@@ -3344,9 +3319,9 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
         );
         assert!(
             branch
-                .branch(Sub(1))
+                .history(Sub(1))
                 .unwrap()
-                .agent_branch(Sub(1))
+                .agent_history(Sub(1))
                 .is_some(),
             "history remains readable"
         );
@@ -3357,7 +3332,7 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
             TaskOutcome::Succeeded,
             "original report".into(),
         ));
-        assert_eq!(log.current_branch_id(), Some(original_branch));
+        assert_eq!(log.thread_id(), Some(original_branch));
         log.append_subagent_end(
             1,
             SubAgentConclusion::Completed,
@@ -3378,7 +3353,7 @@ fn a_fork_does_not_inherit_work_or_redirect_its_reports() {
         assert_eq!(log.waiting(Main).iter().next().unwrap().id(), report.id());
         assert_eq!(log.waiting(Sub(1)).iter().count(), 1);
         assert!(log.restore_tasks(Sub(1)).unwrap().is_empty());
-        let branch = SessionLog::resume_branch(&store, log.session_id(), fork_id).unwrap();
+        let branch = ThreadLog::open_thread(&store, log.session_id(), fork_id).unwrap();
         assert_eq!(branch.head(), fork_tip.as_ref());
         assert!(!branch.owns_sub_agent(1));
         assert!(branch.waiting(Main).is_empty());
@@ -3393,7 +3368,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
         SubAgentConclusion,
     };
     use aj_agent::message::{TaskNotificationKind, TaskOutcome};
-    use aj_agent::store::{SessionStore, SubAgentStart};
+    use aj_agent::store::{AgentStore, SubAgentStart};
     use aj_session::{Committed, TurnState};
 
     // Exercise every failing write, as well as a report arriving while the
@@ -3401,7 +3376,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
     for case in ["response", "end", "notice", "success", "history", "fork"] {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
-        let mut initial = SessionLog::create(&store).unwrap();
+        let mut initial = ThreadLog::create(&store).unwrap();
         let fork_at = append(&mut initial, "delegate here");
         let (journal, log) = journaled(initial);
         let settings = aj_agent::events::AgentSettings {
@@ -3433,12 +3408,12 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
             Some(
                 log.lock()
                     .await
-                    .fork_branch(&fork_at, vec![message("other branch")], None)
+                    .fork(&fork_at, vec![message("other branch")], None)
                     .unwrap(),
             )
         } else {
             if case == "history" {
-                let read = log.lock().await.branch_read_at(&fork_at).unwrap().unwrap();
+                let read = log.lock().await.history_at(&fork_at).unwrap().unwrap();
                 assert_eq!(read.read().unwrap().head(), Some(&fork_at));
             }
             None
@@ -3545,7 +3520,7 @@ async fn a_sub_agent_response_commits_its_end_and_notice_together() {
             let log = log.lock().await;
             assert_eq!(log.head(), Some(&original_tip));
             if let Some(other) = other_branch {
-                let branch = SessionLog::resume_branch(&store, log.session_id(), other).unwrap();
+                let branch = ThreadLog::open_thread(&store, log.session_id(), other).unwrap();
                 assert!(branch.waiting(Main).is_empty());
                 assert_eq!(journal.waiting(Main).notifications(), 1);
             }
@@ -3603,13 +3578,11 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
     let target = project(&root.path().join("destination"), "target");
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     let tip = append(&mut log, "root");
-    let branch = log
-        .fork_branch(&tip, vec![message("tip fork")], None)
-        .unwrap();
+    let branch = log.fork(&tip, vec![message("tip fork")], None).unwrap();
     let empty = log
-        .fork_branch(
+        .fork(
             &tip,
             Vec::new(),
             Some(Waiting::Input(
@@ -3632,9 +3605,9 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     let id = log.session_id().to_owned();
     source.write_tag(&id, Some("session")).unwrap();
     source.write_archived(&id, true).unwrap();
-    source.write_branch_tag(&id, branch, Some("tip")).unwrap();
-    source.write_branch_tag(&id, empty, Some("empty")).unwrap();
-    source.write_branch_archived(&id, empty, true).unwrap();
+    source.write_thread_tag(&id, branch, Some("tip")).unwrap();
+    source.write_thread_tag(&id, empty, Some("empty")).unwrap();
+    source.write_thread_archived(&id, empty, true).unwrap();
     assert_eq!(threads(&source, &id).len(), 4);
     assert!(threads(&source, &id)[2].2.is_empty());
     assert!(stored_turns(&source, &id).iter().any(|s| s != "idle"));
@@ -3663,8 +3636,8 @@ fn interchange_preserves_tip_forks_empty_threads_and_annotations_without_work() 
     assert_eq!(target.import_jsonl(&file).unwrap(), id);
     assert_eq!(threads(&source, &id), threads(&target, &id));
     assert_eq!(stored_turns(&target, &id), vec!["idle"; 4]);
-    let before = source.branches(&id).unwrap();
-    let after = target.branches(&id).unwrap();
+    let before = source.thread_summaries(&id).unwrap();
+    let after = target.thread_summaries(&id).unwrap();
     for (a, b) in before.iter().zip(&after) {
         assert_eq!(a.id, b.id);
         assert_eq!((&a.tag, a.archived, &a.head), (&b.tag, b.archived, &b.head));
@@ -3689,26 +3662,26 @@ fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
     let target = project(&root.path().join("destination"), "target");
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     follow_up(&mut log, AgentId::Main, "not history yet");
     let id = log.session_id().to_owned();
     assert!(source.read_entries(&id).unwrap().is_empty());
     assert_eq!(threads(&source, &id).len(), 1);
-    let root_id = source.branches(&id).unwrap()[0].id;
+    let root_id = source.thread_summaries(&id).unwrap()[0].id;
     source
-        .write_branch_tag(&id, root_id, Some("empty root"))
+        .write_thread_tag(&id, root_id, Some("empty root"))
         .unwrap();
-    source.write_branch_archived(&id, root_id, true).unwrap();
+    source.write_thread_archived(&id, root_id, true).unwrap();
     let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
     assert!(aj_session::read_jsonl(&file).unwrap().is_empty());
     target.import_jsonl(&file).unwrap();
     assert_eq!(threads(&target, &id), threads(&source, &id));
-    let restored = SessionLog::resume(&target, &id).unwrap();
+    let restored = ThreadLog::resume(&target, &id).unwrap();
     assert!(waiting(&restored, AgentId::Main).is_empty());
     let migrated = project(&root.path().join("migration"), "migrated");
     std::fs::create_dir_all(migrated.sessions_dir()).unwrap();
     std::fs::copy(&file, migrated.sessions_dir().join(format!("{id}.jsonl"))).unwrap();
-    assert!(SessionLog::resume(&migrated, &id).is_err());
+    assert!(ThreadLog::resume(&migrated, &id).is_err());
     assert_eq!(
         migrated.migrate_jsonl(&id).unwrap(),
         MigrationResult::Imported
@@ -3718,7 +3691,7 @@ fn interchange_keeps_a_pending_only_root_but_not_its_prompt() {
         "explicit empty structure is not an unsaved draft"
     );
     for store in [&target, &migrated] {
-        let branches = store.branches(&id).unwrap();
+        let branches = store.thread_summaries(&id).unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].tag.as_deref(), Some("empty root"));
         assert!(branches[0].archived);
@@ -3730,9 +3703,9 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
     let target = project(&root.path().join("destination"), "target");
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     let tip = append(&mut log, "root");
-    log.fork_branch(&tip, vec![message("fork")], None).unwrap();
+    log.fork(&tip, vec![message("fork")], None).unwrap();
     let id = log.session_id().to_owned();
     let file = source.export_jsonl(&id, &root.path().join("out")).unwrap();
     let original = std::fs::read_to_string(&file).unwrap();
@@ -3796,7 +3769,7 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
             assert!(matches!(error, SessionError::Sqlite(_)), "{error}");
         }
         assert!(!target.in_database(&id).unwrap(), "{case}");
-        assert!(target.branches(&id).unwrap().is_empty(), "{case}");
+        assert!(target.thread_summaries(&id).unwrap().is_empty(), "{case}");
     }
     // The failed imports did not reserve the identity or leave any structure.
     std::fs::write(&file, original).unwrap();
@@ -3832,7 +3805,7 @@ fn truncated_versioned_files_are_not_repaired_as_legacy_drafts() {
     let root = tempfile::tempdir().unwrap();
     let source = project(root.path(), "source");
     let target = project(root.path(), "target");
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     append(&mut log, "first");
     append(&mut log, "second");
     let id = log.session_id().to_owned();
@@ -3923,26 +3896,26 @@ fn bulk_branch_directory_projects_tags_and_owned_open_turns_without_recovery() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "one");
     let other = project(root.path(), "two");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let tip = append(&mut log, "root");
     let id = log.session_id().to_owned();
-    let main = store.branches(&id).unwrap()[0].id;
-    let fork = log.fork_branch(&tip, vec![message("fork")], None).unwrap();
+    let main = store.thread_summaries(&id).unwrap()[0].id;
+    let fork = log.fork(&tip, vec![message("fork")], None).unwrap();
     assert_eq!(
-        store.read_branch_tag(&id, fork).unwrap(),
+        store.read_thread_tag(&id, fork).unwrap(),
         None,
         "fork starts unnamed"
     );
     log.start_run(1, tip, message("child")).unwrap();
-    let mut second = SessionLog::create(&store).unwrap();
+    let mut second = ThreadLog::create(&store).unwrap();
     append(&mut second, "second");
-    append(&mut SessionLog::create(&other).unwrap(), "other project");
-    store.write_branch_tag(&id, main, Some("Main")).unwrap();
-    store.write_branch_tag(&id, fork, Some("Fork")).unwrap();
+    append(&mut ThreadLog::create(&other).unwrap(), "other project");
+    store.write_thread_tag(&id, main, Some("Main")).unwrap();
+    store.write_thread_tag(&id, fork, Some("Fork")).unwrap();
     assert_eq!(store.read_tag(&id).unwrap().as_deref(), Some("Main"));
     store.write_tag(&id, Some("renamed Main")).unwrap();
     assert_eq!(
-        store.read_branch_tag(&id, main).unwrap().as_deref(),
+        store.read_thread_tag(&id, main).unwrap().as_deref(),
         Some("renamed Main")
     );
     let raw = rusqlite::Connection::open(store.sqlite_path()).unwrap();
@@ -3951,7 +3924,7 @@ fn bulk_branch_directory_projects_tags_and_owned_open_turns_without_recovery() {
     raw.execute("UPDATE threads SET turn = 'idle' WHERE kind = 'main'", [])
         .unwrap();
     let before = stored_turns(&store, &id);
-    let directory = store.branch_directory().unwrap();
+    let directory = store.thread_directory_rows().unwrap();
     assert_eq!(directory.len(), 3);
     for session in [&id, &second.session_id().to_owned()] {
         let branches: Vec<_> = directory
@@ -3959,7 +3932,7 @@ fn bulk_branch_directory_projects_tags_and_owned_open_turns_without_recovery() {
             .filter(|(id, _)| id == session)
             .map(|(_, b)| b.clone())
             .collect();
-        assert_eq!(branches, store.branches(session).unwrap());
+        assert_eq!(branches, store.thread_summaries(session).unwrap());
     }
     assert!(
         directory
@@ -3984,7 +3957,7 @@ fn bulk_branch_directory_projects_tags_and_owned_open_turns_without_recovery() {
     );
     raw.execute("UPDATE threads SET turn = 'stopped' WHERE kind = 'sub'", [])
         .unwrap();
-    assert!(!store.branches(&id).unwrap()[0].has_open_turn);
+    assert!(!store.thread_summaries(&id).unwrap()[0].has_open_turn);
 }
 
 #[test]
@@ -3995,17 +3968,15 @@ fn execution_directory_follows_a_thread_but_not_its_export() {
     std::fs::create_dir(&original).unwrap();
     std::fs::create_dir(&destination).unwrap();
     let source = project(root.path(), "p").with_working_directory(original.clone());
-    let mut log = SessionLog::create(&source).unwrap();
+    let mut log = ThreadLog::create(&source).unwrap();
     let id = log.session_id().to_owned();
     let at = append(&mut log, "hello");
-    let main = log.current_branch_id().unwrap();
+    let main = log.thread_id().unwrap();
     drop(log);
     let reopened = source.clone().with_working_directory(destination.clone());
-    let mut log = SessionLog::resume(&reopened, &id).unwrap();
+    let mut log = ThreadLog::resume(&reopened, &id).unwrap();
     assert_eq!(log.working_directory(), original);
-    let fork = log
-        .fork_branch(&at, vec![message("on the fork")], None)
-        .unwrap();
+    let fork = log.fork(&at, vec![message("on the fork")], None).unwrap();
     drop(log);
     for thread in [main, fork] {
         assert_eq!(
@@ -4029,7 +4000,7 @@ fn execution_directory_follows_a_thread_but_not_its_export() {
         );
     }
     std::fs::remove_dir(&original).unwrap();
-    let Err(error) = SessionLog::resume_branch(&reopened, &id, fork) else {
+    let Err(error) = ThreadLog::open_thread(&reopened, &id, fork) else {
         panic!("missing directory silently redirected work")
     };
     assert!(error.to_string().contains("original-checkout"), "{error}");
@@ -4043,10 +4014,10 @@ fn execution_directory_follows_a_thread_but_not_its_export() {
 fn legacy_directory_is_adopted_on_resume_not_on_read() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "project").with_working_directory(root.path().to_owned());
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     let id = log.session_id().to_owned();
     append(&mut log, "hello");
-    let thread = log.current_branch_id().unwrap();
+    let thread = log.thread_id().unwrap();
     drop(log);
     rusqlite::Connection::open(store.sqlite_path())
         .unwrap()
@@ -4057,7 +4028,7 @@ fn legacy_directory_is_adopted_on_resume_not_on_read() {
         .unwrap();
     assert!(store.session_preview(&id, &|| false).unwrap().is_some());
     assert!(store.thread_directory(&id, thread).unwrap().is_none());
-    drop(SessionLog::resume(&store, &id).unwrap());
+    drop(ThreadLog::resume(&store, &id).unwrap());
     assert_eq!(
         store.thread_directory(&id, thread).unwrap().as_deref(),
         Some(root.path())
@@ -4072,18 +4043,16 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
     assert!(local.host_listing().unwrap().is_empty());
     assert!(!local.sqlite_path().exists());
 
-    let mut log = SessionLog::create(&other).unwrap();
+    let mut log = ThreadLog::create(&other).unwrap();
     let at = append(&mut log, "hello");
     let session = log.session_id().to_owned();
-    let main = log.current_branch_id().unwrap();
-    let fork = log
-        .fork_branch(&at, vec![message("sibling")], None)
-        .unwrap();
+    let main = log.thread_id().unwrap();
+    let fork = log.fork(&at, vec![message("sibling")], None).unwrap();
     drop(log);
     other.write_tag(&session, Some("name")).unwrap();
-    other.write_branch_archived(&session, fork, true).unwrap();
+    other.write_thread_archived(&session, fork, true).unwrap();
 
-    let mut here = SessionLog::create(&local).unwrap();
+    let mut here = ThreadLog::create(&local).unwrap();
     append(&mut here, "local");
     let own = here.session_id().to_string();
     drop(here);
@@ -4092,7 +4061,7 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
         Some(own.as_str())
     );
     assert_eq!(local.listing().unwrap().len(), 1);
-    assert_eq!(local.branch_directory().unwrap().len(), 1);
+    assert_eq!(local.thread_directory_rows().unwrap().len(), 1);
     assert!(!local.in_database(&session).unwrap());
     assert!(local.user_threads(&session).unwrap().is_none());
     let rows = local.host_listing().unwrap();
@@ -4103,7 +4072,7 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
         .unwrap();
     assert_eq!(project_id, "b");
     assert_eq!(row.tag.as_deref(), Some("name"));
-    assert_eq!(*threads, other.branches(&session).unwrap());
+    assert_eq!(*threads, other.thread_summaries(&session).unwrap());
     assert_eq!(threads[0].id, main);
     assert_eq!(threads[1].id, fork);
     assert!(threads[1].archived);
@@ -4120,16 +4089,16 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
     let owner = local.owning_project(&session).unwrap().unwrap();
     assert_eq!(owner.project_id(), "b");
     assert_eq!(owner.sessions_dir(), other.sessions_dir());
-    let _lock = SessionLock::try_acquire(&owner, &session, "host")
+    let _lock = WriterLock::try_acquire(&owner, &session, "host")
         .unwrap()
         .unwrap();
     assert!(
-        SessionLock::try_acquire(&other, &session, "rival")
+        WriterLock::try_acquire(&other, &session, "rival")
             .unwrap()
             .is_none()
     );
-    assert!(!SessionLock::is_held(&local, &session).unwrap());
-    let log = SessionLog::resume_branch(&owner, &session, fork).unwrap();
+    assert!(!WriterLock::is_held(&local, &session).unwrap());
+    let log = ThreadLog::open_thread(&owner, &session, fork).unwrap();
     assert_eq!(log.working_directory(), dir.path());
 }
 
@@ -4137,7 +4106,7 @@ fn host_listing_and_exact_resolution_cross_projects_without_changing_local_scope
 fn sibling_resolution_refuses_an_escaping_lock_directory() {
     let dir = tempfile::tempdir().unwrap();
     let local = project(dir.path(), "a");
-    let mut log = SessionLog::create(&local).unwrap();
+    let mut log = ThreadLog::create(&local).unwrap();
     append(&mut log, "hello");
     let session = log.session_id().to_string();
     drop(log);
@@ -4155,12 +4124,12 @@ fn only_the_owning_project_can_adopt_a_legacy_threads_directory() {
     let dir = tempfile::tempdir().unwrap();
     let local = project(dir.path(), "local");
     let other = project(dir.path(), "other").with_working_directory(dir.path().to_owned());
-    let mut log = SessionLog::create(&other).unwrap();
+    let mut log = ThreadLog::create(&other).unwrap();
     let session = log.session_id().to_string();
     let at = append(&mut log, "root");
-    let root = log.current_branch_id().unwrap();
-    let sibling = log.fork_branch(&at, vec![message("fork")], None).unwrap();
-    let sibling_at = SessionLog::resume_branch(&other, &session, sibling)
+    let root = log.thread_id().unwrap();
+    let sibling = log.fork(&at, vec![message("fork")], None).unwrap();
+    let sibling_at = ThreadLog::open_thread(&other, &session, sibling)
         .unwrap()
         .head()
         .unwrap()
@@ -4174,17 +4143,17 @@ fn only_the_owning_project_can_adopt_a_legacy_threads_directory() {
         )
         .unwrap();
     let foreign = local.owning_project(&session).unwrap().unwrap();
-    assert!(SessionLog::resume_branch(&foreign, &session, sibling).is_err());
-    let mut log = SessionLog::resume_branch(&foreign, &session, root).unwrap();
+    assert!(ThreadLog::open_thread(&foreign, &session, sibling).is_err());
+    let mut log = ThreadLog::open_thread(&foreign, &session, root).unwrap();
     assert!(log.thread_working_directory(sibling).is_err());
     assert!(
-        log.fork_branch(&sibling_at, vec![message("must not persist")], None)
+        log.fork(&sibling_at, vec![message("must not persist")], None)
             .is_err()
     );
     assert_eq!(other.user_threads(&session).unwrap().unwrap().len(), 2);
     assert_eq!(other.thread_directory(&session, sibling).unwrap(), None);
     drop(log);
-    drop(SessionLog::resume_branch(&other, &session, sibling).unwrap());
-    let resumed = SessionLog::resume_branch(&foreign, &session, sibling).unwrap();
+    drop(ThreadLog::open_thread(&other, &session, sibling).unwrap());
+    let resumed = ThreadLog::open_thread(&foreign, &session, sibling).unwrap();
     assert_eq!(resumed.working_directory(), dir.path());
 }

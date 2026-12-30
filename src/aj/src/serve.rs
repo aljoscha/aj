@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aj_app::cli::args::Args;
-use aj_app::host::SessionHost;
+use aj_app::host::Host;
 use aj_app::session_setup::{ComposedHost, compose_host};
 use aj_app::settings::ConfigLayers;
 use aj_conf::Config;
@@ -86,7 +86,7 @@ pub(crate) fn build_gate(args: &Args) -> Result<IdentityGate> {
 /// The identity gate's bind check runs here, so an address it will not serve
 /// unauthenticated stops the process before a terminal is taken over rather
 /// than after.
-pub(crate) async fn start_server(args: &Args, host: &SessionHost) -> Result<Option<RemoteServer>> {
+pub(crate) async fn start_server(args: &Args, host: &Host) -> Result<Option<RemoteServer>> {
     let Some(listen) = args.listen.as_deref() else {
         return Ok(None);
     };
@@ -99,7 +99,7 @@ pub(crate) async fn start_server(args: &Args, host: &SessionHost) -> Result<Opti
 }
 
 /// Compose the local host for a command without a terminal UI.
-pub(crate) fn local_host(args: &Args) -> Result<SessionHost> {
+pub(crate) fn local_host(args: &Args) -> Result<Host> {
     let (user_config, user_diagnostics) = Config::load();
     let (project_layer, project_diagnostics) = Config::load_project();
     for diagnostic in user_diagnostics.iter().chain(project_diagnostics.iter()) {
@@ -156,7 +156,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
 ///
 /// Shared by headless and interactive local mode so attached clients cannot
 /// make either frontend spend the server grace before host fanout closes.
-pub(crate) async fn shutdown_server(server: RemoteServer, host: &SessionHost) {
+pub(crate) async fn shutdown_server(server: RemoteServer, host: &Host) {
     server.stop_accepting();
     host.shutdown().await;
     server.shutdown().await;

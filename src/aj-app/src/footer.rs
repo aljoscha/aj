@@ -176,7 +176,7 @@ pub struct AgentFooters {
 }
 
 impl AgentFooters {
-    /// Build a store seeded with the Main agent's settings and
+    /// Build a store seeded with the main agent's settings and
     /// context window. Main's `last_round_context_tokens` starts as
     /// `None` so the footer initially renders `?/<window>` until
     /// the first assistant response lands.

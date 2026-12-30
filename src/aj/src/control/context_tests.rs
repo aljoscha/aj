@@ -4,7 +4,7 @@ use crate::remote::tests::{HostHandles, addr, bounded, host_setup, scripted, sna
 use crate::remote::{IdentityGate, RemoteServer};
 use aj_agent::events::{AgentEvent, AgentId, AgentSettings};
 use aj_app::chat::ChatState;
-use aj_app::client::SessionClient;
+use aj_app::client::ThreadClient;
 use aj_app::footer::{UsageSeverity, context_usage_display};
 use aj_app::host::CommandOutcome;
 use aj_app::test_support::{finalized_text_message_with_usage, scripted_model_info};
@@ -25,7 +25,7 @@ fn task_directory() -> &'static tempfile::TempDir {
 }
 
 struct Fixture {
-    host: SessionHost,
+    host: Host,
     server: RemoteServer,
     gateway: Gateway,
     gateway_server: GatewayServer,
@@ -74,7 +74,7 @@ impl Fixture {
         assert!(!setup.catalog.iter().any(|m| m.id == "scripted"));
         assert_ne!(scripted_model_info().context_window, HOST_WINDOW);
         setup.catalog = Arc::new(vec![changed_model.clone()]);
-        let host = SessionHost::new(setup).unwrap();
+        let host = Host::new(setup).unwrap();
         let session = host.create().await.unwrap();
         let server = RemoteServer::bind_with(
             host.clone(),
@@ -142,7 +142,7 @@ impl Fixture {
 
 struct Client {
     stream: Stream,
-    fold: SessionClient,
+    fold: ThreadClient,
     chat: ChatState,
 }
 
@@ -150,11 +150,11 @@ impl Client {
     async fn attach(control: &Control, session: &str, seed_window: u64) -> Self {
         let thread = control.open_target(session, None).await.unwrap();
         let fold = match thread {
-            Some(thread) => SessionClient::for_thread(aj_wire::ThreadAddress {
+            Some(thread) => ThreadClient::for_thread(aj_wire::ThreadAddress {
                 session: session.into(),
                 thread,
             }),
-            None => SessionClient::new(session.into()),
+            None => ThreadClient::new(session.into()),
         };
         let stream = control
             .attach_all(&[AttachRequest {

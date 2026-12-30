@@ -6,7 +6,7 @@
 //! - A row per session the peer reports, from the `list` frames. This is all
 //!   a client knows about a session it has never opened, and it is where the
 //!   unseen-output glyph comes from.
-//! - A [`SessionClient`] plus a transcript per session in the working set.
+//! - A [`ThreadClient`] plus a transcript per session in the working set.
 //!   Live frames keep arriving for these while they sit in the background,
 //!   which is what makes switching to one a view swap rather than a rebuild.
 //!
@@ -40,7 +40,7 @@ use aj_agent::events::{AgentEvent, AgentId};
 use aj_wire::{DirectoryHost, Frame, SessionSummary, ThreadAddress, ThreadSummary};
 
 use crate::chat::{ChatState, Redraw};
-use crate::client::{Refusal, SessionClient};
+use crate::client::{Refusal, ThreadClient};
 use crate::host::AttachRequest;
 
 /// What a refused session costs the user, folded once when the refusal lands.
@@ -108,7 +108,7 @@ impl ViewKey {
 /// One session the client folds frames for.
 struct Attached {
     session: String,
-    client: SessionClient,
+    client: ThreadClient,
     /// The session-bound model, shared with its view regardless of focus.
     chat: Rc<RefCell<ChatState>>,
     /// The position the stream has carried this session to: that of the
@@ -117,7 +117,7 @@ struct Attached {
     /// This is what the user has had on screen while the session was focused,
     /// which is the position [`SessionDirectory::mark_viewed`] records.
     ///
-    /// NOTE: deliberately not [`SessionClient::cursor`], which is what a
+    /// NOTE: deliberately not [`ThreadClient::cursor`], which is what a
     /// client offers a host and is let go with the entries it holds (a
     /// reset, a refused attach). What the user has seen stays seen.
     delivered: Option<u64>,
@@ -185,7 +185,7 @@ impl SessionDirectory {
     pub fn new(session: String, chat: Rc<RefCell<ChatState>>) -> Self {
         Self {
             attached: vec![Attached {
-                client: SessionClient::new(session.clone()),
+                client: ThreadClient::new(session.clone()),
                 session,
                 chat,
                 delivered: None,
@@ -200,7 +200,7 @@ impl SessionDirectory {
     /// Start with only the explicitly addressed thread attached.
     pub fn for_thread(address: ThreadAddress, chat: Rc<RefCell<ChatState>>) -> Self {
         let mut directory = Self::new(address.session.clone(), chat);
-        directory.attached[0].client = SessionClient::for_thread(address);
+        directory.attached[0].client = ThreadClient::for_thread(address);
         directory
     }
 
@@ -213,7 +213,7 @@ impl SessionDirectory {
         self.focused_entry().client.address()
     }
 
-    pub fn thread_client(&self, address: &ThreadAddress) -> Option<&SessionClient> {
+    pub fn thread_client(&self, address: &ThreadAddress) -> Option<&ThreadClient> {
         self.attached
             .iter()
             .find(|entry| entry.key() == ViewKey::stored(address))
@@ -275,17 +275,17 @@ impl SessionDirectory {
 
     /// The focused session's fold, and the owner of its agent lifecycle,
     /// cursor, and settings view.
-    pub fn client(&self) -> &SessionClient {
+    pub fn client(&self) -> &ThreadClient {
         &self.focused_entry().client
     }
 
     /// The focused session's fold, mutably.
-    pub fn client_mut(&mut self) -> &mut SessionClient {
+    pub fn client_mut(&mut self) -> &mut ThreadClient {
         &mut self.attached[0].client
     }
 
     /// One session's fold, `None` for a session outside the working set.
-    pub fn client_for(&self, session: &str) -> Option<&SessionClient> {
+    pub fn client_for(&self, session: &str) -> Option<&ThreadClient> {
         self.attached
             .iter()
             .find(|attached| attached.session == session)
@@ -294,7 +294,7 @@ impl SessionDirectory {
 
     /// Put a fetched page of earlier history in front of `session`'s
     /// transcript. Returns whether it was applied (see
-    /// [`SessionClient::apply_history`]).
+    /// [`ThreadClient::apply_history`]).
     pub fn apply_history(&mut self, session: &str, page: aj_wire::HistoryPage) -> bool {
         self.attached
             .iter_mut()
@@ -571,11 +571,11 @@ impl SessionDirectory {
             }
             None => {
                 let client = match target.thread {
-                    Some(thread) => SessionClient::for_thread(ThreadAddress {
+                    Some(thread) => ThreadClient::for_thread(ThreadAddress {
                         session: target.session.clone(),
                         thread,
                     }),
-                    None => SessionClient::new(target.session.clone()),
+                    None => ThreadClient::new(target.session.clone()),
                 };
                 self.attached.insert(
                     0,
@@ -846,7 +846,7 @@ impl SessionDirectory {
 
     /// Record that a stream was opened over [`Self::attach_requests`], which
     /// discharges every re-attach that stream asked for
-    /// ([`SessionClient::attach_requested`]).
+    /// ([`ThreadClient::attach_requested`]).
     ///
     /// Covers exactly the set the requests named, in one call, so a caller
     /// cannot discharge a session it did not ask for.
@@ -900,7 +900,7 @@ impl SessionDirectory {
     }
 }
 
-/// Main history and directly owned children share the branch's attention
+/// Main history and directly owned children share the thread's attention
 /// signal. The envelope supplies ownership even on a fresh backfill.
 fn activity_seq(frame: &Frame) -> Option<u64> {
     let Frame::Entries {
@@ -1135,7 +1135,7 @@ mod tests {
     fn scoped(mut frame: Frame, thread: aj_session::ThreadId) -> Frame {
         frame.set_thread(thread);
         if let Frame::Entries { entries, .. } = &mut frame {
-            // These fixtures contain only this branch's Main entries.
+            // These fixtures contain only this thread's Main entries.
             for info in &mut entries.threads {
                 assert!(info.sub_agent.is_none());
                 info.id = thread;
@@ -2314,7 +2314,7 @@ mod tests {
         assert_eq!(
             directory
                 .client_for(FOCUSED)
-                .and_then(SessionClient::withheld),
+                .and_then(ThreadClient::withheld),
             Some(Refusal::Locked),
         );
         let requests = directory.attach_requests();

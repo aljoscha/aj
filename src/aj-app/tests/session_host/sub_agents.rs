@@ -111,7 +111,7 @@ async fn delegated() -> (Harness, String) {
 
 /// Append a compaction and enough records after it that a reopen's window
 /// starts after everything the log holds now.
-fn later_compacted(log: &mut aj_session::SessionLog) {
+fn later_compacted(log: &mut aj_session::ThreadLog) {
     let later = aj_session::LogEntryKind::Message {
         message: aj_agent::message::AgentMessage::wire(Message::User(
             aj_models::types::UserMessage::text("much later"),
@@ -497,7 +497,7 @@ pub(super) async fn crashed(
     drop(host);
     bounded("the dead host to let go of the session", async {
         loop {
-            let lock = SessionLock::try_acquire(&persistence, session, "a-later-host");
+            let lock = WriterLock::try_acquire(&persistence, session, "a-later-host");
             if lock.expect("try_acquire").is_some() {
                 return;
             }
@@ -596,7 +596,7 @@ async fn background_run() -> (Harness, String, Inference) {
 /// The sub-agents the store says an earlier process left work for, read
 /// while no host holds the session.
 fn left(harness: &Harness, session: &str) -> Vec<aj_session::LeftSubAgent> {
-    let log = aj_session::SessionLog::resume(&harness.persistence, session);
+    let log = aj_session::ThreadLog::resume(&harness.persistence, session);
     let left = log.expect("read the session").sub_agents_with_work();
     left.expect("read what was left")
 }
@@ -1372,7 +1372,7 @@ async fn a_spawning_call_is_answered_for_the_sub_agent_it_spawned() {
     drop(client);
     let (revived, _requests, _store) = crashed(harness, &session).await;
     {
-        let mut log = SessionLog::resume(&revived.persistence, &session).unwrap();
+        let mut log = ThreadLog::resume(&revived.persistence, &session).unwrap();
         let completed = aj_agent::events::SubAgentConclusion::Completed;
         log.append_subagent_end(2, completed, "the second found it", None)
             .expect("store the end of the second run")
@@ -1669,7 +1669,7 @@ async fn an_open_leaves_an_idle_run_without_an_end_record_alone() {
         let (harness, session, _running) = background_run().await;
         harness.host.shutdown().await;
         {
-            let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
+            let mut log = ThreadLog::resume(&harness.persistence, &session).unwrap();
             if let Some(last) = last {
                 let message = aj_agent::message::AgentMessage::wire(Message::Assistant(last));
                 log.append(
@@ -1697,7 +1697,7 @@ async fn a_completed_stop_reason_with_a_tool_call_is_still_interrupted_work() {
     let (harness, session, _running) = background_run().await;
     harness.host.shutdown().await;
     {
-        let mut log = SessionLog::resume(&harness.persistence, &session).unwrap();
+        let mut log = ThreadLog::resume(&harness.persistence, &session).unwrap();
         let mut call = calling(
             "checking",
             "unfinished",
@@ -2018,9 +2018,9 @@ async fn fork_turns_freezes_context_and_reconstructs_it_after_reopen() {
         {
             let mut log = handles.log.lock().await;
             let owned = log
-                .branch(AgentId::Sub(1))
+                .history(AgentId::Sub(1))
                 .unwrap()
-                .agent_branch(AgentId::Sub(1))
+                .agent_history(AgentId::Sub(1))
                 .unwrap();
             assert_eq!(
                 owned.agent_messages().len(),

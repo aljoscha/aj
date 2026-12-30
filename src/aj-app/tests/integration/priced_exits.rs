@@ -12,7 +12,7 @@ use aj_app::session_info::{InfoRow, digest, to_wire};
 use aj_models::anthropic::provider::replay_sse_events;
 use aj_models::registry::{InputModality, ModelCost, ModelInfo};
 use aj_models::types::{AssistantMessage, Message, Usage, UserMessage};
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 use anthropic_sdk::messages::{
     ContentBlock as AContentBlock, ContentBlockDelta as AContentBlockDelta, Message as AMessage,
     MessageType, Role as ARole, ServerSentEvent, Usage as AUsage,
@@ -116,10 +116,10 @@ fn completed_turn() -> Message {
     Message::Assistant(completed_response())
 }
 
-fn log_with(responses: Vec<Message>) -> (TempDir, SessionLog) {
+fn log_with(responses: Vec<Message>) -> (TempDir, ThreadLog) {
     let dir = tempfile::tempdir().expect("scratch dir");
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("system".to_string())
         .expect("system prompt");
     log.append(
@@ -148,7 +148,7 @@ fn log_with(responses: Vec<Message>) -> (TempDir, SessionLog) {
 /// `first_kept_entry_id` is the system prompt, so nothing is dropped.
 /// The cut is not what this fixture is about, and `stats()` reads only
 /// the entry's `usage`.
-fn log_with_compaction(responses: Vec<Message>, usage: Usage) -> (TempDir, SessionLog) {
+fn log_with_compaction(responses: Vec<Message>, usage: Usage) -> (TempDir, ThreadLog) {
     let (dir, mut log) = log_with(responses);
     let first_kept = log.system_prompt_id().cloned().expect("system prompt id");
     log.append_compaction(

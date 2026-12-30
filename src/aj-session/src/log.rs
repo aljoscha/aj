@@ -1,15 +1,9 @@
-//! A session's writer and the reads of its store.
+//! A user thread's writer and the reads of its store.
 //!
-//! Every opened session lives in SQLite. JSONL files must be imported explicitly.
-//!
-//! [`SessionLog`] is the one object a host writes a session through. It
-//! holds no entry of the stored session. It holds what it needs to write:
-//! the session's threads with their fork points and last entries, the
-//! entry the main agent is at, the session's last position, and the
-//! draft the main agent is on, if any. Beside its write connection (see
-//! [`StoreHandle`]) it holds the small state of the threads this host
-//! runs: whether a turn is open and what waits for an agent (see
-//! [`Held`]).
+//! [`ThreadLog`] keeps the selected history's fork points and tips,
+//! not its stored entry payloads. Its writer commits the user thread's
+//! entries and its own sub-agents' entries in one order. [`Held`] tracks
+//! turns and pending work. An unsaved draft keeps its entries in memory.
 //!
 //! # Reads
 //!
@@ -20,12 +14,12 @@
 //!   state at an entry (settings, goal, environment), the whole session,
 //!   for the tree, the totals and an export, or what a client is given at
 //!   an attach and as a page.
-//! - [`SessionLog::find`]: one entry by id.
+//! - [`ThreadLog::find`]: one entry by id.
 //!
 //! A [`ThreadRead`] is planned under the log lock from the threads and
 //! runs on a connection of its own, so a caller runs it off the async
 //! threads. [`ThreadRead::read`] returns a [`LogSnapshot`], which answers
-//! the questions about entries. A branch is read by its threads:
+//! the questions about entries. A thread is read by its threads:
 //! the selected one, then each one it continues from up to the fork
 //! point.
 //!
@@ -33,34 +27,34 @@
 //!
 //! A new session's framing, settings, label and archive marker wait in
 //! [`Draft`] until its first durable action. That action commits them and
-//! creates original Main in one transaction. Draft entries have no stored
+//! creates original user thread in one transaction. Draft entries have no stored
 //! position, and abandoning the session leaves nothing in the database.
 //!
-//! Fork drafts belong to the host, not this writer. [`SessionLog::fork_branch`]
+//! Fork drafts belong to the host, not this writer. [`ThreadLog::fork`]
 //! commits a new owner and its initial entries or pending input together.
 //! Even a fork at a thread's tip creates a distinct owner. A stored thread
 //! can have pending input before it has any entries of its own.
 //!
 //! # Which thread a reopen is on
 //!
-//! Nothing stores which main thread is selected. A reopen lands on the
+//! Nothing stores which user thread is selected. A reopen lands on the
 //! first user thread in creation order, including
 //! when it has no messages yet. Fork activity and pending inputs do not
-//! change that default. Other branches are opened explicitly.
+//! change that default. Other threads are opened explicitly.
 //!
 //! The log names the thread each entry goes to: the one the main agent
 //! is on, a sub-agent's run, or one it creates in the same transaction.
 //! The store assigns the position and the log moves the thread's end
 //! from that answer. An entry's `parent_id` names the entry before it in
 //! its thread. It does not decide where an entry is filed or read. It is
-//! what "branch before this message" resolves the earlier entry by (see
+//! what "fork before this message" resolves the earlier entry by (see
 //! [`Found::parent_id`]), and the JSONL export carries it.
 //!
 //! A write that finds the database busy has changed nothing. It returns an
 //! error [`SessionError::is_busy`] recognizes and leaves the log
 //! writable. Any other failed append fuses the log.
 //!
-//! [`ThreadHistory`] is one agent's entries on a branch in order, as
+//! [`ThreadHistory`] is one agent's entries on a thread in order, as
 //! [`LogSnapshot::linearize`] yields them. It carries the materialized
 //! [`AgentMessage`] entries and a small set of helpers (`messages`,
 //! `settings`, etc.) a host reads an agent's transcript and state from.
@@ -280,7 +274,7 @@ pub(crate) fn validate_recorded_session_env(
     order: &[EntryId],
     entries: &HashMap<EntryId, LogEntry>,
 ) -> Result<(), SessionError> {
-    // Validate every map before importing, including branch edits.
+    // Validate every map before importing, including thread edits.
     for entry in entries.values() {
         if let LogEntryKind::EnvChange { env } = &entry.entry {
             validate_session_env(env)
@@ -367,7 +361,7 @@ impl EntryRef {
 /// Session settings recorded on one linearized path, extracted by
 /// [`ThreadHistory::settings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionSettings {
+pub struct RecordedSettings {
     /// Last (provider, model_id) recorded on this path. Model changes,
     /// assistant messages, and sub-agent spawn snapshots each replace it
     /// in path order.
@@ -400,7 +394,7 @@ pub struct SessionSettings {
     pub verbosity: Option<String>,
 }
 
-impl SessionSettings {
+impl RecordedSettings {
     /// Project only recorded Oracle choices onto the ordinary settings axes.
     pub fn oracle(&self) -> Self {
         Self {
@@ -649,7 +643,7 @@ impl ThreadHistory {
 
     /// The messages the model is sent once a compaction with this
     /// summary, first kept entry and retained user messages is the
-    /// branch's last. `None` when the branch does not hold `first_kept`.
+    /// thread's last. `None` when the thread does not hold `first_kept`.
     pub(crate) fn messages_after_compaction(
         &self,
         summary: &str,
@@ -671,10 +665,10 @@ impl ThreadHistory {
     /// forward scan over [`Self::entries`], keeping the last value
     /// seen per axis. `ModelChange` entries and assistant-role
     /// messages both update the model; a `SubAgentSpawn` snapshot updates the
-    /// inference axes. The complete branch environment is read separately via
+    /// inference axes. The complete thread environment is read separately via
     /// [`LogSnapshot::session_env`], without compaction filtering.
-    pub fn settings(&self) -> SessionSettings {
-        let mut settings = SessionSettings::default();
+    pub fn settings(&self) -> RecordedSettings {
+        let mut settings = RecordedSettings::default();
         for entry in &self.entries {
             settings.apply(&entry.entry);
         }
@@ -683,7 +677,7 @@ impl ThreadHistory {
 }
 
 // Resolve only within the supplied prefix, in original chronology. Invalid
-// references in a damaged checkpoint cannot import another branch, promote a
+// references in a damaged checkpoint cannot import another thread, promote a
 // task notification to a user request, or duplicate a message already in the tail.
 fn retained_user_messages<'a>(entries: &'a [LogEntry], ids: &[EntryId]) -> Vec<&'a AgentMessage> {
     let selected: BTreeSet<_> = ids.iter().collect();
@@ -704,7 +698,7 @@ fn retained_user_messages<'a>(entries: &'a [LogEntry], ids: &[EntryId]) -> Vec<&
 /// One surviving user thread in a whole-session snapshot. The parent
 /// may survive only as shared history, absent from the directory.
 #[derive(Debug, Clone)]
-pub struct SnapshotBranch {
+pub struct ThreadSnapshot {
     pub id: ThreadId,
     pub tag: Option<String>,
     pub archived: bool,
@@ -719,8 +713,8 @@ pub struct SnapshotBranch {
 /// what it was given.
 ///
 /// It holds what its read named and nothing keeps it in step with the
-/// store afterwards. [`SessionLog::whole`] reads one that holds the
-/// whole session, and [`SessionLog::branch_read`] one that holds a branch
+/// store afterwards. [`ThreadLog::whole`] reads one that holds the
+/// whole session, and [`ThreadLog::read_history`] one that holds a thread
 /// from where its model context starts (see [`Window`]).
 ///
 /// Entries are immutable and shared between clones. Cloning copies
@@ -728,7 +722,7 @@ pub struct SnapshotBranch {
 #[derive(Debug, Clone)]
 pub struct LogSnapshot {
     session_id: String,
-    branches: Vec<SnapshotBranch>,
+    summaries: Vec<ThreadSnapshot>,
     /// The entries held, by position ([`EntryRef::seq`]), each with the
     /// thread it is filed under.
     held: BTreeMap<u64, (usize, Arc<LogEntry>)>,
@@ -738,25 +732,25 @@ pub struct LogSnapshot {
     /// entries of a draft follow the stored ones here, in the order their
     /// creation writes them.
     count: u64,
-    /// The entry the branch this snapshot shows ends at: the last entry
+    /// The entry the thread this snapshot shows ends at: the last entry
     /// of the main agent's thread, the entry an empty thread or an empty
     /// draft continues from, or a draft's last main entry. `None` only
-    /// while the session has no main-thread entry. Readers select the
-    /// branch by it.
+    /// while the session has no user thread entry. Readers select the
+    /// thread by it.
     head: Option<EntryId>,
     /// Every thread of the session the read knew of, whether its entries
     /// are held or not.
     threads: crate::threads::Threads,
     window: Window,
-    /// The entry a read of a branch was planned for, with its thread and
+    /// The entry a read of a thread was planned for, with its thread and
     /// position. A read of the state at an entry does not hold the entry.
     anchor: Option<(EntryId, usize, u64)>,
 }
 
 /// What a snapshot that does not hold its whole session holds of its
-/// branch, and what stands in for the rest.
+/// thread, and what stands in for the rest.
 ///
-/// Of the branch that ends at its head it holds
+/// Of the thread that ends at its head it holds
 ///
 /// - every entry from `from` on
 /// - every state entry before `from`: settings, goals, the environment
@@ -766,11 +760,11 @@ pub struct LogSnapshot {
 /// - in a read of the model context, the user's messages that the
 ///   compactions from `from` on kept. The last one's are part of it.
 ///
-/// and the meta entries, which belong to every branch. `from` is the
-/// start of the branch's model context, or of the display tail in a read
+/// and the meta entries, which belong to every thread. `from` is the
+/// start of the thread's model context, or of the display tail in a read
 /// for a client.
 ///
-/// A client that shows the branch starts at `from` in the state one that
+/// A client that shows the thread starts at `from` in the state one that
 /// showed the whole session would be in there. `usage` carries what the
 /// completed responses of the main agent before `from` reported, held or
 /// not, so a client does not count the one it meets there again.
@@ -795,7 +789,7 @@ impl Default for Window {
     }
 }
 
-/// What to read from the store of the branch ending at `head`.
+/// What to read from the store of the thread ending at `head`.
 #[derive(Clone)]
 struct HistoryPlan {
     session_id: String,
@@ -806,7 +800,7 @@ struct HistoryPlan {
     count: u64,
 }
 
-/// How much of a branch a read returns.
+/// How much of a thread a read returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     /// A client's window: the display tail, with what the sub-agent runs
@@ -821,9 +815,9 @@ enum Scope {
     /// What settings, the goal and the environment at the head are read
     /// from: the state entries and the main agent's last response.
     State,
-    /// The runs of one sub-agent on the branch, whole.
+    /// The runs of one sub-agent on the thread, whole.
     Runs { agent: usize, users: bool },
-    /// The whole session: every branch and every run.
+    /// The whole session: every thread and every run.
     Whole,
 }
 
@@ -833,8 +827,8 @@ type DraftRead = Vec<Arc<LogEntry>>;
 /// A pending read of a session. Its scope says of what: what an agent's
 /// transcript is built from, the state at an entry, the whole session,
 /// or what a client is given at an attach and as a page (see
-/// [`SessionLog::branch_read`], [`SessionLog::whole`] and
-/// [`SessionLog::client_read`]). Planned under the log lock, it reads
+/// [`ThreadLog::read_history`], [`ThreadLog::whole`] and
+/// [`ThreadLog::client_read`]). Planned under the log lock, it reads
 /// what the session held then, whatever is committed while it runs.
 pub struct ThreadRead {
     timeline: crate::sqlite::Timeline,
@@ -842,7 +836,7 @@ pub struct ThreadRead {
     project_id: String,
     session_id: String,
     /// `None` for a session the store does not hold, and while a stored
-    /// one has no branch to select.
+    /// one has no thread to select.
     plan: Option<HistoryPlan>,
     /// Whether the store holds the session.
     stored: bool,
@@ -851,12 +845,12 @@ pub struct ThreadRead {
     scope: Scope,
     /// The head of the snapshot the read returns.
     head: Option<EntryId>,
-    /// The draft the main agent is on, when the read is of its branch.
+    /// The draft the main agent is on, when the read is of its thread.
     draft: Option<DraftRead>,
 }
 
 /// What [`HistoryPlan::read`] returned.
-struct LoadedBranch {
+struct LoadedHistory {
     plan: HistoryPlan,
     window: Window,
     /// The entries read, each with its position and thread.
@@ -869,14 +863,14 @@ struct LoadedBranch {
 impl ThreadRead {
     /// Keep the read to what settings, the goal and the environment at
     /// the entry are read from. The snapshot then answers
-    /// [`ThreadHistory::settings`] of the branch, [`LogSnapshot::goal_at`]
+    /// [`ThreadHistory::settings`] of the thread, [`LogSnapshot::goal_at`]
     /// and [`LogSnapshot::session_env`], and holds no transcript.
     pub fn state_only(mut self) -> Self {
         self.scope = Scope::State;
         self
     }
 
-    /// Also read every message the user sent on the branch, for a caller
+    /// Also read every message the user sent on the thread, for a caller
     /// that plans a compaction.
     pub fn with_user_messages(mut self) -> Self {
         match &mut self.scope {
@@ -916,7 +910,7 @@ impl ThreadRead {
             (Some(store), Some(plan)) if self.scope != Scope::Whole => {
                 LogSnapshot::loaded(plan.read(store, self.scope)?)
             }
-            // Without a branch to select there is no long thread either,
+            // Without a thread to select there is no long thread either,
             // so that session is read whole too.
             (Some(store), plan) => {
                 // Exclude later commits: the draft in this plan may now be stored.
@@ -944,22 +938,22 @@ impl ThreadRead {
 }
 
 impl HistoryPlan {
-    /// Read `scope` of the branch by its threads: the head's up to the
+    /// Read `scope` of the thread by its threads: the head's up to the
     /// head, then each one it continues from up to the fork point. Every
-    /// read is a range of one thread, and nothing of a sibling branch or
+    /// read is a range of one thread, and nothing of a sibling thread or
     /// of a sub-agent run the read does not reach is passed over.
     fn read(
         self,
         store: &crate::sqlite::SqliteStore,
         scope: Scope,
-    ) -> Result<LoadedBranch, SqliteError> {
+    ) -> Result<LoadedHistory, SqliteError> {
         let session = &self.session_id;
         let threads = &self.threads;
         let head = (self.head.1, self.head.2);
         let path = threads.path(Some(head));
         let ancestry = threads.ancestry(Some(head));
         let end = self.count.saturating_add(1);
-        let loaded = |plan: Self, entries, window, sub_usage| LoadedBranch {
+        let loaded = |plan: Self, entries, window, sub_usage| LoadedHistory {
             plan,
             window,
             entries,
@@ -1044,7 +1038,7 @@ impl HistoryPlan {
             }
             return Ok(loaded(self, entries, Window::default(), BTreeMap::new()));
         }
-        let mut entries = branch_state(store, threads, &ancestry, self.count)?;
+        let mut entries = history_state(store, threads, &ancestry, self.count)?;
         if scope == Scope::State {
             // The main agent's last response names the model in use.
             let response = last_response(store, threads, &ancestry, head.1.saturating_add(1))?;
@@ -1062,7 +1056,7 @@ impl HistoryPlan {
             let main = AgentId::Main;
             stored_page_start(store, threads, &path, head, main, end, DISPLAY_TAIL)?
         } else {
-            // The model context starts at the first entry the branch's
+            // The model context starts at the first entry the thread's
             // last compaction kept.
             let compaction = entries
                 .values()
@@ -1078,14 +1072,14 @@ impl HistoryPlan {
             if let Some(first_kept) = compaction
                 && let Some(at) = store.locate(session, &first_kept)?
                 && let Some(thread) = threads.thread_of(at.thread)
-                && on_branch(&ancestry, thread, at.seq)
+                && on_path(&ancestry, thread, at.seq)
             {
                 context_start = at.seq;
             }
             context_start
         };
 
-        // The branch from there on, and the sub-agent runs that reach
+        // The thread from there on, and the sub-agent runs that reach
         // past it.
         for (thread, upto) in &ancestry {
             if *upto < from {
@@ -1142,10 +1136,10 @@ impl HistoryPlan {
 }
 
 impl HistoryPlan {
-    /// What the goal at the branch's head has used (see [`GoalUsage`] for
-    /// the rule). Zero when the branch has no goal there.
+    /// What the goal at the thread's head has used (see [`GoalUsage`] for
+    /// the rule). Zero when the thread has no goal there.
     ///
-    /// Read are the branch's state entries, and of each stretch in which
+    /// Read are the thread's state entries, and of each stretch in which
     /// the goal was active: the usage index of its responses, its state
     /// entries, the row types of its entries one row at a time, and the
     /// timestamps of the entries where the agents began and ended a
@@ -1156,7 +1150,7 @@ impl HistoryPlan {
         let head = (self.head.1, self.head.2);
         let path = threads.path(Some(head));
         let ancestry = threads.ancestry(Some(head));
-        let state = branch_state(store, threads, &ancestry, self.count)?;
+        let state = history_state(store, threads, &ancestry, self.count)?;
         let records = state
             .iter()
             .filter_map(|(seq, (_, entry))| match &entry.entry {
@@ -1189,14 +1183,14 @@ impl HistoryPlan {
                 span.after = span.after.max(*record);
                 (span.after < span.upto).then_some(span)
             };
-            let branch = ancestry
+            let history = ancestry
                 .iter()
                 .filter_map(|(thread, tip)| within(*thread, *tip));
             let runs = runs_reaching(threads, &path, record + 1..upto + 1);
             let runs = runs
                 .into_iter()
                 .filter_map(|(index, tip)| within(index, tip));
-            let spans: Vec<_> = branch.chain(runs).collect();
+            let spans: Vec<_> = history.chain(runs).collect();
             for span in &spans {
                 store.usage(*span, true, |_, reported| {
                     used.tokens = used.tokens.saturating_add(tokens_spent(&reported));
@@ -1272,7 +1266,7 @@ fn entries_of(
     }
 }
 
-/// What a client is given at an attach (see [`SessionLog::client_read`]).
+/// What a client is given at an attach (see [`ThreadLog::client_read`]).
 #[derive(Clone, Debug)]
 pub struct ClientBlock {
     /// Present when the block starts afresh, absent when it continues
@@ -1280,7 +1274,7 @@ pub struct ClientBlock {
     pub start: Option<ViewStart>,
     pub entries: Entries,
     /// Position of the session's last entry when the read was planned.
-    /// Every entry of the branch up to it is in the block or below the
+    /// Every entry of the thread up to it is in the block or below the
     /// cursor.
     pub last_seq: u64,
 }
@@ -1290,15 +1284,15 @@ pub struct ClientBlock {
 #[error("an entry names thread {0}, which the reader does not know")]
 pub struct UnknownThread(pub ThreadId);
 
-/// What a client is given of the branch a read was planned for (see
-/// [`SessionLog::client_read`]).
+/// What a client is given of the thread a read was planned for (see
+/// [`ThreadLog::client_read`]).
 impl ThreadRead {
     /// Position of the session's last entry when the read was planned.
     pub fn last_seq(&self) -> u64 {
         self.count
     }
 
-    /// The entries of the branch after position `after`, or the recent
+    /// The entries of the thread after position `after`, or the recent
     /// tail with its start when `after` is `None`. Blocking database I/O
     /// on a connection of its own.
     pub fn block(&self, after: Option<u64>) -> Result<ClientBlock, SessionError> {
@@ -1333,14 +1327,14 @@ impl ThreadRead {
         let (start, entries) = match after {
             Some(after) => (None, plan.read_after(&store, after)?),
             None => {
-                let branch = plan.clone().read(&store, Scope::Window)?;
+                let history = plan.clone().read(&store, Scope::Window)?;
                 let start = ViewStart {
-                    from: branch.window.from,
-                    usage: branch.window.usage,
-                    sub_usage: branch.sub_usage,
-                    shown_from: branch.window.from,
+                    from: history.window.from,
+                    usage: history.window.usage,
+                    sub_usage: history.sub_usage,
+                    shown_from: history.window.from,
                 };
-                (Some(start), branch.entries)
+                (Some(start), history.entries)
             }
         };
         let entries = entries.into_iter();
@@ -1371,7 +1365,7 @@ impl ThreadRead {
 }
 
 impl HistoryPlan {
-    /// The entries a view of the branch shows after position `after`:
+    /// The entries a view of the thread shows after position `after`:
     /// those of its threads, of the sub-agent runs on it and the meta
     /// entries.
     fn read_after(
@@ -1393,7 +1387,7 @@ impl HistoryPlan {
                 entries.insert(seq, (*thread, entry));
             }
             // The meta entries are filed beside the root thread and
-            // belong to the branch wherever it leaves that thread.
+            // belong to the thread wherever it leaves that thread.
             if threads.get(*thread).is_some_and(|t| t.parent.is_none()) {
                 span.after = span.after.max(*upto);
                 span.upto = self.count;
@@ -1420,7 +1414,7 @@ impl HistoryPlan {
     /// The main agent's page comes with what a window that starts at it
     /// needs (see [`Window`]) and what the sub-agent runs that reach into
     /// it show there (see [`runs_in_window`]). A sub-agent's page comes
-    /// with its runs on the branch, whole.
+    /// with its runs on the thread, whole.
     fn read_page(
         &self,
         store: &crate::sqlite::SqliteStore,
@@ -1461,7 +1455,7 @@ impl HistoryPlan {
                 sub_usage = runs_in_window(store, session, threads, &path, range, &mut entries)?;
                 Vec::new()
             }
-            // The agent's runs on the branch.
+            // The agent's runs on the thread.
             _ => {
                 let runs = threads.iter().enumerate();
                 runs.filter(|(_, run)| run.owner == owner)
@@ -1489,14 +1483,14 @@ impl HistoryPlan {
     }
 }
 
-/// The state entries of the branch whose threads are `ancestry`, each with
+/// The state entries of the thread whose threads are `ancestry`, each with
 /// its position and thread: settings, goals, the environment and
 /// compactions are read from them. `count` is the session's last position.
 ///
 /// The meta entries are among them. They are filed beside the root
-/// thread's messages and belong to every branch, wherever it leaves
+/// thread's messages and belong to every thread, wherever it leaves
 /// the root.
-fn branch_state(
+fn history_state(
     store: &crate::sqlite::SqliteStore,
     threads: &crate::threads::Threads,
     ancestry: &[(usize, u64)],
@@ -1520,15 +1514,15 @@ fn branch_state(
     Ok(entries)
 }
 
-/// Whether the entry of `thread` at `seq` is on the branch whose threads
+/// Whether the entry of `thread` at `seq` is on the thread whose threads
 /// are `ancestry`.
-fn on_branch(ancestry: &[(usize, u64)], thread: usize, seq: u64) -> bool {
+fn on_path(ancestry: &[(usize, u64)], thread: usize, seq: u64) -> bool {
     let mut ancestry = ancestry.iter();
     ancestry.any(|(on, upto)| *on == thread && seq <= *upto)
 }
 
 /// Where the user's messages sit that the compactions among `entries`
-/// kept, on the branch whose threads are `ancestry`: position and
+/// kept, on the thread whose threads are `ancestry`: position and
 /// thread. A compaction names them by id, and they may lie far before it.
 /// The last compaction's are part of the model context.
 fn kept_messages<'a>(
@@ -1550,7 +1544,7 @@ fn kept_messages<'a>(
         for id in retained_user_entry_ids {
             if let Some(at) = store.locate(session, id)?
                 && let Some(thread) = threads.thread_of(at.thread)
-                && on_branch(ancestry, thread, at.seq)
+                && on_path(ancestry, thread, at.seq)
             {
                 kept.insert(at.seq, thread);
             }
@@ -1655,7 +1649,7 @@ fn runs_in_window(
 }
 
 /// Where `owner`'s page of history ending before `before` starts on the
-/// branch ending at `head`, whose path is `path` (see
+/// thread ending at `head`, whose path is `path` (see
 /// [`crate::threads::PageStart`]). `1` when nothing earlier can start it.
 ///
 /// The rows the page counts are walked against append order, each
@@ -1707,7 +1701,7 @@ fn stored_page_start(
 }
 
 /// The stretches of the main agent's threads before `from` on the
-/// branch whose threads are `ancestry`, root first, which is append order.
+/// thread whose threads are `ancestry`, root first, which is append order.
 fn spans_before(
     threads: &crate::threads::Threads,
     ancestry: &[(usize, u64)],
@@ -1720,7 +1714,7 @@ fn spans_before(
         .collect()
 }
 
-/// Where the main agent's last response before `from` sits on the branch
+/// Where the main agent's last response before `from` sits on the thread
 /// whose threads are `ancestry`: its position and thread. It names
 /// the model in use there, which the recorded settings follow.
 fn last_response(
@@ -1741,7 +1735,7 @@ fn last_response(
 }
 
 /// What the main agent's completed responses before `from` reported, on
-/// the branch whose threads are `ancestry` (see [`Window`]).
+/// the thread whose threads are `ancestry` (see [`Window`]).
 fn usage_before(
     store: &crate::sqlite::SqliteStore,
     threads: &crate::threads::Threads,
@@ -1775,7 +1769,7 @@ fn read_entries(
 }
 
 /// A sub-agent whose thread holds something an earlier process left
-/// (see [`SessionLog::sub_agents_with_work`]).
+/// (see [`ThreadLog::sub_agents_with_work`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeftSubAgent {
     pub agent_id: usize,
@@ -1784,12 +1778,12 @@ pub struct LeftSubAgent {
     pub working: bool,
 }
 
-/// Where [`SessionLog::find`] found an entry.
+/// Where [`ThreadLog::find`] found an entry.
 pub struct Found {
     /// The entry before it in its thread, as the entry was stored with.
-    /// A host moves the head here to branch before the entry.
+    /// A host moves the head here to fork before the entry.
     pub parent_id: Option<EntryId>,
-    /// Whether this entry can anchor a fork (see [`SessionLog::fork_branch`]).
+    /// Whether this entry can anchor a fork (see [`ThreadLog::fork`]).
     can_be_head: bool,
     /// Whether it is a meta entry.
     meta: bool,
@@ -1807,7 +1801,7 @@ pub struct Found {
 /// So the lock is held across database I/O, and nothing that must answer
 /// at once takes it (see [`Held`]).
 ///
-/// The [`SessionLog`] holds it, and so does the session's
+/// The [`ThreadLog`] holds it, and so does the session's
 /// [`crate::Journal`], for the writes that cannot wait for the log lock.
 pub(crate) struct StoreHandle {
     pub session_id: String,
@@ -1910,9 +1904,9 @@ pub(crate) struct Held {
 pub(crate) type SharedHeld = Arc<std::sync::Mutex<Held>>;
 
 impl Held {
-    /// The stored thread of `agent` on the selected branch: the one
+    /// The stored thread of `agent` on the selected thread: the one
     /// the main agent is on, a sub-agent's run. `None` for the main agent
-    /// on a draft and for a sub-agent the branch shows no run of.
+    /// on a draft and for a sub-agent the thread shows no run of.
     pub(crate) fn thread(&self, agent: AgentId) -> Option<ThreadId> {
         match agent {
             AgentId::Main => self.main,
@@ -1920,7 +1914,7 @@ impl Held {
         }
     }
 
-    /// What waits for `agent` on its thread of the selected branch.
+    /// What waits for `agent` on its thread of the selected thread.
     pub(crate) fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
         let thread = self.thread(agent);
         let held = thread.and_then(|thread| self.waiting.get(&thread));
@@ -2004,7 +1998,7 @@ pub const DISPLAY_TAIL: u64 = 400;
 /// [`SessionError::WriteFailed`] stops the shared writer: no later write or
 /// metadata mutation can proceed. Recovery belongs to a
 /// newly opened object under the session lock.
-pub struct SessionLog {
+pub struct ThreadLog {
     pub(crate) timeline: crate::sqlite::Timeline,
     session_id: String,
     /// The session's stored threads: fork points and last entries. An
@@ -2069,7 +2063,7 @@ impl LogSnapshot {
     fn new(session_id: String) -> Self {
         Self {
             session_id,
-            branches: Vec::new(),
+            summaries: Vec::new(),
             held: BTreeMap::new(),
             positions: HashMap::new(),
             count: 0,
@@ -2120,7 +2114,7 @@ impl LogSnapshot {
         }
         let entry_id = |seq| core.held.get(&seq).map(|(_, entry)| entry.id.clone());
         for (index, thread) in core.threads.iter().enumerate() {
-            if !thread.is_branch() {
+            if !thread.is_user_thread() {
                 continue;
             }
             let (parent_id, fork_entry_id) = match thread.parent {
@@ -2131,7 +2125,7 @@ impl LogSnapshot {
                 None => (None, None),
             };
             let (tag, archived) = &mut annotations[index];
-            core.branches.push(SnapshotBranch {
+            core.summaries.push(ThreadSnapshot {
                 id: thread.id.expect("stored thread"),
                 tag: tag.take(),
                 archived: *archived,
@@ -2145,24 +2139,24 @@ impl LogSnapshot {
         Ok(core)
     }
 
-    /// The stored Main threads in creation order, including archived
+    /// The stored user threads in creation order, including archived
     /// and empty threads. Only populated by whole-session reads.
-    pub fn branches(&self) -> &[SnapshotBranch] {
-        &self.branches
+    pub fn thread_summaries(&self) -> &[ThreadSnapshot] {
+        &self.summaries
     }
 
-    /// What a read of a branch returned, as a snapshot whose head is the
-    /// branch's.
-    fn loaded(branch: LoadedBranch) -> Self {
-        let mut snapshot = Self::new(branch.plan.session_id);
-        snapshot.threads = branch.plan.threads;
-        snapshot.count = branch.plan.count;
-        for (seq, (thread, entry)) in branch.entries {
+    /// What a read of a thread returned, as a snapshot whose head is the
+    /// thread's.
+    fn loaded(history: LoadedHistory) -> Self {
+        let mut snapshot = Self::new(history.plan.session_id);
+        snapshot.threads = history.plan.threads;
+        snapshot.count = history.plan.count;
+        for (seq, (thread, entry)) in history.entries {
             snapshot.hold(seq, thread, entry);
         }
-        snapshot.window = branch.window;
-        snapshot.head = Some(branch.plan.head.0.clone());
-        snapshot.anchor = Some(branch.plan.head);
+        snapshot.window = history.window;
+        snapshot.head = Some(history.plan.head.0.clone());
+        snapshot.anchor = Some(history.plan.head);
         snapshot
     }
 
@@ -2189,7 +2183,7 @@ impl LogSnapshot {
     }
 
     /// Put a draft's `entries` after this snapshot's own, as a read of
-    /// the branch the main agent is on returns them. They are filed in
+    /// the thread the main agent is on returns them. They are filed in
     /// the initial thread, in the order session creation writes them.
     /// Positions here order this value, not entries in the store.
     fn follow_with(&mut self, entries: &[Arc<LogEntry>]) {
@@ -2203,7 +2197,7 @@ impl LogSnapshot {
         }
     }
 
-    /// A reader's cache of the branch it is given, holding nothing yet.
+    /// A reader's cache of the thread it is given, holding nothing yet.
     /// A client keeps what a host sends it in one. What stands in for
     /// the entries it is not given is the reader's to keep (see
     /// [`ViewStart`]): this value has no window.
@@ -2289,7 +2283,7 @@ impl LogSnapshot {
         anchor.or_else(|| self.threads.tip(id))
     }
 
-    /// The entries a view of the branch ending at `head` shows (see
+    /// The entries a view of the thread ending at `head` shows (see
     /// [`crate::threads::Threads::path`]).
     pub(crate) fn path(&self, head: Option<&EntryId>) -> crate::threads::Path {
         // An empty fork names the parent's entry as its head. Preserve
@@ -2332,9 +2326,9 @@ impl LogSnapshot {
         thread.id
     }
 
-    /// The held entries a view of the selected branch shows, with their
+    /// The held entries a view of the selected thread shows, with their
     /// position, in append order, from position `from` up to but not
-    /// including `before`: the entries on the branch's path (see
+    /// including `before`: the entries on the thread's path (see
     /// [`crate::threads::Threads::path`]) and every meta entry. A
     /// snapshot without a head shows all it holds.
     pub fn shown(&self, from: u64, before: u64) -> impl Iterator<Item = (u64, &LogEntry)> {
@@ -2359,7 +2353,7 @@ impl LogSnapshot {
         entries.map(|(seq, thread, entry)| (seq, self.execution_owner(thread), entry))
     }
 
-    /// The held entries of the branch ending at `head`, last to first:
+    /// The held entries of the thread ending at `head`, last to first:
     /// those of its thread up to it, then of each thread it continues from
     /// up to the fork point. Sub-agent runs along the way are not part of
     /// it. Empty for a head this snapshot cannot place.
@@ -2367,12 +2361,12 @@ impl LogSnapshot {
     /// In a snapshot that holds its whole session this is the parent
     /// chain. In a partial one it skips what is not held, so it still
     /// reaches the state entries before the window.
-    fn branch(&self, head: &EntryId) -> impl Iterator<Item = &LogEntry> {
-        self.branch_at(self.where_is(head))
+    fn ancestors(&self, head: &EntryId) -> impl Iterator<Item = &LogEntry> {
+        self.history_at_position(self.where_is(head))
     }
 
-    /// [`Self::branch`] for the entry at `at`, held or not.
-    fn branch_at(&self, at: Option<(usize, u64)>) -> impl Iterator<Item = &LogEntry> {
+    /// [`Self::thread`] for the entry at `at`, held or not.
+    fn history_at_position(&self, at: Option<(usize, u64)>) -> impl Iterator<Item = &LogEntry> {
         let ancestry = self.threads.ancestry(at);
         let upto = at.map_or(0, |(_, seq)| seq);
         self.range(1, upto.saturating_add(1))
@@ -2384,9 +2378,9 @@ impl LogSnapshot {
             .map(|(_, _, entry)| entry)
     }
 
-    /// Latest user-branch goal on the ancestry ending at `head`, inclusive.
+    /// Latest user-thread goal on the ancestry ending at `head`, inclusive.
     /// An explicit clear stops inheritance. Meta and sub-agent entries are ignored.
-    /// An unknown head or a branch without a goal yields `None`.
+    /// An unknown head or a thread without a goal yields `None`.
     ///
     /// A snapshot answers for an entry its read covers: the head of a
     /// [`ThreadRead`] and the entries after its window's start.
@@ -2396,8 +2390,8 @@ impl LogSnapshot {
 
     /// [`Self::goal_at`] for the entry at `at`, held or not.
     fn goal_from(&self, at: (usize, u64)) -> Option<GoalRecord> {
-        let mut branch = self.branch_at(Some(at));
-        branch.find_map(|entry| match &entry.entry {
+        let mut history = self.history_at_position(Some(at));
+        history.find_map(|entry| match &entry.entry {
             LogEntryKind::GoalChange { goal } if entry.thread == ThreadKind::Main => {
                 Some(goal.clone())
             }
@@ -2410,30 +2404,30 @@ impl LogSnapshot {
         &self.session_id
     }
 
-    /// The branch ending at `head`, keeping only `agent`'s own entries
+    /// The thread ending at `head`, keeping only `agent`'s own entries
     /// (no meta entry is an agent's), in chronological (root-first) order, wrapped in a
     /// read-only [ThreadHistory] view that can be handed to the model.
     ///
-    /// The branch is found by the session's threads and their fork
-    /// points (see [`Self::branch`]), not by parent links. A head this
+    /// The thread is found by the session's threads and their fork
+    /// points (see [`Self::thread`]), not by parent links. A head this
     /// snapshot cannot place yields an empty view.
     ///
     /// A snapshot that does not hold its whole session yields what it
-    /// holds of the branch. For the head of a [`ThreadRead`] that is the
+    /// holds of the thread. For the head of a [`ThreadRead`] that is the
     /// state entries and the model context.
     pub fn linearize(&self, head: &EntryId, agent: AgentId) -> ThreadHistory {
-        let branch = self.branch(head);
-        let branch = branch.filter(|entry| entry.agent() == Some(agent));
-        let mut out: Vec<LogEntry> = branch.cloned().collect();
+        let history = self.ancestors(head);
+        let history = history.filter(|entry| entry.agent() == Some(agent));
+        let mut out: Vec<LogEntry> = history.cloned().collect();
         out.reverse();
         ThreadHistory::from_entries(self.session_id.clone(), out)
     }
 
     /// The last entry of `agent`'s thread, or `None` if it has none. For
     /// the main agent that is the most recently appended main entry of
-    /// the session, on any branch. This does not select the default branch
+    /// the session, on any thread. This does not select the default thread
     /// when resuming. For a sub-agent it is the last entry of its run on
-    /// the selected branch (see [`crate::threads::Threads::leaf`]).
+    /// the selected thread (see [`crate::threads::Threads::leaf`]).
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
         let first = self.held.get(&1);
         let first_is_main = first.is_none_or(|(_, entry)| entry.thread == ThreadKind::Main);
@@ -2460,11 +2454,11 @@ impl LogSnapshot {
         self.held.len()
     }
 
-    /// One agent's entries on the selected branch, in order: the branch
+    /// One agent's entries on the selected thread, in order: the thread
     /// for the main agent, its run for a sub-agent. `None` where it has
     /// none. Of a [`ThreadRead`]'s snapshot this is what the agent's
     /// transcript is built from.
-    pub fn agent_branch(&self, agent: AgentId) -> Option<ThreadHistory> {
+    pub fn agent_history(&self, agent: AgentId) -> Option<ThreadHistory> {
         let end = match agent {
             AgentId::Main => self.head.clone(),
             AgentId::Sub(_) => self.latest_leaf(agent),
@@ -2473,9 +2467,9 @@ impl LogSnapshot {
     }
 
     /// Model context, including a child's frozen parent prefix. Owned history
-    /// remains available through `agent_branch` for recovery and accounting.
-    pub fn model_branch(&self, agent: AgentId) -> Option<ThreadHistory> {
-        let own = self.agent_branch(agent)?;
+    /// remains available through `agent_history` for recovery and accounting.
+    pub fn model_history(&self, agent: AgentId) -> Option<ThreadHistory> {
+        let own = self.agent_history(agent)?;
         let inherited = own.entries().iter().find(|entry| {
             matches!(
                 entry.entry,
@@ -2506,7 +2500,7 @@ impl LogSnapshot {
         ))
     }
 
-    /// What `agent`'s operations on the selected branch reported as usage,
+    /// What `agent`'s operations on the selected thread reported as usage,
     /// in total: its completed responses and its compactions. A client
     /// sums the same from the entries it is given, so an agent that
     /// starts from this reports the totals a client reads back. A
@@ -2546,14 +2540,14 @@ impl LogSnapshot {
         (self.window.from > 1).then_some(&self.window.usage)
     }
 
-    /// Position this snapshot's window on the selected branch starts at.
+    /// Position this snapshot's window on the selected thread starts at.
     /// `1` for one that holds its whole session.
     pub fn window_start(&self) -> u64 {
         self.window.from
     }
 
-    /// The entry the branch this snapshot shows ends at. `None` only
-    /// while the main thread is empty. See the `head` field for the full
+    /// The entry the thread this snapshot shows ends at. `None` only
+    /// while the user thread is empty. See the `head` field for the full
     /// contract.
     pub fn head(&self) -> Option<&EntryId> {
         self.head.as_ref()
@@ -2565,9 +2559,9 @@ impl LogSnapshot {
         self.count
     }
 
-    /// Whether this snapshot holds an entry `id`, on any thread or branch.
+    /// Whether this snapshot holds an entry `id`, on any thread or thread.
     ///
-    /// [`SessionLog::find`] answers for any entry of the session.
+    /// [`ThreadLog::find`] answers for any entry of the session.
     pub fn contains(&self, id: &EntryId) -> bool {
         self.positions.contains_key(id)
     }
@@ -2575,8 +2569,8 @@ impl LogSnapshot {
     /// The parent of `id`, `None` both when the snapshot does not hold `id` and
     /// when `id` is a root. Pair with [`Self::contains`] to tell those apart.
     ///
-    /// This is what resolves "branch before this message": the head moves to
-    /// the message's parent, so the branch replaces the message rather than
+    /// This is what resolves "fork before this message": the head moves to
+    /// the message's parent, so the thread replaces the message rather than
     /// continuing after it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn parent_of(&self, id: &EntryId) -> Option<&EntryId> {
@@ -2584,7 +2578,7 @@ impl LogSnapshot {
     }
 
     /// Total number of entries in the session (across all threads and
-    /// branches), held or not.
+    /// threads), held or not.
     pub fn len(&self) -> usize {
         usize::try_from(self.count).expect("log length fits usize")
     }
@@ -2611,7 +2605,7 @@ impl LogSnapshot {
     }
 
     /// The id of the persisted system-prompt entry, if any. Used as the
-    /// parent for the first main-thread entry so the parent
+    /// parent for the first user thread entry so the parent
     /// chain remains rooted.
     pub fn system_prompt_id(&self) -> Option<&EntryId> {
         self.system_prompt_entry().map(|e| &e.id)
@@ -2639,13 +2633,13 @@ impl LogSnapshot {
 
     /// [`Self::session_env_at`] for the entry at `at`, held or not.
     fn session_env_from(&self, at: (usize, u64)) -> Option<&BTreeMap<String, String>> {
-        let on_branch = self
-            .branch_at(Some(at))
+        let on_path = self
+            .history_at_position(Some(at))
             .find_map(|entry| match &entry.entry {
                 LogEntryKind::EnvChange { env } if entry.thread == ThreadKind::Main => Some(env),
                 _ => None,
             });
-        on_branch.or_else(|| self.meta_env())
+        on_path.or_else(|| self.meta_env())
     }
 
     /// The legacy creation entry's environment.
@@ -2685,8 +2679,8 @@ fn main_head(
 }
 
 impl ThreadRead {
-    /// [`SessionLog::branch_read`] for the main agent of a stored session
-    /// that no log is open on, planned from the store alone: the branch
+    /// [`ThreadLog::read_history`] for the main agent of a stored session
+    /// that no log is open on, planned from the store alone: the thread
     /// an open would land on, as the store holds it now.
     ///
     /// It opens nothing and writes nothing. It takes no session lock, so
@@ -2703,25 +2697,25 @@ impl ThreadRead {
         Self::of_stored_selected(persistence, session_id, None)
     }
 
-    /// Plan an explicit Main thread without materializing a runtime or
-    /// repairing interrupted work. Named branches with no entries are valid.
-    pub fn of_stored_branch(
+    /// Plan an explicit user thread without materializing a runtime or
+    /// repairing interrupted work. Named threads with no entries are valid.
+    pub fn of_stored_thread(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        branch: ThreadId,
+        thread_id: ThreadId,
     ) -> Result<Self, SessionError> {
-        Self::of_stored_selected(persistence, session_id, Some(branch))
+        Self::of_stored_selected(persistence, session_id, Some(thread_id))
     }
 
     fn of_stored_selected(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
-        branch: Option<ThreadId>,
+        thread_id: Option<ThreadId>,
     ) -> Result<Self, SessionError> {
         let not_stored = || SessionError::NotStored(session_id.to_owned());
         let store = persistence.sqlite_reader()?.ok_or_else(not_stored)?;
         let _snapshot = store.snapshot()?;
-        let id = match branch {
+        let id = match thread_id {
             Some(id) => id,
             None => store
                 .first_user_thread(session_id)?
@@ -2733,7 +2727,7 @@ impl ThreadRead {
         let first = store.entries_at(session_id, &[1])?.pop();
         let first = first.as_ref().map(First::of);
         let selected = threads
-            .branch(id)
+            .user_thread(id)
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown user thread {id}")))?;
         let selected = Some(selected);
         let head = main_head(&threads, first.as_ref(), selected);
@@ -2763,7 +2757,7 @@ impl ThreadRead {
         })
     }
 
-    /// This read of the main agent's branch, widened to the whole
+    /// This read of the main agent's thread, widened to the whole
     /// session: every stored entry, then the entries of the draft the
     /// main agent is on. For the tree, the totals and an export.
     pub fn whole(mut self) -> Self {
@@ -2791,8 +2785,8 @@ impl ThreadRead {
         Ok(crate::SessionStats::over(&whole, database, project, size))
     }
 
-    /// This read of the main agent's branch, as the read that gives a
-    /// client the branch as the store holds it: an attach block or a page
+    /// This read of the main agent's thread, as the read that gives a
+    /// client the thread as the store holds it: an attach block or a page
     /// of history (see [`Self::block`] and [`Self::page`]). A draft's
     /// entries are not stored and are in no such read.
     pub fn for_client(self) -> Self {
@@ -2805,7 +2799,7 @@ impl ThreadRead {
     }
 }
 
-impl SessionLog {
+impl ThreadLog {
     /// Reserve a fresh session id without storing anything. The session is
     /// a draft until its first input (see the [module docs](self)).
     pub fn create(persistence: &crate::persistence::ProjectSessions) -> Result<Self, SessionError> {
@@ -2895,7 +2889,7 @@ impl SessionLog {
 
     /// Materialize a sibling for execution. Never use this for a cold read.
     pub fn thread_working_directory(&self, thread: ThreadId) -> Result<PathBuf, SessionError> {
-        self.branch_index(thread)?;
+        self.user_thread_index(thread)?;
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         Self::restore_directory(
             writer.writable()?,
@@ -2931,7 +2925,7 @@ impl SessionLog {
     }
 
     /// Open one user thread and its history under its writer lock.
-    pub fn resume_branch(
+    pub fn open_thread(
         persistence: &crate::persistence::ProjectSessions,
         session_id: &str,
         thread: ThreadId,
@@ -2981,7 +2975,7 @@ impl SessionLog {
             }
         }
         let selected = threads
-            .branch(id)
+            .user_thread(id)
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown user thread {id}")))?;
         let selected = Some(selected);
         let head = main_head(&threads, first.as_ref(), selected);
@@ -3021,7 +3015,7 @@ impl SessionLog {
         if !recover {
             return Ok(log);
         }
-        let read = log.branch_read(AgentId::Main);
+        let read = log.read_history(AgentId::Main);
         let writer = log.store.lock().expect("SQLite mutex poisoned");
         log.note_runs(&writer);
         if let Some(thread_id) = main {
@@ -3040,7 +3034,7 @@ impl SessionLog {
     /// - The main agent's entry goes to the end of the thread it is on,
     ///   or joins or creates the draft it is on (see below).
     /// - A sub-agent's entry goes to the end of its run on the selected
-    ///   branch. A sub-agent the branch shows no run of is refused (see
+    ///   thread. A sub-agent the thread shows no run of is refused (see
     ///   [`Self::start_run`]).
     /// - The system prompt and the context it was assembled from are the
     ///   session's, not an agent's thread's: they are appended for the
@@ -3098,7 +3092,7 @@ impl SessionLog {
     }
 
     /// Append `entry` as a meta entry, whatever its kind: the environment
-    /// a session from before environments were branch state was created
+    /// a session from before environments were thread state was created
     /// with. No current writer stores one.
     #[cfg(any(test, feature = "test-support"))]
     pub fn append_legacy_meta(&mut self, entry: LogEntryKind) -> Result<EntryRef, SessionError> {
@@ -3108,7 +3102,7 @@ impl SessionLog {
     /// Start a run of sub-agent `agent_id` at the stored entry `at`, with
     /// `entry` as the run's first. The run's thread is created in the
     /// transaction that appends the entry. From then on
-    /// [`Self::append`] continues the run while the selected branch shows
+    /// [`Self::append`] continues the run while the selected thread shows
     /// it.
     pub fn start_run(
         &mut self,
@@ -3349,7 +3343,7 @@ impl SessionLog {
         Ok(self.find(id)?.and_then(|found| found.at))
     }
 
-    /// The selected Main thread's stored tip, by thread and position. `None` before
+    /// The selected user thread's stored tip, by thread and position. `None` before
     /// its first committed entry.
     fn head_at(&self) -> Option<(usize, u64)> {
         self.head.as_ref()?;
@@ -3357,18 +3351,18 @@ impl SessionLog {
         Some((thread, self.threads.get(thread)?.tip))
     }
 
-    /// Runs owned by the selected Main thread, not merely visible in history.
+    /// Runs owned by the selected user thread, not merely visible in history.
     fn runs(&self) -> HashMap<usize, usize> {
         self.threads.owned_runs(self.main_thread())
     }
 
-    /// Whether the selected branch owns this sub-agent's execution. Inherited
+    /// Whether the selected thread owns this sub-agent's execution. Inherited
     /// runs remain readable, but a new fork owns none of its ancestor's work.
     pub fn owns_sub_agent(&self, n: usize) -> bool {
         self.held().thread(AgentId::Sub(n)).is_some()
     }
 
-    /// Hold original Main's owned runs for reads that cannot wait for the
+    /// Hold original user thread's owned runs for reads that cannot wait for the
     /// log (see [`Held::owned_runs`]). Called under the connection lock
     /// when opening the session or committing a new run.
     fn note_runs(&self, writer: &StoreHandle) {
@@ -3377,7 +3371,7 @@ impl SessionLog {
         writer.held().owned_runs = runs.collect();
     }
 
-    /// The last entry of `agent`'s thread on the selected branch: the
+    /// The last visible entry of `agent`: the
     /// head for the main agent, the end of its run for a sub-agent (see
     /// [`Self::latest_leaf`]). The system prompt for a thread without an
     /// entry.
@@ -3489,8 +3483,8 @@ impl SessionLog {
         };
         let mut saved = None;
         if let Some(item) = input {
-            // A child report belongs to the Main thread that spawned it,
-            // not whichever branch the user happens to be viewing now.
+            // A child report belongs to the user thread that spawned it,
+            // not whichever thread the user happens to be viewing now.
             let parent = match entries {
                 Some((_, Target::Thread(run))) if ends_run => {
                     let parent = self
@@ -3649,7 +3643,7 @@ impl SessionLog {
         Ok(taken)
     }
 
-    /// What waits for `agent` on its thread of the selected branch.
+    /// What waits for `agent` on its thread of the selected thread.
     /// Nothing for the main agent on a draft. Reads no database.
     pub fn waiting(&self, agent: AgentId) -> aj_agent::queue::WaitingList {
         self.held().waiting(agent)
@@ -3713,10 +3707,10 @@ impl SessionLog {
     /// tree, the totals and an export. The read takes no lock on the log,
     /// so a caller can run it off the async threads.
     pub fn whole(&self) -> ThreadRead {
-        self.branch_read(AgentId::Main).whole()
+        self.read_history(AgentId::Main).whole()
     }
 
-    /// The plan of a read of the branch ending at the stored entry `id`,
+    /// The plan of a read of the thread ending at the stored entry `id`,
     /// which sits at `at`.
     fn plan(&self, id: &EntryId, at: (usize, u64)) -> HistoryPlan {
         HistoryPlan {
@@ -3727,16 +3721,16 @@ impl SessionLog {
         }
     }
 
-    /// The plan of a read of the branch the main agent is on, as far as
+    /// The plan of a read of the thread the main agent is on, as far as
     /// the store holds it. `None` while there is no stored entry to select
-    /// a branch by.
+    /// a thread by.
     fn head_plan(&self) -> Option<HistoryPlan> {
         let at = self.head_at()?;
         let id = self.head.clone()?;
         Some(self.plan(&id, at))
     }
 
-    /// The read that gives a client the selected branch as the store holds
+    /// The read that gives a client the selected thread as the store holds
     /// it now: an attach block or a page of history (see
     /// [`ThreadRead::block`] and [`ThreadRead::page`]). Planned here, under
     /// the log lock, from the threads' last positions. The read itself
@@ -3744,22 +3738,22 @@ impl SessionLog {
     /// while the session goes on committing. A draft's entries are not
     /// stored and are in no such read.
     pub fn client_read(&self) -> ThreadRead {
-        self.branch_read(AgentId::Main).for_client()
+        self.read_history(AgentId::Main).for_client()
     }
 
-    /// The read of what `agent` continues from on the selected branch:
+    /// The read of what `agent` continues from on the selected thread:
     /// what its transcript, settings, usage and Code Mode values are
-    /// built from (see [`LogSnapshot::agent_branch`]).
+    /// built from (see [`LogSnapshot::agent_history`]).
     ///
-    /// For the main agent that is the branch from where its model
+    /// For the main agent that is the thread from where its model
     /// context starts, with the state entries before it, and then the
     /// entries of the draft it is on. The snapshot also answers for the
     /// goal and the environment at its head. For a sub-agent it is its
-    /// runs on the branch, whole.
+    /// runs on the thread, whole.
     ///
     /// Planned here, under the log lock. The read itself takes no lock on
     /// the log, so a caller can run it off the async threads.
-    pub fn branch_read(&self, agent: AgentId) -> ThreadRead {
+    pub fn read_history(&self, agent: AgentId) -> ThreadRead {
         let (scope, draft) = match agent {
             AgentId::Main => (
                 Scope::Context {
@@ -3790,15 +3784,15 @@ impl SessionLog {
         }
     }
 
-    /// [`Self::branch_read`] for the main agent as it would be at the
+    /// [`Self::read_history`] for the main agent as it would be at the
     /// stored entry `entry`, without moving it there. `None` for an entry
     /// the store does not hold.
-    pub fn branch_read_at(&self, entry: &EntryId) -> Result<Option<ThreadRead>, SessionError> {
+    pub fn history_at(&self, entry: &EntryId) -> Result<Option<ThreadRead>, SessionError> {
         let at = self.where_is(entry)?;
         Ok(at.map(|at| self.read_at(entry, at)))
     }
 
-    /// [`Self::branch_read_at`] for the entry `id` that sits at `at`.
+    /// [`Self::history_at`] for the entry `id` that sits at `at`.
     fn read_at(&self, id: &EntryId, at: (usize, u64)) -> ThreadRead {
         ThreadRead {
             timeline: self.timeline.clone(),
@@ -3830,21 +3824,21 @@ impl SessionLog {
         read.read_on(writer.store.as_ref().filter(|_| writer.stored))
     }
 
-    /// [`Self::branch_read`], run on this log's own connection (see
+    /// [`Self::read_history`], run on this log's own connection (see
     /// [`Self::read`]).
-    pub fn branch(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
-        self.read(self.branch_read(agent))
+    pub fn history(&self, agent: AgentId) -> Result<LogSnapshot, SessionError> {
+        self.read(self.read_history(agent))
     }
 
     /// What settings, the goal and the environment at the head are read
     /// from, read on this log's own connection (see [`Self::read`]). The
-    /// read is of the branch's state entries, which are few.
+    /// read is of the thread's state entries, which are few.
     pub fn state(&self) -> Result<LogSnapshot, SessionError> {
-        self.read(self.branch_read(AgentId::Main).state_only())
+        self.read(self.read_history(AgentId::Main).state_only())
     }
 
-    /// What the goal at the head of the selected branch has used so far,
-    /// summed over what is stored (see [`GoalUsage`]). Zero for a branch
+    /// What the goal at the head of the selected thread has used so far,
+    /// summed over what is stored (see [`GoalUsage`]). Zero for a thread
     /// without a goal and for a session that is not stored. Blocking
     /// database I/O, as [`Self::read`] is.
     pub fn goal_usage(&self) -> Result<GoalUsage, SessionError> {
@@ -3946,7 +3940,7 @@ impl SessionLog {
         })?;
         let at = (thread, located.seq);
         let owner = self.threads.get(at.0).map(|thread| thread.owner);
-        // The system prompt is the only meta entry a branch can start at.
+        // The system prompt is the only meta entry a thread can start at.
         let can_be_head =
             owner == Some(AgentId::Main) && (!located.meta || self.system_prompt_id() == Some(id));
         Ok(Some(Found {
@@ -3982,7 +3976,7 @@ impl SessionLog {
     }
 
     /// The state of `agent`'s turn (see [`crate::turn`]). A sub-agent's
-    /// is that of its run on the selected branch as this process stored
+    /// is that of its run on the selected thread as this process stored
     /// or picked it up, and idle before either. Reads no database.
     pub fn turn(&self, agent: AgentId) -> crate::TurnState {
         self.held().turn_of(agent)
@@ -4034,7 +4028,7 @@ impl SessionLog {
     }
 
     /// `agent`'s task records on its thread of the selected
-    /// branch. None where it has no thread.
+    /// thread. None where it has no thread.
     pub fn restore_tasks(&self, agent: AgentId) -> Result<Vec<crate::TaskRecord>, SessionError> {
         // The held state is let go before the store is locked (see [`Held`]).
         let thread = self.held().thread(agent);
@@ -4044,7 +4038,7 @@ impl SessionLog {
         }
     }
 
-    /// The sub-agents owned by the selected Main thread whose thread
+    /// The sub-agents owned by the selected user thread whose thread
     /// holds something an earlier process left: a task record, saved
     /// pending work, or a turn that is not stored as idle. In ascending order.
     pub fn sub_agents_with_work(&self) -> Result<Vec<LeftSubAgent>, SessionError> {
@@ -4056,8 +4050,8 @@ impl SessionLog {
         let threads = &self.threads;
         let mut found = BTreeMap::new();
         for (thread_id, working) in store.sub_threads_with_work(&self.session_id)? {
-            // A thread of another branch, or one that started after
-            // the threads were read, is not this branch's to pick up.
+            // A thread of another thread, or one that started after
+            // the threads were read, is not this thread's to pick up.
             let Some(index) = threads.thread_of(thread_id) else {
                 continue;
             };
@@ -4084,7 +4078,7 @@ impl SessionLog {
             .map(|m| crate::SessionMetadata::new(m.id, m.updated_at, m.last_seq)))
     }
 
-    /// Set or clear original Main's label, which is expected to have been
+    /// Set or clear original user thread's label, which is expected to have been
     /// through [`crate::tag::normalize_tag`]. The caller holds the session's
     /// writer lock.
     ///
@@ -4107,18 +4101,18 @@ impl SessionLog {
         Ok(())
     }
 
-    /// Name a stored Main thread through this session's writer without
+    /// Name a stored user thread through this session's writer without
     /// binding or recovering it. The caller holds the session writer lock.
-    pub fn set_branch_tag(&mut self, id: ThreadId, tag: Option<&str>) -> Result<(), SessionError> {
+    pub fn set_thread_tag(&mut self, id: ThreadId, tag: Option<&str>) -> Result<(), SessionError> {
         Ok(self
             .writer()
             .writable()?
-            .set_branch_tag(&self.session_id, id, tag)?)
+            .set_thread_tag(&self.session_id, id, tag)?)
     }
 
-    /// Archive a stored Main thread without settling its turn or pending work.
+    /// Archive a stored user thread without settling its turn or pending work.
     /// The caller holds the session writer lock.
-    pub fn set_branch_archived(
+    pub fn set_thread_archived(
         &mut self,
         id: ThreadId,
         archived: bool,
@@ -4126,7 +4120,7 @@ impl SessionLog {
         Ok(self
             .writer()
             .writable()?
-            .set_branch_archived(&self.session_id, id, archived)?)
+            .set_thread_archived(&self.session_id, id, archived)?)
     }
 
     /// Set or clear the session's archive marker. Stored like
@@ -4182,20 +4176,20 @@ impl SessionLog {
             return Ok(stored.0);
         };
         let snapshot = Self::read_with(writer, read)?;
-        let branch = snapshot.agent_branch(agent);
-        let branch = branch
+        let history = snapshot.agent_history(agent);
+        let history = history
             .unwrap_or_else(|| ThreadHistory::from_entries(self.session_id.clone(), Vec::new()));
         // The spawn commits before the child's first prompt. That gap is
         // unfinished work too, not an idle turn with nothing to continue.
         let unfinished_run = matches!(agent, AgentId::Sub(_))
-            && branch.agent_messages().is_empty()
-            && !branch
+            && history.agent_messages().is_empty()
+            && !history
                 .entries()
                 .iter()
                 .any(|entry| matches!(entry.entry, LogEntryKind::SubAgentEnd { .. }));
         if unfinished_run
-            || crate::repair::turn_unanswered(&branch)
-            || !crate::repair::unanswered_tool_calls(&branch).is_empty()
+            || crate::repair::turn_unanswered(&history)
+            || !crate::repair::unanswered_tool_calls(&history).is_empty()
         {
             return Ok(crate::TurnState::Interrupted);
         }
@@ -4206,18 +4200,18 @@ impl SessionLog {
     }
 
     /// Read the turn state an earlier process stored for sub-agent
-    /// `agent_id` on its run of the selected branch, for a caller that
+    /// `agent_id` on its run of the selected thread, for a caller that
     /// picks the run up and is not running the turn. It is read as the
     /// main agent's is when a log comes to be on its thread: a turn
     /// left working reads as interrupted or is stored idle. From then on
-    /// [`Self::turn`] answers with it. Idle where the branch shows no
+    /// [`Self::turn`] answers with it. Idle where the thread shows no
     /// run of that sub-agent.
     pub fn pick_up_turn(&mut self, agent_id: usize) -> Result<crate::TurnState, SessionError> {
         let agent = AgentId::Sub(agent_id);
         if !self.owns_sub_agent(agent_id) {
             return Ok(crate::TurnState::Idle);
         }
-        let read = self.branch_read(agent);
+        let read = self.read_history(agent);
         let writer = self.store.lock().expect("SQLite mutex poisoned");
         let thread = writer.held().thread(agent);
         let (Some(thread_id), Some(store)) = (thread, writer.store.as_ref()) else {
@@ -4243,9 +4237,9 @@ impl SessionLog {
         Ok(Some(found))
     }
 
-    /// Validate a fork point without creating a branch or
+    /// Validate a fork point without creating a thread or
     /// requiring a writable log. Preview and mutation share the same rules
-    /// for which entries can anchor the main thread.
+    /// for which entries can anchor the user thread.
     pub fn validate_head(&self, id: &EntryId) -> Result<(), SessionError> {
         self.validated_head(id).map(|_| ())
     }
@@ -4268,7 +4262,7 @@ impl SessionLog {
         self.writer().write_failure()
     }
 
-    /// Subscribe a branch driver's one-shot failure sender before its first
+    /// Subscribe a thread driver's one-shot failure sender before its first
     /// live event. Every driver is told when the shared writer fails. A
     /// construction-time failure is reported immediately.
     pub fn install_failure_signal(&mut self, signal: PersistenceFailureSender) {
@@ -4315,9 +4309,9 @@ impl SessionLog {
 
     /// The last entry of `agent`'s thread, or `None` if it has none. For
     /// the main agent that is the most recently appended main entry of
-    /// the session, on any branch or on the draft the main agent is on.
+    /// the session, on any thread or on the draft the main agent is on.
     /// For a sub-agent, the last entry of an owned run. An inherited
-    /// transcript can be inspected through [`Self::branch`] but not extended.
+    /// transcript can be inspected through [`Self::thread`] but not extended.
     pub fn latest_leaf(&self, agent: AgentId) -> Option<EntryId> {
         if agent == AgentId::Main {
             let drafted = self.draft.iter().flat_map(|draft| draft.entries.iter());
@@ -4337,7 +4331,7 @@ impl SessionLog {
     }
 
     /// The entry the main agent is at: the one its next entry follows.
-    /// `None` only while the session has no main-thread entry. See the
+    /// `None` only while the session has no user thread entry. See the
     /// `head` field for the full contract.
     pub fn head(&self) -> Option<&EntryId> {
         self.head.as_ref()
@@ -4384,7 +4378,7 @@ impl SessionLog {
     }
 
     /// The id of the system-prompt entry, if the session has one. It is
-    /// written as the parent of the first main-thread entry.
+    /// written as the parent of the first user thread entry.
     pub fn system_prompt_id(&self) -> Option<&EntryId> {
         if self.count == 0 {
             let first = self.draft.as_ref()?.entries.first()?;
@@ -4459,14 +4453,14 @@ impl SessionLog {
             )));
         };
         let child = match agent {
-            AgentId::Sub(_) => Some(self.branch(agent)?),
+            AgentId::Sub(_) => Some(self.history(agent)?),
             AgentId::Main => None,
         };
         let inherited = child
             .as_ref()
-            .and_then(|read| read.agent_branch(agent))
-            .is_some_and(|branch| {
-                branch.entries().iter().any(|entry| {
+            .and_then(|read| read.agent_history(agent))
+            .is_some_and(|history| {
+                history.entries().iter().any(|entry| {
                     matches!(
                         entry.entry,
                         LogEntryKind::SubAgentSpawn {
@@ -4477,8 +4471,8 @@ impl SessionLog {
                 })
             });
         if let Some(read) = &child
-            && !read.model_branch(agent).is_some_and(|branch| {
-                branch
+            && !read.model_history(agent).is_some_and(|history| {
+                history
                     .entries()
                     .iter()
                     .any(|entry| entry.id == first_kept_entry_id)
@@ -4500,14 +4494,14 @@ impl SessionLog {
                 }),
             };
             let ancestry = self.threads.ancestry(end);
-            // Where an entry sits among `agent`'s entries on the branch.
+            // Where an entry sits among `agent`'s entries on the thread.
             // A draft's follow the stored ones.
             let place = |id: &EntryId, found: &Found| match found.at {
                 _ if found.meta => None,
                 Some((thread, seq)) => {
                     let owned = self.threads.get(thread).map(|thread| thread.owner) == Some(agent)
                         || (matches!(agent, AgentId::Sub(_)) && inherited);
-                    (owned && on_branch(&ancestry, thread, seq)).then_some(seq)
+                    (owned && on_path(&ancestry, thread, seq)).then_some(seq)
                 }
                 None if agent == AgentId::Main => {
                     Some(self.count + 1).filter(|_| self.drafted(id).is_some())
@@ -4583,7 +4577,7 @@ impl SessionLog {
         )
     }
 
-    /// Record that sub-agent `agent_id`'s run on the selected branch ended
+    /// Record that sub-agent `agent_id`'s run on the selected thread ended
     /// with `response`, its final response: the response and the end
     /// record it reports through go to the end of the run's thread in one
     /// commit, with `notification` waiting as for
@@ -4617,10 +4611,10 @@ impl SessionLog {
         self.put_chain(agent, None, message, Some(end), notification)
     }
 
-    /// Record how sub-agent `agent_id`'s run on the selected branch ended,
+    /// Record how sub-agent `agent_id`'s run on the selected thread ended,
     /// at the end of its thread, with `notification` waiting for its originating
-    /// Main thread in the same commit, not the selected branch. `None` when
-    /// the branch shows no such run.
+    /// user thread in the same commit, not the selected thread. `None` when
+    /// the thread shows no such run.
     ///
     /// A run has one end record. A second one is refused as
     /// [`SessionError::InvalidAppend`] by the transaction that would have
@@ -4648,7 +4642,7 @@ impl SessionLog {
 /// entry there, for a sub-agent's run or the thread the main agent is on.
 /// An interrupted turn stays so while it is only stored as working:
 /// an open answers its tool calls without running it, and
-/// [`SessionLog::start_turn`] is what takes it up.
+/// [`ThreadLog::start_turn`] is what takes it up.
 fn note_turn(shared: &mut Held, thread: ThreadId, _sub: bool, turn: Option<crate::TurnState>) {
     let Some(turn) = turn else {
         return;
@@ -4669,12 +4663,12 @@ impl Held {
     }
 }
 
-impl SessionLog {
+impl ThreadLog {
     pub(crate) fn runtime_binding(&self) -> Arc<std::sync::OnceLock<ThreadId>> {
         match &self.draft {
             Some(draft) => Arc::clone(&draft.binding),
             None => Arc::new(std::sync::OnceLock::from(
-                self.current_branch_id().expect("a stored branch"),
+                self.thread_id().expect("a stored branch"),
             )),
         }
     }
@@ -4689,28 +4683,28 @@ impl SessionLog {
         self.draft
             .as_ref()
             .map(|d| d.id)
-            .or_else(|| self.current_branch_id())
+            .or_else(|| self.thread_id())
             .expect("draft or stored thread")
     }
 
-    pub fn current_branch_id(&self) -> Option<ThreadId> {
+    pub fn thread_id(&self) -> Option<ThreadId> {
         self.held().main
     }
-    pub fn branch_ids(&self) -> Vec<ThreadId> {
+    pub fn user_thread_ids(&self) -> Vec<ThreadId> {
         self.threads
             .iter()
-            .filter(|thread| thread.is_branch())
+            .filter(|thread| thread.is_user_thread())
             .filter_map(|thread| thread.id)
             .collect()
     }
 
-    fn branch_index(&self, id: ThreadId) -> Result<usize, SessionError> {
+    fn user_thread_index(&self, id: ThreadId) -> Result<usize, SessionError> {
         self.threads
-            .branch(id)
+            .user_thread(id)
             .ok_or_else(|| SessionError::InvalidHead(format!("unknown main branch {id}")))
     }
 
-    pub fn fork_branch(
+    pub fn fork(
         &mut self,
         at: &EntryId,
         entries: Vec<LogEntryKind>,
@@ -4770,7 +4764,7 @@ impl SessionLog {
             prepared.push(entry);
         }
         let source = self
-            .current_branch_id()
+            .thread_id()
             .ok_or_else(|| SessionError::InvalidHead("a fork needs a stored source".into()))?;
         let shared = Arc::clone(&self.store);
         let writer = shared.lock().expect("SQLite mutex poisoned");
@@ -4803,34 +4797,34 @@ impl SessionLog {
 }
 
 /// Writable view lent only while the journal serializes a commit.
-pub struct ThreadLog<'a>(pub(crate) &'a mut SessionLog);
-impl std::ops::Deref for ThreadLog<'_> {
-    type Target = SessionLog;
-    fn deref(&self) -> &SessionLog {
+pub struct LogWriter<'a>(pub(crate) &'a mut ThreadLog);
+impl std::ops::Deref for LogWriter<'_> {
+    type Target = ThreadLog;
+    fn deref(&self) -> &ThreadLog {
         self.0
     }
 }
-impl std::ops::DerefMut for ThreadLog<'_> {
-    fn deref_mut(&mut self) -> &mut SessionLog {
+impl std::ops::DerefMut for LogWriter<'_> {
+    fn deref_mut(&mut self) -> &mut ThreadLog {
         self.0
     }
 }
-impl ThreadLog<'_> {
+impl LogWriter<'_> {
     pub fn id(&self) -> Option<ThreadId> {
-        self.current_branch_id()
+        self.thread_id()
     }
     pub fn set_session_archived(&mut self, archived: bool) -> Result<(), SessionError> {
         self.0.set_archived(archived)
     }
     pub fn set_tag(&mut self, tag: Option<&str>) -> Result<(), SessionError> {
         match self.id() {
-            Some(id) => self.0.set_branch_tag(id, tag),
+            Some(id) => self.0.set_thread_tag(id, tag),
             None => self.0.set_tag(tag),
         }
     }
     pub fn set_archived(&mut self, archived: bool) -> Result<(), SessionError> {
         match self.id() {
-            Some(id) => self.0.set_branch_archived(id, archived),
+            Some(id) => self.0.set_thread_archived(id, archived),
             None => self.0.set_archived(archived),
         }
     }
@@ -4848,14 +4842,14 @@ pub mod test_support {
 
     /// Make every later SQLite commit of this log fail inside its
     /// transaction, which then rolls back, as a full disk would.
-    pub fn fail_sqlite_commits(log: &mut SessionLog) {
+    pub fn fail_sqlite_commits(log: &mut ThreadLog) {
         log.sqlite_commit_fault = true;
     }
 
     /// A second connection that holds the write lock of the database
     /// `log` is stored in, as another process's bulk import does. The
     /// lock is released when the connection commits or drops.
-    pub fn lock_database(log: &SessionLog) -> rusqlite::Connection {
+    pub fn lock_database(log: &ThreadLog) -> rusqlite::Connection {
         let other = rusqlite::Connection::open(log.path()).expect("open the database");
         other
             .execute_batch("BEGIN IMMEDIATE")
@@ -4869,7 +4863,7 @@ pub mod test_support {
     /// file's path.
     pub fn jsonl_session(
         store: &crate::ProjectSessions,
-        build: impl FnOnce(&mut SessionLog),
+        build: impl FnOnce(&mut ThreadLog),
     ) -> (String, PathBuf) {
         // Built in a database of its own. Sharing the sessions directory
         // keeps the ids of two such sessions apart.
@@ -4879,7 +4873,7 @@ pub mod test_support {
             store.sessions_dir().to_owned(),
             "scratch".into(),
         );
-        let mut log = SessionLog::create(&source).expect("create the source log");
+        let mut log = ThreadLog::create(&source).expect("create the source log");
         build(&mut log);
         let lines: String = log
             .all()
@@ -4920,7 +4914,7 @@ mod tests {
             .collect()
     }
 
-    fn say(log: &mut SessionLog, text: &str) -> Result<EntryRef, SessionError> {
+    fn say(log: &mut ThreadLog, text: &str) -> Result<EntryRef, SessionError> {
         log.append(AgentId::Main, message_entry(user_text(text)))
     }
 
@@ -5017,14 +5011,14 @@ mod tests {
     }
 
     /// Whether the store holds `log`'s session yet.
-    fn stored(persistence: &ProjectSessions, log: &SessionLog) -> bool {
+    fn stored(persistence: &ProjectSessions, log: &ThreadLog) -> bool {
         persistence
             .in_database(log.session_id())
             .expect("look up the session")
     }
 
     /// What a write to `log`'s stored session would change.
-    fn fingerprint(log: &SessionLog) -> (DateTime<Utc>, u64) {
+    fn fingerprint(log: &ThreadLog) -> (DateTime<Utc>, u64) {
         let stored = log
             .storage_metadata()
             .expect("read metadata")
@@ -5083,7 +5077,7 @@ mod tests {
 
     /// The threads a read of the whole session files its entries under,
     /// in the order they started.
-    fn held_threads(log: &SessionLog) -> Vec<Run> {
+    fn held_threads(log: &ThreadLog) -> Vec<Run> {
         let all = log.all();
         let threads = all.threads.iter().enumerate();
         let runs = threads.map(|(index, thread)| {
@@ -5095,10 +5089,10 @@ mod tests {
         runs.collect()
     }
 
-    /// Append a session with meta entries, a branch started over at the
-    /// system prompt, a branch from a message and a sub-agent run that goes
+    /// Append a session with meta entries, a thread started over at the
+    /// system prompt, a thread from a message and a sub-agent run that goes
     /// on after it. Returns the threads it must form.
-    fn a_branched_session(persistence: &ProjectSessions, log: &mut SessionLog) -> Vec<Run> {
+    fn a_branched_session(persistence: &ProjectSessions, log: &mut ThreadLog) -> Vec<Run> {
         let root = log.set_system_prompt("prompt".into()).expect("root").id;
         let env = LogEntryKind::EnvChange {
             env: env_map(&[("A", "1")]),
@@ -5128,7 +5122,7 @@ mod tests {
             .id;
         let u2 = say(log, "u2").expect("u2").id;
         let r = log
-            .fork_branch(
+            .fork(
                 &root,
                 vec![LogEntryKind::Message {
                     message: user_text("r1"),
@@ -5136,13 +5130,13 @@ mod tests {
                 None,
             )
             .unwrap();
-        let r1 = SessionLog::resume_branch(persistence, log.session_id(), r)
+        let r1 = ThreadLog::open_thread(persistence, log.session_id(), r)
             .unwrap()
             .head()
             .cloned()
             .unwrap();
         let b = log
-            .fork_branch(
+            .fork(
                 &u1,
                 vec![LogEntryKind::Message {
                     message: user_text("b1"),
@@ -5150,7 +5144,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut fork = SessionLog::resume_branch(persistence, log.session_id(), b).unwrap();
+        let mut fork = ThreadLog::open_thread(persistence, log.session_id(), b).unwrap();
         let b1 = fork.head().cloned().unwrap();
         // The original child keeps writing while the fork is open.
         let s2 = log
@@ -5175,17 +5169,17 @@ mod tests {
     fn threads_round_trip_through_the_store_with_their_parent_pointers() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         let mut expected = a_branched_session(&persistence, &mut log);
         let id = log.session_id().to_owned();
         assert_eq!(held_threads(&log), expected);
         assert_eq!(stored_threads(&persistence, &id), expected);
         let ids = persistence.user_threads(&id).unwrap().unwrap();
         assert_eq!(ids.len(), 3);
-        assert_eq!(log.current_branch_id(), Some(ids[0]));
+        assert_eq!(log.thread_id(), Some(ids[0]));
         drop(log);
-        let mut original = SessionLog::resume(&persistence, &id).unwrap();
-        let mut fork = SessionLog::resume_branch(&persistence, &id, ids[2]).unwrap();
+        let mut original = ThreadLog::resume(&persistence, &id).unwrap();
+        let mut fork = ThreadLog::open_thread(&persistence, &id, ids[2]).unwrap();
         assert_eq!(original.head(), expected[0].2.last());
         assert_eq!(fork.head(), expected[3].2.last());
         expected[3].2.push(say(&mut fork, "b3").unwrap().id);
@@ -5205,7 +5199,7 @@ mod tests {
     fn an_import_files_records_as_appending_them_does() {
         let dir = fresh_sessions_dir();
         let live = ProjectSessions::new(dir.path().join("live"));
-        let mut log = SessionLog::create(&live).expect("create log");
+        let mut log = ThreadLog::create(&live).expect("create log");
         let expected = a_branched_session(&live, &mut log);
         let id = log.session_id().to_owned();
         drop(log);
@@ -5224,12 +5218,12 @@ mod tests {
             std::fs::read(again).expect("read"),
             std::fs::read(exported).expect("read")
         );
-        // The import selects the branch the live session was on.
-        let head = SessionLog::resume(&live, &id)
+        // The import selects the thread the live session was on.
+        let head = ThreadLog::resume(&live, &id)
             .expect("resume")
             .head()
             .cloned();
-        let resumed = SessionLog::resume(&imported, &id).expect("resume");
+        let resumed = ThreadLog::resume(&imported, &id).expect("resume");
         assert_eq!(resumed.head(), head.as_ref());
     }
 
@@ -5240,7 +5234,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("prompt".to_string())
             .expect("set system prompt");
         assert!(!stored(&persistence, &log), "a prompt starts no session");
@@ -5273,7 +5267,7 @@ mod tests {
         // Dropped without any further append, as a crash would leave it.
         drop(log);
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
         let settings: Vec<EntryId> = resumed
             .all()
             .entries_in_order()
@@ -5297,12 +5291,12 @@ mod tests {
     fn resume_requires_explicit_migration_even_for_a_valid_file() {
         let (_dir, persistence, session_id, _) = migration_fixture();
         assert!(matches!(
-            SessionLog::resume(&persistence, &session_id),
+            ThreadLog::resume(&persistence, &session_id),
             Err(SessionError::NotStored(id)) if id == session_id
         ));
         assert!(!persistence.in_database(&session_id).expect("look up"));
         persistence.migrate_jsonl(&session_id).expect("migrate");
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         assert_eq!(resumed.all().entries_in_order().len(), 2);
     }
 
@@ -5325,7 +5319,7 @@ mod tests {
         .expect("rewrite fixture log");
 
         persistence.migrate_jsonl(&session_id).expect("migrate");
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
 
         let resumed_ids: Vec<_> = resumed
             .all()
@@ -5373,7 +5367,7 @@ mod tests {
         std::fs::write(&path, &bytes).expect("remove trailing newline");
 
         persistence.migrate_jsonl(&session_id).expect("migrate");
-        let mut resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let mut resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
         assert_eq!(resumed.all().entries_in_order().len(), 2);
 
         resumed
@@ -5382,7 +5376,7 @@ mod tests {
         drop(resumed);
         assert_eq!(std::fs::read(&path).expect("source bytes"), bytes);
 
-        let again = SessionLog::resume(&persistence, &session_id).expect("later resume");
+        let again = ThreadLog::resume(&persistence, &session_id).expect("later resume");
         assert_eq!(again.all().entries_in_order().len(), 3);
         assert_eq!(again.all().held(), 3);
     }
@@ -5419,7 +5413,7 @@ mod tests {
             persistence
                 .migrate_jsonl(&session_id)
                 .unwrap_or_else(|err| panic!("cut {cut}: {err}"));
-            let log = SessionLog::resume(&persistence, &session_id).expect("resume");
+            let log = ThreadLog::resume(&persistence, &session_id).expect("resume");
             assert_eq!(log.all().entries_in_order().len(), 2, "cut {cut}");
             drop(log);
             assert_eq!(
@@ -5428,7 +5422,7 @@ mod tests {
                 "cut {cut}"
             );
 
-            let again = SessionLog::resume(&persistence, &session_id).expect("later resume");
+            let again = ThreadLog::resume(&persistence, &session_id).expect("later resume");
             assert_eq!(again.all().entries_in_order().len(), 2, "cut {cut}");
         }
     }
@@ -5481,7 +5475,7 @@ mod tests {
         .expect("rewrite fixture log with a duplicated line");
 
         persistence.migrate_jsonl(&session_id).expect("migrate");
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
 
         assert_eq!(
             resumed.all().entries_in_order().len(),
@@ -5550,8 +5544,8 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
-        let logs: Vec<SessionLog> = (0..12)
-            .map(|_| SessionLog::create(&persistence).expect("create log"))
+        let logs: Vec<ThreadLog> = (0..12)
+            .map(|_| ThreadLog::create(&persistence).expect("create log"))
             .collect();
         let ids: std::collections::HashSet<&str> =
             logs.iter().map(|log| log.session_id()).collect();
@@ -5580,10 +5574,10 @@ mod tests {
     fn create_never_reuses_a_claimed_id() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let first = SessionLog::create(&persistence).expect("create log");
+        let first = ThreadLog::create(&persistence).expect("create log");
 
         let claimed = first.session_id().to_string();
-        let minted = SessionLog::mint_session_id(dir.path(), claimed.parse().unwrap())
+        let minted = ThreadLog::mint_session_id(dir.path(), claimed.parse().unwrap())
             .expect("minting near a claimed base succeeds");
         assert_ne!(minted, claimed, "the claimed id is refused");
         assert_eq!(uuid::Uuid::parse_str(&minted).unwrap().get_version_num(), 7);
@@ -5715,7 +5709,7 @@ mod tests {
         // [`the_first_message_stores_the_system_prompt_before_itself`].
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
 
         let id = log
             .set_system_prompt("hello world".to_string())
@@ -5741,7 +5735,7 @@ mod tests {
         // opens the TUI and quits before submitting anything.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
         assert!(
@@ -5760,7 +5754,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
         let session_id = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("the prompt".to_string())
                 .expect("set sp");
 
@@ -5775,7 +5769,7 @@ mod tests {
             log.session_id().to_string()
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         let all = resumed.all();
         let entries = all.entries_in_order();
         assert_eq!(entries.len(), 2);
@@ -5790,7 +5784,7 @@ mod tests {
     fn set_system_prompt_rejects_non_empty_log() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
 
         {
             log.append(AgentId::Main, message_entry(user_text("hi")))
@@ -5807,7 +5801,7 @@ mod tests {
     fn first_user_message_anchors_to_system_prompt_root() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
 
         let sp_id = log
             .set_system_prompt("the prompt".to_string())
@@ -5828,7 +5822,7 @@ mod tests {
     fn latest_leaf_user_skips_system_prompt() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
 
         log.set_system_prompt("p".to_string()).expect("set sp");
 
@@ -5846,7 +5840,7 @@ mod tests {
     fn linearize_user_walks_past_system_prompt() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
         let user_id = log
@@ -5855,7 +5849,7 @@ mod tests {
             .id;
 
         let convo = log.all().linearize(&user_id, AgentId::Main);
-        // SystemPrompt must not appear in a Main-thread linearization;
+        // SystemPrompt must not appear in a user thread linearization;
         // only the user message should be present.
         assert_eq!(convo.entries().len(), 1);
         assert!(matches!(
@@ -5895,7 +5889,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
         let session_id = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("persisted prompt".to_string())
                 .expect("set sp");
             {
@@ -5905,7 +5899,7 @@ mod tests {
             log.session_id().to_string()
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
         assert_eq!(
             resumed.system_prompt().unwrap().as_deref(),
             Some("persisted prompt")
@@ -5916,12 +5910,12 @@ mod tests {
 
     #[test]
     fn subagent_thread_attaches_to_existing_user_chain() {
-        // A subagent's first message attaches to the main-thread parent
+        // A subagent's first message attaches to the user thread parent
         // it was spawned from; subagent linearization only collects
         // subagent entries.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
         let user_id = log
@@ -5943,7 +5937,7 @@ mod tests {
     fn direct_message_append_compacts_storage_and_expands_resume_projections() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("sys".into()).expect("set sp");
 
         let content = "persisted model-facing content\n".repeat(40);
@@ -5988,7 +5982,7 @@ mod tests {
 
         let session_id = log.session_id().to_string();
         drop(log);
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
         let head = resumed.latest_leaf(AgentId::Main).expect("head");
         let branch = resumed.all().linearize(&head, AgentId::Main);
 
@@ -6040,7 +6034,7 @@ mod tests {
 
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("system prompt");
         {
             log.append(AgentId::Main, message_entry(user_text("hi")))
@@ -6056,7 +6050,7 @@ mod tests {
 
         // Resume from disk: the notice deserializes back to the typed
         // kind, not a plain user entry.
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
         let head = resumed.latest_leaf(AgentId::Main).expect("head");
         let branch = resumed.all().linearize(&head, AgentId::Main);
 
@@ -6090,7 +6084,7 @@ mod tests {
         // preserved on disk and rehydrate equivalently on resume.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("sys".into()).expect("set sp");
 
         let mut tr = ToolResultMessage::text("tu-1", "ping", "pong", false);
@@ -6115,7 +6109,7 @@ mod tests {
 
         let session_id = log.session_id().to_string();
         drop(log);
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume log");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume log");
 
         let head = resumed
             .latest_leaf(AgentId::Main)
@@ -6140,7 +6134,7 @@ mod tests {
     fn message_id_is_adopted_as_entry_id_and_survives_resume() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("sys".into()).expect("set sp");
 
         // A live message mints its own id; capture it before the append
@@ -6157,7 +6151,7 @@ mod tests {
 
         let session_id = log.session_id().to_string();
         drop(log);
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
 
         let all = resumed.all();
         let entry = all
@@ -6231,7 +6225,7 @@ mod tests {
             crate::session_created_at(&migrated_id),
             crate::session_created_at(session_id)
         );
-        let resumed = SessionLog::resume(&persistence, &migrated_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &migrated_id).expect("resume");
         let all = resumed.all();
         let entries = all.entries_in_order();
         assert_eq!(entries.len(), 2);
@@ -6256,7 +6250,7 @@ mod tests {
     fn duplicate_message_id_append_errors() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("sys".into()).expect("set sp");
 
         let m1 = user_text("first");
@@ -6291,7 +6285,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let session_id = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".into()).expect("set sp");
             log.append(
                 AgentId::Main,
@@ -6330,7 +6324,7 @@ mod tests {
             log.session_id().to_string()
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         let all = resumed.all();
         let entries = all.entries_in_order();
         assert_eq!(entries.len(), 6);
@@ -6364,7 +6358,7 @@ mod tests {
     fn settings_alone_do_not_store_a_session() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         log.append(
             AgentId::Main,
@@ -6394,7 +6388,7 @@ mod tests {
         }
         assert!(stored(&persistence, &log), "stored after first punctuation");
 
-        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume");
         let all = resumed.all();
         let entries = all.entries_in_order();
         assert!(matches!(
@@ -6417,7 +6411,7 @@ mod tests {
             ("BEADS_ACTOR", "session-actor"),
             ("SECRET_TOKEN", "hunter2"),
         ]);
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         let env_ref = log
             .append(
@@ -6457,7 +6451,7 @@ mod tests {
         );
 
         drop(log);
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         let all = resumed.all();
         let LogEntryKind::EnvChange { env } = &all
             .entries_in_order()
@@ -6477,7 +6471,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
-        let mut absent = SessionLog::create(&persistence).expect("create absent log");
+        let mut absent = ThreadLog::create(&persistence).expect("create absent log");
         absent.set_system_prompt("p".into()).expect("set sp");
         {
             absent
@@ -6490,7 +6484,7 @@ mod tests {
             "a log with no EnvChange must extract None"
         );
 
-        let mut empty = SessionLog::create(&persistence).expect("create empty log");
+        let mut empty = ThreadLog::create(&persistence).expect("create empty log");
         empty.set_system_prompt("p".into()).expect("set sp");
         empty
             .append(
@@ -6527,7 +6521,7 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
             let dir = fresh_sessions_dir();
             let persistence = ProjectSessions::new(dir.path().to_path_buf());
-            let mut log = SessionLog::create(&persistence).expect("create");
+            let mut log = ThreadLog::create(&persistence).expect("create");
             log.set_system_prompt("p".into()).expect("root");
             log.append(
                 AgentId::Main,
@@ -6607,7 +6601,7 @@ mod tests {
     fn append_refuses_a_system_prompt_outside_the_meta_root_boundary() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
 
         // The system prompt is the session's. An append files it as a meta
         // entry, so the one wrong thread a caller can name is a sub-agent's.
@@ -6886,7 +6880,7 @@ mod tests {
     fn goals_inherit_at_the_fork_point_and_round_trip_with_clears() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         let root = log.set_system_prompt("p".into()).expect("root");
         assert_eq!(log.all().goal_at(&root.id), None);
         let original = test_goal();
@@ -6904,7 +6898,7 @@ mod tests {
             log.is_durable(),
             "a submitted goal must survive before the first inference"
         );
-        let saved = SessionLog::resume(&persistence, log.session_id()).expect("saved goal");
+        let saved = ThreadLog::resume(&persistence, log.session_id()).expect("saved goal");
         assert_eq!(saved.all().goal_at(&seed.id), Some(original.clone()));
         let common = say(&mut log, "common").expect("publish");
         let edited_goal = GoalRecord {
@@ -6921,7 +6915,7 @@ mod tests {
             )
             .expect("edit");
         let branch = log
-            .fork_branch(
+            .fork(
                 &common.id,
                 vec![LogEntryKind::Message {
                     message: user_text("sibling"),
@@ -6929,7 +6923,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
+        let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch).unwrap();
         let sibling = branch.head().cloned().unwrap();
         assert_eq!(branch.all().goal_at(&sibling), Some(original.clone()));
         let cleared = branch
@@ -6938,7 +6932,7 @@ mod tests {
         assert_eq!(branch.all().parent_of(&cleared.id), Some(&sibling));
         assert_eq!(branch.all().goal_at(&cleared.id), None);
         assert_eq!(branch.all().goal_at(&edited.id), Some(edited_goal.clone()));
-        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume");
         assert_eq!(resumed.head(), Some(&edited.id));
         for (head, expected) in [
             (&root.id, None),
@@ -6955,7 +6949,7 @@ mod tests {
     fn goal_metadata_survives_compaction_without_entering_messages() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         log.set_system_prompt("p".into()).expect("root");
         let goal = test_goal();
         let seed = log
@@ -6983,7 +6977,7 @@ mod tests {
                 aj_models::types::Usage::default(),
             )
             .expect("compact");
-        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume");
         let conv = resumed.all().linearize(&compacted.id, AgentId::Main);
         assert_eq!(
             conv.messages(TaskNotification::as_stored).len(),
@@ -6995,7 +6989,7 @@ mod tests {
 
     /// A goal's usage is summed from what is stored while its last record
     /// said active (see [`GoalUsage`]): the responses and compactions of
-    /// the branch and its sub-agent's run, failed ones included, and the
+    /// the thread and its sub-agent's run, failed ones included, and the
     /// time between the entries, but for the time an agent waited for the
     /// user. An earlier goal, a paused stretch and what follows the
     /// completion are outside it.
@@ -7004,8 +6998,8 @@ mod tests {
         use aj_models::types::{StopReason, Usage};
         let dir = fresh_sessions_dir();
         let live = ProjectSessions::new(dir.path().join("live"));
-        let mut log = SessionLog::create(&live).expect("create");
-        let record = |log: &mut SessionLog, id: &str, status| {
+        let mut log = ThreadLog::create(&live).expect("create");
+        let record = |log: &mut ThreadLog, id: &str, status| {
             let goal = Some(GoalRecord {
                 id: id.into(),
                 status,
@@ -7027,7 +7021,7 @@ mod tests {
                 ..AssistantMessage::empty()
             }))
         };
-        let said = |log: &mut SessionLog, agent, spent| {
+        let said = |log: &mut ThreadLog, agent, spent| {
             log.append(agent, message_entry(response(spent, StopReason::Stop)))
                 .expect("response")
                 .id
@@ -7182,7 +7176,7 @@ mod tests {
         let imported = ProjectSessions::new(dir.path().join("imported"));
         imported.import_jsonl(&exported).expect("import");
 
-        let log = SessionLog::resume(&imported, &id).expect("resume");
+        let log = ThreadLog::resume(&imported, &id).expect("resume");
         let used = log.goal_usage().expect("usage");
         assert_eq!(used.tokens, 5 + 8 + 2 + 3 + 4 + 3);
         let worked = 10 + (2 + 8) + 10 + (1 + 1) + (3000 - 1012) + 1 + (3004 - 3002) + 4;
@@ -7195,38 +7189,38 @@ mod tests {
 
         let dir = fresh_sessions_dir();
         let store = ProjectSessions::new(dir.path().join("live"));
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         let id = log.session_id().to_owned();
-        let _lock = crate::SessionLock::try_acquire(&store, &id, "test")
+        let _lock = crate::WriterLock::try_acquire(&store, &id, "test")
             .unwrap()
             .unwrap();
         let shared = say(&mut log, "shared").unwrap();
-        let original = log.current_branch_id().unwrap();
+        let original = log.thread_id().unwrap();
         let removed = say(&mut log, "remove").unwrap();
         log.set_turn(AgentId::Main, crate::TurnState::Idle).unwrap();
         let waiting = Waiting::Input(
             PendingKind::FollowUp,
             PendingInput::new(vec![UserContent::text("later")]),
         );
-        let fork = log.fork_branch(&shared.id, vec![], Some(waiting)).unwrap();
+        let fork = log.fork(&shared.id, vec![], Some(waiting)).unwrap();
         drop(log);
 
         let plan = store.delete(&id, Some(original), None).unwrap();
         store.delete(&id, Some(original), Some(&plan)).unwrap();
         assert_eq!(store.user_threads(&id).unwrap(), Some(vec![fork]));
-        assert!(ThreadRead::of_stored_branch(&store, &id, original).is_err());
-        assert!(SessionLog::resume_branch(&store, &id, original).is_err());
+        assert!(ThreadRead::of_stored_thread(&store, &id, original).is_err());
+        assert!(ThreadLog::open_thread(&store, &id, original).is_err());
         let cold = ThreadRead::of_stored(&store, &id).unwrap().read().unwrap();
         assert_eq!(cold.head(), Some(&shared.id));
         assert!(cold.contains(&shared.id));
         assert!(!cold.contains(&removed.id));
 
-        let mut log = SessionLog::resume(&store, &id).unwrap();
-        assert_eq!(log.current_branch_id(), Some(fork));
+        let mut log = ThreadLog::resume(&store, &id).unwrap();
+        assert_eq!(log.thread_id(), Some(fork));
         assert!(!log.waiting(AgentId::Main).is_empty());
         let next = say(&mut log, "retained").unwrap();
         assert!(next.seq > shared.seq);
-        let all = log.branch(AgentId::Main).unwrap();
+        let all = log.history(AgentId::Main).unwrap();
         assert_eq!(all.parent_of(&next.id), Some(&shared.id));
         assert_eq!(
             all.shown(1, u64::MAX)
@@ -7241,7 +7235,7 @@ mod tests {
         use aj_models::types::Usage;
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().join("live"));
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("p".into()).unwrap();
         say(&mut log, "start").unwrap();
         let active = test_goal();
@@ -7283,13 +7277,13 @@ mod tests {
         let mut paused = active.clone();
         paused.status = GoalStatus::Paused;
         let fork = log
-            .fork_branch(
+            .fork(
                 &point,
                 vec![LogEntryKind::GoalChange { goal: Some(paused) }],
                 None,
             )
             .unwrap();
-        let mut own = SessionLog::resume_branch(&persistence, log.session_id(), fork).unwrap();
+        let mut own = ThreadLog::open_thread(&persistence, log.session_id(), fork).unwrap();
         let before = own.goal_usage().unwrap();
         assert_eq!(before.tokens, 5);
         log.append(AgentId::Sub(1), response("late original child", 13))
@@ -7298,7 +7292,7 @@ mod tests {
         assert_eq!(after.tokens, before.tokens);
         assert_eq!(after.time, before.time);
         assert_eq!(log.goal_usage().unwrap().tokens, 18);
-        let visible = own.branch(AgentId::Sub(1)).unwrap();
+        let visible = own.history(AgentId::Sub(1)).unwrap();
         let inherited = serde_json::to_string(&visible.entries_in_order()).unwrap();
         assert!(inherited.contains("before fork"));
         assert!(!inherited.contains("late original child"));
@@ -7334,7 +7328,7 @@ mod tests {
     fn env_replacements_follow_branches_and_resume_as_the_last_record() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         let root = log.set_system_prompt("p".into()).expect("root");
         let original = env_map(&[("KEEP", "old"), ("DROP", "old")]);
         let seed = log
@@ -7376,7 +7370,7 @@ mod tests {
                 .contains_key("DROP")
         );
         let inherited = log
-            .branch_read_at(&common.id)
+            .history_at(&common.id)
             .unwrap()
             .unwrap()
             .state_only()
@@ -7384,7 +7378,7 @@ mod tests {
             .unwrap();
         assert_eq!(inherited.session_env(), Some(&original));
         let branch = log
-            .fork_branch(
+            .fork(
                 &common.id,
                 vec![LogEntryKind::EnvChange {
                     env: BTreeMap::new(),
@@ -7392,7 +7386,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
+        let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch).unwrap();
         let empty = branch.head().cloned().unwrap();
         assert_eq!(branch.all().parent_of(&empty), Some(&common.id));
         assert_eq!(
@@ -7403,7 +7397,7 @@ mod tests {
             .append(AgentId::Main, message_entry(user_text("forked")))
             .unwrap();
         let resumed =
-            SessionLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
+            ThreadLog::resume(&persistence, log.session_id()).expect("resume trailing edit");
         assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(resumed.state().unwrap().session_env(), Some(&replacement));
         for (owner, head, expected) in [
@@ -7412,7 +7406,7 @@ mod tests {
             (&resumed, &root.id, None),
         ] {
             let state = owner
-                .branch_read_at(head)
+                .history_at(head)
                 .unwrap()
                 .unwrap()
                 .state_only()
@@ -7426,7 +7420,7 @@ mod tests {
     fn legacy_meta_env_is_a_baseline_not_a_branch_override() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         let root = log.set_system_prompt("p".into()).expect("root");
         let baseline = env_map(&[("BASE", "value")]);
         log.append_legacy_meta(LogEntryKind::EnvChange {
@@ -7435,8 +7429,7 @@ mod tests {
         .expect("legacy env");
         let common = say(&mut log, "common").expect("publish");
         let original = fingerprint(&log);
-        let mut resumed =
-            SessionLog::resume(&persistence, log.session_id()).expect("legacy resume");
+        let mut resumed = ThreadLog::resume(&persistence, log.session_id()).expect("legacy resume");
         assert_eq!(fingerprint(&resumed), original);
         assert_eq!(resumed.state().unwrap().session_env(), Some(&baseline));
         let edited = resumed
@@ -7452,7 +7445,7 @@ mod tests {
             Some(&BTreeMap::new())
         );
         let sibling = resumed
-            .fork_branch(
+            .fork(
                 &common.id,
                 vec![LogEntryKind::Message {
                     message: user_text("sibling"),
@@ -7460,17 +7453,17 @@ mod tests {
                 None,
             )
             .unwrap();
-        let sibling = SessionLog::resume_branch(&persistence, log.session_id(), sibling).unwrap();
+        let sibling = ThreadLog::open_thread(&persistence, log.session_id(), sibling).unwrap();
         assert_eq!(sibling.state().unwrap().session_env(), Some(&baseline));
         let tip = sibling.head().cloned().unwrap();
-        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("mixed resume");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("mixed resume");
         assert_eq!(resumed.head(), Some(&edited.id));
         assert_eq!(
             resumed.state().unwrap().session_env(),
             Some(&BTreeMap::new())
         );
         let sibling = sibling
-            .branch_read_at(&tip)
+            .history_at(&tip)
             .unwrap()
             .unwrap()
             .state_only()
@@ -7478,7 +7471,7 @@ mod tests {
             .unwrap();
         assert_eq!(sibling.session_env(), Some(&baseline));
         let root = resumed
-            .branch_read_at(&root.id)
+            .history_at(&root.id)
             .unwrap()
             .unwrap()
             .state_only()
@@ -7491,7 +7484,7 @@ mod tests {
     fn resumed_user_env_duplicates_keep_the_first_state_record() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         log.set_system_prompt("p".into()).expect("root");
         say(&mut log, "published").expect("publish");
         let env = log
@@ -7511,7 +7504,7 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         writeln!(file, "{}", serde_json::to_string(&duplicate).unwrap()).unwrap();
         legacy.migrate_jsonl(log.session_id()).expect("migrate");
-        let resumed = SessionLog::resume(&legacy, log.session_id()).expect("ordinary duplicate");
+        let resumed = ThreadLog::resume(&legacy, log.session_id()).expect("ordinary duplicate");
         assert_eq!(resumed.len(), log.len());
         assert_eq!(
             resumed.state().unwrap().session_env(),
@@ -7524,7 +7517,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let expected = env_map(&[("BEADS_ACTOR", "original-actor")]);
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         let seed = log
             .append(
@@ -7578,8 +7571,7 @@ mod tests {
             Some(&expected),
             "compaction hid the ancestral environment"
         );
-        let resumed =
-            SessionLog::resume(&persistence, log.session_id()).expect("resume compaction");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume compaction");
         assert_eq!(resumed.state().unwrap().session_env(), Some(&expected));
     }
 
@@ -7588,7 +7580,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let expected = env_map(&[("BEADS_ACTOR", "original-actor")]);
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         let seed = log
             .append(
@@ -7614,7 +7606,7 @@ mod tests {
             .id;
 
         let branch = log
-            .fork_branch(
+            .fork(
                 &common.id,
                 vec![LogEntryKind::Message {
                     message: user_text("other branch"),
@@ -7622,7 +7614,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let log = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
+        let log = ThreadLog::open_thread(&persistence, log.session_id(), branch).unwrap();
         let branch_head = log.head().cloned().unwrap();
         assert_ne!(branch_head, original_tail, "the fixture did not fork");
         assert_eq!(
@@ -7651,7 +7643,7 @@ mod tests {
     fn account_pins_and_resets_round_trip_independently() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         let root = log.set_system_prompt("p".into()).expect("root");
         let mut checkpoints = vec![(root.id, BTreeMap::new())];
         for (provider, account, expected) in [
@@ -7711,7 +7703,7 @@ mod tests {
             "account choices are ordinary buffered state"
         );
         let tip = say(&mut log, "publish choices").expect("message");
-        let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume");
         for reader in [&log, &resumed] {
             for (head, expected) in &checkpoints {
                 let branch = reader.all().linearize(head, AgentId::Main);
@@ -7735,7 +7727,7 @@ mod tests {
     fn account_settings_follow_the_selected_branch_on_resume() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create");
+        let mut log = ThreadLog::create(&persistence).expect("create");
         log.set_system_prompt("p".into()).expect("root");
         let legacy = say(&mut log, "no account history").expect("legacy message");
         log.append(
@@ -7765,7 +7757,7 @@ mod tests {
         .expect("reset");
         let reset_tip = say(&mut log, "default branch").expect("reset branch");
         let branch = log
-            .fork_branch(
+            .fork(
                 &fork.id,
                 vec![LogEntryKind::AccountChange {
                     provider: "anthropic".into(),
@@ -7774,7 +7766,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch).unwrap();
+        let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch).unwrap();
         let unnamed = branch.head().cloned().unwrap();
         assert_eq!(branch.all().parent_of(&unnamed), Some(&fork.id));
         let unnamed_tip = branch
@@ -7796,14 +7788,10 @@ mod tests {
         let active_tip = branch.head().cloned().expect("active tip");
         drop(log);
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         assert_eq!(resumed.head(), Some(&reset_tip.id));
-        let branch = SessionLog::resume_branch(
-            &persistence,
-            &session_id,
-            branch.current_branch_id().unwrap(),
-        )
-        .unwrap();
+        let branch =
+            ThreadLog::open_thread(&persistence, &session_id, branch.thread_id().unwrap()).unwrap();
         for (owner, head, expected) in [
             (
                 &branch,
@@ -7819,7 +7807,7 @@ mod tests {
             (&resumed, legacy.id, vec![]),
         ] {
             let settings = owner
-                .branch_read_at(&head)
+                .history_at(&head)
                 .expect("plan branch")
                 .expect("historical branch")
                 .read()
@@ -7840,7 +7828,7 @@ mod tests {
     fn settings_entries_in_linearize_but_skipped_by_messages() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         log.append(
             AgentId::Main,
@@ -7871,7 +7859,7 @@ mod tests {
     fn settings_last_wins_per_axis() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         log.append(
             AgentId::Main,
@@ -7946,7 +7934,7 @@ mod tests {
         assert_eq!(settings.verbosity.as_deref(), Some("high"));
     }
 
-    /// The model of a branch is the one its latest model change or
+    /// The model of a thread is the one its latest model change or
     /// assistant message names, whichever comes last.
     #[test]
     fn settings_model_is_the_latest_of_model_change_and_assistant_message() {
@@ -7989,7 +7977,7 @@ mod tests {
         for (case, steps, (provider, model_id)) in cases {
             let dir = fresh_sessions_dir();
             let persistence = ProjectSessions::new(dir.path().to_path_buf());
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".into()).expect("set sp");
             for step in steps {
                 match step {
@@ -8032,7 +8020,7 @@ mod tests {
     fn subagent_settings_entries_excluded_from_user_linearize() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         let user_id = log
             .append(AgentId::Main, message_entry(user_text("hi")))
@@ -8070,7 +8058,7 @@ mod tests {
         assert_eq!(sub_settings.thinking.as_deref(), Some("low"));
         let _ = sub_id;
 
-        // The main-thread scan does not.
+        // The user thread scan does not.
         let user_head = log.latest_leaf(AgentId::Main).expect("user head");
         let user_settings = log.all().linearize(&user_head, AgentId::Main).settings();
         assert_eq!(user_settings.model, None);
@@ -8081,7 +8069,7 @@ mod tests {
     fn append_settings_anchors_to_system_prompt_root_and_chains() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         let sp_id = log.set_system_prompt("p".into()).expect("set sp").id;
 
         let mc_id = log
@@ -8131,7 +8119,7 @@ mod tests {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
         let session_id = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".into()).expect("set sp");
             let user_id = log
                 .append(AgentId::Main, message_entry(user_text("hi")))
@@ -8159,7 +8147,7 @@ mod tests {
             log.session_id().to_string()
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         let sub_head = resumed.latest_leaf(AgentId::Sub(1)).expect("sub leaf");
         let convo = resumed.all().linearize(&sub_head, AgentId::Sub(1));
         match &convo.entries()[0].entry {
@@ -8198,7 +8186,7 @@ mod tests {
         // axes from the spawn snapshot.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         let user_id = log
             .append(AgentId::Main, message_entry(user_text("hi")))
@@ -8225,7 +8213,7 @@ mod tests {
         assert_eq!(settings.thinking.as_deref(), Some("high"));
         assert_eq!(settings.speed.as_deref(), Some("fast"));
 
-        // The main-thread scan does not see the spawn snapshot.
+        // The user thread scan does not see the spawn snapshot.
         let user_head = log.latest_leaf(AgentId::Main).expect("user head");
         let user_settings = log.all().linearize(&user_head, AgentId::Main).settings();
         assert_eq!(user_settings.model, None);
@@ -8235,7 +8223,7 @@ mod tests {
     fn assistant_and_tool_result_count_toward_messages() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         {
             log.append(AgentId::Main, message_entry(user_text("hi")))
@@ -8262,7 +8250,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
         let (session_id, first_kept, retained_user) = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".into()).expect("set sp");
 
             let (first_kept, retained_user) = {
@@ -8319,7 +8307,7 @@ mod tests {
             (log.session_id().to_string(), first_kept, retained_user)
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         let head = resumed.latest_leaf(AgentId::Main).expect("head");
         let convo = resumed.all().linearize(&head, AgentId::Main);
         let last = convo.entries().last().expect("entries present");
@@ -8355,7 +8343,7 @@ mod tests {
     fn append_compaction_rejects_unknown_first_kept_id() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
         {
             log.append(AgentId::Main, message_entry(user_text("hi")))
@@ -8380,7 +8368,7 @@ mod tests {
     fn child_compaction_cannot_cut_into_later_parent_work() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         let endpoint = log
             .append(AgentId::Main, message_entry(user_text("parent context")))
             .unwrap()
@@ -8401,7 +8389,7 @@ mod tests {
             .unwrap()
             .id;
         let before = fingerprint(&log);
-        let checkpoint = |log: &mut SessionLog, cut| {
+        let checkpoint = |log: &mut ThreadLog, cut| {
             log.append_compaction(
                 AgentId::Sub(1),
                 "summary".into(),
@@ -8425,7 +8413,7 @@ mod tests {
     fn retained_compaction_users_cannot_cross_branches_or_duplicate_the_tail() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).unwrap();
+        let mut log = ThreadLog::create(&persistence).unwrap();
         log.set_system_prompt("p".into()).unwrap();
         let (original, assistant, kept) = {
             let original = log
@@ -8443,7 +8431,7 @@ mod tests {
             (original, assistant, kept)
         };
         let sibling = log
-            .fork_branch(
+            .fork(
                 &assistant,
                 vec![LogEntryKind::Message {
                     message: user_text("SIBLING"),
@@ -8451,7 +8439,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let sibling = SessionLog::resume_branch(&persistence, log.session_id(), sibling)
+        let sibling = ThreadLog::open_thread(&persistence, log.session_id(), sibling)
             .unwrap()
             .head()
             .cloned()
@@ -8520,7 +8508,7 @@ mod tests {
         // retained tail (from `first_kept_entry_id` on) is verbatim.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
 
         let kept_user = {
@@ -8587,7 +8575,7 @@ mod tests {
     fn compaction_projection_expands_retained_text_details() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
 
         let content = "retained model-facing result\n".repeat(40);
@@ -8671,7 +8659,7 @@ mod tests {
     fn every_append_returns_its_one_based_position() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         assert_eq!(log.last_seq(), 0, "an empty log has nothing appended yet");
 
         let drafted = vec![
@@ -8790,7 +8778,7 @@ mod tests {
         for resumed in [false, true] {
             let dir = fresh_sessions_dir();
             let persistence = ProjectSessions::new(dir.path().to_path_buf());
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string())
                 .expect("system prompt");
             let user = log
@@ -8814,7 +8802,7 @@ mod tests {
             if resumed {
                 let session_id = log.session_id().to_string();
                 drop(log);
-                log = SessionLog::resume(&persistence, &session_id).expect("resume fixture");
+                log = ThreadLog::resume(&persistence, &session_id).expect("resume fixture");
             }
             let snapshot = log.all();
             let original =
@@ -8866,7 +8854,7 @@ mod tests {
                 vec![user.id.clone(), assistant.id.clone()],
             );
             let branch = log
-                .fork_branch(
+                .fork(
                     &user.id,
                     vec![LogEntryKind::Message {
                         message: assistant_text("another branch"),
@@ -8874,7 +8862,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let branch = SessionLog::resume_branch(&persistence, log.session_id(), branch)
+            let branch = ThreadLog::open_thread(&persistence, log.session_id(), branch)
                 .unwrap()
                 .head()
                 .cloned()
@@ -8904,7 +8892,7 @@ mod tests {
         // within one log, even across many appends.
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("set sp");
 
         let mut ids = std::collections::HashSet::new();
@@ -8923,10 +8911,10 @@ mod tests {
     fn head_advances_on_user_append_and_ignores_subagent_append() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".to_string()).expect("set sp");
 
-        // A fresh log has no main-thread head; the system prompt is meta.
+        // A fresh log has no user thread head; the system prompt is meta.
         assert!(log.head().is_none());
 
         let u1 = log
@@ -8979,7 +8967,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
         let (session_id, u1, tail) = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string()).expect("set sp");
             let (u1, tail) = {
                 let u1 = log
@@ -8994,7 +8982,7 @@ mod tests {
             };
 
             let branch = log
-                .fork_branch(
+                .fork(
                     &u1,
                     vec![LogEntryKind::Message {
                         message: user_text("branch"),
@@ -9002,7 +8990,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let branched = SessionLog::resume_branch(&persistence, log.session_id(), branch)
+            let branched = ThreadLog::open_thread(&persistence, log.session_id(), branch)
                 .unwrap()
                 .head()
                 .cloned()
@@ -9015,7 +9003,7 @@ mod tests {
         };
 
         // An unnamed resume still selects the original thread.
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         assert!(
             resumed.find(&tail).expect("look up").is_some(),
             "abandoned tail stays stored"
@@ -9027,7 +9015,7 @@ mod tests {
     fn fork_validates_entry_thread() {
         let dir = fresh_sessions_dir();
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         let sp = log.set_system_prompt("p".to_string()).expect("set sp").id;
 
         let user_id = log
@@ -9053,7 +9041,7 @@ mod tests {
             .id;
 
         for at in [&user_id, &sp] {
-            log.fork_branch(
+            log.fork(
                 at,
                 vec![LogEntryKind::Message {
                     message: user_text("fork"),
@@ -9065,7 +9053,7 @@ mod tests {
         let before = fingerprint(&log);
         for at in [sub_msg, spawn, "does-not-exist".to_string()] {
             assert!(matches!(
-                log.fork_branch(
+                log.fork(
                     &at,
                     vec![LogEntryKind::Message {
                         message: user_text("invalid")
@@ -9085,7 +9073,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().to_path_buf());
 
         let (session_id, u1, u2) = {
-            let mut log = SessionLog::create(&persistence).expect("create log");
+            let mut log = ThreadLog::create(&persistence).expect("create log");
             log.set_system_prompt("p".to_string()).expect("set sp");
             let (u1, u2) = {
                 let u1 = log
@@ -9101,7 +9089,7 @@ mod tests {
             (log.session_id().to_string(), u1, u2)
         };
 
-        let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+        let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
         // Resume initializes the head to the latest user leaf.
         assert_eq!(resumed.head(), Some(&u2));
         let head = resumed.head().cloned().expect("head");
@@ -9114,12 +9102,7 @@ mod tests {
         );
 
         // Moving the head back to the first message yields the shorter path.
-        let snapshot = resumed
-            .branch_read_at(&u1)
-            .unwrap()
-            .unwrap()
-            .read()
-            .unwrap();
+        let snapshot = resumed.history_at(&u1).unwrap().unwrap().read().unwrap();
         let convo = snapshot.linearize(&u1, AgentId::Main);
         assert_eq!(resumed.head(), Some(&u2));
         assert_eq!(convo.message_count(), 1);

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aj_agent::events::AgentId;
-use aj_app::host::{AttachRequest, Attachment, Command, HostSetup, SessionHost};
+use aj_app::host::{AttachRequest, Attachment, Command, Host, HostSetup};
 use aj_app::session_setup::RunConfigDefaults;
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{
@@ -17,12 +17,12 @@ use aj_wire::{ForkPoint, ForkRequest, ForkStart, Frame, ThreadAddress};
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-fn host(dir: &TempDir, override_key: Option<&str>) -> (SessionHost, UnboundedReceiver<Inference>) {
+fn host(dir: &TempDir, override_key: Option<&str>) -> (Host, UnboundedReceiver<Inference>) {
     let (provider, requests) = HeldProvider::new();
     let mut run = snapshot(Arc::new(provider));
     run.main.stream_options.prompt_cache_key = override_key.map(str::to_owned);
     run.oracle.stream_options.prompt_cache_key = override_key.map(str::to_owned);
-    let host = SessionHost::new(HostSetup {
+    let host = Host::new(HostSetup {
         config: Arc::new(Mutex::new(harness_config(dir))),
         layers: Arc::new(Mutex::new(ConfigLayers {
             user: Config::default(),
@@ -65,11 +65,7 @@ async fn until(stream: &mut Attachment, done: impl Fn(&Frame) -> bool) {
     .unwrap();
 }
 
-async fn attach(
-    host: &SessionHost,
-    session: &str,
-    thread: Option<aj_session::ThreadId>,
-) -> Attachment {
+async fn attach(host: &Host, session: &str, thread: Option<aj_session::ThreadId>) -> Attachment {
     let mut stream = host
         .attach(&[AttachRequest {
             session: session.into(),

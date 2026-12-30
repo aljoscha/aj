@@ -57,7 +57,6 @@ fn is_interactive(args: &Args) -> bool {
 
 mod agent_picker;
 mod autocomplete;
-mod branch;
 mod bubble;
 mod connect;
 mod content_overlay;
@@ -65,6 +64,7 @@ mod content_row;
 mod control;
 mod corner_box;
 mod footer;
+mod fork;
 mod frame_stats_box;
 mod gateway;
 mod goal_ui;

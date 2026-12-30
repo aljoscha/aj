@@ -8,7 +8,7 @@ use aj_agent::message::AgentMessage;
 use aj_models::types::{
     AssistantContent, AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage,
 };
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 
 pub fn message(text: &str) -> LogEntryKind {
     LogEntryKind::Message {
@@ -16,11 +16,11 @@ pub fn message(text: &str) -> LogEntryKind {
     }
 }
 
-pub fn append(log: &mut SessionLog, text: &str) -> String {
+pub fn append(log: &mut ThreadLog, text: &str) -> String {
     log.append(AgentId::Main, message(text)).unwrap().id
 }
 
-pub fn add(log: &mut SessionLog, message: Message) -> String {
+pub fn add(log: &mut ThreadLog, message: Message) -> String {
     let message = AgentMessage::wire(message);
     let entry = LogEntryKind::Message { message };
     log.append(AgentId::Main, entry).unwrap().id
@@ -46,7 +46,7 @@ pub fn result(id: &str, output: &str) -> Message {
 
 /// Append turn `n`: a prompt, a tool call and its result. Returns the
 /// prompt's id.
-pub fn tool_turn(log: &mut SessionLog, n: usize) -> String {
+pub fn tool_turn(log: &mut ThreadLog, n: usize) -> String {
     let prompt = append(log, &format!("prompt {n}"));
     add(log, call(&format!("call-{n}")));
     add(log, result(&format!("call-{n}"), &format!("output {n}")));
@@ -66,7 +66,7 @@ pub fn project(root: &Path, name: &str) -> ProjectSessions {
 /// A long session with a compaction whose kept range reaches further back
 /// than the display tail. Returns its id.
 pub fn a_long_compacted_session(store: &ProjectSessions) -> String {
-    let mut log = SessionLog::create(store).unwrap();
+    let mut log = ThreadLog::create(store).unwrap();
     let mut turn_starts = Vec::new();
     for turn in 0..300 {
         turn_starts.push(tool_turn(&mut log, turn));
@@ -110,12 +110,12 @@ pub fn a_long_uncompacted_session(store: &ProjectSessions, helper: bool) -> Stri
             ..AssistantMessage::empty()
         })
     };
-    let sub = |log: &mut SessionLog, message: Message| {
+    let sub = |log: &mut ThreadLog, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(1), entry).unwrap();
     };
-    let mut log = SessionLog::create(store).unwrap();
+    let mut log = ThreadLog::create(store).unwrap();
     log.set_system_prompt("system".into()).unwrap();
     let output = "x".repeat(1024);
     let mut turn = 0;
@@ -156,9 +156,9 @@ pub fn a_long_uncompacted_session(store: &ProjectSessions, helper: bool) -> Stri
 
 /// A session of a few thousand entries from `seed`: tool turns, model
 /// changes, background sub-agents whose entries fall between the main
-/// agent's, compactions and branches. Returns the heads of the branches
+/// agent's, compactions and threads. Returns the heads of the threads
 /// it left behind.
-pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
+pub fn a_generated_session(session: &mut ThreadLog, seed: u64) -> Vec<String> {
     use aj_agent::events::AgentSettings;
     use aj_models::types::{StopReason, Usage};
 
@@ -195,7 +195,7 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let sub = |log: &mut SessionLog, n: usize, message: Message| {
+    let sub = |log: &mut ThreadLog, n: usize, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(n), entry).unwrap();
@@ -338,13 +338,13 @@ pub fn a_generated_session(session: &mut SessionLog, seed: u64) -> Vec<String> {
                 prompts.truncate(prompts.len() - back);
                 compacted_at = compacted_at.min(prompts.len());
                 let branch_id = log
-                    .fork_branch(
+                    .fork(
                         prompts.last().unwrap(),
                         vec![message(&format!("branch {step}"))],
                         None,
                     )
                     .unwrap();
-                branch = Some(SessionLog::resume_branch(&store, &id, branch_id).unwrap());
+                branch = Some(ThreadLog::open_thread(&store, &id, branch_id).unwrap());
                 running.clear();
                 finished.clear();
             }

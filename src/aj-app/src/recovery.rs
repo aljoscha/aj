@@ -4,7 +4,7 @@
 //! is the one path by which a session comes back. [`recover`] reads the
 //! stored session, writes what settles it, and returns plain data that
 //! says what a live session holds. A host installs that data
-//! ([`crate::session::SessionCore`]). What waits for an agent, pending
+//! ([`crate::session::ThreadCore`]). What waits for an agent, pending
 //! input and task notifications, is not part of it: the log read it when
 //! it was opened, and an agent takes it from the session's store.
 //!
@@ -23,7 +23,7 @@ use aj_agent::goal::{Goal, GoalStatus};
 use aj_agent::message::AgentMessage;
 use aj_models::types::{Message, ToolResultMessage, UserMessage};
 use aj_session::{
-    LogEntryKind, LogSnapshot, SessionError, SessionLog, SessionSettings, TaskRecord, TurnState,
+    LogEntryKind, LogSnapshot, RecordedSettings, SessionError, TaskRecord, ThreadLog, TurnState,
     unanswered_spawns, unanswered_tool_calls,
 };
 use aj_tools::tools::bash::{
@@ -32,7 +32,7 @@ use aj_tools::tools::bash::{
 use anyhow::Result;
 
 fn answer_tool_call(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     agent: AgentId,
     result: ToolResultMessage,
 ) -> Result<(), SessionError> {
@@ -46,7 +46,7 @@ fn answer_tool_call(
 }
 
 fn repair_interrupted_tool_uses(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     agent: AgentId,
     branch: &aj_session::ThreadHistory,
 ) -> Result<bool, SessionError> {
@@ -79,17 +79,17 @@ const INTERRUPTED_RUN: &str = "sub-agent interrupted: its run was cut short befo
 
 /// A settled session, as [`recover`] returns it.
 #[derive(Debug, Default)]
-pub struct Recovered {
+pub struct SettledThread {
     /// The main agent, on the thread the open landed on.
-    pub main: RecoveredAgent,
-    /// The sub-agents of that branch the last host left work for: pending
+    pub main: SettledAgent,
+    /// The sub-agents of that thread the last host left work for: pending
     /// input, an undelivered notification, a running task or an interrupted
     /// turn. A live session builds each at once. Every other sub-agent is built when it is
     /// first used.
     pub sub_agents: BTreeMap<usize, RecoveredSubAgent>,
-    /// The branch's goal. A goal the last host was pursuing is paused.
+    /// The thread's goal. A goal the last host was pursuing is paused.
     pub goal: Option<Goal>,
-    /// The branch's environment, `None` when none was recorded.
+    /// The thread's environment, `None` when none was recorded.
     pub session_env: Option<BTreeMap<String, String>>,
     /// Whether the session ever recorded a goal.
     pub goal_history: bool,
@@ -103,13 +103,13 @@ pub struct Recovered {
 
 /// One agent of a settled session.
 #[derive(Debug, Default)]
-pub struct RecoveredAgent {
+pub struct SettledAgent {
     /// The agent's model context.
     pub transcript: Vec<AgentMessage>,
     /// The Code Mode values its thread committed.
     pub code_mode_store: BTreeMap<String, serde_json::Value>,
     /// The settings its thread recorded.
-    pub settings: SessionSettings,
+    pub settings: RecordedSettings,
     /// What its operations reported as usage, in total.
     pub usage: aj_models::types::Usage,
     /// Task records whose commands were still running when they were looked
@@ -120,7 +120,7 @@ pub struct RecoveredAgent {
 /// A sub-agent of a settled session.
 #[derive(Debug)]
 pub struct RecoveredSubAgent {
-    pub agent: RecoveredAgent,
+    pub agent: SettledAgent,
     /// The tool that spawned it, which decides its tools and model.
     pub spawned_by_oracle: bool,
     pub inherit_context: bool,
@@ -136,7 +136,7 @@ pub(crate) struct PendingRun {
     pub task: String,
 }
 
-/// The run `branch` leaves open, for a sub-agent whose turn is `turn`: one
+/// The run `thread` leaves open, for a sub-agent whose turn is `turn`: one
 /// without an end record whose agent is not idle.
 ///
 /// A run ends in the commit that ends its last turn, so an idle agent has
@@ -182,8 +182,8 @@ pub(crate) fn pending_run(
 /// 5. Everything is read back: transcripts and the commands still
 ///    running.
 ///
-/// The goal is read from the branch's state entries. The main agent's
-/// branch is then read from the store once: its model context and the
+/// The goal is read from the thread's state entries. The main agent's
+/// thread is then read from the store once: its model context and the
 /// state entries before it. A step that appends an answer
 /// reads it again, which only a session its host abandoned mid-turn needs.
 /// A sub-agent's run is read only when the last host left work for it.
@@ -193,11 +193,11 @@ pub(crate) fn pending_run(
 /// return, so its outstanding assignment reports by notification instead.
 ///
 /// A sub-agent that cannot be settled does not fail the open. It is left
-/// as stored for the next open, and [`Recovered::notices`] names it. An
+/// as stored for the next open, and [`SettledThread::notices`] names it. An
 /// error that means this writer can no longer write the session is
 /// returned.
-pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
-    let mut recovered = Recovered::default();
+pub fn settle(log: &mut ThreadLog) -> Result<SettledThread> {
+    let mut recovered = SettledThread::default();
     let main = AgentId::Main;
 
     // The pause is the first write: what the steps below store, an answer
@@ -230,9 +230,9 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     }
     for (n, turn) in left {
         let interrupted = turn == TurnState::Interrupted;
-        let mut agent = RecoveredAgent::default();
+        let mut agent = SettledAgent::default();
         settle_tasks(log, AgentId::Sub(n), &mut agent);
-        let runs = log.branch(AgentId::Sub(n)).map_err(anyhow::Error::from);
+        let runs = log.history(AgentId::Sub(n)).map_err(anyhow::Error::from);
         match runs.map(|runs| read_sub_agent(&runs, n, turn, agent)) {
             Ok(Some(sub))
                 if interrupted
@@ -269,25 +269,25 @@ pub fn recover(log: &mut SessionLog) -> Result<Recovered> {
     Ok(recovered)
 }
 
-/// Sub-agent `n`'s run on the selected branch as a live session builds
+/// Sub-agent `n`'s run on the selected thread as a live session builds
 /// an agent from it, from `runs`, a read of its runs there (see
-/// [`SessionLog::branch_read`]). `None` when the branch shows no run of
+/// [`ThreadLog::read_history`]). `None` when the thread shows no run of
 /// it.
 pub fn read_sub_agent_run(
     runs: &LogSnapshot,
     n: usize,
     turn: TurnState,
 ) -> Option<RecoveredSubAgent> {
-    read_sub_agent(runs, n, turn, RecoveredAgent::default())
+    read_sub_agent(runs, n, turn, SettledAgent::default())
 }
 
 fn read_sub_agent(
     runs: &LogSnapshot,
     n: usize,
     turn: TurnState,
-    mut agent: RecoveredAgent,
+    mut agent: SettledAgent,
 ) -> Option<RecoveredSubAgent> {
-    let run = runs.agent_branch(AgentId::Sub(n))?;
+    let run = runs.agent_history(AgentId::Sub(n))?;
     let spawned_by_oracle = run.entries().iter().any(|entry| {
         matches!(&entry.entry,
             LogEntryKind::SubAgentSpawn { tool_name, .. } if tool_name == "oracle")
@@ -321,7 +321,7 @@ fn read_sub_agent(
                 })
         });
     agent.transcript = runs
-        .model_branch(AgentId::Sub(n))
+        .model_history(AgentId::Sub(n))
         .expect("owned run exists")
         .agent_messages();
     agent.code_mode_store = run.code_mode_store();
@@ -337,11 +337,11 @@ fn read_sub_agent(
 }
 
 /// Read `agent`'s context into `into`, from a read of what it continues
-/// from (see [`SessionLog::branch_read`]).
-fn read_agent(read: &LogSnapshot, agent: AgentId, into: &mut RecoveredAgent) {
-    if let Some(branch) = read.agent_branch(agent) {
+/// from (see [`ThreadLog::read_history`]).
+fn read_agent(read: &LogSnapshot, agent: AgentId, into: &mut SettledAgent) {
+    if let Some(branch) = read.agent_history(agent) {
         into.transcript = read
-            .model_branch(agent)
+            .model_history(agent)
             .expect("owned branch exists")
             .agent_messages();
         into.code_mode_store = branch.code_mode_store();
@@ -350,7 +350,7 @@ fn read_agent(read: &LogSnapshot, agent: AgentId, into: &mut RecoveredAgent) {
     }
 }
 
-/// The goal at the head of `branch`.
+/// The goal at the head of `thread`.
 pub(crate) fn goal_of(branch: &LogSnapshot) -> Option<aj_session::GoalRecord> {
     branch.head().and_then(|head| branch.goal_at(head))
 }
@@ -361,7 +361,7 @@ pub(crate) fn goal_of(branch: &LogSnapshot) -> Option<aj_session::GoalRecord> {
 ///
 /// A command whose end cannot be saved stays recorded for the next open,
 /// and so does every command after a failed read.
-fn settle_tasks(log: &SessionLog, agent: AgentId, into: &mut RecoveredAgent) {
+fn settle_tasks(log: &ThreadLog, agent: AgentId, into: &mut SettledAgent) {
     let saved = match log.restore_tasks(agent) {
         Ok(saved) => saved,
         Err(error) => {
@@ -407,13 +407,13 @@ pub(crate) fn saved_bash_task(task: &TaskRecord) -> SavedBashTask {
     }
 }
 
-/// `goal`, the goal of the selected branch as its last record holds it,
+/// `goal`, the goal of the selected thread as its last record holds it,
 /// paused when the last host was pursuing it: opening a session is not
 /// authorization to go on with its goal. Terminal and blocked states keep
 /// their explanation. Its usage is what the log sums for it
-/// ([`SessionLog::goal_usage`]), which no record holds.
+/// ([`ThreadLog::goal_usage`]), which no record holds.
 pub(crate) fn pause_goal(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     goal: Option<aj_session::GoalRecord>,
 ) -> Result<Option<Goal>, SessionError> {
     let Some(mut goal) = goal else {
@@ -431,9 +431,9 @@ pub(crate) fn pause_goal(
     Ok(Some(goal.with_usage(log.goal_usage()?)))
 }
 
-/// Whether the branch `read` holds ever recorded a goal. Even a cleared
+/// Whether the thread `read` holds ever recorded a goal. Even a cleared
 /// goal needs a model hint that supersedes old continuation instructions,
-/// and a branch without goal history needs none.
+/// and a thread without goal history needs none.
 pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
     read.entries_in_order()
         .iter()
@@ -441,7 +441,7 @@ pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
 }
 
 /// Answer every tool call `agent`'s last host left without a result on
-/// its thread of the selected branch, so the branch is valid
+/// its thread of the selected thread, so the thread is valid
 /// input for the model again.
 ///
 /// A bash call that launched a recorded background task is answered with
@@ -460,11 +460,11 @@ pub(crate) fn has_goal_history(read: &LogSnapshot) -> bool {
 /// Returns the read of what `agent` continues from, as it is once the
 /// calls are answered. A thread without an open call is read once.
 pub(crate) fn settle_interrupted_calls(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     agent: AgentId,
 ) -> Result<LogSnapshot, SessionError> {
-    let read = log.branch(agent)?;
-    let Some(branch) = read.agent_branch(agent) else {
+    let read = log.history(agent)?;
+    let Some(branch) = read.agent_history(agent) else {
         return Ok(read);
     };
     let open = unanswered_tool_calls(&branch);
@@ -491,11 +491,11 @@ pub(crate) fn settle_interrupted_calls(
         answer_tool_call(log, agent, result)?;
     }
     fn answered(
-        log: &SessionLog,
+        log: &ThreadLog,
         agent: AgentId,
     ) -> Result<(aj_session::ThreadHistory, LogSnapshot), SessionError> {
-        let read = log.branch(agent)?;
-        let branch = read.agent_branch(agent);
+        let read = log.history(agent)?;
+        let branch = read.agent_history(agent);
         Ok((branch.expect("answering keeps the branch"), read))
     }
     let (branch, read) = answered(log, agent)?;
@@ -538,14 +538,14 @@ pub(crate) fn settle_interrupted_calls(
     }
     let (branch, _) = answered(log, agent)?;
     repair_interrupted_tool_uses(log, agent, &branch)?;
-    log.branch(agent)
+    log.history(agent)
 }
 
-/// How sub-agent `n`'s run on the selected branch ended, if it has its end
+/// How sub-agent `n`'s run on the selected thread ended, if it has its end
 /// record. A run that cannot be read is taken for one that has none.
-fn sub_agent_end(log: &SessionLog, n: usize) -> Option<(SubAgentConclusion, String)> {
-    let run = match log.branch(AgentId::Sub(n)) {
-        Ok(runs) => runs.agent_branch(AgentId::Sub(n))?,
+fn sub_agent_end(log: &ThreadLog, n: usize) -> Option<(SubAgentConclusion, String)> {
+    let run = match log.history(AgentId::Sub(n)) {
+        Ok(runs) => runs.agent_history(AgentId::Sub(n))?,
         Err(error) => {
             tracing::warn!("could not read sub-agent {n}'s run: {error}");
             return None;
@@ -582,14 +582,14 @@ pub(crate) fn skip_or_fail(n: usize, error: anyhow::Error) -> Result<()> {
 /// record is the durable once-only guard, including a reopen before
 /// delivery: a run that has ended is left as it is.
 pub(crate) fn fail_restored_run(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     n: usize,
     failure: &str,
 ) -> Result<(), SessionError> {
     let turn = log.turn(AgentId::Sub(n));
-    let read = log.branch(AgentId::Sub(n))?;
+    let read = log.history(AgentId::Sub(n))?;
     let pending = read
-        .agent_branch(AgentId::Sub(n))
+        .agent_history(AgentId::Sub(n))
         .is_some_and(|run| pending_run(&run, turn).is_some());
     if pending {
         let notice = aj_agent::run_report_notice(n, SubAgentConclusion::Failed, failure);
@@ -599,12 +599,12 @@ pub(crate) fn fail_restored_run(
 }
 
 /// Pick up an abandoned turn without ending its assignment.
-pub(crate) fn restore_sub_agent(log: &mut SessionLog, n: usize) -> Result<TurnState, SessionError> {
+pub(crate) fn restore_sub_agent(log: &mut ThreadLog, n: usize) -> Result<TurnState, SessionError> {
     if !log.owns_sub_agent(n) {
         return Ok(TurnState::Idle);
     }
-    let read = log.branch(AgentId::Sub(n))?;
-    let Some(run) = read.agent_branch(AgentId::Sub(n)) else {
+    let read = log.history(AgentId::Sub(n))?;
+    let Some(run) = read.agent_history(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
     let turn = log.pick_up_turn(n)?;
@@ -657,8 +657,8 @@ pub(crate) async fn close_working_run(journal: &aj_session::Journal, n: usize) -
 /// Close a live run whose caller was dropped, answering its open calls
 /// before committing its failed end. Shutdown uses restoration instead:
 /// losing the host must not manufacture a terminal report.
-pub(crate) fn close_abandoned_run(log: &mut SessionLog, n: usize) -> Result<TurnState> {
-    let Some(run) = log.branch(AgentId::Sub(n))?.agent_branch(AgentId::Sub(n)) else {
+pub(crate) fn close_abandoned_run(log: &mut ThreadLog, n: usize) -> Result<TurnState> {
+    let Some(run) = log.history(AgentId::Sub(n))?.agent_history(AgentId::Sub(n)) else {
         return Ok(TurnState::Idle);
     };
     let ended =
@@ -699,7 +699,7 @@ mod branch_tests {
     fn recovering_a_fork_does_not_repair_or_stop_its_live_source() {
         let scratch = tempfile::TempDir::new().unwrap();
         let store = aj_session::ProjectSessions::new(scratch.path().join("sessions"));
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         log.set_system_prompt("test".into()).unwrap();
         log.append(
             AgentId::Main,
@@ -734,7 +734,7 @@ mod branch_tests {
         let tip = log.head().cloned().unwrap();
         assert_eq!(log.turn(AgentId::Main), TurnState::Working);
         let fork = log
-            .fork_branch(
+            .fork(
                 &tip,
                 vec![LogEntryKind::Message {
                     message: AgentMessage::wire(Message::User(UserMessage::text("alternative"))),
@@ -742,8 +742,8 @@ mod branch_tests {
                 None,
             )
             .unwrap();
-        let mut alternative = SessionLog::resume_branch(&store, log.session_id(), fork).unwrap();
-        let recovered = recover(&mut alternative).unwrap();
+        let mut alternative = ThreadLog::open_thread(&store, log.session_id(), fork).unwrap();
+        let recovered = settle(&mut alternative).unwrap();
         assert!(recovered.main.transcript.iter().any(|message| {
             matches!(message.as_stored_wire(), Some(Message::ToolResult(result))
                 if result.tool_call_id == "live-call" && result.is_error)
@@ -751,8 +751,8 @@ mod branch_tests {
         let source = log;
         assert_eq!(source.head(), Some(&tip));
         assert_eq!(source.turn(AgentId::Main), TurnState::Working);
-        let read = source.branch(AgentId::Main).unwrap();
-        let branch = read.agent_branch(AgentId::Main).unwrap();
+        let read = source.history(AgentId::Main).unwrap();
+        let branch = read.agent_history(AgentId::Main).unwrap();
         assert_eq!(
             unanswered_tool_calls(&branch),
             vec![("live-call".into(), "bash".into())]

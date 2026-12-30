@@ -928,7 +928,7 @@ mod tests {
     /// transcript-focus flag is set, mirroring the copy chord: with the editor
     /// focused it declines, so `b` descends to the editor and types normally.
     #[test]
-    fn branch_message_matches_on_b_only_in_transcript_focus() {
+    fn fork_message_matches_on_b_only_in_transcript_focus() {
         let keymap = build_keymap();
         let b = key(u32::from('b'), Modifiers::empty());
 

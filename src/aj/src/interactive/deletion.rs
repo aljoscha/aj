@@ -161,7 +161,7 @@ pub(super) async fn commit(
             .show_toast(format!("Could not delete: {}", peer_refusal(&error)));
         return;
     }
-    shell.borrow().adopt_parked_branches();
+    shell.borrow().adopt_parked_forks();
     if let Some((next, id, transition)) = replacement {
         world.stream.take();
         focus_target(app, shell, world, next, id, transition).await;

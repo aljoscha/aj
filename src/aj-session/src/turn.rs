@@ -5,7 +5,7 @@
 //! assistant message that ends it stores it as idle, and the aborted
 //! message of a cancelled turn stores it as stopped. A turn that ends
 //! without such an entry has its end stored by its agent (see
-//! [`aj_agent::store::SessionStore::turn_ended`]). A turn that appends
+//! [`aj_agent::store::AgentStore::turn_ended`]). A turn that appends
 //! nothing stores nothing.
 //!
 //! A stopped agent waits for the user. What is accepted for it meanwhile
@@ -22,7 +22,7 @@
 //! selection. An initial session draft has none: its first durable action
 //! creates the thread.
 //!
-//! A sub-agent's state belongs to its own thread, owned by the Main thread
+//! A sub-agent's state belongs to its own thread, owned by the user thread
 //! that spawned it. A fork may display that history without owning or
 //! resuming the run. The spawn entry starts a turn, so its commit stores
 //! the child thread as working.
@@ -96,7 +96,7 @@ impl TurnState {
 ///
 /// A turn that ends any other way, a failure or a cancel while tools ran
 /// for example, has its end stored by its agent (see
-/// [`aj_agent::store::SessionStore::turn_ended`]).
+/// [`aj_agent::store::AgentStore::turn_ended`]).
 pub(crate) fn after(entry: &crate::LogEntry) -> Option<TurnState> {
     use aj_models::types::{Message, StopReason};
     match &entry.entry {

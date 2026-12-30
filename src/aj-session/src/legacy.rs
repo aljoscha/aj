@@ -3,7 +3,7 @@
 
 use crate::jsonl::Directory;
 use crate::sqlite::SqliteStore;
-use crate::{ProjectSessions, SessionError, SessionLock};
+use crate::{ProjectSessions, SessionError, WriterLock};
 use std::fs;
 use std::path::Path;
 
@@ -34,7 +34,7 @@ impl ProjectSessions {
         &self,
         session_id: &str,
     ) -> Result<(MigrationResult, Option<String>), SessionError> {
-        let _lock = SessionLock::try_acquire(self, session_id, "migration")?
+        let _lock = WriterLock::try_acquire(self, session_id, "migration")?
             .ok_or_else(|| SessionError::MigrationBusy(session_id.into()))?;
         if self.already_migrated(session_id)? {
             return Ok((MigrationResult::AlreadyImported, None));
@@ -50,7 +50,7 @@ impl ProjectSessions {
     /// This is an advisory snapshot, not a reservation. Actual migration checks
     /// again under the writer lock. SQLite may need its normal WAL read sidecars.
     pub fn check_jsonl_migration(&self, session_id: &str) -> Result<MigrationResult, SessionError> {
-        if SessionLock::is_held(self, session_id)? {
+        if WriterLock::is_held(self, session_id)? {
             return Err(SessionError::MigrationBusy(session_id.into()));
         }
         if self.already_migrated(session_id)? {

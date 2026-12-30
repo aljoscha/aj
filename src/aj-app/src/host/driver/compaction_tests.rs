@@ -9,7 +9,7 @@ use aj_models::types::{AssistantContent, StopReason, ToolCall, UserContent};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::host::{Command, HostSetup, SessionHost};
+use crate::host::{Command, Host, HostSetup};
 use crate::session_setup::RunConfigDefaults;
 use crate::settings::ConfigLayers;
 use crate::test_support::{
@@ -28,8 +28,8 @@ fn test_host(
     dir: &TempDir,
     config: aj_conf::Config,
     run: crate::session_setup::RunConfigSnapshot,
-) -> SessionHost {
-    SessionHost::new(HostSetup {
+) -> Host {
+    Host::new(HostSetup {
         config: Arc::new(Mutex::new(config.clone())),
         layers: Arc::new(Mutex::new(ConfigLayers {
             user: config,
@@ -51,7 +51,7 @@ fn test_host(
     .unwrap()
 }
 
-async fn prompt(host: &SessionHost, id: &str, text: &str) {
+async fn prompt(host: &Host, id: &str, text: &str) {
     host.command(
         id,
         Command::Prompt {
@@ -63,14 +63,14 @@ async fn prompt(host: &SessionHost, id: &str, text: &str) {
     .unwrap();
 }
 
-async fn fence(host: &SessionHost, id: &str) {
+async fn fence(host: &Host, id: &str) {
     // Read-only commands catch up the real driver's events and completed joins.
     host.command(id, Command::Goal(GoalAction::Get.into()))
         .await
         .unwrap();
 }
 
-async fn idle(host: &SessionHost, id: &str, session: &super::ThreadRuntime) {
+async fn idle(host: &Host, id: &str, session: &super::ThreadRuntime) {
     loop {
         fence(host, id).await;
         if !session.status().working {

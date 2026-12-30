@@ -367,8 +367,8 @@ async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replay
             .await
             .unwrap();
         if thread {
-            arm_branch(&shell.borrow().view().branch_anchor, "m1".into());
-            assert!(branch_settings(&shell).unwrap().thinking.is_none());
+            arm_fork(&shell.borrow().view().fork_draft, "m1".into());
+            assert!(recorded_settings(&shell).unwrap().thinking.is_none());
         }
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let release = Arc::new(tokio::sync::Notify::new());
@@ -432,7 +432,7 @@ async fn settings_parity_stalled_saves_allow_navigation_and_close_without_replay
                     .is_some()
             );
             if thread {
-                assert!(branch_settings(&observed).unwrap().thinking.is_some(),
+                assert!(recorded_settings(&observed).unwrap().thinking.is_some(),
                     "the thread choice must not wait for saving its default");
             }
             writer.write_all(b"\rtyped-while-saving").unwrap();
@@ -709,15 +709,12 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
     );
 
     let before_thinking = world.client().settings().unwrap().thinking.clone();
-    arm_branch(
-        &shell.borrow().view().branch_anchor,
-        "pending-message".into(),
-    );
-    let branch_owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
+    arm_fork(&shell.borrow().view().fork_draft, "pending-message".into());
+    let fork_owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
     apply_owned_setting_change(
         &shell,
         &mut watch,
-        &branch_owner,
+        &fork_owner,
         PersistAction::User,
         "thinking",
         "high",
@@ -727,7 +724,7 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
         shell
             .borrow()
             .view()
-            .branch_anchor
+            .fork_draft
             .borrow()
             .as_ref()
             .unwrap()
@@ -745,7 +742,7 @@ async fn settings_parity_gateway_ui_uses_opening_host_and_client_presentation() 
         "a new attachment observes the unchanged running session"
     );
     drop(probe);
-    shell.borrow().view().branch_anchor.borrow_mut().take();
+    shell.borrow().view().fork_draft.borrow_mut().take();
 
     let fetch = open_host_skills(&world, &shell);
     let list = Rc::clone(&fetch.list);
@@ -1529,7 +1526,7 @@ async fn settings_parity_client_project_without_host_project_is_editable() {
 /// the host's config at once while the session effect waits on the draft,
 /// locally and over a connection alike.
 #[tokio::test]
-async fn settings_parity_branch_draft_saves_config_without_touching_the_session() {
+async fn settings_parity_fork_draft_saves_config_without_touching_the_session() {
     let Some(_home) = isolated_test_home() else {
         return;
     };
@@ -1560,7 +1557,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
             .main
             .thinking
             .clone();
-        arm_branch(&shell.borrow().view().branch_anchor, "m1".to_string());
+        arm_fork(&shell.borrow().view().fork_draft, "m1".to_string());
         apply_command(&mut world, &shell, CommandAction::OpenSettings).await;
         let list = Rc::clone(&shell.borrow().settings_ui.borrow().as_ref().unwrap().list);
         let mut owner = SettingsOwner::capture(&world, &shell, Arc::clone(&world.catalog));
@@ -1601,7 +1598,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
             shell
                 .borrow()
                 .view()
-                .branch_anchor
+                .fork_draft
                 .borrow()
                 .as_ref()
                 .unwrap()
@@ -1642,7 +1639,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
                 )
                 .await;
                 assert_eq!(list.borrow().value_of(key), before);
-                let draft = branch_settings(&shell).unwrap();
+                let draft = recorded_settings(&shell).unwrap();
                 let staged = if key == "thinking" {
                     draft.thinking
                 } else {
@@ -1659,7 +1656,7 @@ async fn settings_parity_branch_draft_saves_config_without_touching_the_session(
         let defaults = Config::load().0;
         assert_eq!(defaults.thinking, defaults_before.thinking);
         assert_eq!(defaults.oracle_thinking, defaults_before.oracle_thinking);
-        *shell.borrow().view().branch_anchor.borrow_mut() = None;
+        *shell.borrow().view().fork_draft.borrow_mut() = None;
         shell.borrow().overlays.borrow_mut().close_all();
     }
     host.shutdown().await;

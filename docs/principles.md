@@ -108,13 +108,22 @@ machine loses power. That is enough.
 ## Words
 
 - **Session**: a group of related threads for navigation and discovery.
-- **Thread**: one conversation with one agent. A user thread is one the user directs.
-  A sub-agent thread belongs to the user thread that spawned it.
-- **Fork**: start a user thread from a chosen point in another thread.
+- **Thread**: one conversation with one agent.
+- **User thread**: a conversation the user directs. Each has a main agent
+  and can own sub-agent threads.
+- **Sub-agent thread**: a conversation with a sub-agent, owned by the user
+  thread that spawned it.
+- **Original thread**: the first user thread created in a session.
+- **Default thread**: the first surviving user thread in creation order.
+  Opening a session by its ID opens this thread.
+- **Fork**: a user thread started from a chosen point in another thread.
   The two can work concurrently. Neither owns the other's work.
+- **Fork point**: the last entry of the source history that the fork inherits.
 - **Thread history**: a thread's own entries plus inherited history up to
   each fork point. Inherited sub-agent transcripts are read-only and stop at that point.
 - **Entry**: one committed item of a thread.
+- **Message**: an entry carrying conversational content.
+- **Draft**: a new conversation or fork before its first durable action.
 - **Input**: a prompt the host accepted while its agent was busy. It waits,
   then becomes a message.
 - **Task**: background work with an ID.

@@ -3,7 +3,7 @@
 //! A session assembles these things at startup: the run-config
 //! snapshot (provider/model/thinking/speed merged from CLI > env >
 //! config), the session log (created, or resumed and settled by
-//! [`crate::recovery::recover`]), resume-time settings restoration, the agent
+//! [`crate::recovery::settle`]), resume-time settings restoration, the agent
 //! itself, and the system-prompt freeze + transcript seed. This module
 //! owns those steps. The host wraps the sub-agent registry, bus
 //! subscriptions and event pump around them.
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use aj_agent::events::{AgentId, AgentSettings};
-use aj_agent::store::SessionStore;
+use aj_agent::store::AgentStore;
 use aj_agent::tool::ErasedToolDefinition;
 use aj_agent::{Agent, TaskRegistry};
 use aj_conf::{AgentEnv, Config, ConfigSpeed, ConfigThinkingDisplay, ConfigThinkingLevel};
@@ -25,15 +25,15 @@ use aj_models::{
     ThinkingConfig, speed_name, thinking_config_from_name, thinking_config_name,
     verbosity_from_name, verbosity_name,
 };
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 use aj_tools::{BuiltinToolOptions, builtin_tools_for_model};
 use anyhow::{Context, Result};
 
 use crate::SYSTEM_PROMPT;
 use crate::cli::args::Args;
-use crate::host::{HostSetup, SessionHost};
+use crate::host::{Host, HostSetup};
 use crate::model::{ModelSelection, ResolvedModel};
-use crate::recovery::Recovered;
+use crate::recovery::SettledThread;
 use crate::settings::ConfigLayers;
 
 /// Loop-side snapshot of the agent's run configuration.
@@ -518,7 +518,7 @@ pub fn thinking_level_for(level: &ThinkingConfig) -> ThinkingLevel {
 /// open the login picker from the command palette.
 pub(crate) fn restore_session_settings(
     run_config: &Arc<StdMutex<RunConfigSnapshot>>,
-    settings: &aj_session::SessionSettings,
+    settings: &aj_session::RecordedSettings,
     restore: &RestoreContext,
 ) -> Vec<String> {
     let mut run = run_config.lock().expect("run config mutex poisoned");
@@ -542,7 +542,7 @@ pub(crate) fn restore_session_settings(
 /// `cfg`, as [`restore_session_settings`] describes, and return the notices.
 pub(crate) fn restore_model_settings(
     cfg: &mut ModelConfig,
-    settings: &aj_session::SessionSettings,
+    settings: &aj_session::RecordedSettings,
     restore: &RestoreContext,
 ) -> Vec<String> {
     let mut notices = Vec::new();
@@ -785,7 +785,7 @@ pub fn build_agent(
     run: &RunConfigSnapshot,
     tools: Vec<ErasedToolDefinition>,
     working_directory: PathBuf,
-    store: Arc<dyn SessionStore>,
+    store: Arc<dyn AgentStore>,
     task_registry: TaskRegistry,
 ) -> Agent {
     let mut agent = Agent::with_provider(
@@ -840,21 +840,21 @@ pub struct PreparedLog {
     /// The opened log, not yet shared behind an `Arc<Mutex<_>>`. The
     /// caller still mutates it (system-prompt freeze via
     /// [`freeze_system_prompt`]) before it is given to a journal.
-    pub log: SessionLog,
+    pub log: ThreadLog,
     /// The settled session: what the last host left, as a live session
-    /// holds it (see [`crate::recovery::recover`]). Empty for a fresh log.
-    pub recovered: Recovered,
+    /// holds it (see [`crate::recovery::settle`]). Empty for a fresh log.
+    pub recovered: SettledThread,
     /// Notices from resume-time settings restoration (what was
     /// restored, or why a recorded value was kept out). Empty unless
     /// resuming with a [`RestoreContext`].
     pub restore_notices: Vec<String>,
-    /// Initial overlay from creation or the resumed log's selected branch.
+    /// Initial overlay from creation or the resumed log's selected thread.
     /// `None` differs from a recorded empty map.
     pub session_env: Option<BTreeMap<String, String>>,
 }
 
 /// Resolve the log for `source`, settle what its last host left
-/// ([`crate::recovery::recover`]), and (on a resume with a
+/// ([`crate::recovery::settle`]), and (on a resume with a
 /// [`RestoreContext`]) restore the recorded settings into `run_config`.
 ///
 /// The caller holds the session's lock for recovery writes. On error nothing
@@ -867,15 +867,15 @@ pub fn prepare_log(
 ) -> Result<PreparedLog> {
     let mut log = match source {
         SessionSource::Create { .. } => {
-            SessionLog::create(persistence).context("failed to create a fresh session log")?
+            ThreadLog::create(persistence).context("failed to create a fresh session log")?
         }
-        SessionSource::Resume { session_id, .. } => SessionLog::resume(persistence, session_id)
+        SessionSource::Resume { session_id, .. } => ThreadLog::resume(persistence, session_id)
             .with_context(|| format!("failed to resume session {session_id}"))?,
     };
     let mut restore_notices = Vec::new();
-    let mut recovered = Recovered::default();
+    let mut recovered = SettledThread::default();
     if source.is_resume() {
-        recovered = crate::recovery::recover(&mut log)?;
+        recovered = crate::recovery::settle(&mut log)?;
         let settings = &recovered.main.settings;
         if log.head().is_some() {
             run_config
@@ -893,7 +893,7 @@ pub fn prepare_log(
     // selected thread afterwards. A draft has no identity until first input.
     {
         let mut cfg = run_config.lock().expect("run config mutex poisoned");
-        cfg.set_thread_identity(log.current_branch_id().map(|id| id.to_string()));
+        cfg.set_thread_identity(log.thread_id().map(|id| id.to_string()));
         cfg.tasks_dir = Some(persistence.tasks_dir());
     }
 
@@ -925,7 +925,7 @@ pub use crate::recovery::TURN_INTERRUPTED_NOTICE;
 /// change in between. A resume reuses the persisted prompt verbatim
 /// (cache-warm) and leaves the log untouched.
 pub fn freeze_system_prompt(
-    log: &mut SessionLog,
+    log: &mut ThreadLog,
     env: &AgentEnv,
     include_skills: bool,
     creation_env: Option<&BTreeMap<String, String>>,
@@ -1455,7 +1455,7 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let config = project.overlay_onto(&Config::default());
         let run = defaults.resolve_in_project(&config, &auth).unwrap();
-        let recorded = aj_session::SessionSettings {
+        let recorded = aj_session::RecordedSettings {
             model: Some(run.main.model_key.clone()),
             oracle_model: Some(run.oracle.model_key.clone()),
             speed: Some("fast".into()),
@@ -1602,7 +1602,7 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_threads_discover_their_own_directory_not_the_launch_directory() {
-        use crate::session::{SessionCore, SessionEntry, SessionSpec};
+        use crate::session::{SessionEntry, SessionSpec, ThreadCore};
         use aj_agent::message::AgentMessage;
         use aj_models::types::{Message, UserMessage};
 
@@ -1615,12 +1615,12 @@ mod tests {
         std::fs::write(&instructions, "Local instructions").unwrap();
         let store = ProjectSessions::new(dir.path().join("sessions"));
         let mut log =
-            SessionLog::create(&store.clone().with_working_directory(project.clone())).unwrap();
+            ThreadLog::create(&store.clone().with_working_directory(project.clone())).unwrap();
         let message = || LogEntryKind::Message {
             message: AgentMessage::wire(Message::User(UserMessage::text("hello"))),
         };
         let at = log.append(AgentId::Main, message()).unwrap().id;
-        let fork = log.fork_branch(&at, vec![message()], None).unwrap();
+        let fork = log.fork(&at, vec![message()], None).unwrap();
         let session_id = log.session_id().to_owned();
         drop(log);
 
@@ -1635,7 +1635,7 @@ mod tests {
         )
         .unwrap();
         let launch = store.with_working_directory(dir.path().to_path_buf());
-        let (main, _) = SessionCore::build(
+        let (main, _) = ThreadCore::build(
             &config,
             run.clone(),
             &launch,
@@ -1646,11 +1646,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let log = SessionLog::resume_branch(&launch, &main.session_id, fork).unwrap();
+        let log = ThreadLog::open_thread(&launch, &main.session_id, fork).unwrap();
         let ids = aj_agent::SubAgentIds::new(log.max_agent_id().unwrap_or_default());
         let log = Arc::new(tokio::sync::Mutex::new(log));
         let journal = aj_session::Journal::new(Arc::clone(&log));
-        let sibling = SessionCore::build_branch(&config, run, log, journal, ids, None)
+        let sibling = ThreadCore::build_thread(&config, run, log, journal, ids, None)
             .await
             .unwrap();
         for core in [&main, &sibling] {
@@ -1693,7 +1693,7 @@ mod tests {
         )
         .expect("prepare log");
 
-        assert!(prepared.log.current_branch_id().is_none());
+        assert!(prepared.log.thread_id().is_none());
         let cfg = run_config.lock().expect("run config mutex poisoned");
         assert!(cfg.session_id.is_none());
         assert!(cfg.main.stream_options.session_id.is_none());
@@ -1735,7 +1735,7 @@ mod tests {
 /// what keeps a local shell and a remote client peers over one host rather
 /// than two differently-configured ones.
 pub struct ComposedHost {
-    pub host: SessionHost,
+    pub host: Host,
     /// The effective config every session reads, shared so a settings
     /// change is visible to the whole process.
     pub config: Arc<StdMutex<Config>>,
@@ -1794,7 +1794,7 @@ pub fn compose_host(
     let defaults = RunConfigDefaults::layered(args, &config, run_config, speed, auth, registry);
     let config = Arc::new(StdMutex::new(config));
     let layers = Arc::new(StdMutex::new(layers));
-    let host = SessionHost::new(HostSetup {
+    let host = Host::new(HostSetup {
         config: Arc::clone(&config),
         layers: Arc::clone(&layers),
         catalog: Arc::clone(&catalog),

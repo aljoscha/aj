@@ -1,15 +1,15 @@
 //! A session's threads: what a writer and a reader know of the threads
 //! the store holds.
 //!
-//! A thread is one line of a session's entries: the main thread, a
-//! branch of it, or a sub-agent's run. A thread that does not start the
+//! A thread is one line of a session's entries: the user thread, a
+//! fork of it, or a sub-agent's run. A thread that does not start the
 //! session points at the entry it continues from, in another thread, and
-//! holds none of that thread's entries itself. Reading a branch is reading its thread, then its
-//! parent thread up to the fork point, and so on to the root.
+//! holds none of that thread's entries itself. Its history includes the parent’s entries through the fork point,
+//! and so on to the root.
 //!
 //! The session's meta entries (the system prompt, what it was assembled
 //! from) are filed in the root thread, which the system prompt starts. They
-//! belong to every branch, wherever it leaves the root thread.
+//! belong to every thread, wherever it leaves the root thread.
 //!
 //! The log's writer names the thread each entry goes to and the store
 //! answers its position. [`Threads`] holds each thread's fork point and
@@ -20,7 +20,7 @@
 //! yet. Its thread is empty: it ends at the entry it continues from, and
 //! no reader takes that entry for one of its own.
 //!
-//! A read of the branch a draft is on files the draft's entries in one
+//! A read of the thread a draft is on files the draft's entries in one
 //! more thread, which the store does not have (see
 //! [`crate::log::LogSnapshot`]).
 
@@ -130,7 +130,7 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    pub(crate) fn is_branch(&self) -> bool {
+    pub(crate) fn is_user_thread(&self) -> bool {
         self.owner == AgentId::Main && !self.history_only
     }
 
@@ -140,7 +140,7 @@ impl Thread {
         self.tip == self.parent.map_or(0, |(_, at)| at)
     }
 
-    /// Whether a main thread holds an entry of the main agent. The root
+    /// Whether a user thread holds an entry of the main agent. The root
     /// thread that ends at the session's first entry does only when that
     /// entry is the main agent's (`first_is_main`), not the system prompt.
     fn holds_main_entry(&self, first_is_main: bool) -> bool {
@@ -243,10 +243,11 @@ impl Threads {
         self.stored.get(&thread_id).copied()
     }
 
-    /// Only surviving Main threads can be selected. Ancestry lookups
+    /// Only surviving user threads can be selected. Ancestry lookups
     /// use `thread_of` instead so they still find shared prefixes.
-    pub(crate) fn branch(&self, id: ThreadId) -> Option<usize> {
-        self.thread_of(id).filter(|&i| self.threads[i].is_branch())
+    pub(crate) fn user_thread(&self, id: ThreadId) -> Option<usize> {
+        self.thread_of(id)
+            .filter(|&i| self.threads[i].is_user_thread())
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Thread> {
@@ -272,17 +273,15 @@ impl Threads {
     /// entry until one follows it, and counts then only when that entry
     /// is the main agent's (`first_is_main`), not the system prompt.
     pub(crate) fn last_main(&self, first_is_main: bool) -> Option<usize> {
-        let tips = self
-            .threads
-            .iter()
-            .enumerate()
-            .filter(|(_, thread)| thread.is_branch() && thread.holds_main_entry(first_is_main));
+        let tips = self.threads.iter().enumerate().filter(|(_, thread)| {
+            thread.is_user_thread() && thread.holds_main_entry(first_is_main)
+        });
         let (last, _) = tips.max_by_key(|(_, thread)| thread.tip)?;
         Some(last)
     }
 
     /// The thread of every sub-agent's run on `path`, by sub-agent
-    /// number: the run the branch shows. Another branch may hold a run of
+    /// number: the run the thread shows. Another thread may hold a run of
     /// the same number, which is not it.
     ///
     /// This is a history lookup. Execution, pending work and task recovery
@@ -290,7 +289,7 @@ impl Threads {
     pub(crate) fn runs(&self, path: &Path) -> HashMap<usize, usize> {
         let mut runs: HashMap<usize, usize> = HashMap::new();
         // In the order the threads started, so of two runs of one number
-        // on a branch the later one is kept.
+        // on a thread the later one is kept.
         for (index, thread) in self.threads.iter().enumerate() {
             if let AgentId::Sub(agent) = thread.owner
                 && path.tip(index, thread).is_some()
@@ -301,7 +300,7 @@ impl Threads {
         runs
     }
 
-    /// Runs created by this Main thread. History ancestry does not grant
+    /// Runs created by this user thread. History ancestry does not grant
     /// ownership: a fork can display a run without being allowed to drive it.
     pub(crate) fn owned_runs(&self, main: Option<usize>) -> HashMap<usize, usize> {
         let Some(main) = main else {
@@ -318,7 +317,7 @@ impl Threads {
         runs
     }
 
-    /// The thread of sub-agent `agent`'s run on the branch ending at
+    /// The thread of sub-agent `agent`'s run on the thread ending at
     /// `head` (see [`Self::runs`]).
     pub(crate) fn run_of(&self, head: Option<(usize, u64)>, agent: usize) -> Option<usize> {
         self.runs(&self.path(head)).remove(&agent)
@@ -326,8 +325,8 @@ impl Threads {
 
     /// The last entry of `agent`'s thread, `None` where it has none. For
     /// the main agent that is the most recently appended main entry of
-    /// the session, on any branch (see [`Self::last_main`]). For a
-    /// sub-agent it is the last entry of its run on the branch ending at
+    /// the session, on any thread (see [`Self::last_main`]). For a
+    /// sub-agent it is the last entry of its run on the thread ending at
     /// `head`.
     pub(crate) fn leaf(
         &self,
@@ -342,8 +341,8 @@ impl Threads {
         Some(&self.threads[thread].tip_id)
     }
 
-    /// The threads a branch ending at `head` runs through, from its own up
-    /// to the root, each with its last position on the branch.
+    /// The threads a thread ending at `head` runs through, from its own up
+    /// to the root, each with its last position on the thread.
     pub(crate) fn ancestry(&self, head: Option<(usize, u64)>) -> Vec<(usize, u64)> {
         let mut chain = Vec::new();
         let mut cursor = head;
@@ -354,13 +353,13 @@ impl Threads {
         chain
     }
 
-    /// What a view of the branch ending at `head` shows: that entry's
+    /// What a view of the thread ending at `head` shows: that entry's
     /// thread up to it, each thread it continues from up to the fork point,
-    /// and the sub-agent runs that start on those. Sibling branches and
+    /// and the sub-agent runs that start on those. Sibling threads and
     /// their sub-agents are not in it. Without a head it holds nothing.
     ///
     /// A view also shows every meta entry. Those filed after the point
-    /// where the branch leaves the root thread are not on the path, so a
+    /// where the thread leaves the root thread are not on the path, so a
     /// reader with the entry in hand asks its kind as well.
     pub(crate) fn path(&self, head: Option<(usize, u64)>) -> Path {
         // The last position of each thread that is on the path, zero for
@@ -371,8 +370,8 @@ impl Threads {
         }
         // A thread is created after the one it continues from, so one pass
         // in creation order sees each sub-agent run's anchor first. Only
-        // sub-agent runs join this way: a sibling branch also starts on
-        // the path, and following it would leak that branch in.
+        // sub-agent runs join this way: a sibling thread also starts on
+        // the path, and following it would leak that thread in.
         for (index, thread) in self.threads.iter().enumerate() {
             if let (AgentId::Sub(_), Some((parent, at))) = (thread.owner, thread.parent)
                 && bounds[parent] >= at
@@ -392,7 +391,7 @@ impl Threads {
     }
 }
 
-/// The entries one branch shows (see [`Threads::path`]).
+/// The entries one thread shows (see [`Threads::path`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Path {
     bounds: Vec<u64>,
@@ -416,10 +415,10 @@ impl Path {
 /// before the page's end, visited last to first: the nearest message of that
 /// agent with at least `limit` entries between it and the end.
 ///
-/// The main agent's pages count what a view of the branch shows: its own
+/// The main agent's pages count what a view of the thread shows: its own
 /// entries and every sub-agent's. A sub-agent's pages count only its own
 /// entries, which may be far apart. The path holds only the run of a
-/// sub-agent number that the branch shows. Another branch may reuse it.
+/// sub-agent number that the thread shows. Another thread may reuse it.
 pub(crate) struct PageStart<'a> {
     threads: &'a Threads,
     path: &'a Path,
@@ -483,7 +482,7 @@ mod tests {
     #[test]
     fn a_path_holds_its_branch_and_the_runs_that_start_on_it_only() {
         // Positions:   1 root, 2 u1, 3 a1, 4 sub 1 (off a1), 5 u2,
-        //              6 sub 1 again, 7 b1 (branch off u1),
+        //              6 sub 1 again, 7 b1 (fork off u1),
         //              8 another sub 1 (off b1).
         let (threads, filed) = filed(
             &[
@@ -501,7 +500,7 @@ mod tests {
                 .filter(|(seq, thread)| path.holds(**thread, **seq));
             seqs.map(|(seq, _)| *seq).collect()
         };
-        // The first branch shows its own sub-agent 1 and not the other's.
+        // The first thread shows its own sub-agent 1 and not the other's.
         assert_eq!(shown(5), [1, 2, 3, 4, 5, 6]);
         // The second starts at u1, so nothing after it on the first shows.
         assert_eq!(shown(7), [1, 2, 7, 8]);

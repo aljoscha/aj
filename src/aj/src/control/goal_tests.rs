@@ -49,7 +49,7 @@ async fn goal_reads_and_mutations_match_local_and_remote() {
         0,
         Duration::ZERO,
     );
-    let host = SessionHost::new(host_setup(
+    let host = Host::new(host_setup(
         dir,
         snapshot(provider),
         HostHandles::new(dir),

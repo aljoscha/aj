@@ -1027,7 +1027,7 @@ mod tests {
         );
         setup.auth = auth;
         let (host, session) = runtime_handle().block_on(async {
-            let host = aj_app::host::SessionHost::with_usage_sources(
+            let host = aj_app::host::Host::with_usage_sources(
                 setup,
                 aj_app::usage::UsageSources {
                     usage: aj_models::usage::default_usage_sources(),

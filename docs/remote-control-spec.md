@@ -39,7 +39,7 @@ itself.
 
 ## 3. Roles and topology
 
-- **Session host**: `aj serve` (headless) or `aj --listen[=<addr>]`
+- **Host**: `aj serve` (headless) or `aj --listen[=<addr>]`
   (interactive TUI plus embedded server). The address comes from
   `--listen` or `AJ_LISTEN` and defaults to `127.0.0.1:6161`. A host
   serves all projects in its store. Its startup directory is the default
@@ -71,14 +71,14 @@ The host's own terminal and the network server use the same attachment
 interface and the same commands.
 
 - **Lifecycle.** Thread runtimes open on demand, by an attach or a command.
-  Once recovery starts, it belongs to the host. Cancelling an open drops
+  Once the host begins settling a thread, it finishes the open. Cancelling an open drops
   that client's interest but does not interrupt construction. Another open
   waits for the same runtime. Opening or retiring a thread reserves only
-  its own session. The live directory shows installed runtimes without
+  that thread. The live directory shows installed runtimes without
   waiting for other opens. Only a supervised runtime watches recovered tasks.
   A stored thread with no turn, running task, active goal, pending input or
   undelivered notification, and no attached client, is released after an idle
-  grace period. Main follows the same rule as every other thread. Release
+  grace period. The original thread follows the same rule as every fork. Release
   ends only that runtime's epoch. Siblings keep their runtimes and epochs.
   The next attach or command rebuilds the released thread from storage with
   a fresh epoch and a block that starts afresh. Only stored state survives.
@@ -126,20 +126,20 @@ interface and the same commands.
   its turn stores it as a message
   ([queued messages](message-queue-spec.md), section 2).
 - **Shutdown** (SIGTERM, or the interactive host quitting) leaves each
-  session as a host that died at that moment leaves it. A command the
-  session is in the middle of ends first. Then the session is closed for
+  thread as a host that died at that moment leaves it. A command the
+  thread is in the middle of ends first. Then the thread is closed for
   writing, its turns are stopped where they stand, background agent runs
   and Code Mode cells end, and client streams are closed. Nothing is
   written after the close: no aborted message, no cancelled tool result,
   no end of a turn. A client sees its stream end, as when the host is
-  lost. The host waits for none of the work it stops: the session's lock
-  is released once the session is closed, the task tree is cancelled and
+  lost. The host waits for none of the work it stops: the thread's lock
+  is released once the thread is closed, the task tree is cancelled and
   the task drivers are dropped. A foreground `bash` command is signalled
   and may outlive the lock by the 2 seconds before `SIGKILL`. Background
   `bash` tasks keep running, and the next open of the
-  session settles what was left and takes them up
+  thread settles what was left and takes them up
   ([background tasks](background-tasks-spec.md), section 5). An idle
-  release and a storage failure stop a session the same way. The process
+  release and a storage failure stop a thread the same way. The process
   gives teardown one 30-second grace, then exits nonzero with a
   diagnostic if cleanup is unfinished. Another stop signal during
   teardown exits immediately. Every write is committed before it is
@@ -152,14 +152,14 @@ interface and the same commands.
   publishes one `error` frame with code `persistence_failed` on every
   stream attached to that thread, detaches the thread from those
   streams, and releases it. The streams stay open. A later attach or
-  command opens the session again from the store, with every commit that
-  landed. The message tells the user to reopen the session and that the
+  command opens the thread again from the store, with every commit that
+  landed. The message tells the user to reopen the thread and that the
   interrupted action may need to be retried. A failed write that would
   have created the session is not such a failure either: it refuses the
   action it was for, the store holds nothing, and the session is still
   there to prompt. A turn
   failure that is not a failed write stays scoped to the turn. A failed
-  write of a turn's end ends the session the same way, after the busy
+  write of a turn's end ends the thread runtime the same way, after the busy
   wait: the stored turn state is what says whether a sub-agent is busy,
   so a host that went on would hold an agent busy that no turn ends. The
   next open settles the turn as it settles one a dead host left.
@@ -174,8 +174,8 @@ interface and the same commands.
   notifications for it are stored as always, and the host starts no turn
   for it by itself, not for a task that ends, an input that waits or a
   goal. A prompt, a steer that starts a turn, `continue` and resuming the
-  goal end the wait, and the turn that starts takes what waited. Session
-  `continue` resumes interrupted agents on the addressed branch, not finished
+  goal end the wait, and the turn that starts takes what waited. Thread
+  `continue` resumes interrupted agents on the addressed thread, not finished
   or explicitly stopped children. It still explicitly resumes a cancelled
   main-agent turn. An input
   sent after a cancel, while the cancelled turn is still ending, starts a
@@ -215,7 +215,7 @@ carry `{code, message}` (section 5.6 for the envelope rules):
 
 | Status | Code | Meaning |
 |---|---|---|
-| 400 | `invalid_request` | Malformed request: bad JSON, unknown field, bad cursor, a body naming two settings axes, an empty prompt, a session named twice in one attach. |
+| 400 | `invalid_request` | Malformed request: bad JSON, unknown field, bad cursor, a body naming two settings axes, an empty prompt, an attachment named twice in one attach. |
 | 403 | `forbidden` | The identity gate refused the peer (section 5.11). The message never says why. |
 | 404 | `unknown_session`, `unknown_thread`, `unknown_task`, `unknown_entry` | The named thing does not exist. A syntactically invalid session id is `unknown_session`. |
 | 404 | `unknown_endpoint` | No such route on this peer. A client reads it as the peer lacking the feature (section 5.10). |
@@ -254,9 +254,9 @@ fork point, tag, archive marker, live/working state, interrupted state, last
 position and activity time. Sibling activity does not mark a quiet thread as unseen. The gateway
 namespaces the session component and preserves thread IDs and metadata.
 
-A live thread may include `last_turn: {outcome, finished_at}`. This is Main's
+A live thread may include `last_turn: {outcome, finished_at}`. This is the main agent's
 `turn_outcome` (section 4) and its finish time on the host's clock. It is
-absent during a new Main turn and is not stored. A client can distinguish
+absent during a new main-agent turn and is not stored. A client can distinguish
 consecutive results even when a whole turn falls between directory updates.
 The first list on connection is a baseline, not a completion event. The list
 reports only the latest result, not a stream of every completion.
@@ -341,24 +341,24 @@ internally tagged with `kind`:
   (section 5.5), absent reads false. It is the only thing that tells a
   block's opening from an on-change `state`, so a client reads it off the
   frame and never infers it from having asked.
-  `turn_outcome` optionally reports how Main's last driven turn ended:
+  `turn_outcome` optionally reports how the main agent's last driven turn ended:
   `completed`, `cancelled`, `failed`, or `waiting` (an explicit yield).
-  It is null while Main is working, absent or null when unknown, and not
+  It is null while the main agent is working, absent or null when unknown, and not
   stored. Attach openings carry the current outcome so a
   yielded goal remains distinguishable from one continuing between turns.
   A client may announce outcomes of turns it observed starting live, but must
   not announce a block or its post-`caught_up` repair as new completion. It
-  observed a turn starting live when, outside a block, it was sent Main's
+  observed a turn starting live when, outside a block, it was sent the main agent's
   `agent_start` or a `state` with `working` true. The event is reliable, so a
   short turn whose `working` state was coalesced away still counts.
   Tool failures alone are not failed turns, and waiting does not imply a need
   for user action.
-  `turn_interrupted: true` says the host that ran Main's last turn ended
+  `turn_interrupted: true` says the host that ran the main agent's last turn ended
   before the turn did, absent reads false. It is read from the turn state
-  stored with the thread the addressed branch ends in, so it survives a
+  stored on the addressed user thread, so it survives a
   host restart and holds until a turn starts there. A client shows a notice for it after a block that
   rebuilt its transcript.
-  `working` says whether the session's **main agent** has a turn in
+  `working` says whether the thread's **main agent** has a turn in
   flight. `sub_agents` is `{running, assigned}`: the numbers of the
   sub-agents with a turn in flight and of those with an unfinished
   foreground assignment, running or between turns. Neither is an entry.
@@ -369,7 +369,7 @@ internally tagged with `kind`:
   client that watched and one that attached later show the same, and a
   `state` that was dropped or coalesced leaves nothing to repair.
   `task_notifications` is a list of `{agent_id, count}`: the agents of
-  the addressed branch that task notifications wait for, with how many.
+  the addressed thread that task notifications wait for, with how many.
   A notification waits from the end of its task until a turn of its
   agent takes it, and is an entry from then on. For an agent that waits
   for the user that can be long. An agent that is not listed has none,
@@ -389,7 +389,7 @@ internally tagged with `kind`:
   `inherit_context` flag (absent means false) says whether its model context
   includes parent history through the thread's frozen parent anchor. Inherited
   messages are not duplicated in the child's transcript or usage. Its model and
-  thinking entries change it. Main's footer settings come from `state`,
+  thinking entries change it. The main agent's footer settings come from `state`,
   not from settings entries.
   `draft_context` is the notice a session that is not stored yet opens
   with: the context it was assembled from. Every `state` frame of such a
@@ -430,8 +430,8 @@ internally tagged with `kind`:
   (section 6.1). Cumulative, the latest frame supersedes all earlier
   ones.
 - `error`: `{kind, session, thread?, code, message}`.
-  The error envelope (section 5.6) as a session-scoped stream frame.
-  Every per-session resolution failure travels this way with its own
+  The error envelope (section 5.6) as a stream frame. When present,
+  `thread` scopes the error to one thread. A resolution failure travels this way with its own
   code (`unknown_session`, `locked`, `persistence_failed`,
   `host_unreachable`, ...). Only failures of the request itself (a
   session named twice, a shut-down server, a malformed cursor) fail the
@@ -439,7 +439,7 @@ internally tagged with `kind`:
   host cannot be reached now, which says nothing about the session
   itself, and the gateway announces the host's return with `reset`
   (section 6.1).
-- `reset`: `{kind, session, thread?}`. Continuity for this session is broken
+- `reset`: `{kind, session, thread?}`. Continuity for the addressed thread or session is broken
   (a gateway lost or regained its host, or a materialization ended). The client
   re-attaches, offering its cursor (section 5.5).
 - `heartbeat`: `{kind}`.
@@ -463,7 +463,7 @@ Tool calls may carry `is_raw: true` to identify verbatim source in their string
 Clients preserve this discriminator when storing or forwarding messages.
 
 A completed Code Mode script can commit a `code_mode_store` entry whose
-`writes` replace the named keys on its agent's branch. It is not a model
+`writes` replace the named keys on its agent's thread. It is not a model
 message or rendered chat activity and does not affect usage. Clients that do
 not use this state can ignore it. Committed values survive a restart and a
 compaction. Live JavaScript cells are not restored. Script errors retain prior
@@ -494,8 +494,8 @@ Every frame is in exactly one class:
 - **Committed**: `entries` frames. They carry what the store holds, in
   the store's order, and a client can be given any of it again: in an
   attach block, or in a page of history. Positions are strictly
-  increasing per session but **not contiguous** in what one client is
-  given. One client sees one branch, and deletion leaves gaps. Do not do
+  increasing within one thread and epoch but **not contiguous** in what
+  one client is given. Windows and deletion can leave gaps. Do not do
   gap detection: continuity comes from the stream being FIFO plus
   explicit `reset`.
 - **Lossy** frames are the two cumulative-snapshot events,
@@ -525,15 +525,15 @@ an attach block, a page of earlier history (section 5.7), and one
 same way for all three, so a client that attaches late shows what one
 that watched shows.
 
-Positions belong to the session. Runtime epochs belong to branches:
+Positions belong to a user thread's runtime epoch:
 
 - **seq**: an entry's position in the current epoch. A client's cursor is the
   position of the last entry it was given. An entry is applied whole,
   so the cursor is also what the client holds. A `last_seq` observed in
   a `list` frame is never a cursor.
-- **epoch**: an opaque token minted for each branch runtime. Navigation
+- **epoch**: an opaque token minted for each thread runtime. Navigation
   does not change it. Epochs are never stored, so reopening a runtime
-  invalidates its old cursors. Within one branch and epoch, "the entries
+  invalidates its old cursors. Within one thread and epoch, "the entries
   after seq N" is well-defined.
 
 Attaching is done through the stream itself. There is no separate snapshot
@@ -545,19 +545,18 @@ and a UUID `thread` are required. Unknown fields (including `branch`),
 missing selectors and numeric thread IDs are rejected. Each thread has its own
 backfill boundary, even when several share a session and connection.
 
-The `session=<id>[@<epoch>:<seq>]` parameter attaches a confirmed original
-draft. Session-only callers resolve the first surviving Main, never a selected branch.
-Its opening state supplies the stored branch
-ID when available. It never follows whichever sibling was most recently used.
-A draft binds its ID on its first committed action without changing epoch.
+The `session=<id>[@<epoch>:<seq>]` parameter can attach an unsaved draft.
+For a stored session, it selects the default thread, never the most recently
+used sibling. The opening state supplies the thread ID when available.
+A draft publishes its ID on its first committed action without changing epoch.
 The cursor splits at its last `:`, so an opaque epoch may contain colons.
 
 Attaching nothing is legal and carries only directory frames and heartbeats.
 `list=none` omits directory frames for consumers that get the directory
 elsewhere. Any other `list` value is 400 `invalid_request`.
 
-A stream request never fails wholesale over one bad session: each named
-session either gets its attach block or a session-scoped `error` frame
+A bad target does not fail the whole stream request. Each attachment
+gets either its block or an `error` frame
 carrying the failure's own code (section 5.3), and the rest are served.
 A `reset` for the session may supersede either at any point, and asks
 for a re-attach as always. An error frame ends that attachment, and
@@ -567,7 +566,7 @@ it, which costs only a block that starts afresh later.
 An attach block is, in order on the stream:
 
 1. a `state` frame marked `opens_block`,
-2. `entries` frames: the entries of the addressed branch after the
+2. `entries` frames: the entries of the addressed thread after the
    cursor, or the recent tail when the cursor is absent, from another
    epoch, or beyond the session's last position,
 3. `caught_up`.
@@ -577,13 +576,13 @@ before anything else of it.
 
 A block that starts afresh says so with `start` on its first `entries`
 frame, which it sends also when it has no entry. Such a block holds what
-the client shows first and not the model context: a window of the branch
+the client shows first and not the model context: a window of the thread
 that starts a few hundred entries before its end, however long the
-branch is and wherever its last compaction kept from. `start` is what a
+thread is and wherever its last compaction kept from. `start` is what a
 reader of a window needs and cannot derive from it:
 
 - `from`: the position the window starts at, a main-agent message or
-  `1`. Of the branch before it the block carries the state entries
+  `1`. Of the thread before it the block carries the state entries
   (settings, goals, the environment, compactions) and the main agent's
   last response. A sub-agent's run that ended before the window does
   not come and is not shown. Of a run that started before the window
@@ -597,12 +596,12 @@ reader of a window needs and cannot derive from it:
   `from` on report. No usage is announced beside the entries.
 - `sub_usage`: the same for each sub-agent whose run reaches into the
   window, by the sub-agent's number. Absent when there is none.
-- `shown_from`: the position the client shows the branch from. A host
+- `shown_from`: the position the client shows the thread from. A host
   sends `from`. Above `1`, earlier history exists and the client
   fetches it in pages (section 5.7).
 
 A block that continues from the cursor carries no `start`. A client that holds
-nothing of the branch has nothing to continue, so for it a block without
+nothing of the thread has nothing to continue, so for it a block without
 `start` is a protocol error.
 
 **A block a client cannot use.** A client cannot use a block that holds
@@ -620,12 +619,12 @@ after the position its `caught_up` names, and a commit after that
 position is an `entries` frame that follows the block. So within a
 connection no entry is missed and none is given twice. Once the attachment binds to its runtime, reliable-transient frames arrive
 behind its block, after `caught_up`. Lossy frames during backfill are
-**dropped**. Before binding, the pending attachment retains the session and
-receives session-wide failures, but no runtime frames. Each subscription
+**dropped**. Before binding, the pending attachment retains its target
+and receives matching failures, but no runtime frames. Each subscription
 keeps its own backfill boundary and delivery phase across the draft's first
 commit. Learning a durable thread ID does not replace the subscription.
 
-A draft's entries (a new session, or a new branch, before its first
+A draft's entries (an original thread or a fork before its first
 durable action) are not committed and are not sent, and nothing else of
 a draft is sent as an entry or as an event. What a client shows of a
 draft is state: it reads the draft's settings, its goal and the context
@@ -701,13 +700,13 @@ What a client shows of entries:
 
 Client application rules:
 
-- **Epoch adoption**: an attach block establishes the session's current
+- **Epoch adoption**: an attach block establishes the thread's current
   epoch: the client adopts the epoch of the block's opening `state`
   frame and applies the block under it.
 - **Epoch filter**: outside an attach block the client drops any
-  session-scoped frame whose epoch differs from the session's current
-  one, which keeps a stale in-flight frame from an abandoned branch out
-  of the new branch's transcript.
+  thread frame whose epoch differs from the thread's current
+  one, which keeps a stale in-flight frame from an abandoned thread out
+  of the new thread's transcript.
 - **A block is applied whole.** The client holds a block's entries and
   shows them together. Its cursor moves to `caught_up.last_seq`.
 - **An entry is shown once.** The client shows the entries it holds
@@ -788,7 +787,7 @@ Every action returns HTTP 200 `{ "goal": <snapshot or null> }`.
 Actions are `get`, `create` (`objective`, optional `token_budget`), `edit`
 (`objective`), `set_budget` (`token_budget`), `replace` (`objective`, optional
 `token_budget`), `pause`, `resume`, `clear`, `complete`, and `block`. Unknown
-fields are rejected. Goals belong only to Main.
+fields are rejected. Goals belong only to the main agent.
 
 Requests may include `expected_goal_id` beside `action`. The host refuses a
 mismatched or missing current goal with 409 `conflict` before applying the
@@ -799,13 +798,13 @@ a new identity with zero usage in one operation. `create` cannot replace an
 unfinished goal. Model tools cannot replace, edit, change budgets, resume or
 clear goals.
 
-Every `state` frame carries the current branch-local `goal`, or null when
+Every `state` frame carries the current thread-local `goal`, or null when
 cleared. An absent field decodes as no goal for compatibility. A snapshot has
 `id`, `objective`, `status`, `token_budget`, `tokens_used`, and
 `time_used_seconds`. Status is `active`, `paused`, `blocked`,
 `budget_limited`, `usage_limited`, or `complete`.
 
-Goal state is stored on the main agent's branch. A change of the goal's
+Goal state is stored on the main agent's thread. A change of the goal's
 objective, budget or status is committed before it takes effect: before a
 `state` frame shows it, before the model is told and before pursuit follows
 it. A goal command whose commit is refused is refused, and the goal stays
@@ -815,8 +814,8 @@ refused, clients get one error, the goal stays as it was except that the
 host starts no further goal turn, and the host tries again.
 
 Usage is not stored with the goal. It is a sum over the entries stored while
-the goal's last record said `active`, on the branch and its sub-agents' runs,
-which the host computes when it opens the branch and keeps current as
+the goal's last record said `active`, on the thread and its sub-agents' runs,
+which the host computes when it opens the thread and keeps current as
 entries are committed. Inherited child spend stops at the fork point. Later
 activity in an inherited child's transcript remains visible but does not
 consume the fork's goal budget or time. `tokens_used` is what each response and compaction
@@ -833,14 +832,14 @@ neither number.
 sends one when it changes. A client may show the time running on from there
 while an agent works. That is its approximation, which the host's next number
 replaces. Reopening a session or
-opening a branch does not automatically pursue a restored goal. Explicit
-resume is required. Cancelling Main pauses pursuit. Reconnecting to a still
+opening a thread does not automatically pursue a restored goal. Explicit
+resume is required. Cancelling the main agent pauses pursuit. Reconnecting to a still
 live session does not pause it. Goal commands do not cancel a turn or its tools.
 Each idle-driven goal turn stores internal context with a display-only `notice`
 field. The transcript renders it as a dim "Continuing goal." row, not as
 editable user input. Ordinary goal-state context stays
 hidden. The notice is not included in model input.
-The hosted Main agent can call `wait` alone to yield. In a batch with other
+The hosted main agent can call `wait` alone to yield. In a batch with other
 tool calls, all results are returned to the next inference normally. The
 mixed-batch wait request is discarded, not deferred to a later step.
 A standalone wait ends the turn with a transient `agent_end` carrying
@@ -877,8 +876,8 @@ uncached input, output, cache writes, and descendant agents, but not cache
 reads. A running turn can exceed the budget, and what it stores after the goal
 became budget-limited is not counted: `tokens_used` stops at the entry that
 reached the budget. No time budget is supported.
-Three goal turns with `bash` tool errors and no successful Main tool calls stop
-pursuit as blocked. Any successful Main tool call resets that audit, including
+Three goal turns with `bash` tool errors and no successful main-agent tool calls stop
+pursuit as blocked. Any successful main-agent tool call resets that audit, including
 `get_goal`. Text-only turns do not. A normally completed command with a nonzero
 exit code is not a tool error. Resuming or changing the objective starts a fresh
 audit.
@@ -901,7 +900,7 @@ by the command name below. Prompt, steer, cancel, continue, queue, compaction,
 settings, accounts, environment, goals and task control address that thread.
 `tag` and `archive` at this prefix affect only that thread. The session-level
 archive and export routes still act on the session group. There is no session
-tag route. Main is a normal thread with its own tag.
+tag route. The original thread has its own tag like any other thread.
 
 `POST .../threads/{thread}/fork` accepts `{at, changes?, start}`. `at` is
 `{"entry": "id"}` or `{"before": "id"}`. `start` is one of:
@@ -920,7 +919,7 @@ explaining what did not start. The client opens the saved thread and does not
 repeat its accepted first action.
 To navigate, attach the existing thread. There is no head-switch operation.
 Session-only execution commands must not guess among multiple stored threads.
-Session-only navigation and default reads resolve the first surviving Main, never
+Session-only navigation and default reads resolve the default thread, never
 the last-written thread or the first runtime opened.
 Malformed explicit thread paths are rejected rather than executed against a
 session default. The former `/branches/` routes return 404, with no redirects.
@@ -953,17 +952,17 @@ agent" locally take an optional `agent` field (default: the main agent).
 
 | Command | Body | Semantics |
 |---|---|---|
-| `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag names the original Main thread and is stored with its first input. The first prompt is applied afterwards under the session's own lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
-| `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. A sub-agent not owned by the addressed branch is 409 `conflict`, here and for `steer` and `settings`, even when its inherited history is visible. |
+| `POST /v1/sessions` | `{host?, settings?, prompt?, tag?, env?}` | Create a session in the host's working directory. `settings` and the initial string-to-string `env` overlay per section 7. `prompt` is `{text}` or `{content: [...]}`. Settings, prompt, tag and env are validated before the session exists, so a refusal leaves nothing behind. The tag names the original thread and is stored with its first input. The first prompt is applied afterwards under the original thread's lock: one the session refuses still answers 200 `{id}` plus an `incomplete` string carrying the host's words for what did not stick, so the client prompts again rather than creating a second session. A first prompt whose save fails is one the session refuses: nothing is stored and the session is still there to prompt. A minted session is never deleted to make an error tidier. |
+| `.../{id}/prompt` | `{text}` or `{content}`, optional `agent` | The prompt is stored before the answer, and a refused write refuses the command. An idle agent starts a turn that stores it as its first message, with any image content. Behind a running turn it is saved as the agent's input and waits as a follow-up, and image content is 409 `conflict` there. A prompt to an idle agent that already has an input joins it. A sub-agent not owned by the addressed thread is 409 `conflict`, here and for `steer` and `settings`, even when its inherited history is visible. |
 | `.../{id}/steer` | `{text, agent?}` | Queue steering, or promote the waiting follow-up when `text` is empty. |
 | `.../{id}/cancel` | `{agent?}` | Interrupt the targeted agent's current turn. The agent is stopped: a prompt starts its next turn, and inputs queued before the cancel and task notifications wait for one (section 4). A foreground child stays assigned while its parent delegation remains pending. Its final report completes the live original call, or arrives once as a task notification if restart lost that call. A detached background child is stopped through its task, just like task kill. Cancelling a parent ends its foreground assignments, and the run of each is stored as ended, failed, before the parent's turn ends. It never stops detached background work. A turn stored as working that no turn, assignment, or task owns is 409 `conflict`. An idle or completed target is accepted. |
 | `.../{id}/kill-agent` | `{agent}` | Explicitly terminate a sub-agent assignment, or a running independent continuation. The main agent is not a kill target. |
 | `.../{id}/queue` | `{op: "remove", agent?}` or `{op: "clear"}` | Withdraw one agent's input, or clear the session's inputs. A withdrawal answers 200 `{text?}` with the text it took, which is what makes the dequeue-into-the-editor gesture work. An input with image content, which a restart or a failed turn can leave, is not withdrawn: 409 `conflict`. A clear discards it. One agent holds at most one input, so there is no index. A clear answers 202. |
 | `.../{id}/compact` | `{instructions?}` | Manual compaction. |
-| `.../{id}/continue` | `{}` | Resume all previously running (`Interrupted`) agents owned by the addressed branch without a new user message, including initial foreground and background children and later child turns. Finished and explicitly stopped children are not auto-resumed. Continue retains its explicit-resume behavior for a cancelled main-agent turn. Restart itself starts no agents and preserves unfinished child runs. Interrupted tools receive error results in their own agents. A lost foreground agent call gets a non-error outstanding-assignment placeholder. Before inference, the parent waits for preserved foreground assignments, including stopped children until the user prompts or kills them. Background assignments do not block it. The eventual child report arrives once as a task notification committed atomically with `SubAgentEnd`, not through the lost call. Open Code Mode cells remain lost. With no interrupted turn, Continue delivers the main agent's pending input and task notifications instead. 409 `conflict` while the main agent's turn is running and nothing was resumed, or when the last turn finished and nothing is pending. See [sub-agent steering](subagent-steering-spec.md), section 4. |
+| `.../{id}/continue` | `{}` | Resume all previously running (`Interrupted`) agents owned by the addressed thread without a new user message, including initial foreground and background children and later child turns. Finished and explicitly stopped children are not auto-resumed. Continue retains its explicit-resume behavior for a cancelled main-agent turn. Restart itself starts no agents and preserves unfinished child runs. Interrupted tools receive error results in their own agents. A lost foreground agent call gets a non-error outstanding-assignment placeholder. Before inference, the parent waits for preserved foreground assignments, including stopped children until the user prompts or kills them. Background assignments do not block it. The eventual child report arrives once as a task notification committed atomically with `SubAgentEnd`, not through the lost call. Open Code Mode cells remain lost. With no interrupted turn, Continue delivers the main agent's pending input and task notifications instead. 409 `conflict` while the main agent's turn is running and nothing was resumed, or when the last turn finished and nothing is pending. See [sub-agent steering](subagent-steering-spec.md), section 4. |
 | `.../{id}/settings` | exactly one of `model`, `thinking`, `thinking_display`, `speed`, `verbosity`, `oracle_model`, `oracle_thinking`, `oracle_verbosity`, optional `agent`, `persist` | The host applies the change, stores a settings entry and publishes `state`. Naming zero or two axes is 400. `account` is rejected, including null, and must use the account route. `persist` defaults to `none`, or is `user`, `project_set`, or `project_clear`, and also writes the value into that host config layer. Oracle axes reject sub-agent targets. Persistence is main-agent only. |
 | `.../{id}/account` | `{provider, account?}` | Select an account for this session and provider from the host-local auth store. Missing or null `account` resets to Provider default, `""` pins the unnamed account, any other string pins that exact label. Does not change the provider's auth-store default. Read the result through `accounts`. |
-| `.../{id}/env` | `{key, value}` | Set one thread environment value, including the empty string. Null or an absent `value` removes the key from the map, not from the inherited process environment. Idle-only: 409 `conflict` while a turn or a task runs. Validates before it changes anything and stores the full resulting map of the branch. |
+| `.../{id}/env` | `{key, value}` | Set one thread environment value, including the empty string. Null or an absent `value` removes the key from the map, not from the inherited process environment. Idle-only: 409 `conflict` while a turn or a task runs. Validates before it changes anything and stores the full resulting map of the thread. |
 | `.../{id}/threads/{thread}/tag` | `{tag}`, empty or absent clears | Name that stored thread with one trimmed, length-capped line. |
 | `.../{id}/draft/tag` | `{tag}`, empty or absent clears | Name only the unsaved original draft. Refused once stored. Does not create a durable thread. |
 | `.../{id}/archive` | `{archived: bool}`, absent reads false | Set or clear the archived bit (section 5.8). Opens the session like any command, so a rival's lock refuses it. Nothing else refuses it: a session working through a turn takes it and goes on working. |
@@ -975,7 +974,7 @@ Both delete routes return 200
 `{session_deleted, threads, entries, agents, revision}`. With no confirmation,
 this is a preview only. The counts cover user threads, entries and sub-agent
 transcripts that would be removed. Shared ancestry and child transcripts
-needed by surviving branches stay. An ancestor retained only as history is
+needed by surviving threads stay. An ancestor retained only as history is
 not a directory row or an addressable thread.
 
 To commit, post `{confirm: <preview>}` to the same route, including the
@@ -986,11 +985,11 @@ directory and resets attachments to the deleted thread only. Deleting the
 whole session ends its attachments with an `unknown_session` error.
 Legacy files remain untouched and do not appear in the directory.
 
-A branch owns the child runs spawned by its Main thread, not runs merely
+A user thread owns the child runs it spawned, not runs merely
 visible through history ancestry. Forks inherit no executable child work or
 pending task state. An inherited child's transcript stops at the fork point.
 Unfinished runs show as historical, and control requests are refused. Reports remain addressed to the
-originating Main thread and cannot be redirected by client navigation.
+owning user thread and cannot be redirected by client navigation.
 
 `agent_start` marks a running turn and `agent_end` marks it idle.
 The `assignment_pending` field of `agent_start` and `agent_end` is an optional
@@ -1009,19 +1008,19 @@ objects. Settings may override model, thinking, speed, and verbosity
 together. The host rejects `settings.account` (the accounts map owns pins) and
 `thinking_display` (live-only). Accounts maps provider names to exact labels,
 with null removing a pin and `""` pinning the unnamed account. Omitted fields
-inherit the target baseline. A fork carries no environment change: the branch
+inherit the target baseline. A fork carries no environment change: it
 has the environment at its target, and the `env` command edits it from there.
 The host validates and prepares the changes before creation. These changes
 never update config files or auth defaults.
 
-Branch preparation is client-owned. The editor combines the settings recorded
+The client prepares the fork. The editor combines the settings recorded
 before the selected message, which the client derives from the entries it
 holds, with explicit choices, leaving unrecorded axes
-unspecified rather than borrowing the live branch's values. No host request is
-needed to arm a branch or stage session-only inference settings. Saving a
+unspecified rather than borrowing the live thread's values. No host request is
+needed to prepare a fork or stage thread-only inference settings. Saving a
 staged axis into the host's config is an ordinary config edit (section 5.6).
-The environment editor is not offered while a branch is being prepared. The
-environment is edited after the branch's first message. Submission resolves
+The environment editor is not offered while preparing a fork. The
+environment is edited after the fork's first message. Submission resolves
 inheritance and validates the requested combination on the host.
 
 Empty `changes` is omitted on the wire. Nonempty changes are validated by the
@@ -1140,10 +1139,10 @@ thread ID, so the client retains its requested namespaced session ID.
   commanding a session that is not live opens it (lock permitting). A
   read never does. This is the discovery surface.
 - `GET /v1/sessions/{id}/threads/{thread}/tasks/{task_id}/output?offset=N`:
-  Task numbers are local to the Main thread and its owned sub-agents.
+  Task numbers are local to the user thread and its own sub-agents.
   Neither reads nor kills search other threads. The session-only route
   `GET /v1/sessions/{id}/tasks/{task_id}/output?offset=N` requires an
-  unambiguous Main thread, like a session-only kill. The response is `TaskOutput` in
+  unambiguous user thread, like a session-only kill. The response is `TaskOutput` in
   `aj-wire`, `{id, status, offset, total_bytes, bytes}`. Reads the retained
   task's full interleaved spill output, or a Code Mode cell's append-only
   observed textual output, at the required unsigned byte offset.
@@ -1158,25 +1157,24 @@ thread ID, so the client retains its requested namespaced session ID.
   with a clear explanation, never a tail substituted for full output.
   Code Mode observations are read from their retained in-memory snapshot.
   File paths never come from the request. Running and finished tasks are
-  readable while the live session keeps them. A running `bash` task is
-  taken up again by the next open of the session. A finished task is not
+  readable while the live thread keeps them. A running `bash` task is
+  taken up again by the next open of its owner. A finished task is not
   kept across a release or restart.
-- Reads of a session. `tree`, `info`, `history`, `export`, `env` and
-  `accounts` below only read, and none of them opens the session. A session the host runs
-  answers for its first surviving Main, and `tree`, `info`, `export`
-  and `env` include what a draft there holds. Any other session is
-  answered from the store alone, on the branch an open would land on,
-  whoever holds its lock. Such a read settles nothing: an interrupted turn
-  shows its tool calls without results, and a sub-agent's run that was cut
-  short shows no end, until an open settles them. An unimported file is not a session.
+- Reads of `tree`, `info`, `history`, `export`, `env` and `accounts` do not
+  open a runtime. Session shortcuts use the default thread. A draft can
+  supply in-memory state before its first commit. A cold read uses only
+  stored history, whoever holds the writer lock. It settles nothing: an
+  interrupted turn shows its tool calls without results, and a sub-agent
+  cut short has no end record until the owner settles it. An unimported
+  file is not a session.
 - `GET /v1/sessions/{id}/info`: the session's aggregate facts, encoded as
   `SessionInfo` in `aj-wire`: identity, the project it is stored under, the
   host-local path of the database that stores it, timestamps, the summed size of the session's
   stored entries, message and tool counts, usage and its provider/model/account/served-speed
   breakdown, compaction usage, recorded settings, and `thread_env`.
-  Counts and usage span all threads and branches. Settings and environment
-  reflect the store's default branch. `GET /v1/sessions/{id}/threads/{thread}/info`
-  returns the same session totals with the addressed branch's settings and
+  Counts and usage span all threads. Settings and environment
+  reflect the default thread. `GET /v1/sessions/{id}/threads/{thread}/info`
+  returns the same session totals with the addressed thread's settings and
   environment in `thread_env`. Environment values are unredacted, with
   `null` meaning unrecorded and `{}` meaning recorded empty. The response's
   `session_id` is the host-local session id, not a gateway routing id.
@@ -1191,16 +1189,16 @@ thread ID, so the client retains its requested namespaced session ID.
   One page of one agent's history before position `before`: the main
   agent's, or sub-agent `K`'s. History is paged per agent because each
   transcript is read on its own. `end` is `before` clamped to the
-  session and `start` is one of that agent's messages at least `limit`
+  thread history and `start` is one of that agent's messages at least `limit`
   entries earlier, or `1` when it has none. The main agent's pages count
-  the entries the addressed branch shows, a sub-agent's count its own.
+  the entries the addressed thread shows, a sub-agent's count its own.
   The host caps `limit` at 4000. `threads` and `entries` are as in an
   `entries` frame. The main agent's page is a window from `start` to
-  `end`: it carries the branch's entries in that range and what a
+  `end`: it carries the thread's entries in that range and what a
   window that starts at `start` needs of the main agent and of the
   sub-agent runs that reach into it (section 5.5), with `usage` and
   `sub_usage` as in a block's `start`. A sub-agent's page carries its
-  runs on the branch, whole, and neither.
+  runs on the thread, whole, and neither.
 
   A fresh block shows every agent from `shown_from`, so that is where
   each agent's history starts until a page moves it. The client takes a
@@ -1217,7 +1215,7 @@ thread ID, so the client retains its requested namespaced session ID.
   The host renders the whole session, including archived threads and
   shared history, with environment values redacted. The optional user
   thread UUID selects the initial view only. An absent or unknown id opens
-  the first surviving Main. The choice is not stored. The endpoint
+  the default thread. The choice is not stored. The endpoint
   writes no file on the host. Clients save the returned document to
   `~/.aj/exports/aj-session-<id>.html` on the client, using the requested session
   id (including a gateway prefix), and report that local path in the notice.
@@ -1266,14 +1264,14 @@ thread ID, so the client retains its requested namespaced session ID.
   bearer tokens, or credential contents travel in either request or report.
 - `GET /v1/previews?session=<id>` (repeatable): the session browser's
   `SessionPreviews` in `aj-wire`, `{previews, incomplete}`. Each preview
-  carries the full first nonempty main-thread user text block in
+  carries the full first nonempty user-thread prompt block in
   `first_user_message`, falling back to the first nonempty goal objective when
   no such message exists.
   Internal context and delegated task prompts are not user input. This fallback
   does not count as a message.
   Previews also carry message count, creation, last-message and
   modification timestamps, tag, and archive bit, describing the whole
-  session, not the addressed branch. The read opens no session. An id the
+  session, not the addressed thread. The read opens no session. An id the
   host does not have, cannot read, or could never hold is left out rather than
   refusing the batch. A gateway splits a batch by owning host, reads each host
   once, returns previews under the ids the client asked with, and names a host
@@ -1288,9 +1286,8 @@ The file contains JSONL records with `session_id`, Unix-seconds `ts`, and
 `text`. Submission appends are best-effort, ordered per client, and locked
 across clients. Recall does not live-refresh other clients' appends. Only the
 most recent editor-sized tail is read at startup. The file is not trimmed.
-The loaded main-thread user messages from each newly attached model are merged
-into recent recall without fetching earlier pages or writing replayed text to
-the file. Replay adds only text not already in recall, leaving existing browse
+Attaching a thread merges its loaded user prompts into recent recall
+without fetching earlier pages or writing replayed text to the file. Replay adds only text not already in recall, leaving existing browse
 positions intact. Duplicate file seed text is shown once. Unsent drafts remain
 private to their editor and are not written. Recall stores text, not image attachments.
 None of this changes whether a host accepted a prompt.
@@ -1305,8 +1302,8 @@ None of this changes whether a host accepted a prompt.
   `PromptHistory` values in `aj-wire`:
   `{prompts: [{text, project, timestamp}], incomplete: [{host, message}]}`.
   Text is the full trimmed prompt, joining user text blocks with newlines.
-  Only top-level main-thread messages contribute, across all branches and
-  archived sessions. Assistant, tool-result, sub-agent, and task-notification
+  Only prompts on user threads contribute, including those in archived
+  sessions. Assistant, tool-result, sub-agent, and task-notification
   content is excluded. A session that cannot be read is skipped. History reads the requested
   projects from one SQLite snapshot, without enumerating legacy directories.
   `project` is the sessions-store workspace directory label in All scope and
@@ -1333,7 +1330,7 @@ None of this changes whether a host accepted a prompt.
   block healthy results. Failed or timed-out hosts retain their last available
   prompts and contribute a named failure.
 - `GET /v1/sessions/{id}/env`: a JSON object mapping strings to strings,
-  the full environment map of the addressed branch. Values are
+  the full environment map of the addressed thread. Values are
   unredacted on the trusted control port. This reads the session overlay, not the host process environment.
 - `GET /v1/sessions/{id}/accounts?provider=...`: `{provider, selected,
   default, accounts, override_active, source}` from the host-local auth store.
@@ -1345,7 +1342,7 @@ None of this changes whether a host accepted a prompt.
   credential override is active, and `source` describes the credential source
   without exposing a secret. No keys, tokens, or credential contents travel.
   For a session the host does not run, the pin and the main-model provider
-  are the ones an open would restore from the stored settings of the branch
+  are the ones an open would restore from the stored settings of the thread
   it would land on.
 
 ### 5.8 Status model
@@ -1370,12 +1367,12 @@ Per-session row fields in `list` frames and `GET /v1/sessions`:
   when false.
 - `last_activity`: the session's stored update timestamp, identical for live
   and cold rows. Commits that append entries update it. Opening, releasing,
-  or switching the viewed branch without a commit does not. A draft uses
+  or switching the viewed thread without a commit does not. A draft uses
   its creation time until its first commit.
-- `last_seq`: only on live rows. A thread row tracks its Main's own
-  activity including owned agents. Activity in inherited transcripts does
+- `last_seq`: only on live rows. A thread row tracks activity on the
+  user thread and its own sub-agents. Activity in inherited transcripts does
   not advance it. A list-observed number is never a cursor (section 5.5).
-- `tag`: the first surviving Main thread's optional user-set name, display metadata,
+- `tag`: the default thread's optional user-set name, display metadata,
   never an id or an independent session label. A draft holds its name in memory
   until its first durable action. Stored names belong to threads.
 - `archived`: user-set bit, display metadata with no lifecycle meaning:
@@ -1691,7 +1688,7 @@ setting because it changes what the provider is asked to emit.
 Oracle is an advisory child with its own model, thinking effort, and verbosity.
 Its `oracle_*` settings use the same vocabularies and precedence as main's
 settings, with independent built-in, user, and project defaults. Speed is one
-shared preference for Main and Oracle, not an `oracle_*` setting. An
+shared preference for the main agent and Oracle, not an `oracle_*` setting. An
 Oracle model selection requires both `api` and `name` and may include a URL
 override. There is no partial model selection or follow-main mode. Oracle
 thinking accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
@@ -1712,10 +1709,10 @@ does not guarantee account eligibility, and a server rejection is surfaced
 rather than retried at a different price. Flex does not trigger an automatic
 fallback to standard capacity.
 
-A speed edit targeting Main applies the shared preference to Main and Oracle.
+A speed edit targeting the main agent applies to both it and Oracle.
 An edit targeting a promptable child records a thread-local override. Speed
 changes apply at the next turn, not to in-flight requests. `oracle_speed` is
-not accepted in create, settings, or branch-edit requests. Historical Oracle
+not accepted in create, settings, or fork requests. Historical Oracle
 speed records remain readable but do not override the shared preference.
 
 Oracle calls use the same inputs and delivery modes as the `agent` tool. Calls
@@ -1725,7 +1722,7 @@ Oracle children use ordinary task cancellation and shutdown ownership.
 
 A creator sends only stated Oracle choices. The host resolves omitted choices
 from its Oracle defaults and defaults unstated effort against the selected
-Oracle model. Explicit creation and branch choices are validated together.
+Oracle model. Explicit creation and fork choices are validated together.
 Both roles obtain a complete model selection from their effective configuration.
 Changing only a provider or URL leaves the other components unchanged. A connected
 creator sends the complete selection when any model component was stated. With
@@ -1737,25 +1734,25 @@ After creation, each model or inference edit uses the same per-axis application
 path as main. A model edit does not require changing the saved effort first.
 The next inference validates that model/effort combination.
 
-Oracle settings are stored on the addressed branch and restored when the
-session is opened. A new or opened session starts from Oracle's effective
+Oracle settings belong to the addressed thread. Opening it starts from Oracle's effective
 configuration, then stored axes replace those defaults. A fork restores only
 settings recorded through the fork point over the project's defaults, then
 applies explicit overrides. Neither model uses later source settings. The
 named entry must belong to the source history, even for a before request.
-Unrecorded historical axes remain
-unknown in session-info and branch metadata. Live selectors use `oracle_settings`
-from state frames, while armed branch selectors use only historical metadata.
+Unrecorded historical axes remain unknown in session-info and thread
+metadata. Live selectors use `oracle_settings`
+from state frames, while selectors for a fork draft use only historical metadata.
 Each main turn captures its Oracle bundle at turn start. Edits during that turn
-apply to consultations in the next main turn. Main model, effort, and verbosity edits never change Oracle's choices. Speed
-edits apply to both roles, and a retained child keeps its own bundle. Session selectors change
-only the current session.
+apply to consultations in the next main turn. Edits to the main agent's
+model, effort and verbosity never change Oracle's choices. Speed edits
+apply to both roles, and a retained child keeps its own bundle. Live
+selectors change only the addressed thread.
 Settings-window edits also save the chosen default on the host, whether the
 client is local or connected. Explicit model saves record both provider and name,
 including a selection equal to the built-in default. Endpoint defaults, like
 main's `model_url`, take effect on host restart.
 
-Main and Oracle both require resolvable model defaults. Invalid model or endpoint
+The main agent and Oracle both require resolvable model defaults. Invalid model or endpoint
 configuration fails startup for either one. Both restore recorded settings over
 their configured defaults using the same rules. If a recorded model is no longer
 available, restoration retains that agent's current resolved model and reports
@@ -1792,15 +1789,15 @@ An object with absent or null `name` explicitly resets to Provider default,
 provider-local label. Unknown nested fields are rejected. This choice is
 validated by the host with the other creation settings before minting.
 After creation, selection uses the account route rather than the inference
-settings route. Account choices are session-scoped and provider-local,
+settings route. Account choices are thread-scoped and provider-local,
 never changes to config or auth-store defaults. There is no account footer
 field and no new config setting. Login, logout, and auth default management
 change the host's store through the credentials route (section 5.12). The
 account route carries selection and non-secret account metadata only.
 
-The session environment overlay is separate from inference settings. Any
+The thread environment overlay is separate from inference settings. Any
 client can read or edit it after creation through the environment routes
-(section 5.6 and 5.7). An edit changes only the session's active branch,
+(section 5.6 and 5.7). An edit changes only the addressed thread,
 never the host process environment or config files. Keys must be nonempty
 and contain neither `=` nor NUL, and values must not contain NUL. Unknown
 request fields are refused before mutation. Removal exposes any inherited
@@ -1808,7 +1805,7 @@ process value rather than masking it. The environment read reports only
 entries remaining in the overlay.
 
 The optional top-level `env` on `CreateSessionRequest` supplies the initial
-branch environment. It is separate from inference `SessionSettings` and is
+thread environment. It is separate from inference `SettingsOverrides` and is
 validated before minting. Absence records no overlay, and an explicit empty
 map records an empty overlay. `--env KEY=VALUE` supplies this map to every
 create the invocation performs, including connected in-TUI new sessions.
@@ -1850,7 +1847,7 @@ Local new sessions accept the same settings flags, including `--api-key`.
 Explicit settings flags are rejected on `continue`, `serve`, `gateway`, and
 utility subcommands.
 
-`--tag <label>` names the original Main thread a run creates. `--host <id>` names the
+`--tag <label>` names the original thread a run creates. `--host <id>` names the
 host a create through a multi-host gateway is for (section 5.6): an id,
 or a prefix only one host answers to, resolved client-side. A value that
 fits none or several is refused with the candidates listed. A run that
@@ -1895,36 +1892,34 @@ footer.
 
 ### 8.2 The sidebar
 
-The sidebar keeps each session's existing row, which always opens its original
-Main branch, never the most recently active branch. Additional branches appear
-indented underneath it in creation order. They show stable `#id` identifiers
-and optional user tags, not generated names. Each row has its own working and
-unseen-output indicators. A single-branch session looks unchanged. Renaming
-any row edits that thread's tag, including Main. A visible fork keeps its main row visible for context even when that row
-would otherwise be archived or capped. The history tree is not a navigation
-surface. Fork-from-message stays in the transcript, where the user chooses
+Each session's sidebar row opens its default thread. Other user threads
+appear indented below it in creation order, with abbreviated UUIDs and
+optional tags. Each row has its own working and unseen-output indicators.
+Renaming a row edits that thread's tag. A visible fork keeps the session
+row visible for context even when that row would otherwise be archived or
+capped. The history tree is not a navigation surface. Fork-from-message stays in the transcript, where the user chooses
 the point to diverge. The `thread fork` command instead prepares an empty
 prompt after the last completed main assistant reply in loaded history.
 The point is fixed when the command runs, even if another reply finishes
 before submission.
 
-- **The attach set is retention.** Attached background branches receive live
+- **The attach set is retention.** Attached background threads receive live
   frames over the same stream. Changing focus swaps views and never changes
-  a host runtime. A listed branch need not have a loaded transcript or agent.
+  a host runtime. A listed thread need not have a loaded transcript or agent.
 - **Background attachment is a bounded working set.** Least recently focused
-  branches leave first. The focused branch is never detached. A session lock
-  cannot be released while another branch still needs its writer.
-- **Archived branches leave the set**, except the focused branch. Archiving
-  one branch does not archive siblings or stop work. Revealing archived rows
+  threads leave first. The focused thread is never detached. Each user
+  thread keeps its own writer until its runtime retires.
+- **Archived threads leave the set**, except the focused thread. Archiving
+  one thread does not archive siblings or stop work. Revealing archived rows
   is client state.
 - **Navigation and forking are allowed while work runs.** An environment
-  change still requires its owning branch to be idle.
+  change still requires its owning thread to be idle.
 - **Rows stay in stable order.** Activity changes status, not the location
   of a row the user is about to select.
 - **Creation through a multi-host gateway names the host explicitly.**
 
 A host header reads its name, else its ID, else its address. Labels are never
-addresses. A conflicting session writer is reported on attachment, with holder
+addresses. A conflicting thread writer is reported on attachment, with holder
 details when available, rather than guessed from directory state.
 
 ## 9. Testing

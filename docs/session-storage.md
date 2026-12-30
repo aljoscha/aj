@@ -5,7 +5,7 @@ are stored and what an operator needs to know.
 
 Sessions live in one SQLite database, `~/.aj/sessions.sqlite3`. Project
 listings and implicit resume stay local to the startup project. A host
-resolves explicit IDs across the store and takes the owning project’s
+resolves explicit IDs across the store and takes the addressed thread’s
 writer lock before recovery or mutation.
 
 Sessions, threads and entries use canonical UUIDv7 strings outside SQLite. A pending input or
@@ -23,7 +23,7 @@ migrating. Migration leaves the files and their sidecars untouched.
 Outside explicit exports, AJ never writes a session file or its sidecars.
 Thread labels and session/thread archive markers live in the database.
 Editing stored metadata requires no thread runtime. The session display label
-is the first surviving Main thread's label, not a separate stored name. The one exception is
+is the default thread's label, not a separate stored name. The one exception is
 `aj compact-sessions --write`, which rewrites legacy entry-only files before
 they are imported. It does not rewrite versioned exports.
 Do not continue an imported session's file with an older AJ binary.
@@ -69,14 +69,13 @@ entry IDs. Import replaces those older IDs and rewrites references.
 Versions 1 and 2 have file-local integer thread IDs. AJ assigns new UUIDs
 to those threads on import.
 
-Import preserves entry IDs, order within each Main and its agents, exact
-thread ownership, ancestry, empty
-threads, labels and archive flags. Invalid or unsupported new-format files fail atomically, without
+Import preserves entry IDs, order within each user thread and its sub-agents, exact
+thread ownership, ancestry, empty threads, labels and archive flags. Invalid or unsupported new-format files fail atomically, without
 falling back to legacy thread reconstruction. Plain entry JSONL files with
 optional `meta/ID.tag` and `meta/ID.archived` sidecars still import. The legacy
-and versioned formats both require a Main thread. Sub-agent-only histories
+and versioned formats both require a user thread. Sub-agent-only histories
 are refused without storing the session. An empty entry-only file has nothing to import. The legacy
-tag becomes original Main's tag. Older versioned files may contain
+tag becomes the original thread's tag. Older versioned files may contain
 `annotations.tag`: it becomes the original thread's tag, taking precedence
 over a conflicting hidden thread name. Without it, that thread keeps its
 own tag. The source file remains unchanged.
@@ -151,7 +150,7 @@ records every session name present at upgrade time. It cannot infer names of
 sessions deleted before the upgrade.
 
 Schema 010 removes the publication positions used in schema 009. Each
-Main and its sub-agents share a sequence. A fork starts its own sequence.
+user thread and its sub-agents share a sequence. A fork starts its own sequence.
 An entry is addressed by `(thread, seq)`. The fork point is the parent's
 address. A thread with no entries has a zero tip, even if it has a parent.
 The index and fork anchors use these native sequences, not wire cursors.
@@ -168,8 +167,8 @@ reader can rely on the relative order of independent forks. Export keeps
 parents before children and translates anchors to file positions. Entry
 IDs are unique across the store.
 
-Schema 008 moves task allocation to the owning Main and records commands
-on their originating threads. Migration seeds existing Main threads from
+Schema 008 moves task allocation to the owning user thread and records commands
+on their originating threads. Migration seeds existing user threads from
 the former session counter, including IDs of tasks that already ended.
 
 Schema 007 keys pending inputs and notifications by their destination
@@ -183,7 +182,7 @@ name, the original thread keeps its own. Other thread labels and all archive
 flags are retained. Imports of older exports use the same precedence rule.
 Legacy sub-agent
 roots keep their labels on the original root. A tagged session without any
-thread receives an empty Main to carry its name.
+thread receives an empty user thread to carry its name.
 
 These databases are refused:
 
@@ -223,10 +222,10 @@ has its end stored by its agent in a commit of its own.
 
 A thread found working while no host runs its turn was cut short by a host
 that ended. An open reads it as interrupted and leaves it stored as working,
-so every later open reads the same until a turn starts there. The branch
-directory derives `has_open_turn` from Main's stored working turn or a
-working child it owns. It reads all project branches in one query without
-opening runtimes or changing recovery state. A live host must distinguish
+so every later open reads the same until a turn starts there. The thread
+directory derives `has_open_turn` from the main agent's stored working turn
+or a working child it owns. The host can list threads across projects without
+opening runtimes or settling unfinished work. A live host must distinguish
 its active turns from interruption. A stopped turn is not an open turn.
 
 A cancelled turn that waits for a sub-agent cancels it first, so the
@@ -240,12 +239,12 @@ An agent that is stopped or interrupted waits for the user. Inputs and task
 notifications for it are accepted and stored as always, and nothing starts a
 turn for it by itself: not a task that ends, not an input that waits, not a
 goal. The user ends the wait with a prompt, with `continue`, or by resuming
-the goal. Session Continue resumes every interrupted agent on the selected
-branch, including initial foreground and background child runs, but not
+the goal. Thread continue resumes every interrupted agent on the selected
+user thread, including initial foreground and background child runs, but not
 finished or explicitly stopped children. Continue still explicitly resumes
 a cancelled main-agent turn. A prompt can start a stopped child.
 The turn that starts then takes everything that waited. The wait is stored
-with the thread, so it holds across hosts and belongs to the branch.
+with the thread, so it holds across hosts.
 
 ## Permanent deletion
 
@@ -262,28 +261,27 @@ again inside the write transaction. Confirmed deletion includes pending
 inputs and the search index. It does not erase backups, editor recall or
 free pages in SQLite.
 
-Every surviving Main thread, archived or not, keeps its ancestors up to its
+Every surviving user thread, archived or not, keeps its ancestors up to its
 fork points. A deleted ancestor supplies only history. It cannot be selected,
 run or named. A surviving spawn anchor keeps the child’s transcript up to the fork,
 not its pending work if its owner was deleted. Deleting the last dependent
-reclaims that history too. Reopen defaults to the first surviving Main in
+reclaims that history too. Reopen defaults to the first surviving user thread in
 creation order. Stored sequence numbers may have gaps. New entries advance
-their Main’s clock, and new threads never reuse deleted addresses.
+their owning user thread’s clock, and new threads never reuse deleted addresses.
 
-## Branch ownership
+## Thread ownership
 
 History ancestry and execution ownership are separate. A sub-agent's stored
-thread points to the Main thread that spawned it. Only that Main thread owns
-its execution, pending inputs and unfinished assignments. A new fork can
-show the inherited child history, but does not restore or control that work.
-Historical child transcripts remain shared views, not frozen copies.
+thread points to the user thread that spawned it. Only that user thread owns
+its execution, pending inputs and unfinished assignments. A fork shares
+entries by reference through the fork point. It neither controls the child
+nor sees anything the child does later.
 
-A child's final report is queued for its originating Main thread in the same
-transaction as the run's end, even if another branch is selected. Recorded
-commands likewise deliver to the thread in their task row. Switching back
-and continuing the original branch delivers what waited there. A draft owns
-no inherited work and is not created by a report belonging to another branch.
-Selecting a branch is a client operation and requires no runtime quiescence.
+A child's final report is queued for its owning user thread in the same
+transaction as the run's end, even if a client is viewing a different thread.
+Recorded commands likewise deliver to the thread in their task row.
+Continuing the owner delivers what waited there. A report cannot create a
+fork draft or turn it into a stored thread.
 
 A `SubAgentSpawn` with `inherit_context: true` also uses its immutable parent
 anchor as the model-context endpoint. An absent or false flag starts fresh.
@@ -302,11 +300,11 @@ nothing. It waits for the lock inside SQLite, on the thread that makes the
 write, for up to five seconds: an entry, an input, a label change, a turn's
 end, a task record, a task's end. A write still refused then fails the action
 it was for: the turn ends
-with an error, and the session goes on. A turn's end is the exception: when
-it is still refused, the session ends. Any other failed write of an entry
-ends the session too. A session that ended must be opened again. A failed
+with an error, and the thread goes on. A turn's end is the exception: when
+it is still refused, the thread runtime ends. Any other failed write of an
+entry ends that runtime too. Reopen the thread to run it again. A failed
 write that would have created the session ends nothing: it fails its action,
-and the session is still there to prompt.
+and the draft remains available for another prompt.
 
 A task whose end is not saved is left to the next open.
 
@@ -338,21 +336,20 @@ The directory has no size cap, and what a running task writes is not limited.
 A host keeps no copy of a session's entries. Each agent holds its transcript.
 Everything else is read from the store when it is wanted.
 
-An open reads what the main agent continues from: the branch from where its
-model context starts, and the settings, goal and environment in force there.
-A session that was never compacted has its whole branch as model context.
+An open reads the main agent's model context and the settings, goal and
+environment in force at the tip. If the thread has never been compacted,
+its model context includes its full conversation history.
 
-A client that attaches is sent what it shows, not the model context: the
-recent tail of the branch, a few hundred entries, with the state in force
-where the tail starts. It fetches history from before the tail in pages
+A client that attaches is sent what it shows, not the model context: a few
+hundred recent entries and the state in force where that window starts.
+It fetches older history in pages
 ([remote control](remote-control-spec.md), section 5).
 
-A request that only reads a session does not open it: the info,
-a page of history, the environment, the accounts and an export. A session
-the host does not run is read from the store as it is, on the branch an
-open would land on. That takes no lock, so it works for a session another
-host runs, and it writes nothing, so what an open settles stays unsettled.
-An attach, a prompt and every other command open the session.
+Reading history, settings, environment or accounts does not start a runtime.
+The session shortcut selects the default thread. Session totals and exports
+read all threads in a separate snapshot. These reads take no writer lock and
+settle no unfinished work. An interactive attachment or a command that
+needs to run an agent opens the addressed thread.
 
 A host caches the store’s session directory in memory. It reads the list
 from the store when it starts, when a client asks for it, and when a client
@@ -360,13 +357,12 @@ opens a stream that carries it. That is one snapshot of all stored sessions,
 with their labels and archive markers. A change another process made shows
 at the next of those reads.
 
-A session has no selected execution branch. A runtime store handle is bound
-to one Main thread and never moves. Clients select the branch they display
-independently. Pending inputs, notifications and turn state are indexed by
-owner thread, so one branch's work cannot change another branch's state.
-A fork is a new Main thread, even at an existing thread's tip. Its first
-prompt or goal is committed with that thread. A fork starts unnamed and can
-be named after creation. Naming a session draft creates nothing in the store.
+A client chooses the thread it displays. A runtime store handle is bound
+to one user thread and never moves. Pending inputs, notifications and turn
+state belong to that thread and its agents. A fork is a new user thread,
+even at an existing thread's tip. Its first prompt or goal commits with it.
+A fork starts unnamed and can be named after creation. Naming an original
+thread draft creates nothing in the store.
 
 Each user thread owns its writer and advisory lock. The original thread
 keeps the lock claimed by its draft. Forks use their own UUIDs. An idle,
@@ -388,7 +384,9 @@ Opening a thread settles its own state, in this order:
 2. Unanswered tools receive interrupted error results in their own agents.
    Recorded background bash launches retain their task results. A lost
    foreground agent call for an unfinished run instead gets a non-error
-   outstanding-assignment placeholder, not a terminal report.
+   outstanding-assignment placeholder, not a terminal report. If the
+   delegation belongs to an ancestor, the fork gets an error result instead.
+   Settling the fork never changes the source thread.
 3. Unfinished child runs and foreground assignments are preserved. No child
    is failed merely because its host ended. A run is unfinished when it
    has no end record and its agent's turn is working or stopped. The open
@@ -399,10 +397,10 @@ Opening a thread settles its own state, in this order:
    ([background tasks](background-tasks-spec.md), section 7).
 
 Each write is safe to repeat and to stop after, so a host that dies during
-an open leaves a session the next open settles to the same result. An open
+an open leaves a thread the next open settles to the same result. An open
 starts no turn. Inputs and undelivered task notifications stay stored, and
-their agent takes them at its next turn. Session Continue resumes all
-interrupted agents on the selected branch. Before inference, the parent
+their agent takes them at its next turn. Thread continue resumes all
+interrupted agents owned by the selected user thread. Before inference, the parent
 waits for preserved foreground assignments, including stopped children
 that need a prompt or kill. Background assignments do not block it. Eventual
 child reports are delivered once as task notifications committed atomically

@@ -1,15 +1,8 @@
-//! Frontend-agnostic per-session state.
+//! Runtime components for one user thread.
 //!
-//! A [`SessionCore`] owns everything whose lifetime is one session and
-//! that does not depend on a rendering backend: the agent, its sub-agent
-//! registry, the session log and its journal, the bus subscriptions, the
-//! staged settings, and the agent-lifecycle sets. A
-//! frontend wraps a `SessionCore` in its own view type (the `aj` binary
-//! adds an event pump plus the install/reconcile view work). Session
-//! changes (new session, resume) build a fresh core and replace the old
-//! one wholesale instead of mutating shared state back into a pristine
-//! shape, so per-session state can never leak across session
-//! boundaries.
+//! [`ThreadCore`] owns the main agent, sub-agent registry, tools, journal
+//! and execution settings. The host adds a driver and attachment state.
+//! Changing focus never replaces the core of a running thread.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,14 +20,14 @@ use aj_models::ThinkingConfig;
 use aj_models::provider::Provider;
 use aj_models::registry::ModelInfo;
 use aj_models::types::{Speed, StreamOptions};
-use aj_session::{Committed, Journal, PersistenceFailure, ProjectSessions, SessionLog, TaskRecord};
+use aj_session::{Committed, Journal, PersistenceFailure, ProjectSessions, TaskRecord, ThreadLog};
 use aj_tools::tools::bash::{DetachedProcess, watch_background_bash};
 use aj_wire::ForkPoint;
 use anyhow::Result;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::recovery::{Recovered, RecoveredSubAgent};
+use crate::recovery::{RecoveredSubAgent, SettledThread};
 use crate::session_setup::{
     AgentParts, PreparedLog, RestoreContext, RunConfigSnapshot, SessionSource, agent_parts_in,
     build_agent, freeze_system_prompt, prepare_log, restore_model_settings,
@@ -139,7 +132,7 @@ impl SessionRequest {
 /// inheritance). The `Option<Option<..>>` split on thinking/speed
 /// matters: `Some(None)` means "explicitly set to off/standard".
 ///
-/// Entries live in [`SessionCore::sub_overrides`] and are re-applied
+/// Entries live in [`ThreadCore::sub_overrides`] and are re-applied
 /// idempotently at every turn start of the agent they belong to. An
 /// entry is the user's standing choice for that agent.
 #[derive(Default)]
@@ -221,13 +214,13 @@ impl AgentLifecycle {
     }
 }
 
-/// Post-build facts about the Main agent that the frontend needs after a
+/// Post-build facts about the main agent that the frontend needs after a
 /// rebuild: the footer seed (settings and context window), read off the
 /// freshly-built agent before it is shared behind a lock.
 ///
 /// The context window is read off the agent's `model_info`, which a
 /// synchronous caller can no longer do once the agent lives behind an
-/// `Arc<TokioMutex>`. [`SessionCore::build`] captures it here so the
+/// `Arc<TokioMutex>`. [`ThreadCore::build`] captures it here so the
 /// frontend can seed its footer without re-locking the agent.
 pub struct MainAgentSeed {
     pub settings: AgentSettings,
@@ -235,10 +228,10 @@ pub struct MainAgentSeed {
 }
 
 /// One thread's runtime, built once against an immutable journal binding.
-/// Siblings share the session log, writer and ID allocator, not agents,
-/// settings, task registries or evaluators. Navigation does not rebuild it.
-pub struct SessionCore {
-    /// The session's agent, freshly constructed for this session.
+/// One user thread owns its journal, agents, settings, tasks and evaluator.
+/// Navigation does not rebuild it.
+pub struct ThreadCore {
+    /// The main agent for this thread.
     /// Shared because a submit handler spawns a task that holds it
     /// across `agent.prompt(...).await`.
     pub agent: Arc<TokioMutex<Agent>>,
@@ -274,11 +267,11 @@ pub struct SessionCore {
     pub run_config: Arc<StdMutex<RunConfigSnapshot>>,
     /// The session's on-disk session log, shared with the
     /// journal.
-    pub log: Arc<TokioMutex<SessionLog>>,
+    pub log: Arc<TokioMutex<ThreadLog>>,
     /// Convenience copy of the log's session id, readable without
     /// locking `log`.
     pub session_id: String,
-    /// Shared by thread runtimes so concurrently spawned children have distinct IDs.
+    /// Allocates child numbers within this user thread.
     pub sub_agent_ids: aj_agent::SubAgentIds,
     /// Notices produced by resume-time settings restoration (what was
     /// restored, or why a recorded value was kept out). Pumped onto the
@@ -308,7 +301,7 @@ struct SubAgentRun {
     spawned_by_oracle: bool,
     inherit_context: bool,
     parent_model: Option<(String, String, String)>,
-    settings: aj_session::SessionSettings,
+    settings: aj_session::RecordedSettings,
     transcript: Vec<AgentMessage>,
     code_mode_store: BTreeMap<String, serde_json::Value>,
     usage: aj_models::types::Usage,
@@ -344,12 +337,12 @@ impl TaskStore for SessionTaskStore {
     }
 }
 
-impl SessionCore {
+impl ThreadCore {
     /// Build the frontend-agnostic half of a session bound to `spec`.
     ///
     /// Performs the setup that doesn't touch a rendering backend: log
     /// resolve (create/resume), the recovery of what a resumed session's
-    /// last host left ([`crate::recovery::recover`]) and its installation
+    /// last host left ([`crate::recovery::settle`]) and its installation
     /// ([`Self::install`]), resume-time
     /// settings restoration (when `restore` is supplied, the log's
     /// recorded model/thinking/speed are written back into the shared
@@ -359,7 +352,7 @@ impl SessionCore {
     /// subscriptions. A fresh log additionally gets its initial settings
     /// record so a later resume can restore it.
     ///
-    /// Returns the core plus a [`MainAgentSeed`]: the Main agent's
+    /// Returns the core plus a [`MainAgentSeed`]: the main agent's
     /// footer settings and context window, read off the owned agent
     /// before it is shared. The frontend uses the seed to build its
     /// footer without re-locking the agent.
@@ -372,7 +365,7 @@ impl SessionCore {
         persistence: &ProjectSessions,
         spec: &SessionSpec,
         restore: Option<&RestoreContext>,
-    ) -> Result<(SessionCore, MainAgentSeed)> {
+    ) -> Result<(ThreadCore, MainAgentSeed)> {
         let source = match spec {
             SessionSpec::Create { session_env, .. } => SessionSource::Create {
                 session_env: session_env.clone(),
@@ -495,7 +488,7 @@ impl SessionCore {
 
         let context = agent.context_hint();
 
-        // Read the Main agent's footer seed off the owned agent before
+        // Read the main agent's footer seed off the owned agent before
         // it is shared: a synchronous caller can't read `model_info`
         // through the lock later.
         let seed = MainAgentSeed {
@@ -511,7 +504,7 @@ impl SessionCore {
         ));
         let sub_agents = agent.sub_agent_builder();
 
-        let core = SessionCore {
+        let core = ThreadCore {
             agent: Arc::new(TokioMutex::new(agent)),
             env,
             registry,
@@ -535,11 +528,11 @@ impl SessionCore {
     }
 
     /// Build one stored thread without changing the session's other runtimes.
-    /// The supplied journal remains bound to this Main thread for its lifetime.
-    pub(crate) async fn build_branch(
+    /// The supplied journal remains bound to this user thread for its lifetime.
+    pub(crate) async fn build_thread(
         config: &Config,
         run_config: RunConfigSnapshot,
-        log: Arc<TokioMutex<SessionLog>>,
+        log: Arc<TokioMutex<ThreadLog>>,
         journal: Journal,
         sub_agent_ids: aj_agent::SubAgentIds,
         restore: Option<&RestoreContext>,
@@ -553,7 +546,7 @@ impl SessionCore {
             )
         };
         let mut recovered = journal
-            .record_with(|log| crate::recovery::recover(log))
+            .record_with(|log| crate::recovery::settle(log))
             .await?;
         let recorded_prompt = journal.lock().await.system_prompt()?;
         let run_config = Arc::new(StdMutex::new(run_config));
@@ -612,7 +605,7 @@ impl SessionCore {
         let context = agent.context_hint();
         journal.forward(&agent.event_subscriptions());
         let sub_agents = agent.sub_agent_builder();
-        let core = SessionCore {
+        let core = ThreadCore {
             agent: Arc::new(TokioMutex::new(agent)),
             env,
             registry,
@@ -645,7 +638,7 @@ impl SessionCore {
     /// on, so that their `TaskStart` reaches the stream.
     fn install(
         &self,
-        recovered: Recovered,
+        recovered: SettledThread,
         system_prompt: &str,
         config: &Config,
         restore: Option<&RestoreContext>,
@@ -729,7 +722,7 @@ impl SessionCore {
     /// Build sub-agent `n` from its stored run on the selected thread and
     /// retain it, so it is prompted like one this process spawned. `runs`
     /// is a read of its runs there (see
-    /// [`aj_session::SessionLog::branch_read`]) and `system_prompt` the
+    /// [`aj_session::ThreadLog::read_history`]) and `system_prompt` the
     /// session's. `None` when the thread shows no run of that sub-agent.
     ///
     /// See [`Self::build_sub_agent`] for what is and is not rebuilt.
@@ -876,7 +869,7 @@ impl SessionCore {
     /// out of the `Arc<TokioMutex>` cannot fail. The agent keeps
     /// committing to the log through its bus.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn into_test_agent(self) -> (Agent, Arc<TokioMutex<SessionLog>>, Journal) {
+    pub fn into_test_agent(self) -> (Agent, Arc<TokioMutex<ThreadLog>>, Journal) {
         let agent = Arc::try_unwrap(self.agent)
             .unwrap_or_else(|_| unreachable!("core.agent is uniquely held after build"))
             .into_inner();

@@ -73,8 +73,8 @@ use aj_models::types::{
     Usage, UserContent, UserMessage,
 };
 use aj_session::{
-    Entries, LogEntry, LogEntryKind, LogSnapshot, Page, SessionSettings, ThreadKind, UnknownThread,
-    ViewStart, resolve_tool_details,
+    Entries, LogEntry, LogEntryKind, LogSnapshot, Page, RecordedSettings, ThreadKind,
+    UnknownThread, ViewStart, resolve_tool_details,
 };
 use serde_json::Value;
 
@@ -124,7 +124,7 @@ impl ClientView {
         }
     }
 
-    pub(crate) fn last_reply(&self) -> Option<(String, aj_wire::ThreadSettings)> {
+    pub(crate) fn last_reply(&self) -> Option<(String, aj_wire::RecordedSettings)> {
         self.fold.last_reply.clone()
     }
 
@@ -293,9 +293,9 @@ struct Fold {
     /// Recorded settings on the main path, including silent seeds and
     /// the entries before the shown ones. Sub-agent entries never
     /// contribute.
-    branch_settings: SessionSettings,
+    recorded_settings: RecordedSettings,
     /// Keep the last complete reply and its settings after releasing messages.
-    last_reply: Option<(String, aj_wire::ThreadSettings)>,
+    last_reply: Option<(String, aj_wire::RecordedSettings)>,
     inherited_from: Option<aj_session::ThreadId>,
     /// Name and arguments of each tool call whose result the walk has not
     /// met, by call id.
@@ -541,7 +541,7 @@ impl Fold {
         if entry.thread == ThreadKind::Main {
             // A user message's row keeps the settings recorded before it.
             // Seed entries count like visible changes.
-            self.branch_settings.apply(&entry.entry);
+            self.recorded_settings.apply(&entry.entry);
         }
         // The one meta entry with a face: the session's opening notice,
         // on the main agent and ahead of every message.
@@ -690,7 +690,7 @@ impl Fold {
                     // main agent's own prompts.
                     let prompt = matches!(message.as_stored_wire(), Some(Message::User(_)));
                     let settings = (agent == AgentId::Main && prompt)
-                        .then(|| branch_settings(self.branch_settings.clone()));
+                        .then(|| recorded_settings(self.recorded_settings.clone()));
                     show_message(out.chat, agent, message.clone(), settings);
                 }
             }
@@ -700,7 +700,7 @@ impl Fold {
                     && response.error.is_none()
                     && let Some(id) = durable_id(message.id())
                 {
-                    self.last_reply = Some((id, branch_settings(self.branch_settings.clone())));
+                    self.last_reply = Some((id, recorded_settings(self.recorded_settings.clone())));
                 }
                 let shows = out.shows(keep, agent);
                 if shows {
@@ -947,8 +947,8 @@ fn subagent_task(entry: &LogEntry) -> String {
 }
 
 /// The settings an entry recorded, as a user message's row keeps them.
-fn branch_settings(settings: SessionSettings) -> aj_wire::ThreadSettings {
-    aj_wire::ThreadSettings {
+fn recorded_settings(settings: RecordedSettings) -> aj_wire::RecordedSettings {
+    aj_wire::RecordedSettings {
         oracle_model: settings
             .oracle_model
             .map(|(api, name)| aj_wire::RecordedModel { api, name }),
@@ -980,7 +980,7 @@ fn show_message(
     state: &mut ChatState,
     agent_id: AgentId,
     message: AgentMessage,
-    branch_settings: Option<aj_wire::ThreadSettings>,
+    recorded_settings: Option<aj_wire::RecordedSettings>,
 ) {
     // A message's id is its entry's.
     let message_id = durable_id(message.id());
@@ -992,7 +992,7 @@ fn show_message(
             }
         }
         AgentMessageKind::Wire(Message::User(user)) => {
-            show_user(state, agent_id, user, message_id, branch_settings);
+            show_user(state, agent_id, user, message_id, recorded_settings);
         }
         AgentMessageKind::Wire(Message::Assistant(assistant)) => {
             show_assistant(state, agent_id, assistant, message_id);
@@ -1128,7 +1128,7 @@ fn show_user(
     agent_id: AgentId,
     user: UserMessage,
     message_id: Option<String>,
-    branch_settings: Option<aj_wire::ThreadSettings>,
+    recorded_settings: Option<aj_wire::RecordedSettings>,
 ) {
     let text = joined_user_text(&user.content);
     if text.is_empty() {
@@ -1141,7 +1141,7 @@ fn show_user(
         .append(EntryKind::User(UserEntry {
             message_id,
             content: user.content,
-            branch_settings,
+            recorded_settings,
         }));
 }
 

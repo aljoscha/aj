@@ -1,6 +1,6 @@
 # Sub-agent steering
 
-A sub-agent's view is interactive on its owning branch. When the chat view
+A sub-agent's view is interactive on its owning user thread. When the chat view
 shows an owned sub-agent, a submitted prompt goes to that sub-agent and its turn runs concurrently with
 the main agent and with other sub-agents. The view behaves like the main view
 in every respect except which agent it is wired to.
@@ -10,8 +10,11 @@ in every respect except which agent it is wired to.
 1. **Each agent runs at most one turn at a time. Different agents run
    concurrently.**
 2. **Sub-agents are retained.** A sub-agent outlives the tool call that
-   spawned it, in both spawn modes, and the host that ran it. Its `Sub(n)`
-   ID is minted once per session and never reused.
+   spawned it, in both spawn modes, and the host that ran it. Its thread
+   UUID identifies it across the store.
+   The number in `Sub(n)` is local to the owning user thread. A fork starts
+   numbering above the highest number in its inherited history. Sibling
+   threads can independently allocate the same number.
 3. **A continuation appends to the sub-agent's thread.** It starts no new
    sub-agent run.
 4. **The parent hears from a sub-agent once.** A blocking `agent` call
@@ -20,7 +23,7 @@ in every respect except which agent it is wired to.
    instead of returning through the lost call.
    Turns the sub-agent runs after that are a side exchange with the user.
    Nothing they produce reaches the parent model.
-5. **A sub-agent is its thread.** Its spawning Main thread owns its work,
+5. **A sub-agent is its thread.** Its spawning user thread owns its work,
    whichever host runs it. Inherited history is readable on a fork, but does
    not give the fork control of the child. See section 4.
 6. **Sub-agents do not nest.** The runtime refuses child calls to `agent` and
@@ -151,7 +154,7 @@ the text waits as an input
 
 Palette actions are not submitted text, and their scope depends on the
 action. Model and thinking selectors act on the viewed agent, or on the main
-agent's pending branch draft when a branch anchor is armed. Session actions
+agent's pending fork draft when a fork point is selected. Session actions
 such as compaction keep their session scope.
 
 ### 3.2 Editor while busy
@@ -214,9 +217,9 @@ runs survive. An open starts no agent and does not fail a run or send its
 parent a terminal notice merely because the host ended. Open Code Mode cells
 are lost, even when a child they spawned remains assigned.
 
-**Continue.** Session Continue resumes all agents on the selected branch
+**Continue.** Thread continue resumes agents owned by the selected user thread
 whose turns were left running (`Interrupted`), including initial foreground
-and background child runs and later user-started turns. Its session-wide sweep does not resume
+and background child runs and later user-started turns. It does not resume
 finished or explicitly stopped children. Continue still explicitly resumes
 an unfinished or cancelled main-agent turn. A prompt to a child also starts its
 next turn. The first client of the open gets a notice naming interrupted
@@ -256,14 +259,14 @@ parent gets a `killed` task notification.
 A sub-agent that cannot be settled does not fail the open. It is left as
 stored, and the first client of the open gets a notice naming it.
 
-**Head switches.** A stored branch restores only the runs its Main thread
-spawned. A new fork inherits history, not unfinished assignments, tasks or
+**Switching threads.** A user thread restores only the runs it spawned.
+A new fork inherits history, not unfinished assignments, tasks or
 pending inputs. Prompt, steer, settings, cancel and kill requests for an
 inherited child are refused with 409 `conflict`, naming the ownership
-restriction. Switch to its owning branch to control it. Its historical
-transcript may remain visible and may show later activity on the original
-branch, but that does not make the child runnable on the fork.
+restriction. Switch to its owning user thread to control it. The fork shows
+the child's transcript only up to the fork point. A child unfinished there
+is marked `at fork`, not running, interrupted or failed.
 
-Reports are delivered only to the spawning Main thread. Selecting a fork
-cannot redirect them or make its Main wait for them. The original branch
-retains its own work and receives queued reports when continued.
+Reports are delivered only to the spawning user thread. Selecting a fork
+cannot redirect them or make the fork's main agent wait for them. The
+owning user thread receives queued reports when continued.

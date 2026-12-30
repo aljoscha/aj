@@ -8,7 +8,7 @@ use aj_agent::tool::ToolDetails;
 use aj_agent::types::TokenUsage;
 use aj_models::types::{Message, StopReason, Usage, UserContent};
 use aj_session::{
-    EntryRef, LogEntryKind, LogSnapshot, ProjectSessions, SessionLog, SessionSettings, ThreadKind,
+    EntryRef, LogEntryKind, LogSnapshot, ProjectSessions, RecordedSettings, ThreadKind, ThreadLog,
 };
 use serde_json::Value;
 
@@ -20,14 +20,14 @@ use crate::session::AgentLifecycle;
 
 /// The handle fixtures append an agent's messages through.
 struct AgentLog<'a> {
-    log: &'a mut SessionLog,
+    log: &'a mut ThreadLog,
     agent: AgentId,
     /// The entry this handle's first append starts a sub-agent's run at.
     start_at: Option<aj_session::EntryId>,
 }
 
 impl<'a> AgentLog<'a> {
-    fn main(log: &'a mut SessionLog) -> Self {
+    fn main(log: &'a mut ThreadLog) -> Self {
         Self {
             log,
             agent: AgentId::Main,
@@ -38,7 +38,7 @@ impl<'a> AgentLog<'a> {
     /// Sub-agent `agent_id`'s handle. Its next entry continues the run on
     /// the selected thread when `after` is the run's last entry, and
     /// starts a run at `after` otherwise.
-    fn sub(log: &'a mut SessionLog, after: aj_session::EntryId, agent_id: usize) -> Self {
+    fn sub(log: &'a mut ThreadLog, after: aj_session::EntryId, agent_id: usize) -> Self {
         let agent = AgentId::Sub(agent_id);
         let continues = log.latest_leaf(agent).as_ref() == Some(&after);
         Self {
@@ -257,11 +257,11 @@ impl Walked {
 
     /// The main agent's prompts that keep the settings recorded before
     /// them, by the id of their entry.
-    fn prompts(&self) -> Vec<(String, aj_wire::ThreadSettings)> {
+    fn prompts(&self) -> Vec<(String, aj_wire::RecordedSettings)> {
         let rows = self.rows(AgentId::Main).iter();
         rows.filter_map(|row| match &row.kind {
             EntryKind::User(user) => {
-                Some((user.message_id.clone()?, user.branch_settings.clone()?))
+                Some((user.message_id.clone()?, user.recorded_settings.clone()?))
             }
             _ => None,
         })
@@ -291,7 +291,7 @@ fn empty_chat() -> ChatState {
 /// Project the stored display window, optionally showing only entries after
 /// a valid position. This selects a display boundary, not an attachment cursor:
 /// cursor acceptance is exercised through the session host.
-fn collect_suffix(log: &SessionLog, after: Option<u64>, live_subs: &BTreeSet<usize>) -> Walked {
+fn collect_suffix(log: &ThreadLog, after: Option<u64>, live_subs: &BTreeSet<usize>) -> Walked {
     collect_read(log.session_id(), log.client_read(), after, live_subs)
 }
 
@@ -348,7 +348,7 @@ fn user_msg(text: &str) -> AgentMessage {
 fn oracle_settings_roundtrip_selected_ancestry_and_show() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).unwrap();
+    let mut log = ThreadLog::create(&persistence).unwrap();
     log.set_system_prompt("p".into()).unwrap();
     log.append(
         AgentId::Main,
@@ -458,7 +458,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
         .add_message(user_msg("alternate"))
         .unwrap();
     let fork_id = log
-        .fork_branch(
+        .fork(
             &fork.id,
             vec![LogEntryKind::ModelChange {
                 provider: "main".into(),
@@ -468,7 +468,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), fork_id).unwrap();
     branch
         .append(
             AgentId::Main,
@@ -487,7 +487,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
         .unwrap();
     let session = log.session_id().to_string();
     drop(log);
-    let log = SessionLog::resume(&persistence, &session).unwrap();
+    let log = ThreadLog::resume(&persistence, &session).unwrap();
     assert_eq!(log.head(), Some(&alternate.id));
     for (head, model, thinking, speed, verbosity) in [
         (&legacy.id, None, None, None, None),
@@ -515,7 +515,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
     ] {
         let log = if head == &selected.id { &branch } else { &log };
         let settings = log.all().linearize(head, AgentId::Main).settings();
-        let historical = log.branch_read_at(head).unwrap().unwrap().read().unwrap();
+        let historical = log.history_at(head).unwrap().unwrap().read().unwrap();
         assert_eq!(
             settings,
             historical.linearize(head, AgentId::Main).settings()
@@ -527,7 +527,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
         );
         assert_eq!(
             settings.oracle(),
-            SessionSettings {
+            RecordedSettings {
                 model: model.map(|(api, name)| (api.into(), name.into())),
                 thinking: thinking.map(str::to_string),
                 speed: Some("standard".into()),
@@ -550,12 +550,12 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
         // The last prompt's row keeps what was recorded before it.
         let shown = collect_read(
             log.session_id(),
-            log.branch_read_at(head).unwrap().unwrap().for_client(),
+            log.history_at(head).unwrap().unwrap().for_client(),
             None,
             &BTreeSet::new(),
         );
         let (_, recorded) = shown.prompts().pop().unwrap();
-        assert_eq!(recorded, super::branch_settings(settings.clone()));
+        assert_eq!(recorded, super::recorded_settings(settings.clone()));
         let lines = whole(&historical).lines(AgentId::Main);
         let notices = lines
             .iter()
@@ -600,7 +600,7 @@ fn oracle_settings_roundtrip_selected_ancestry_and_show() {
 fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).unwrap();
+    let mut log = ThreadLog::create(&persistence).unwrap();
     let root = log.set_system_prompt("p".into()).unwrap();
     log.append(
         AgentId::Main,
@@ -650,14 +650,14 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     let first = AgentLog::main(&mut log)
         .add_message(user_msg("first"))
         .unwrap();
-    let expected = SessionSettings {
+    let expected = RecordedSettings {
         model: Some(("provider".into(), "seed".into())),
         thinking: Some("high".into()),
         oracle_model: Some(("openai".into(), "oracle".into())),
         oracle_thinking: Some("low".into()),
         oracle_speed: Some("fast".into()),
         oracle_verbosity: Some("high".into()),
-        ..SessionSettings::default()
+        ..RecordedSettings::default()
     };
     log.append(
         AgentId::Main,
@@ -716,10 +716,10 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
         .add_message(user_msg("abandoned"))
         .unwrap();
 
-    let recorded = super::branch_settings(expected.clone());
+    let recorded = super::recorded_settings(expected.clone());
     let selected = collect_read(
         log.session_id(),
-        log.branch_read_at(&first.id).unwrap().unwrap().for_client(),
+        log.history_at(&first.id).unwrap().unwrap().for_client(),
         None,
         &BTreeSet::new(),
     );
@@ -730,7 +730,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     );
 
     let fork_id = log
-        .fork_branch(
+        .fork(
             &first.id,
             vec![LogEntryKind::Compaction {
                 summary: "summary".into(),
@@ -744,7 +744,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), fork_id).unwrap();
     let checkpoint = branch.last_seq();
     let sibling = branch
         .append(
@@ -790,7 +790,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     );
 
     let fork_id = log
-        .fork_branch(
+        .fork(
             &root.id,
             vec![LogEntryKind::Message {
                 message: user_msg("from root"),
@@ -798,7 +798,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
             None,
         )
         .unwrap();
-    let branch = SessionLog::resume_branch(&persistence, log.session_id(), fork_id).unwrap();
+    let branch = ThreadLog::open_thread(&persistence, log.session_id(), fork_id).unwrap();
     let fresh = branch.head().cloned().unwrap();
     let projected = collect_read(
         branch.session_id(),
@@ -808,7 +808,7 @@ fn branch_settings_follow_selected_ancestry_and_the_suffix_prefix() {
     );
     assert_eq!(
         projected.prompts(),
-        vec![(fresh.clone(), aj_wire::ThreadSettings::default())],
+        vec![(fresh.clone(), aj_wire::RecordedSettings::default())],
         "sibling seeds are not inherited"
     );
 }
@@ -843,7 +843,7 @@ fn tool_result_msg(
 fn shown_with_raw_tool_details(details: Value) -> Walked {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("system prompt");
 
     let mut result = ToolResultMessage::text("tu-edit", "edit_file", "edited", false);
@@ -897,7 +897,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
         }],
     };
     let (session_id, first, context_id) = {
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("sp");
         let context_id = log
             .append(
@@ -921,7 +921,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
         (log.session_id().to_string(), first, context_id)
     };
 
-    let mut resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+    let mut resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
     let opening = |shown: &Walked| -> (Option<String>, String) {
         let rows = shown.rows(AgentId::Main);
         match &rows.first().expect("a transcript with rows").kind {
@@ -951,7 +951,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
     // the context with neither: it is the session's, not a head's.
     let root = resumed.system_prompt_id().cloned().unwrap();
     let branch = resumed
-        .fork_branch(
+        .fork(
             &root,
             vec![LogEntryKind::Message {
                 message: user_msg("second thread"),
@@ -959,7 +959,7 @@ fn the_recorded_context_opens_every_view_of_the_session() {
             None,
         )
         .unwrap();
-    let branch = SessionLog::resume_branch(&persistence, &session_id, branch).unwrap();
+    let branch = ThreadLog::open_thread(&persistence, &session_id, branch).unwrap();
     let branched = collect_read(
         branch.session_id(),
         branch.client_read(),
@@ -979,7 +979,7 @@ fn a_task_notification_shows_as_its_own_kind_of_row() {
 
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("system prompt");
     {
         let mut view = AgentLog::main(&mut log);
@@ -1003,10 +1003,10 @@ fn a_task_notification_shows_as_its_own_kind_of_row() {
 
 /// Build a seeded log exercising assistant text, thinking, tool
 /// use, and tool result with structured details.
-fn seeded_log() -> (TempDir, SessionLog) {
+fn seeded_log() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("sys".into()).expect("system prompt");
     {
         let mut view = AgentLog::main(&mut log);
@@ -1076,7 +1076,7 @@ fn a_system_prompt_shows_nothing() {
     // events: meta entries are structural framing.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into())
         .expect("set system prompt");
 
@@ -1094,7 +1094,7 @@ fn a_result_shows_its_structured_details() {
     // runs do.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let diff_details = ToolDetails::Diff(DiffDetails::new("/tmp/x", "a", "b"));
@@ -1234,7 +1234,7 @@ fn a_malformed_compact_diff_shows_the_results_text() {
 fn a_sub_agents_entries_show_in_its_own_transcript() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -1267,7 +1267,7 @@ fn a_sub_agents_entries_show_in_its_own_transcript() {
 fn a_run_has_a_box_that_opens_with_its_task_and_closes_with_its_report() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -1309,7 +1309,7 @@ fn a_run_has_a_box_that_opens_with_its_task_and_closes_with_its_report() {
 fn subagent_log_with_stop_reason(stop_reason: StopReason) -> LogSnapshot {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -1381,10 +1381,10 @@ fn a_run_interrupted_mid_tool_loop_shows_failed() {
 /// keeps each run's pair contiguous (`a` call, `a` result, `b` call,
 /// `b` result). Nothing else differs, so a difference in what replays
 /// out of the two logs is one the interleaving alone caused.
-fn log_with_two_aborted_subs(grouped: bool) -> (TempDir, SessionLog) {
+fn log_with_two_aborted_subs(grouped: bool) -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let parent_head = {
@@ -1511,7 +1511,7 @@ fn an_aborted_run_concludes_the_same_under_either_interleaving() {
 fn a_tool_using_run_that_ends_in_stop_shows_done() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -1562,7 +1562,7 @@ fn a_run_without_an_end_record_closes_when_main_resumes() {
     // thread head captured before the sub run.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -1620,7 +1620,7 @@ fn a_result_whose_call_is_not_held_gets_a_generic_cell() {
     // fallback "tool" name and an empty args object.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     {
         let mut view = AgentLog::main(&mut log);
         // Insert the tool_result with no preceding tool_call.
@@ -1636,7 +1636,7 @@ fn a_result_whose_call_is_not_held_gets_a_generic_cell() {
 
 /// [`usage_total`] is what a projection of the log has accumulated for
 /// each agent at its end.
-fn assert_usage_totals_agree(log: &SessionLog) {
+fn assert_usage_totals_agree(log: &ThreadLog) {
     let all = log.all();
     let mut fold = Fold::default();
     let mut out = Out {
@@ -1702,7 +1702,7 @@ fn assistant_msg_with_usage(
 fn each_response_has_a_usage_row_with_the_total_before_it() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     {
         let mut view = AgentLog::main(&mut log);
         view.add_message(assistant_msg_with_usage(
@@ -1763,7 +1763,7 @@ fn each_response_has_a_usage_row_with_the_total_before_it() {
 fn a_compaction_shows_reduced_occupancy_and_its_recorded_usage() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
 
     let first_kept = {
         let mut view = AgentLog::main(&mut log);
@@ -1865,7 +1865,7 @@ fn a_compaction_shows_reduced_occupancy_and_its_recorded_usage() {
 fn a_compaction_stored_without_tokens_after_shows_none_and_leaves_the_footer() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     let kept = {
         let mut view = AgentLog::main(&mut log);
         let kept = view.add_message(user_msg("request")).expect("u0");
@@ -1913,7 +1913,7 @@ fn a_compaction_stored_without_tokens_after_shows_none_and_leaves_the_footer() {
 fn main_and_sub_agent_usage_totals_are_separate() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
 
     let user_head = {
         let mut view = AgentLog::main(&mut log);
@@ -1967,7 +1967,7 @@ fn main_and_sub_agent_usage_totals_are_separate() {
 fn seed_settings_entries_show_nothing() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
     log.append(
         AgentId::Main,
@@ -2038,7 +2038,7 @@ fn seed_settings_entries_show_nothing() {
 fn account_notices_follow_settings_gating_and_branch_selection() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create");
+    let mut log = ThreadLog::create(&persistence).expect("create");
     log.set_system_prompt("p".into()).expect("root");
     let seed = log
         .append(
@@ -2062,7 +2062,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
         )
         .expect("sibling");
     let branch_id = log
-        .fork_branch(
+        .fork(
             &fork.id,
             vec![LogEntryKind::AccountChange {
                 provider: "openai".into(),
@@ -2071,7 +2071,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch_id).unwrap();
     let first = EntryRef {
         id: branch.head().cloned().unwrap(),
         seq: branch.last_seq(),
@@ -2111,8 +2111,7 @@ fn account_notices_follow_settings_gating_and_branch_selection() {
             .unwrap();
         assert_eq!(at.seq, placed.seq);
     }
-    let branch =
-        SessionLog::resume_branch(&persistence, log.session_id(), branch_id).expect("resume");
+    let branch = ThreadLog::open_thread(&persistence, log.session_id(), branch_id).expect("resume");
     let all = whole(&branch.all());
     assert!(all.notice_of(&seed.id).is_none());
     assert!(all.notice_of(&abandoned.id).is_none());
@@ -2137,7 +2136,7 @@ fn a_resumed_env_seed_shows_nothing() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
     let session_id = {
-        let mut log = SessionLog::create(&persistence).expect("create log");
+        let mut log = ThreadLog::create(&persistence).expect("create log");
         log.set_system_prompt("p".into()).expect("sp");
         log.append(
             AgentId::Main,
@@ -2155,7 +2154,7 @@ fn a_resumed_env_seed_shows_nothing() {
         }
         log.session_id().to_string()
     };
-    let resumed = SessionLog::resume(&persistence, &session_id).expect("resume");
+    let resumed = ThreadLog::resume(&persistence, &session_id).expect("resume");
 
     let shown = whole(&resumed.all());
     let lines = shown.lines(AgentId::Main);
@@ -2177,7 +2176,7 @@ fn a_resumed_env_seed_shows_nothing() {
 fn env_edits_show_only_ascii_escaped_keys() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create");
+    let mut log = ThreadLog::create(&persistence).expect("create");
     log.set_system_prompt("p".into()).expect("root");
     let legacy = log
         .append_legacy_meta(LogEntryKind::EnvChange {
@@ -2211,7 +2210,7 @@ fn env_edits_show_only_ascii_escaped_keys() {
             },
         )
         .expect("clear");
-    let resumed = SessionLog::resume(&persistence, log.session_id()).expect("resume");
+    let resumed = ThreadLog::resume(&persistence, log.session_id()).expect("resume");
     let shown = whole(&resumed.all());
     assert!(shown.notice_of(&legacy.id).is_none());
     assert!(shown.notice_of(&seed.id).is_none());
@@ -2242,7 +2241,7 @@ fn env_edits_show_only_ascii_escaped_keys() {
 fn mid_session_settings_entries_show_a_notice() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
     {
         let mut view = AgentLog::main(&mut log);
@@ -2291,7 +2290,7 @@ fn mid_session_settings_entries_show_a_notice() {
 fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2361,7 +2360,7 @@ fn a_spawn_entry_opens_the_box_with_its_task_mode_and_settings() {
 fn a_foreground_spawn_entry_shows_as_foreground() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2401,7 +2400,7 @@ fn a_foreground_spawn_entry_shows_as_foreground() {
 fn a_run_led_by_settings_entries_opens_at_its_first_message() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2476,7 +2475,7 @@ fn a_run_led_by_settings_entries_opens_at_its_first_message() {
 fn a_run_without_a_spawn_entry_shows_fallback_settings() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2499,13 +2498,13 @@ fn a_run_without_a_spawn_entry_shows_fallback_settings() {
     assert_eq!(shown.sub_settings(1), fallback_settings());
 }
 
-/// Build a log with a main thread and one foreground sub-agent run
+/// Build a log with a user thread and one foreground sub-agent run
 /// that produces assistant text, a tool call, a tool result, and a
 /// concluding report, then main resumes.
-fn log_with_foreground_sub() -> (TempDir, SessionLog) {
+fn log_with_foreground_sub() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2570,10 +2569,10 @@ fn log_with_foreground_sub() -> (TempDir, SessionLog) {
 /// while it is still open, then the sub concludes and main
 /// concludes. In append order the sub's entries straddle a main
 /// entry, so full replay opens and closes the sub bracket twice.
-fn log_with_background_sub() -> (TempDir, SessionLog) {
+fn log_with_background_sub() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let user_head = {
@@ -2698,12 +2697,12 @@ fn user_texts(shown: &Walked) -> Vec<String> {
 
 #[test]
 fn a_sibling_branch_does_not_show() {
-    // Two main-thread threads off a common parent. Replay must
+    // Two user thread threads off a common parent. Replay must
     // project only the thread the head is on, not the sibling. This
     // pins the concurrent-writer interleaving fix.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let common = {
@@ -2720,7 +2719,7 @@ fn a_sibling_branch_does_not_show() {
 
     // Rewind and grow thread B off the same parent (a sibling on disk).
     let beta = log
-        .fork_branch(
+        .fork(
             &common,
             vec![LogEntryKind::Message {
                 message: user_msg("beta"),
@@ -2735,7 +2734,7 @@ fn a_sibling_branch_does_not_show() {
         vec!["common".to_string(), "alpha".to_string()]
     );
     let events = whole(
-        &SessionLog::resume_branch(&persistence, log.session_id(), beta)
+        &ThreadLog::open_thread(&persistence, log.session_id(), beta)
             .unwrap()
             .all(),
     );
@@ -2749,7 +2748,7 @@ fn a_sibling_branch_does_not_show() {
 fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let common = {
@@ -2792,7 +2791,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
 
     // Branch B off the common parent: another assistant message spawns sub 2.
     let branch_id = log
-        .fork_branch(
+        .fork(
             &common,
             vec![LogEntryKind::Message {
                 message: assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -2803,7 +2802,7 @@ fn a_run_on_the_branch_shows_and_one_on_an_abandoned_branch_does_not() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch_id).unwrap();
     let a_b = branch.head().cloned().unwrap();
     let _spawn_b = branch
         .append_subagent_spawn(
@@ -2867,7 +2866,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
     // carries the same id.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let common = {
@@ -2911,7 +2910,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
     // Branch B off the common parent: another assistant message spawns a
     // sub-agent reusing the SAME id 1, the collision this test pins.
     let branch_id = log
-        .fork_branch(
+        .fork(
             &common,
             vec![LogEntryKind::Message {
                 message: assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -2922,7 +2921,7 @@ fn two_runs_of_one_number_on_two_branches_are_told_apart() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch_id).unwrap();
     let a_b = branch.head().cloned().unwrap();
     let _spawn_b = branch
         .append_subagent_spawn(
@@ -2993,7 +2992,7 @@ fn a_run_without_a_spawn_entry_on_the_branch_shows() {
     // still be included.
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     {
@@ -3045,10 +3044,10 @@ fn a_run_without_a_spawn_entry_on_the_branch_shows() {
 /// tool call, 5 tool result, 6 mid-session thinking change,
 /// 7 assistant, 8 compaction, 9 sub-agent spawn root, 10 sub user,
 /// 11 sub assistant.
-fn open_sub_log() -> (TempDir, SessionLog) {
+fn open_sub_log() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("system prompt");
     log.append(
         AgentId::Main,
@@ -3178,10 +3177,10 @@ fn other_sub_settings() -> AgentSettings {
 /// 4 spawn root of sub 1, 5 spawn root of sub 2, 6 sub-1 user, 7
 /// sub-2 user, 8 sub-1 assistant, 9 parent assistant, 10 sub-2
 /// assistant, 11 sub-1 report, 12 sub-2 report.
-fn log_with_two_background_subs() -> (TempDir, SessionLog) {
+fn log_with_two_background_subs() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let parent_head = {
@@ -3289,10 +3288,10 @@ fn log_with_two_background_subs() -> (TempDir, SessionLog) {
 ///
 /// Positions: 1 system prompt, 2 user, 3 parent assistant,
 /// 4 sub user, 5 sub assistant.
-fn log_with_legacy_sub() -> (TempDir, SessionLog) {
+fn log_with_legacy_sub() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let parent_head = {
@@ -3318,7 +3317,7 @@ fn log_with_legacy_sub() -> (TempDir, SessionLog) {
     (dir, log)
 }
 
-/// A main-thread thread point with an abandoned sibling, head left on
+/// A user thread thread point with an abandoned sibling, head left on
 /// the active thread.
 ///
 /// Positions: 1 system prompt, 2 user "common", 3 active
@@ -3326,10 +3325,10 @@ fn log_with_legacy_sub() -> (TempDir, SessionLog) {
 /// 7 active assistant. Entries 4 and 5 are off the head's path, so
 /// the projection skips them and its tagged positions have a gap in
 /// the middle rather than only at the front.
-fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
+fn log_with_abandoned_sibling_branch() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let common = {
@@ -3346,7 +3345,7 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
         .id
     };
 
-    log.fork_branch(
+    log.fork(
         &common,
         vec![
             LogEntryKind::Message {
@@ -3382,10 +3381,10 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, SessionLog) {
 ///
 /// Positions: 1 system prompt, 2 user, 3 assistant with the
 /// batch, 4/5/6 the results of calls 2, 3 and 1.
-fn tool_batch_log() -> (TempDir, SessionLog) {
+fn tool_batch_log() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
     {
         let mut view = AgentLog::main(&mut log);
@@ -3424,10 +3423,10 @@ fn tool_batch_log() -> (TempDir, SessionLog) {
 /// A run with no end record, the main agent going on after it, and then
 /// a settings change of the sub-agent as the run's last entry. The run
 /// ended where its messages stop: the settings entry does not carry it on.
-fn log_with_settings_after_an_unrecorded_run() -> (TempDir, SessionLog) {
+fn log_with_settings_after_an_unrecorded_run() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
     let text = |text: &str| {
         assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -3480,10 +3479,10 @@ fn log_with_settings_after_an_unrecorded_run() -> (TempDir, SessionLog) {
     (dir, log)
 }
 
-fn log_with_sub_settings_change() -> (TempDir, SessionLog) {
+fn log_with_sub_settings_change() -> (TempDir, ThreadLog) {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
 
     let parent_head = {
@@ -3578,7 +3577,7 @@ fn canonical(shown: &Walked) -> crate::test_support::CanonicalState {
 /// A client that is given a short session's block and one that holds
 /// the whole session show the same, and every run is closed when none
 /// goes on.
-fn assert_block_shows_like_the_whole(log: &SessionLog, label: &str) {
+fn assert_block_shows_like_the_whole(log: &ThreadLog, label: &str) {
     let backfill = collect_suffix(log, None, &BTreeSet::new());
     crate::test_support::assert_canonical_eq(
         &canonical(&backfill),
@@ -3593,7 +3592,7 @@ fn assert_block_shows_like_the_whole(log: &SessionLog, label: &str) {
 
 #[test]
 fn a_block_with_no_live_runs_shows_like_the_whole_session() {
-    let fixtures: Vec<(&str, (TempDir, SessionLog))> = vec![
+    let fixtures: Vec<(&str, (TempDir, ThreadLog))> = vec![
         ("seeded main-thread", seeded_log()),
         ("foreground sub", log_with_foreground_sub()),
         ("background sub", log_with_background_sub()),
@@ -3618,7 +3617,7 @@ fn a_fork_shows_only_recorded_sub_agent_conclusions() {
     // Show the same parent prefix in a different user thread, first with
     // the fork point before the end record and then after it.
     let fork = aj_session::ThreadId::now_v7();
-    let inherited = |log: &SessionLog| {
+    let inherited = |log: &ThreadLog| {
         let block = log.client_read().block(None).unwrap();
         let mut view = ClientView::new(log.session_id().to_owned(), &block.start.unwrap());
         view.hold(block.entries).unwrap();
@@ -3838,7 +3837,7 @@ fn a_view_from_the_last_position_shows_nothing() {
 fn an_empty_log_shows_nothing() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let log = SessionLog::create(&persistence).expect("create log");
+    let log = ThreadLog::create(&persistence).expect("create log");
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
     assert!(backfill.lines(AgentId::Main).is_empty());
     assert!(backfill.open_subs.is_empty());
@@ -3944,7 +3943,7 @@ fn a_view_from_inside_a_run_without_a_spawn_entry_opens_its_box() {
 fn a_view_reports_only_the_runs_on_its_branch() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("sp");
     let common = {
         let mut view = AgentLog::main(&mut log);
@@ -3986,7 +3985,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
 
     // An abandoned sibling delegates to sub 2.
     let branch_id = log
-        .fork_branch(
+        .fork(
             &common,
             vec![LogEntryKind::Message {
                 message: assistant_msg(vec![AssistantContent::Text(TextContent {
@@ -3997,7 +3996,7 @@ fn a_view_reports_only_the_runs_on_its_branch() {
             None,
         )
         .unwrap();
-    let mut branch = SessionLog::resume_branch(&persistence, log.session_id(), branch_id).unwrap();
+    let mut branch = ThreadLog::open_thread(&persistence, log.session_id(), branch_id).unwrap();
     let abandoned = branch.head().cloned().unwrap();
     let _spawn_abandoned = branch
         .append_subagent_spawn(
@@ -4087,7 +4086,7 @@ fn sub_settings_converge_before_messages_and_across_reopened_runs() {
         for interleaved in [false, true] {
             let dir = fresh_sessions_dir();
             let persistence = ProjectSessions::new(dir.path().to_path_buf());
-            let mut log = SessionLog::create(&persistence).unwrap();
+            let mut log = ThreadLog::create(&persistence).unwrap();
             log.set_system_prompt("p".into()).unwrap();
             let parent = AgentLog::main(&mut log)
                 .add_message(user_msg("delegate"))
@@ -4156,7 +4155,7 @@ fn sub_settings_converge_before_messages_and_across_reopened_runs() {
                     text_signature: None,
                 })]))
                 .unwrap();
-            let resumed = SessionLog::resume(&persistence, log.session_id()).unwrap();
+            let resumed = ThreadLog::resume(&persistence, log.session_id()).unwrap();
             let full = collect_suffix(&resumed, None, &BTreeSet::new());
             let texts: Vec<_> = expected.iter().map(|(_, text)| *text).collect();
             assert_eq!(
@@ -4373,7 +4372,7 @@ fn a_tool_batch_has_one_cell_per_call_in_call_order() {
 #[test]
 fn an_abandoned_branchs_entries_do_not_show() {
     let (_dir, log) = log_with_abandoned_sibling_branch();
-    let snapshot = log.branch(AgentId::Main).unwrap();
+    let snapshot = log.history(AgentId::Main).unwrap();
     let backfill = collect_suffix(&log, None, &BTreeSet::new());
     assert_eq!(log.last_seq(), 5);
     assert_eq!(
@@ -4547,7 +4546,7 @@ fn a_view_lets_go_of_the_messages_it_has_shown() {
 fn new_goals_show_their_objective() {
     let dir = fresh_sessions_dir();
     let persistence = ProjectSessions::new(dir.path().to_path_buf());
-    let mut log = SessionLog::create(&persistence).expect("create log");
+    let mut log = ThreadLog::create(&persistence).expect("create log");
     log.set_system_prompt("p".into()).expect("root");
     let mut goal = aj_session::GoalRecord {
         id: "goal-1".into(),

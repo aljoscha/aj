@@ -1,6 +1,6 @@
 use aj_agent::{events::AgentId, message::AgentMessage};
 use aj_models::types::{Message, UserMessage};
-use aj_session::{LogEntryKind, ProjectSessions, SessionLog};
+use aj_session::{LogEntryKind, ProjectSessions, ThreadLog};
 
 fn message(text: &str) -> LogEntryKind {
     LogEntryKind::Message {
@@ -12,13 +12,13 @@ fn message(text: &str) -> LogEntryKind {
 fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
     let root = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(root.path().join("sessions"));
-    let mut origin = SessionLog::create(&store).unwrap();
+    let mut origin = ThreadLog::create(&store).unwrap();
     let session = origin.session_id().to_owned();
     let parent = origin
         .append(AgentId::Main, message("delegate"))
         .unwrap()
         .id;
-    let original = origin.current_branch_id().unwrap();
+    let original = origin.thread_id().unwrap();
     let first = origin
         .start_run(1, parent.clone(), message("already visible"))
         .unwrap()
@@ -32,14 +32,12 @@ fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
     origin
         .start_run(2, parent, message("second agent"))
         .unwrap();
-    let fork = origin
-        .fork_branch(&point, vec![message("fork")], None)
-        .unwrap();
-    let mut child = SessionLog::resume_branch(&store, &session, fork).unwrap();
+    let fork = origin.fork(&point, vec![message("fork")], None).unwrap();
+    let mut child = ThreadLog::open_thread(&store, &session, fork).unwrap();
     assert_eq!(child.max_agent_id(), Some(1));
     assert_eq!(origin.max_agent_id(), Some(2));
     assert!(!child.owns_sub_agent(1));
-    let check = |log: &SessionLog| {
+    let check = |log: &ThreadLog| {
         let sub = AgentId::Sub(1);
         let read = log.client_read();
         let block = read.block(None).unwrap();
@@ -54,10 +52,10 @@ fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
                 .collect();
             assert_eq!(ids, [&first]);
         }
-        let snapshot = log.branch(sub).unwrap();
+        let snapshot = log.history(sub).unwrap();
         assert_eq!(snapshot.latest_leaf(sub).as_ref(), Some(&first));
         assert!(!snapshot.contains(&late));
-        let history = snapshot.agent_branch(sub).unwrap();
+        let history = snapshot.agent_history(sub).unwrap();
         assert_eq!(history.message_count(), 1);
     };
     check(&child);
@@ -77,7 +75,7 @@ fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
         .unwrap();
     check(&child);
     drop(child);
-    let reopened = SessionLog::resume_branch(&store, &session, fork).unwrap();
+    let reopened = ThreadLog::open_thread(&store, &session, fork).unwrap();
     assert_eq!(reopened.max_agent_id(), Some(2));
     check(&reopened);
 }
@@ -86,18 +84,16 @@ fn the_selected_position_freezes_inherited_runs_even_when_forking_later() {
 fn a_planned_snapshot_cannot_admit_a_fork_without_its_anchor() {
     let root = tempfile::tempdir().unwrap();
     let store = ProjectSessions::new(root.path().join("sessions"));
-    let mut origin = SessionLog::create(&store).unwrap();
+    let mut origin = ThreadLog::create(&store).unwrap();
     let first = origin.append(AgentId::Main, message("first")).unwrap().id;
     let planned = origin.whole();
     let at = origin.append(AgentId::Main, message("later")).unwrap().id;
-    let fork = origin
-        .fork_branch(&at, vec![message("child")], None)
-        .unwrap();
+    let fork = origin.fork(&at, vec![message("child")], None).unwrap();
     let snap = planned.read().unwrap();
     assert!(snap.contains(&first));
     assert!(!snap.contains(&at));
     assert_eq!(snap.entries_in_order().len(), 1);
-    let mut child = SessionLog::resume_branch(&store, origin.session_id(), fork).unwrap();
+    let mut child = ThreadLog::open_thread(&store, origin.session_id(), fork).unwrap();
     assert!(
         child
             .append(

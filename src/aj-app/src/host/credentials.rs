@@ -4,9 +4,9 @@ use aj_wire::{
     CredentialMutation, CredentialOutcome, CredentialOverview, CredentialStore, OAuthProviderInfo,
 };
 
-use super::{HostError, SessionHost};
+use super::{Host, HostError};
 
-impl SessionHost {
+impl Host {
     pub async fn credential_overview(
         &self,
         session: &str,

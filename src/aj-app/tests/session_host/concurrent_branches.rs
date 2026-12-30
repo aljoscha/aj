@@ -21,12 +21,12 @@ async fn transcript(h: &Harness, address: &ThreadAddress) -> String {
         .journal
         .lock()
         .await
-        .branch_read(AgentId::Main)
+        .read_history(AgentId::Main)
         .read()
         .unwrap();
     serde_json::to_string(
         &snapshot
-            .agent_branch(AgentId::Main)
+            .agent_history(AgentId::Main)
             .unwrap()
             .agent_messages(),
     )
@@ -44,9 +44,9 @@ async fn fork_prompt_from_unanswered_history_is_not_a_continue_gesture() {
     let handles = h.host.thread_local_handles(original.thread).await.unwrap();
     let at = {
         let log = handles.journal.lock().await;
-        let snapshot = log.branch_read(AgentId::Main).read().unwrap();
+        let snapshot = log.read_history(AgentId::Main).read().unwrap();
         assert!(aj_session::turn_unanswered(
-            &snapshot.agent_branch(AgentId::Main).unwrap()
+            &snapshot.agent_history(AgentId::Main).unwrap()
         ));
         log.head().unwrap().clone()
     };
@@ -618,12 +618,12 @@ async fn a_fork_accepted_before_startup_failure_returns_its_durable_address() {
     h.persistence.refuse_sqlite_entry_writes(false);
     assert!(created.incomplete.is_some());
     assert_ne!(created.address.thread, source.thread);
-    assert_eq!(h.persistence.branches(&session).unwrap().len(), 2);
+    assert_eq!(h.persistence.thread_summaries(&session).unwrap().len(), 2);
     h.host.shutdown().await;
-    let stored = aj_session::SessionLog::resume(&h.persistence, &session).unwrap();
-    assert_eq!(stored.current_branch_id(), Some(source.thread));
+    let stored = aj_session::ThreadLog::resume(&h.persistence, &session).unwrap();
+    assert_eq!(stored.thread_id(), Some(source.thread));
     let stored =
-        aj_session::SessionLog::resume_branch(&h.persistence, &session, created.address.thread)
+        aj_session::ThreadLog::open_thread(&h.persistence, &session, created.address.thread)
             .unwrap();
     assert_eq!(
         stored.waiting(AgentId::Main).input().unwrap().1.text(),
@@ -796,7 +796,7 @@ async fn forks_copy_committed_code_values_but_leave_live_cells_with_the_source()
     let fork_next = next(&mut requests).await;
     let values = |snapshot: aj_session::LogSnapshot| {
         snapshot
-            .agent_branch(AgentId::Main)
+            .agent_history(AgentId::Main)
             .unwrap()
             .code_mode_store()
     };
@@ -954,7 +954,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
     let _fork_first = Client::attach_branch(&cold.host, &fork).await;
     assert!(
         cold.persistence
-            .branches(&session)
+            .thread_summaries(&session)
             .unwrap()
             .iter()
             .find(|row| row.id == original.thread)
@@ -972,7 +972,7 @@ async fn navigation_and_metadata_do_not_open_cold_threads_and_default_is_origina
         .unwrap();
     assert!(
         cold.persistence
-            .branches(&session)
+            .thread_summaries(&session)
             .unwrap()
             .iter()
             .find(|row| row.id == original.thread)

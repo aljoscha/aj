@@ -948,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_archive_rules_retain_only_current_and_required_group_context() {
+    fn fork_archive_rules_retain_only_current_and_required_group_context() {
         let ids = Rc::new(RefCell::new(HashMap::new()));
         let mut row = family("session");
         row.threads
@@ -1291,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn grouped_threads_render_hierarchy_and_branch_local_state() {
+    fn grouped_threads_render_hierarchy_and_fork_local_state() {
         let handles = OverlayHandles::for_tests();
         open_snapshot(
             &handles,

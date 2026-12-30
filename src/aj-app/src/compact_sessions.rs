@@ -40,7 +40,7 @@ use aj_conf::Config;
 
 use aj_models::types::UserContent;
 use aj_session::{
-    ProjectSessions, SessionLock, compact_tool_details, is_valid_session_id, resolve_tool_details,
+    ProjectSessions, WriterLock, compact_tool_details, is_valid_session_id, resolve_tool_details,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -173,7 +173,7 @@ fn compact_session(project: &Path, path: &Path, write: bool) -> Result<Counts> {
     let id = session_id(path).context("not a session file")?;
     let persistence = ProjectSessions::new(project.to_path_buf());
     let _lock = if write {
-        Some(SessionLock::try_acquire(&persistence, id, "compact-sessions")?.context("in use")?)
+        Some(WriterLock::try_acquire(&persistence, id, "compact-sessions")?.context("in use")?)
     } else {
         None
     };
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         // Neither does a session that is open.
-        let lock = SessionLock::try_acquire(&persistence, ID, "a-running-aj")
+        let lock = WriterLock::try_acquire(&persistence, ID, "a-running-aj")
             .unwrap()
             .unwrap();
         let report = compact_sessions(root.path(), true).unwrap();

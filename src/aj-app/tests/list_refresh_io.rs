@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use aj_agent::events::AgentId;
-use aj_app::host::{Command, HostSetup, SessionHost};
+use aj_app::host::{Command, Host, HostSetup};
 use aj_app::session_setup::{RunConfigDefaults, RunConfigSnapshot};
 use aj_app::settings::ConfigLayers;
 use aj_app::test_support::{finalized_text_message, scripted_model_info};
@@ -157,7 +157,7 @@ async fn jsonl_directory_io() {
     let setup = setup(&dir, &persistence);
 
     let before = read_bytes();
-    let host = SessionHost::new(setup).expect("host");
+    let host = Host::new(setup).expect("host");
     let composed = read_bytes() - before;
     // The byte budget alone cannot catch repeated enumerations of an empty store.
     assert_eq!(
@@ -253,13 +253,13 @@ async fn jsonl_directory_io() {
 async fn sqlite_directory_io() {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{Message, UserMessage};
-    use aj_session::{LogEntryKind, SessionLog};
+    use aj_session::{LogEntryKind, ThreadLog};
 
     let dir = TempDir::new().unwrap();
     let persistence = ProjectSessions::new(dir.path().join("sessions"));
     for _ in 0..COLD_LOGS {
         let message = AgentMessage::wire(Message::User(UserMessage::text("x".repeat(LOG_BYTES))));
-        SessionLog::create(&persistence)
+        ThreadLog::create(&persistence)
             .unwrap()
             .append(AgentId::Main, LogEntryKind::Message { message })
             .unwrap();
@@ -279,7 +279,7 @@ async fn sqlite_directory_io() {
     let mut setup = setup(&dir, &persistence);
     setup.list_coalesce = Some(Duration::from_millis(20));
     let before = read_bytes();
-    let host = SessionHost::new(setup).unwrap();
+    let host = Host::new(setup).unwrap();
     let startup = read_bytes() - before;
     // Schema and catalog pages fit here. Reading the fixture's transcript
     // payloads would exceed this bound by at least 25 times.

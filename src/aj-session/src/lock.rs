@@ -22,15 +22,15 @@ const LOCK_FILE: &str = "lock";
 /// Exclusive ownership of a thread or every current thread in a session.
 /// Each file is released on drop or process death. Never unlink the files:
 /// a fresh file would allow a second lock on the same thread.
-pub struct SessionLock {
-    _held: Vec<WriterLock>,
+pub struct WriterLock {
+    _held: Vec<LockFile>,
 }
 
-struct WriterLock {
+struct LockFile {
     flock: Flock<File>,
 }
 
-impl Drop for WriterLock {
+impl Drop for LockFile {
     fn drop(&mut self) {
         // Clear the holder record before the lock goes, while we still hold it.
         // A record that outlived its holder would name a process that has since
@@ -81,7 +81,7 @@ fn keys(store: &ProjectSessions, id: &str) -> Result<Vec<String>, SessionError> 
     Ok(vec![id.to_owned()])
 }
 
-impl SessionLock {
+impl WriterLock {
     /// A user thread ID selects just that writer. A session ID selects its
     /// entire current set of writers. Refusal releases every partial claim.
     /// New forks need no permission from existing writers, so an operation
@@ -94,7 +94,7 @@ impl SessionLock {
         let ids = keys(persistence, id)?;
         let mut held = Vec::with_capacity(ids.len());
         for key in &ids {
-            let Some(lock) = WriterLock::acquire(persistence, key, host_id)? else {
+            let Some(lock) = LockFile::acquire(persistence, key, host_id)? else {
                 return Ok(None);
             };
             held.push(lock);
@@ -111,8 +111,8 @@ impl SessionLock {
     /// free files when searching for the current holder.
     pub fn holder(persistence: &ProjectSessions, id: &str) -> Option<LockHolder> {
         keys(persistence, id).ok()?.into_iter().find_map(|key| {
-            if WriterLock::is_held(persistence, &key).ok()? {
-                WriterLock::holder(persistence, &key)
+            if LockFile::is_held(persistence, &key).ok()? {
+                LockFile::holder(persistence, &key)
             } else {
                 None
             }
@@ -122,7 +122,7 @@ impl SessionLock {
     /// Probe a thread, or ask whether any thread in a session has a writer.
     pub fn is_held(persistence: &ProjectSessions, id: &str) -> Result<bool, SessionError> {
         for key in keys(persistence, id)? {
-            if WriterLock::is_held(persistence, &key)? {
+            if LockFile::is_held(persistence, &key)? {
                 return Ok(true);
             }
         }
@@ -130,7 +130,7 @@ impl SessionLock {
     }
 }
 
-impl WriterLock {
+impl LockFile {
     fn acquire(
         persistence: &ProjectSessions,
         session_id: &str,
@@ -222,9 +222,9 @@ fn record_holder(flock: &mut Flock<File>, host_id: &str) -> std::io::Result<()> 
 /// Claim `session_id` by creating its lock file, failing with
 /// [`std::io::ErrorKind::AlreadyExists`] when the id is taken.
 ///
-/// This is the atomic reservation `SessionLog::create` mints ids
+/// This is the atomic reservation `ThreadLog::create` mints ids
 /// with. The claim is deliberately not held open: it reserves the id, and
-/// [`SessionLock::try_acquire`] later locks the same file for as long as
+/// [`WriterLock::try_acquire`] later locks the same file for as long as
 /// the session is live.
 pub(crate) fn claim_session_id(sessions_dir: &Path, session_id: &str) -> std::io::Result<()> {
     let path = lock_path(sessions_dir, session_id).ok_or_else(|| {
@@ -268,8 +268,8 @@ mod tests {
     fn acquire(
         persistence: &ProjectSessions,
         session_id: &str,
-    ) -> Result<Option<SessionLock>, SessionError> {
-        SessionLock::try_acquire(persistence, session_id, "host-under-test")
+    ) -> Result<Option<WriterLock>, SessionError> {
+        WriterLock::try_acquire(persistence, session_id, "host-under-test")
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
                 matches!(&err, SessionError::InvalidSessionId(named) if named == id),
                 "{id:?}: {err}",
             );
-            assert!(SessionLock::holder(&persistence, id).is_none());
+            assert!(WriterLock::holder(&persistence, id).is_none());
         }
         // Taking a lock creates the `locks/` directory it lives in, so a
         // refused acquire is only safe if it creates nothing at all.
@@ -367,16 +367,16 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
 
         assert_eq!(
-            SessionLock::holder(&persistence, "s-1"),
+            WriterLock::holder(&persistence, "s-1"),
             None,
             "a session nobody ever locked names nobody"
         );
 
-        let held = SessionLock::try_acquire(&persistence, "s-1", "host-a")
+        let held = WriterLock::try_acquire(&persistence, "s-1", "host-a")
             .expect("acquire")
             .expect("nobody holds it yet");
         assert!(acquire(&persistence, "s-1").expect("try_acquire").is_none());
-        let holder = SessionLock::holder(&persistence, "s-1").expect("a recorded holder");
+        let holder = WriterLock::holder(&persistence, "s-1").expect("a recorded holder");
         assert_eq!(
             holder,
             LockHolder {
@@ -391,11 +391,11 @@ mod tests {
         drop(held);
 
         // The next holder replaces the record rather than appending to it.
-        let held = SessionLock::try_acquire(&persistence, "s-1", "b")
+        let held = WriterLock::try_acquire(&persistence, "s-1", "b")
             .expect("acquire")
             .expect("free again");
         assert_eq!(
-            SessionLock::holder(&persistence, "s-1")
+            WriterLock::holder(&persistence, "s-1")
                 .expect("a recorded holder")
                 .host_id,
             "b",
@@ -415,7 +415,7 @@ mod tests {
         for content in ["", "  \n", "not-a-pid host", "12345", "\0\0"] {
             fs::write(&path, content).expect("write a legacy lock file");
             assert_eq!(
-                SessionLock::holder(&persistence, "s-1"),
+                WriterLock::holder(&persistence, "s-1"),
                 None,
                 "{content:?} names nobody legible"
             );
@@ -435,14 +435,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
 
-        let held = SessionLock::try_acquire(&persistence, "s-1", "host-a")
+        let held = WriterLock::try_acquire(&persistence, "s-1", "host-a")
             .expect("acquire")
             .expect("nobody holds it yet");
         // Recording the holder is best-effort. If it silently did nothing, the
         // read below would answer `None` for the wrong reason and this test
         // would measure nothing.
         assert_eq!(
-            SessionLock::holder(&persistence, "s-1")
+            WriterLock::holder(&persistence, "s-1")
                 .expect("the fixture must record a holder")
                 .host_id,
             "host-a",
@@ -451,7 +451,7 @@ mod tests {
         drop(held);
 
         assert_eq!(
-            SessionLock::holder(&persistence, "s-1"),
+            WriterLock::holder(&persistence, "s-1"),
             None,
             "the release left a record behind, which would name a dead holder",
         );
@@ -480,12 +480,12 @@ mod tests {
         );
         fs::write(&path, &stale).expect("a record a crash left behind");
 
-        let held = SessionLock::try_acquire(&persistence, "s-1", "b")
+        let held = WriterLock::try_acquire(&persistence, "s-1", "b")
             .expect("acquire")
             .expect("a crash releases the lock, so it is free");
 
         assert_eq!(
-            SessionLock::holder(&persistence, "s-1"),
+            WriterLock::holder(&persistence, "s-1"),
             Some(LockHolder {
                 pid: std::process::id(),
                 host_id: "b".to_string(),
@@ -507,13 +507,13 @@ mod tests {
             .expect("acquire")
             .expect("nobody holds it yet");
         assert!(
-            SessionLock::is_held(&persistence, "s-1").expect("probe"),
+            WriterLock::is_held(&persistence, "s-1").expect("probe"),
             "a lock somebody holds reads held",
         );
 
         drop(held);
         assert!(
-            !SessionLock::is_held(&persistence, "s-1").expect("probe"),
+            !WriterLock::is_held(&persistence, "s-1").expect("probe"),
             "a released lock reads free, which is the transition the bit exists for",
         );
     }
@@ -544,7 +544,7 @@ mod tests {
 
         let path = lock_path(persistence.sessions_dir(), "s-1").expect("a well-formed id");
         assert!(
-            !SessionLock::is_held(&persistence, "s-1").expect("probe"),
+            !WriterLock::is_held(&persistence, "s-1").expect("probe"),
             "a session with no lock file cannot be held by anybody",
         );
         assert!(!path.exists(), "the probe created the lock file");
@@ -561,7 +561,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
 
-        assert!(!SessionLock::is_held(&persistence, "s-1").expect("probe"));
+        assert!(!WriterLock::is_held(&persistence, "s-1").expect("probe"));
         assert!(
             !locks_dir(persistence.sessions_dir()).exists(),
             "the probe created the locks directory",
@@ -582,7 +582,7 @@ mod tests {
         fs::write(&path, &stale).expect("a record a crash left behind");
 
         assert!(
-            !SessionLock::is_held(&persistence, "s-1").expect("probe"),
+            !WriterLock::is_held(&persistence, "s-1").expect("probe"),
             "a crash frees the lock however loud the record it left",
         );
 
@@ -606,7 +606,7 @@ mod tests {
         drop(claimed);
 
         for _ in 0..3 {
-            assert!(!SessionLock::is_held(&persistence, "s-1").expect("probe"));
+            assert!(!WriterLock::is_held(&persistence, "s-1").expect("probe"));
         }
 
         acquire(&persistence, "s-1")
@@ -636,7 +636,7 @@ mod tests {
             .expect("a free lock takes a shared probe");
 
         assert!(
-            !SessionLock::is_held(&persistence, "s-1").expect("probe"),
+            !WriterLock::is_held(&persistence, "s-1").expect("probe"),
             "a lock nobody holds read as held because another prober was asking",
         );
 
@@ -649,7 +649,7 @@ mod tests {
         let persistence = ProjectSessions::new(dir.path().join("sessions"));
 
         for id in ["../../escaped", "..", "", "with space"] {
-            let err = SessionLock::is_held(&persistence, id)
+            let err = WriterLock::is_held(&persistence, id)
                 .err()
                 .unwrap_or_else(|| panic!("{id:?} was probed"));
             assert!(

@@ -10,7 +10,7 @@ const TURNS: usize = 300;
 #[tokio::test]
 async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
     let h = Harness::new(Vec::new());
-    let mut log = SessionLog::create(&h.persistence).unwrap();
+    let mut log = ThreadLog::create(&h.persistence).unwrap();
     let message = |text| aj_session::LogEntryKind::Message {
         message: AgentMessage::wire(Message::Assistant(finalized_text_message(text))),
     };
@@ -18,13 +18,11 @@ async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
         .append(AgentId::Main, message("Main finished"))
         .unwrap()
         .id;
-    let main = log.current_branch_id().unwrap();
-    let fork = log
-        .fork_branch(&at, vec![message("fork finished")], None)
-        .unwrap();
+    let main = log.thread_id().unwrap();
+    let fork = log.fork(&at, vec![message("fork finished")], None).unwrap();
     log.set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();
-    SessionLog::resume_branch(&h.persistence, log.session_id(), fork)
+    ThreadLog::open_thread(&h.persistence, log.session_id(), fork)
         .unwrap()
         .set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();
@@ -32,7 +30,7 @@ async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
     drop(log);
     assert!(
         h.persistence
-            .branches(&id)
+            .thread_summaries(&id)
             .unwrap()
             .iter()
             .all(|row| row.has_open_turn)
@@ -65,7 +63,7 @@ async fn opening_only_a_fork_does_not_settle_original_mains_turn() {
 #[tokio::test]
 async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
     let h = Harness::new(Vec::new());
-    let mut log = SessionLog::create(&h.persistence).unwrap();
+    let mut log = ThreadLog::create(&h.persistence).unwrap();
     let message = |message| aj_session::LogEntryKind::Message {
         message: AgentMessage::wire(message),
     };
@@ -77,7 +75,7 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
         .unwrap()
         .id;
     let fork = log
-        .fork_branch(
+        .fork(
             &root,
             vec![
                 message(Message::User(UserMessage::text("fork"))),
@@ -90,7 +88,7 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
         .unwrap();
     // A real crash can leave a Working marker after the final response.
     // Opening the fork would settle this completed transcript to Idle.
-    SessionLog::resume_branch(&h.persistence, log.session_id(), fork)
+    ThreadLog::open_thread(&h.persistence, log.session_id(), fork)
         .unwrap()
         .set_turn(AgentId::Main, aj_session::TurnState::Working)
         .unwrap();
@@ -109,7 +107,7 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
     ] {
         assert!(
             h.persistence
-                .branches(&id)
+                .thread_summaries(&id)
                 .unwrap()
                 .iter()
                 .find(|row| row.id == fork)
@@ -122,7 +120,7 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
             .unwrap();
         assert!(
             h.persistence
-                .branches(&id)
+                .thread_summaries(&id)
                 .unwrap()
                 .iter()
                 .find(|row| row.id == fork)
@@ -143,10 +141,10 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
         assert!(row.interrupted);
     }
     assert_eq!(
-        h.persistence.read_branch_tag(&id, fork).unwrap().as_deref(),
+        h.persistence.read_thread_tag(&id, fork).unwrap().as_deref(),
         Some("cold sibling")
     );
-    assert!(h.persistence.read_branch_archived(&id, fork).unwrap());
+    assert!(h.persistence.read_thread_archived(&id, fork).unwrap());
     h.host.shutdown().await;
 }
 
@@ -155,8 +153,8 @@ async fn metadata_does_not_bind_or_recover_an_unopened_sibling() {
 /// the turns before the compaction's first kept one stay in the store.
 /// Returns the session id and the id of each turn's prompt.
 fn compacted_long_ago(persistence: &ProjectSessions) -> (String, Vec<String>) {
-    let mut log = SessionLog::create(persistence).unwrap();
-    let add = |log: &mut SessionLog, message: Message| {
+    let mut log = ThreadLog::create(persistence).unwrap();
+    let add = |log: &mut ThreadLog, message: Message| {
         let entry = aj_session::LogEntryKind::Message {
             message: AgentMessage::wire(message),
         };
@@ -207,8 +205,8 @@ async fn readers_of_old_history_get_what_a_reopen_left_in_the_store() {
     let (harness, provider) = goals::recorded(answer);
     let (session, prompts) = compacted_long_ago(&harness.persistence);
     {
-        let log = SessionLog::resume(&harness.persistence, &session).unwrap();
-        let start = log.branch(AgentId::Main).unwrap().window_start();
+        let log = ThreadLog::resume(&harness.persistence, &session).unwrap();
+        let start = log.history(AgentId::Main).unwrap().window_start();
         assert_eq!(start, 301, "the fixture leaves turns 0 to 99 in the store");
     }
 
@@ -742,7 +740,10 @@ async fn navigation_refuses_legacy_files_until_explicit_migration() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(cold.persistence.branches(&session).unwrap()[0].id, thread);
+    assert_eq!(
+        cold.persistence.thread_summaries(&session).unwrap()[0].id,
+        thread
+    );
     let row = summary(&cold.host, &session).await.unwrap();
     assert!(!row.live);
     assert_eq!(row.tag.as_deref(), Some("legacy name"));

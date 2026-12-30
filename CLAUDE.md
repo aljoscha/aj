@@ -11,20 +11,19 @@ The workspace is split into focused crates under `src/`:
 - `aj-models` owns provider adapters, unified messages, streaming types, and
   the model registry.
 - `aj-agent` owns the agent runtime, event bus, tool contract, background task
-  registry, and the store contract an agent writes through (`SessionStore`,
+  registry, and the store contract an agent writes through (`AgentStore`,
   `TaskStore`). An agent holds no queue: what waits for it is in the store.
 - `aj-session-format` owns the session entry format and the envelope a host sends
   entries in. It has no store and no I/O, so the wire and the store share it.
 - `aj-wire` owns remote-control models and compatibility codecs. It contains no
   HTTP or other I/O types and does not depend on `aj-session`: an entry crosses
   the wire as the JSON the store holds, in the format `aj-session-format` defines.
-- `aj-session` owns the SQLite store, JSONL import and
-  export, the session log and journal, and the cache a client keeps of the
-  entries it is given (`LogSnapshot`). A `SessionLog` holds threads, not
-  entries. Thread history includes inherited entries through each fork point.
-  `docs/principles.md` defines the words.
+- `aj-session` owns the SQLite store, JSONL import and export, the thread log
+  and journal, and the cache a client keeps of the entries it is given
+  (`LogSnapshot`). A `ThreadLog` tracks one user thread's growing sequence
+  and its frozen ancestry. `docs/principles.md` defines the words.
 - `aj-tools` owns builtin tool implementations.
-- `aj-app` owns frontend-independent application behavior, session composition,
+- `aj-app` owns frontend-independent application behavior, thread composition,
   the turn driver, state reduction, and settings. It has no TUI
   dependency or direct HTTP transport dependency.
 - `aj-conf` owns configuration loading and path helpers.
@@ -32,17 +31,19 @@ The workspace is split into focused crates under `src/`:
 - `aj` owns the binary, interactive UI, and wiring between `aj-app` and vaxis.
 - `anthropic-sdk` and `openai-sdk` are thin clients used by provider adapters.
 
-An agent stores what is durable by calling the session's store
-(`aj_agent::store::SessionStore`, implemented by the `Journal`), and holds or
+An agent stores what is durable by calling its store
+(`aj_agent::store::AgentStore`, implemented by the `Journal`), and holds or
 announces it only after that call returned. Its typed `AgentEvent` bus carries
 announcements and stores nothing. The journal publishes each commit's entries
 on one ordered stream, which also carries what is announced of work in flight.
 A client's chat model has two inputs: the entries it is sent, which
 `aj_app::chat::ClientView` holds and shows in the model, and the
 announcements, which `aj_app::chat::reduce` folds on top. Both sit behind
-`aj_app::client::SessionClient`. `aj_app::session::SessionCore` owns the
-journal and the `SessionLog`. The lower-level agent runtime does not own the
-log.
+`aj_app::client::ThreadClient`. `aj_app::session::ThreadCore` owns the
+journal and the `ThreadLog`. The lower-level agent runtime does not own the
+log. A session groups related user threads. It owns no writer or runtime.
+Each user thread has a main agent and may own sub-agents. Address runtime
+operations by thread ID, not by a client’s selection.
 
 Keep behavior at its natural boundary. A library exposes a typed error when a
 caller branches on failure. Render-only seams use the named opaque `BoxError`.

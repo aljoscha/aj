@@ -1,7 +1,7 @@
 //! What a client shows of a long session: the tail it is given at an
 //! attach, the pages of earlier history it puts in front, and what
 //! follows a position. However the entries arrive, it shows what a client
-//! that holds the whole branch shows.
+//! that holds the whole thread shows.
 
 #[path = "../../aj-session/tests/sqlite_backend/sessions.rs"]
 mod sessions;
@@ -17,7 +17,7 @@ use aj_app::test_support::{
     finalized_text_message_with_usage,
 };
 use aj_models::types::{Message, UserMessage};
-use aj_session::{Committed, Entries, LogEntryKind, Page, SessionLog, ViewStart};
+use aj_session::{Committed, Entries, LogEntryKind, Page, ThreadLog, ViewStart};
 use sessions::{
     a_generated_session, a_long_compacted_session, add, append, call, message, project, result,
     tool_turn,
@@ -37,7 +37,7 @@ fn chat() -> ChatState {
 
 /// A client's view that starts at `start` and holds `entries`, with
 /// nothing shown yet.
-fn client_view(log: &SessionLog, start: &ViewStart, entries: &Entries) -> ClientView {
+fn client_view(log: &ThreadLog, start: &ViewStart, entries: &Entries) -> ClientView {
     let mut view = ClientView::new(log.session_id().to_owned(), start);
     view.hold(entries.clone()).unwrap();
     view
@@ -45,8 +45,8 @@ fn client_view(log: &SessionLog, start: &ViewStart, entries: &Entries) -> Client
 
 /// What a host reads from the store for a client that attaches to `log`
 /// without a cursor: where its view starts, and the recent tail of the
-/// selected branch.
-fn tail_block(log: &SessionLog) -> (ViewStart, Entries) {
+/// selected thread.
+fn tail_block(log: &ThreadLog) -> (ViewStart, Entries) {
     let block = log.client_read().block(None).unwrap();
     (
         block.start.expect("a block that starts afresh"),
@@ -54,10 +54,10 @@ fn tail_block(log: &SessionLog) -> (ViewStart, Entries) {
     )
 }
 
-/// The view of a client that holds `log`'s selected branch from its first
+/// The view of a client that holds `log`'s selected thread from its first
 /// entry and shows it from position `shown_from`. It is given every
 /// entry after position zero, which a host reads without a window.
-fn whole_view(log: &SessionLog, shown_from: u64) -> ClientView {
+fn whole_view(log: &ThreadLog, shown_from: u64) -> ClientView {
     let block = log.client_read().block(Some(0)).unwrap();
     assert!(block.start.is_none(), "the block continues from a position");
     let start = ViewStart {
@@ -126,7 +126,7 @@ fn a_client_pages_back_from_its_block_to_the_whole_history() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
     let id = a_long_compacted_session(&store);
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     let live = BTreeSet::new();
 
     let read = log.client_read();
@@ -164,7 +164,7 @@ fn a_client_pages_back_from_its_block_to_the_whole_history() {
 fn a_client_with_a_position_shows_what_one_given_everything_shows() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     tool_turn(&mut log, 0);
     let parent = log.head().cloned().unwrap();
     // A sub-agent's run that is going on when the first client attaches.
@@ -208,17 +208,17 @@ fn a_client_with_a_position_shows_what_one_given_everything_shows() {
     assert_eq!(status(&seen), Some(aj_app::chat::SubAgentStatus::Done));
 }
 
-/// A client is given part of a branch. What it shows of it is what a
+/// A client is given part of a thread. What it shows of it is what a
 /// client that holds the whole session shows: the recent tail, each page
 /// of earlier history of each agent, and the same again after a switch
-/// to another branch.
+/// to another thread.
 #[test]
 fn a_partly_held_session_shows_like_the_whole_one() {
-    fn compare(seed: u64, log: &SessionLog, head: &String) {
-        let read = || log.branch_read_at(head).unwrap().unwrap().for_client();
+    fn compare(seed: u64, log: &ThreadLog, head: &String) {
+        let read = || log.history_at(head).unwrap().unwrap().for_client();
         let block = read().block(None).unwrap();
         let (start, tail) = (block.start.unwrap(), block.entries);
-        let whole_view = |log: &SessionLog, shown_from| {
+        let whole_view = |log: &ThreadLog, shown_from| {
             let block = read().block(Some(0)).unwrap();
             client_view(
                 log,
@@ -266,23 +266,23 @@ fn a_partly_held_session_shows_like_the_whole_one() {
     for seed in 1..=4 {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         log.set_system_prompt("system".into()).unwrap();
         let left = a_generated_session(&mut log, seed);
         let id = log.session_id().to_owned();
         drop(log);
 
-        let held = SessionLog::resume(&store, &id).unwrap();
+        let held = ThreadLog::resume(&store, &id).unwrap();
         compare(seed, &held, held.head().unwrap());
         if let Some(head) = left.last() {
             let thread = store
-                .branches(&id)
+                .thread_summaries(&id)
                 .unwrap()
                 .into_iter()
                 .find(|row| row.head.as_ref() == Some(head))
                 .expect("the generated tip")
                 .id;
-            let sibling = SessionLog::resume_branch(&store, &id, thread).unwrap();
+            let sibling = ThreadLog::open_thread(&store, &id, thread).unwrap();
             compare(seed, &sibling, head);
         }
     }
@@ -291,16 +291,16 @@ fn a_partly_held_session_shows_like_the_whole_one() {
 /// A run from before spawn entries existed leads with its task's message.
 /// When it started long before the block and reaches into it, the block
 /// brings that message, so its box states the task as it does for a
-/// client that holds the whole branch.
+/// client that holds the whole thread.
 #[test]
 fn a_run_led_by_its_task_keeps_it_when_the_block_starts_inside_the_run() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     tool_turn(&mut log, 0);
     let parent = log.head().cloned().unwrap();
     log.start_run(1, parent, message("child task")).unwrap();
-    let sub = |log: &mut SessionLog, message: Message| {
+    let sub = |log: &mut ThreadLog, message: Message| {
         let message = AgentMessage::wire(message);
         log.append(AgentId::Sub(1), LogEntryKind::Message { message })
             .unwrap();
@@ -313,7 +313,7 @@ fn a_run_led_by_its_task_keeps_it_when_the_block_starts_inside_the_run() {
     let id = log.session_id().to_owned();
     drop(log);
 
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     let (start, tail) = tail_block(&log);
     assert!(start.from > 10, "the run started long before the block");
     assert!(
@@ -337,12 +337,12 @@ fn a_run_led_by_its_task_keeps_it_when_the_block_starts_inside_the_run() {
 
 /// A sub-agent run that ended before the block starts is not held, and a
 /// view that starts there shows no box for it: the view of a client given
-/// the block, and that of a client that holds the whole branch, alike.
+/// the block, and that of a client that holds the whole thread, alike.
 #[test]
 fn a_run_finished_before_the_window_shows_no_box() {
     let root = tempfile::tempdir().unwrap();
     let store = project(root.path(), "p");
-    let mut log = SessionLog::create(&store).unwrap();
+    let mut log = ThreadLog::create(&store).unwrap();
     log.set_system_prompt("system".into()).unwrap();
     tool_turn(&mut log, 0);
     add(&mut log, call("long"));
@@ -358,7 +358,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
     let head = log.head().cloned().unwrap();
     log.append_subagent_spawn(1, head, "task", "agent", None, false, &settings, false)
         .unwrap();
-    let sub = |log: &mut SessionLog, message: Message| {
+    let sub = |log: &mut ThreadLog, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(1), entry).unwrap();
@@ -387,7 +387,7 @@ fn a_run_finished_before_the_window_shows_no_box() {
     let id = log.session_id().to_owned();
     drop(log);
 
-    let log = SessionLog::resume(&store, &id).unwrap();
+    let log = ThreadLog::resume(&store, &id).unwrap();
     let (given, tail) = tail_block(&log);
     assert!(ended < given.from, "the run ended before the block starts");
     let boxes = |mut view: ClientView| -> Vec<(usize, SubAgentStatus)> {
@@ -416,8 +416,8 @@ enum Given {
 }
 
 /// Page `agent`'s transcript in `view` back to the first entry of `log`'s
-/// branch.
-fn page_back(view: &mut View, log: &SessionLog, agent: AgentId) {
+/// thread.
+fn page_back(view: &mut View, log: &ThreadLog, agent: AgentId) {
     let read = log.client_read();
     loop {
         let before = view.chat.history_start(agent);
@@ -437,12 +437,12 @@ fn page_back(view: &mut View, log: &SessionLog, agent: AgentId) {
 /// is not in that block. When the sub-agent is sent a message afterwards,
 /// the client is given entries of a run it knows nothing of. It shows
 /// none of them: it asks for a block that starts afresh, which carries
-/// the run. It then shows what a client that holds the whole branch
+/// the run. It then shows what a client that holds the whole thread
 /// shows, in the window and paged back, and the run's later entries are
 /// placed without asking again. A run that starts while the client
 /// follows asks for nothing.
 ///
-/// The fresh block is of the branch the client showed, so a client that
+/// The fresh block is of the thread the client showed, so a client that
 /// viewed the sub-agent views it still, with the message that caused the
 /// block. A block of another epoch, as a head switch brings, is another
 /// history: the view is the main agent's then.
@@ -457,7 +457,7 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
         speed: "default".into(),
         verbosity: "default".into(),
     };
-    let sub = |log: &mut SessionLog, n: usize, message: Message| {
+    let sub = |log: &mut ThreadLog, n: usize, message: Message| {
         let message = AgentMessage::wire(message);
         let entry = LogEntryKind::Message { message };
         log.append(AgentId::Sub(n), entry).unwrap();
@@ -486,7 +486,7 @@ fn a_message_to_a_run_from_before_the_block_starts_the_client_afresh() {
     for given in [Given::Commit, Given::Block, Given::CommitPagedBack] {
         let root = tempfile::tempdir().unwrap();
         let store = project(root.path(), "p");
-        let mut log = SessionLog::create(&store).unwrap();
+        let mut log = ThreadLog::create(&store).unwrap();
         log.set_system_prompt("system".into()).unwrap();
         tool_turn(&mut log, 0);
         add(&mut log, call("delegate"));
