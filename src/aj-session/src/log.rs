@@ -4027,6 +4027,16 @@ impl ThreadLog {
         self.writer().last_task_id()
     }
 
+    /// Whether a stored tool result already reported this task's launch.
+    pub fn task_reported(&self, task: &crate::TaskRecord) -> Result<bool, SessionError> {
+        let thread = self.held().thread(task.owner);
+        let writer = self.writer();
+        match (&writer.store, thread) {
+            (Some(store), Some(id)) => Ok(store.task_reported(id, task.id)?),
+            _ => Ok(false),
+        }
+    }
+
     /// `agent`'s task records on its thread of the selected
     /// thread. None where it has no thread.
     pub fn restore_tasks(&self, agent: AgentId) -> Result<Vec<crate::TaskRecord>, SessionError> {

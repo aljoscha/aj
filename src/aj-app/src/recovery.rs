@@ -478,6 +478,10 @@ pub(crate) fn settle_interrupted_calls(
         {
             continue;
         }
+        // A provider can reuse a call ID while the earlier command still runs.
+        if log.task_reported(&saved)? {
+            continue;
+        }
         let outcome = still_running_outcome(saved.command, saved.id, saved.output_path)
             .map_err(|error| SessionError::InvalidAppend(error.to_string()))?;
         let result = ToolResultMessage {
@@ -695,19 +699,7 @@ mod branch_tests {
     use aj_agent::message::AgentMessage;
     use aj_models::types::{AssistantContent, AssistantMessage, StopReason, ToolCall};
 
-    #[test]
-    fn recovering_a_fork_does_not_repair_or_stop_its_live_source() {
-        let scratch = tempfile::TempDir::new().unwrap();
-        let store = aj_session::ProjectSessions::new(scratch.path().join("sessions"));
-        let mut log = ThreadLog::create(&store).unwrap();
-        log.set_system_prompt("test".into()).unwrap();
-        log.append(
-            AgentId::Main,
-            LogEntryKind::Message {
-                message: AgentMessage::wire(Message::User(UserMessage::text("original"))),
-            },
-        )
-        .unwrap();
+    fn append_bash(log: &mut ThreadLog) {
         log.append(
             AgentId::Main,
             LogEntryKind::Message {
@@ -731,6 +723,60 @@ mod branch_tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_recorded_task_answers_only_its_own_launch() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let store = aj_session::ProjectSessions::new(scratch.path().join("sessions"));
+        let mut log = ThreadLog::create(&store).unwrap();
+        log.set_system_prompt("test".into()).unwrap();
+        append_bash(&mut log);
+        let log = std::sync::Arc::new(tokio::sync::Mutex::new(log));
+        let journal = aj_session::Journal::new(std::sync::Arc::clone(&log));
+        journal
+            .start_task(&TaskRecord {
+                id: journal.allocate_task().unwrap(),
+                owner: AgentId::Main,
+                call_id: "live-call".into(),
+                command: "true".into(),
+                pid: 42,
+                process_start: 1,
+                started_at: chrono::Utc::now(),
+                output_path: scratch.path().join("out"),
+                exit_path: scratch.path().join("exit"),
+            })
+            .unwrap();
+        let mut log = log.try_lock().unwrap();
+        settle_interrupted_calls(&mut log, AgentId::Main).unwrap();
+        append_bash(&mut log);
+        let read = settle_interrupted_calls(&mut log, AgentId::Main).unwrap();
+        let branch = read.agent_history(AgentId::Main).unwrap();
+        let errors: Vec<_> = branch
+            .agent_messages()
+            .iter()
+            .filter_map(|m| match m.as_stored_wire() {
+                Some(Message::ToolResult(r)) => Some(r.is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [false, true]);
+    }
+
+    #[test]
+    fn recovering_a_fork_does_not_repair_or_stop_its_live_source() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let store = aj_session::ProjectSessions::new(scratch.path().join("sessions"));
+        let mut log = ThreadLog::create(&store).unwrap();
+        log.set_system_prompt("test".into()).unwrap();
+        log.append(
+            AgentId::Main,
+            LogEntryKind::Message {
+                message: AgentMessage::wire(Message::User(UserMessage::text("original"))),
+            },
+        )
+        .unwrap();
+        append_bash(&mut log);
         let tip = log.head().cloned().unwrap();
         assert_eq!(log.turn(AgentId::Main), TurnState::Working);
         let fork = log

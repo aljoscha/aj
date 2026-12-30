@@ -2293,6 +2293,22 @@ impl SqliteStore {
         Ok(saved)
     }
 
+    // A previous launch may have fallen out of model context at compaction.
+    // Only the owning thread's results count: forks can reuse task numbers.
+    pub(crate) fn task_reported(&self, thread: ThreadId, id: usize) -> Result<bool, SqliteError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE thread=?1 AND type='tool_result'
+               AND json_extract(entry,'$.message.details.kind')='bash'
+               AND json_extract(entry,'$.message.details.task_id')=?2)",
+            )?
+            .query_row(
+                params![thread, signed(u64::try_from(id).unwrap_or(u64::MAX))?],
+                |row| row.get(0),
+            )?)
+    }
+
     /// The running tasks recorded in one thread, in id order.
     pub(crate) fn tasks(
         &self,
