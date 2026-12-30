@@ -1310,9 +1310,10 @@ None of this changes whether a host accepted a prompt.
   `project` is the sessions-store workspace directory label in All scope and
   null in Workspace scope. `timestamp` is the entry's UTC timestamp,
   falling back to the user message's own timestamp, then to the creation
-  time in the session id, then to the session's last update. Results are newest first. Prompts that share a
-  timestamp are ordered later entry first. Exact equality of trimmed text deduplicates to the newest occurrence,
-  including its workspace label. The limit is 2000 distinct prompts globally,
+  time in the session id, then to the session's last update. Results are newest
+  first. When resolved timestamps tie within a thread, the later entry comes
+  first. Independent threads have no shared append order. Exact equality of
+  trimmed text deduplicates to the newest occurrence, including its workspace label. The limit is 2000 distinct prompts globally,
   applied after ranking and deduplication.
   A gateway keeps healthy results when another host fails or lacks the endpoint
   and names failures in `incomplete`. Reads open no session and change no

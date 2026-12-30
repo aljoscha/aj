@@ -2041,7 +2041,7 @@ impl SqliteStore {
     }
 
     /// Read prompt text at one snapshot, in project/name order and newest
-    /// entry first within each session. Unreadable sessions are skipped and
+    /// entry first within each thread. Unreadable sessions are skipped and
     /// cancellation discards the current session, including its attachments.
     pub(crate) fn scan_prompt_sessions(
         &self,
@@ -2056,11 +2056,12 @@ impl SqliteStore {
             "SELECT project, id, updated_at FROM session_activity
              {scope} ORDER BY project, id",
         ))?;
+        // A reverse index walk gives the stable tie order. Only the
+        // collector knows the effective time of an undated entry.
         let mut inputs = self.connection.prepare_cached(
-            "SELECT e.entry FROM threads t INDEXED BY threads_session
-             JOIN entries e INDEXED BY entries_path ON e.thread = t.id
-             WHERE t.session = ?1 AND t.kind = 'main' AND e.type = 'user'
-             ORDER BY CASE WHEN json_valid(e.entry) THEN json_extract(e.entry, '$.timestamp') END DESC, e.thread DESC, e.seq DESC",
+            "SELECT entry FROM entries INDEXED BY entries_prompts
+             WHERE thread IN (SELECT id FROM threads WHERE session=?1 AND kind='main')
+               AND type='user' ORDER BY thread DESC, seq DESC",
         )?;
         let mut sessions = statement.query(rusqlite::params_from_iter(
             (!all).then_some(&self.project_id),
@@ -2086,9 +2087,10 @@ impl SqliteStore {
                 }
                 if let Ok((fallback, batch)) = &mut prompts {
                     match row
-                        .get::<_, String>(0)
+                        .get_ref(0)
+                        .and_then(|value| value.as_str().map_err(Into::into))
                         .map_err(SqliteError::from)
-                        .and_then(|text| parse_entry(&text))
+                        .and_then(parse_entry)
                     {
                         Ok(entry) => {
                             batch.extend(crate::prompt_history::recorded_prompt(&entry, *fallback))

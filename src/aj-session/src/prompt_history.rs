@@ -2,7 +2,7 @@
 //!
 //! A session's entries are the authoritative account of every prompt a
 //! user submitted in a project, so prompt-history search reads them and
-//! keeps no history of its own. One SQLite query reads user
+//! keeps no history of its own. The prompt index selects user
 //! messages across the requested projects at one snapshot. A session file
 //! that was never imported yields no prompts. A session that
 //! cannot be read yields no prompts and does not end the scan.
@@ -41,16 +41,21 @@ pub struct RecordedPrompt {
 /// `max`. Used by both scans and merges of independently read hosts.
 ///
 /// The sort is stable, so prompts with equal timestamps keep the order they
-/// were given in. Callers hand over each session's prompts newest first,
+/// were given in. Callers hand over each thread's prompts newest first,
 /// which is the only recency a session without per-entry timestamps records.
 pub fn retain_recent(prompts: &mut Vec<RecordedPrompt>, max: usize) {
-    for prompt in prompts.iter_mut() {
-        prompt.entry.text = prompt.entry.text.trim().to_string();
-    }
     prompts.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     let mut seen = HashSet::new();
-    prompts.retain(|p| !p.entry.text.is_empty() && seen.insert(p.entry.text.clone()));
-    prompts.truncate(max);
+    prompts.retain_mut(|prompt| {
+        if seen.len() == max {
+            return false;
+        }
+        let text = &mut prompt.entry.text;
+        if text.trim().len() != text.len() {
+            *text = text.trim().to_owned();
+        }
+        !text.is_empty() && seen.insert(text.clone())
+    });
 }
 
 /// How often [`recent_history_streaming`] emits a provisional snapshot.
@@ -79,11 +84,8 @@ pub fn recent_history_streaming(
         return Ok(());
     }
     let mut recent = Vec::new();
-    let mut paced = Paced {
-        emit,
-        last: None,
-        pending: false,
-    };
+    let mut last: Option<Instant> = None;
+    let mut pending = false;
     let Some(store) = persistence.sqlite_reader().map_err(std::io::Error::other)? else {
         return Ok(());
     };
@@ -102,45 +104,24 @@ pub fn recent_history_streaming(
                 prompt.entry.project = all.then(|| label.to_string());
             }
             recent.extend(prompts);
-            retain_recent(&mut recent, max);
-            paced.offer(&recent);
+            // Rank at display cadence, not once per session. Between
+            // snapshots prune only after another window's worth of input.
+            // A discarded text already has max distinct texts ahead of it.
+            pending = last.is_some_and(|at| at.elapsed() < EMIT_INTERVAL);
+            if !pending || recent.len() >= max.saturating_mul(2) {
+                retain_recent(&mut recent, max);
+            }
+            if !pending && !cancel() {
+                last = Some(Instant::now());
+                emit(recent.clone());
+            }
         })
         .map_err(std::io::Error::other);
-    if !cancel() {
-        paced.flush(&recent);
+    if pending && !cancel() {
+        retain_recent(&mut recent, max);
+        emit(recent);
     }
     scanned
-}
-
-/// An emitter that holds back snapshots offered within [`EMIT_INTERVAL`] of
-/// the last one it passed on.
-struct Paced<'a> {
-    emit: &'a mut dyn FnMut(Vec<RecordedPrompt>),
-    last: Option<Instant>,
-    /// Whether a snapshot was held back since the last emit.
-    pending: bool,
-}
-
-impl Paced<'_> {
-    fn offer(&mut self, recent: &[RecordedPrompt]) {
-        if self.last.is_some_and(|last| last.elapsed() < EMIT_INTERVAL) {
-            self.pending = true;
-            return;
-        }
-        self.send(recent);
-    }
-
-    fn flush(&mut self, recent: &[RecordedPrompt]) {
-        if self.pending {
-            self.send(recent);
-        }
-    }
-
-    fn send(&mut self, recent: &[RecordedPrompt]) {
-        self.pending = false;
-        self.last = Some(Instant::now());
-        (self.emit)(recent.to_vec());
-    }
 }
 
 pub(crate) fn recorded_prompt(
@@ -391,6 +372,39 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].entry.text, "latest recorded");
         assert!(recent[0].entry.project.is_none());
+    }
+
+    #[test]
+    fn recall_breaks_ties_after_resolving_timestamp_fallbacks() {
+        let dir = scratch_dir("recall-ties");
+        let store = ProjectSessions::new(dir.path().to_path_buf());
+        let at = "2024-01-02T00:00:00Z";
+        let mut explicit: serde_json::Value = serde_json::from_str(&user_line("explicit")).unwrap();
+        explicit["timestamp"] = at.into();
+        let mut message: serde_json::Value = serde_json::from_str(&user_line("message")).unwrap();
+        message["message"]["timestamp"] = at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp_millis()
+            .into();
+        write_sqlite_to(
+            &store,
+            session_at(at),
+            &[
+                explicit.to_string(),
+                message.to_string(),
+                user_line("session"),
+            ],
+        );
+        let mut recent = Vec::new();
+        recent_history_streaming(&store, false, 3, &|| false, &mut |p| recent = p).unwrap();
+        assert_eq!(
+            recent
+                .iter()
+                .map(|p| p.entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["session", "message", "explicit"]
+        );
     }
 
     #[test]
