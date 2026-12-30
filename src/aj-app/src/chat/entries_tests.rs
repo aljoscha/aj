@@ -839,6 +839,66 @@ fn tool_result_msg(
     AgentMessage::wire(Message::ToolResult(tr))
 }
 
+#[test]
+fn fork_settlement_finishes_the_inherited_cell_before_reuse_of_its_call_id() {
+    let dir = fresh_sessions_dir();
+    let store = ProjectSessions::new(dir.path().to_path_buf());
+    let mut source = ThreadLog::create(&store).unwrap();
+    source.set_system_prompt("test".into()).unwrap();
+    let call = |command| {
+        AgentMessage::wire(Message::Assistant(crate::test_support::calling(
+            "",
+            "id",
+            "bash",
+            json!({"command": command}),
+        )))
+    };
+    let mut main = AgentLog::main(&mut source);
+    main.add_message(user_msg("go")).unwrap();
+    let tip = main.add_message(call("original")).unwrap();
+    let fork = source
+        .fork(
+            &tip.id,
+            vec![LogEntryKind::Message {
+                message: user_msg("instead"),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut branch = ThreadLog::open_thread(&store, source.session_id(), fork).unwrap();
+    crate::recovery::settle_interrupted_calls(&mut branch, AgentId::Main).unwrap();
+    let mut main = AgentLog::main(&mut branch);
+    main.add_message(call("local")).unwrap();
+    main.add_message(tool_result_msg("id", "bash", "done", None))
+        .unwrap();
+
+    let block = branch.client_read().block(None).unwrap();
+    let mut view = ClientView::new(branch.session_id().to_owned(), &block.start.unwrap());
+    view.hold(block.entries).unwrap();
+    let mut chat = empty_chat();
+    chat.bound_thread = Some(fork);
+    let mut lifecycle = AgentLifecycle::default();
+    let _ = view
+        .show(&mut chat, &mut lifecycle, &BTreeSet::new())
+        .unwrap();
+    let shown = Walked::of(chat, lifecycle);
+    let cells: Vec<_> = shown
+        .rows(AgentId::Main)
+        .iter()
+        .filter_map(|row| match &row.kind {
+            EntryKind::Tool(cell) => Some(cell),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0].inherited_from, source.thread_id());
+    assert_eq!(cells[0].args["command"], "original");
+    assert_eq!(cells[0].status, ToolStatus::Done { is_error: true });
+    assert_eq!(cells[1].inherited_from, None);
+    assert_eq!(cells[1].args["command"], "local");
+    assert_eq!(cells[1].status, ToolStatus::Done { is_error: false });
+}
+
 /// What shows of an `edit_file` call whose result stored `details`.
 fn shown_with_raw_tool_details(details: Value) -> Walked {
     let dir = fresh_sessions_dir();
@@ -3375,6 +3435,28 @@ fn log_with_abandoned_sibling_branch() -> (TempDir, ThreadLog) {
     (dir, log)
 }
 
+fn reused_call_log() -> (TempDir, ThreadLog) {
+    let (dir, mut log) = tool_batch_log();
+    let mut view = AgentLog::main(&mut log);
+    view.add_message(AgentMessage::wire(Message::Assistant(
+        crate::test_support::calling("", "call-1", "bash", json!({"command": "ls"})),
+    )))
+    .unwrap();
+    view.add_message(tool_result_msg("call-1", "bash", "listing", None))
+        .unwrap();
+    (dir, log)
+}
+
+#[test]
+fn reusing_a_call_id_preserves_both_results() {
+    let (_dir, log) = reused_call_log();
+    let shown = collect_suffix(&log, None, &BTreeSet::new());
+    let results = shown.results(AgentId::Main);
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0], ("call-1".into(), "body 1".into()));
+    assert_eq!(results[3], ("call-1".into(), "listing".into()));
+}
+
 /// One assistant message carrying three tool calls, followed by the
 /// three tool results in the order the calls finished, which is not the
 /// order of the calls.
@@ -4402,6 +4484,7 @@ fn every_fixture_shows_alike_attached_watched_and_paged() {
         log_with_legacy_sub(),
         log_with_abandoned_sibling_branch(),
         tool_batch_log(),
+        reused_call_log(),
         log_with_sub_settings_change(),
         log_with_settings_after_an_unrecorded_run(),
     ];

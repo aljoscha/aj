@@ -674,14 +674,24 @@ impl ChatState {
                 let EntryKind::Tool(cell) = &entry.kind else {
                     continue;
                 };
+                // Only an unanswered call can straddle the page boundary.
+                if cell.status != ToolStatus::Running {
+                    continue;
+                }
                 let index = self.render.get(&agent).map(|render| &render.tool_index);
                 let key = (cell.inherited_from, cell.call_id.clone());
                 let Some(id) = index.and_then(|index| index.get(&key)) else {
                     continue;
                 };
                 let shown = self.transcripts.entry(agent).or_default();
-                if let Ok(at) = shown.entries.binary_search_by_key(id, |e| e.id) {
-                    answered.push((key, entry.id));
+                // The index points to the latest use of the ID. The page's
+                // call takes the first result, not a later reuse.
+                if let Some(at) = shown.entries.iter().position(|row| matches!(&row.kind,
+                    EntryKind::Tool(tool) if tool.inherited_from == cell.inherited_from && tool.call_id == cell.call_id
+                )) {
+                    if shown.entries[at].id == *id {
+                        answered.push((key, entry.id));
+                    }
                     entry.kind = shown.entries.remove(at).kind;
                 }
             }

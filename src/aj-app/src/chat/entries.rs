@@ -80,7 +80,7 @@ use serde_json::Value;
 
 use crate::chat::model::{
     AssistantEntry, CallKey, ChatState, CompactionEntry, EntryKind, NoticeEntry, NoticeLevel,
-    RoundUsageEntry, SubAgentEntry, SubAgentStatus, TaskNotificationEntry, UserEntry,
+    RoundUsageEntry, SubAgentEntry, SubAgentStatus, TaskNotificationEntry, ToolStatus, UserEntry,
     joined_user_text,
 };
 use crate::chat::reducer::{
@@ -287,6 +287,13 @@ struct OpenRun {
     conclusion: SubAgentConclusion,
 }
 
+#[derive(Clone)]
+struct OpenCall {
+    inherited_from: Option<aj_session::ThreadId>,
+    name: String,
+    args: Value,
+}
+
 /// What a walk carries from one entry to the next.
 #[derive(Default)]
 struct Fold {
@@ -297,9 +304,9 @@ struct Fold {
     /// Keep the last complete reply and its settings after releasing messages.
     last_reply: Option<(String, aj_wire::RecordedSettings)>,
     inherited_from: Option<aj_session::ThreadId>,
-    /// Name and arguments of each tool call whose result the walk has not
-    /// met, by call id.
-    tool_calls: HashMap<(AgentId, CallKey), (String, Value)>,
+    /// A fork can answer an inherited call. Match in conversation order
+    /// and keep the execution owner from the call, not the result.
+    tool_calls: HashMap<(AgentId, String), OpenCall>,
     /// What each agent's accounted operations reported so far. A usage
     /// row shows the total before its own operation.
     usage: HashMap<AgentId, Usage>,
@@ -458,9 +465,10 @@ impl Fold {
                     .as_ref()
                     .and_then(|id| {
                         self.tool_calls
-                            .get(&(AgentId::Main, (self.inherited_from, id.clone())))
+                            .get(&(AgentId::Main, id.clone()))
+                            .filter(|call| call.inherited_from == self.inherited_from)
                     })
-                    .and_then(|(_, args)| aj_tools::call_description(args))
+                    .and_then(|call| aj_tools::call_description(&call.args))
                     .map(str::to_owned),
                 tool_name: tool_name.clone(),
                 call_id: call_id.clone().map(|id| (self.inherited_from, id)),
@@ -755,18 +763,33 @@ impl Fold {
             let AssistantContent::ToolCall(call) = block else {
                 continue;
             };
-            let known = (call.name.clone(), call.arguments.clone());
-            self.tool_calls
-                .insert((agent, (self.inherited_from, call.id.clone())), known);
+            let known = OpenCall {
+                inherited_from: self.inherited_from,
+                name: call.name.clone(),
+                args: call.arguments.clone(),
+            };
+            self.tool_calls.insert((agent, call.id.clone()), known);
             if open {
                 let (id, name) = (call.id.clone(), call.name.clone());
-                start_tool(
-                    out.chat,
-                    agent,
-                    (self.inherited_from, id),
-                    name,
-                    call.arguments.clone(),
-                );
+                // A live start may already have opened this cell. Only a
+                // finished cell belongs to a previous use of the ID.
+                let key = (self.inherited_from, id);
+                if let Some(&row) = out
+                    .chat
+                    .render
+                    .get(&agent)
+                    .and_then(|r| r.tool_index.get(&key))
+                    && let Some(cell) = out.chat.tool_entry_mut(agent, row)
+                    && matches!(cell.status, ToolStatus::Done { .. })
+                {
+                    out.chat
+                        .render
+                        .entry(agent)
+                        .or_default()
+                        .tool_index
+                        .remove(&key);
+                }
+                start_tool(out.chat, agent, key, name, call.arguments.clone());
             }
         }
     }
@@ -781,12 +804,11 @@ impl Fold {
         keep: bool,
         out: &mut Out,
     ) {
-        let id = (self.inherited_from, result.tool_call_id.clone());
-        let key = (agent, id.clone());
+        let key = (agent, result.tool_call_id.clone());
         // A call is answered once, so its result takes what was kept of
         // it. An empty id names no call: calls that share it are told
         // apart by nothing, and the last one's stays.
-        let call = match id.1.is_empty() {
+        let call = match key.1.is_empty() {
             true => self.tool_calls.get(&key).cloned(),
             false => self.tool_calls.remove(&key),
         };
@@ -795,13 +817,17 @@ impl Fold {
         }
         // A call that is not held (a truncated log) gets a generic name
         // and, in a cell made for the result, no arguments.
-        let tool = call.as_ref().map_or("tool", |(name, _)| name).to_string();
+        let owner = call
+            .as_ref()
+            .map_or(self.inherited_from, |call| call.inherited_from);
+        let id = (owner, key.1);
+        let tool = call.as_ref().map_or("tool", |call| &call.name).to_string();
         let details = result.details.as_ref();
         let details = details
             .and_then(|value| resolve_tool_details(value, &result.content))
             .unwrap_or_else(|| text_fallback(&tool, &result.content));
-        if let Some((name, args)) = call {
-            start_tool(out.chat, agent, id.clone(), name, args);
+        if let Some(call) = call {
+            start_tool(out.chat, agent, id.clone(), call.name, call.args);
         }
         let content = Arc::from(result.content.clone().into_boxed_slice());
         end_tool(out.chat, agent, id, tool, details, content, result.is_error);
