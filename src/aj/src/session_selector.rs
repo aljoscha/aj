@@ -35,7 +35,7 @@ const FALLBACK_LABEL_MAX_CHARS: usize = 60;
 /// How wide the tag column may get before truncating with an ellipsis. A tag
 /// can be 80 bytes, and the column is sized to the widest one on show, so
 /// without a cap a single long label would push the preview off the overlay.
-const TAG_COLUMN_MAX_CHARS: usize = 16;
+const TAG_COLUMN_MAX_CHARS: usize = 32;
 
 /// Typed as the query's first character, this narrows the filter to tags
 /// (see [`FilterableSelect::set_scope_sigil`]). Anywhere else it is ordinary
@@ -407,10 +407,13 @@ fn build_items(
                     thread
                         .tag
                         .as_deref()
-                        .map(|tag| format!(" {}", one_line(tag)))
+                        .map(|tag| format!(
+                            " {}",
+                            truncate_chars(&one_line(tag), TAG_COLUMN_MAX_CHARS)
+                        ))
                         .unwrap_or_default()
                 );
-                item.prefix = Some(truncate_chars(&prefix, TAG_COLUMN_MAX_CHARS + label.len()));
+                item.prefix = Some(prefix);
                 if preview.is_none()
                     && let Some(tag) = &row.tag
                 {
@@ -1205,11 +1208,13 @@ mod tests {
     #[test]
     fn grouped_threads_render_hierarchy_and_fork_local_state() {
         let handles = OverlayHandles::for_tests();
+        let mut group = family("session");
+        group.threads[2].tag = Some("thread-model-3-fix-bugs".into());
         open_snapshot(
             &handles,
             "session".into(),
             Some(ThreadId::from_u128(12)),
-            &[family("session")],
+            &[group],
             &[],
         );
         let scan = handles.session_scan.borrow_mut().take().unwrap();
@@ -1234,7 +1239,7 @@ mod tests {
         let window = Rc::clone(&handles.stack.borrow().top().unwrap().widget);
         let surface = window
             .borrow_mut()
-            .draw(&crate::test_support::draw_ctx(140, Some(20)));
+            .draw(&crate::test_support::draw_ctx(120, Some(20)));
         let lines = crate::test_support::rows(&surface);
         println!("{}", lines.join("\n"));
         let main = lines
@@ -1247,7 +1252,7 @@ mod tests {
             .unwrap();
         let named = lines
             .iter()
-            .find(|line| line.contains("  ↳ #0000000c retry"))
+            .find(|line| line.contains("  ↳ #0000000c thread-model-3-fix-bugs"))
             .unwrap();
         assert!(
             main.contains("topic") && main.contains("idle") && main.contains("42 prompts"),
@@ -1792,7 +1797,7 @@ mod tests {
     /// the whole label, so a query for the part that was cut off finds the row.
     #[test]
     fn a_long_tag_truncates_in_its_column_but_not_in_the_filter() {
-        let long = "release-candidate-verification";
+        let long = "release-candidate-verification-report";
         let p = tagged(
             preview("2025-05-09", Some("prompt"), 1, Duration::hours(1)),
             long,
