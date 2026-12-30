@@ -449,7 +449,7 @@ pub enum CommandOutcome {
     Withdrawn(Option<String>),
 }
 
-/// One session to attach, with the cursor the client offers for it.
+/// One thread to attach, with the cursor the client offers for it.
 #[derive(Clone)]
 pub struct AttachRequest {
     pub session: String,
@@ -459,6 +459,26 @@ pub struct AttachRequest {
     /// another epoch, or beyond the session's last position, gets a block
     /// that starts afresh.
     pub cursor: Option<Cursor>,
+}
+
+impl AttachRequest {
+    /// Each target gets one block. A session shortcut learns its thread
+    /// from that block, so sibling attachments must all name their threads.
+    pub fn validate_set(requests: &[Self]) -> Result<(), &'static str> {
+        let mut targets = std::collections::HashSet::with_capacity(requests.len());
+        for request in requests {
+            if !targets.insert((request.session.as_str(), request.thread)) {
+                return Err("a thread is named twice in one attach");
+            }
+        }
+        if targets
+            .iter()
+            .any(|&(session, thread)| thread.is_some() && targets.contains(&(session, None)))
+        {
+            return Err("cannot mix session and thread attachments for the same session");
+        }
+        Ok(())
+    }
 }
 
 /// Whether a stream carries the host's `list` frames.
@@ -1326,8 +1346,9 @@ impl Host {
     /// serve it (an id its store could never hold, one it does not have, one
     /// another writer holds). Refusing the request instead would cost the
     /// client every healthy session it named. What does fail the request is
-    /// what is wrong with the request rather than with a session: a session
-    /// named twice, and a host that is shut down.
+    /// what is wrong with the request rather than with a session: duplicate
+    /// or ambiguous targets (see [`AttachRequest::validate_set`]), and a
+    /// host that is shut down.
     pub async fn attach(&self, requests: &[AttachRequest]) -> Result<Attachment, HostError> {
         self.attach_with(requests, ListFrames::Included).await
     }
@@ -1339,21 +1360,11 @@ impl Host {
         list: ListFrames,
     ) -> Result<Attachment, HostError> {
         self.alive()?;
-        // One block per named session is the client contract, and
-        // a duplicate would be served two: the second would open a block
-        // the client is not expecting and quiesce state it just applied. It
-        // is the request that is malformed, not a session, so it is refused
-        // as one.
-        let mut names = Vec::with_capacity(requests.len());
-        for request in requests {
-            let target = (request.session.clone(), request.thread);
-            if names.contains(&target) {
-                return Err(HostError::Invalid(
-                    "a thread is named twice in one attach".into(),
-                ));
-            }
-            names.push(target);
-        }
+        AttachRequest::validate_set(requests).map_err(|why| HostError::Invalid(why.into()))?;
+        let names: Vec<_> = requests
+            .iter()
+            .map(|r| (r.session.clone(), r.thread))
+            .collect();
         let (id, subscriptions, live_frames, cancelled) =
             self.inner.shared.fanout.register_targets(&names, list);
         let stopped = live_frames.block_stop_token();

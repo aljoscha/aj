@@ -248,6 +248,7 @@ pub(crate) fn parse_attachments(params: &[(String, String)]) -> Result<Vec<Attac
             _ => {}
         }
     }
+    AttachRequest::validate_set(&requests)?;
     Ok(requests)
 }
 

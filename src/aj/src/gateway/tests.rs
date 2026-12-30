@@ -4892,6 +4892,29 @@ async fn an_upstream_attach_carries_host_ids_and_the_clients_cursors() {
     other.stop();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_attachments_are_refused_before_splicing() {
+    let fake = FakeHost::start("fake", Script::Frames(block("s-1", "epoch-1", 0))).await;
+    let fixture = Fixture::over(TempDir::new().expect("tempdir"), vec![fake.address.clone()]).await;
+    fixture.until_connected("fake").await;
+    let mut requests = [attach("fake:s-1"), attach("fake:s-1")];
+    requests[0].thread = Some(aj_wire::ThreadId::now_v7());
+    for _ in 0..2 {
+        let error = fixture
+            .client
+            .events(&requests)
+            .await
+            .err()
+            .expect("ambiguous request");
+        assert_eq!(error.status(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(error.code(), Some("invalid_request"));
+        requests.reverse();
+    }
+    assert!(fake.spliced_attaches().is_empty());
+    fixture.shutdown().await;
+    fake.stop();
+}
+
 /// An id this gateway cannot resolve is refused before any host is asked about
 /// it, which is the same 404 a proxied request to it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

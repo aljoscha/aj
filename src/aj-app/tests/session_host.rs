@@ -2419,32 +2419,33 @@ async fn an_id_that_is_not_a_session_id_never_reaches_the_store() {
     harness.host.shutdown().await;
 }
 
-/// A session named twice is a malformed request: the client contract is one
-/// block per named session, and the second block would open a phase the
-/// client is not expecting and quiesce state it just applied.
+/// A session shortcut must stand alone for its session: it might resolve
+/// to the same thread as another request.
 #[tokio::test]
-async fn an_attach_refuses_a_duplicate() {
+async fn an_attach_refuses_duplicate_and_ambiguous_targets() {
     let harness = Harness::new(Vec::new());
     let first = harness.create().await;
 
-    let err = harness
-        .host
-        .attach(&[
-            AttachRequest {
-                thread: None,
-                session: first.clone(),
-                cursor: None,
-            },
-            AttachRequest {
-                thread: None,
-                session: first.clone(),
-                cursor: None,
-            },
-        ])
-        .await
-        .err()
-        .expect("a session named twice is refused");
-    assert!(matches!(err, HostError::Invalid(_)), "got {err:?}");
+    let explicit = Some(aj_wire::ThreadId::now_v7());
+    for pair in [
+        [None, None],
+        [explicit, explicit],
+        [explicit, None],
+        [None, explicit],
+    ] {
+        let requests = pair.map(|thread| AttachRequest {
+            thread,
+            session: first.clone(),
+            cursor: None,
+        });
+        let err = harness
+            .host
+            .attach(&requests)
+            .await
+            .err()
+            .expect("invalid attachment set");
+        assert!(matches!(err, HostError::Invalid(_)), "got {err:?}");
+    }
 
     // A session the host cannot resolve is refused on the stream rather than
     // as the request.
