@@ -4782,17 +4782,8 @@ impl ThreadLog {
         if self.sqlite_commit_fault {
             writer.writable()?.refuse_entry_writes();
         }
-        if self.foreign
-            && writer
-                .writable()?
-                .thread_directory(&self.session_id, parent_id)?
-                .is_none()
-        {
-            return Err(Self::missing_directory(parent_id));
-        }
         let mut write = writer.writable()?.begin(&self.session_id, Utc::now())?;
-        write.require_source(source)?;
-        let id = write.fork(parent_id, seq)?;
+        let id = write.fork_from(source, parent_id, seq)?;
         let refs: Vec<_> = prepared.iter().map(Arc::as_ref).collect();
         write.append(id, &refs).map_err(|error| match error {
             SqliteError::EntryExists { .. } => SessionError::InvalidAppend(error.to_string()),

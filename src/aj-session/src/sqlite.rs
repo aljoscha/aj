@@ -3243,19 +3243,20 @@ impl Write<'_> {
         Ok(id)
     }
 
-    /// The anchor may survive as history after its source was deleted.
-    /// Check the source itself under the same transaction as the fork.
-    pub(crate) fn require_source(&self, source: ThreadId) -> Result<(), SqliteError> {
-        if !self.tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE session=?1 AND id=?2 AND kind='main' AND NOT history_only)",params![self.session,source],|row|row.get::<_,bool>(0))?{
-            return Err(SqliteError::Invalid(format!("unknown source thread {source}")));
-        }
-        Ok(())
+    /// The source supplies the directory and must still be selectable.
+    /// The entry at `at` supplies the ancestry and may belong to a hidden thread.
+    pub(crate) fn fork_from(
+        &self,
+        source: ThreadId,
+        thread: ThreadId,
+        at: u64,
+    ) -> Result<ThreadId, SqliteError> {
+        self.start_thread(AgentId::Main, source, thread, at)
     }
 
-    /// Create a user thread that continues from the entry at position
-    /// `at` of `thread`. It holds no entry yet.
-    pub(crate) fn fork(&self, thread: ThreadId, at: u64) -> Result<ThreadId, SqliteError> {
-        self.start_thread(AgentId::Main, thread, at)
+    #[cfg(test)]
+    fn fork(&self, thread: ThreadId, at: u64) -> Result<ThreadId, SqliteError> {
+        self.fork_from(thread, thread, at)
     }
 
     /// Create the thread of a run of sub-agent `agent`, spawned at the
@@ -3266,7 +3267,7 @@ impl Write<'_> {
         thread: ThreadId,
         at: u64,
     ) -> Result<ThreadId, SqliteError> {
-        self.start_thread(AgentId::Sub(agent), thread, at)
+        self.start_thread(AgentId::Sub(agent), thread, thread, at)
     }
 
     /// An empty thread of `owner` ends where it starts. One whose fork
@@ -3274,6 +3275,7 @@ impl Write<'_> {
     fn start_thread(
         &self,
         owner: AgentId,
+        source: ThreadId,
         thread: ThreadId,
         at: u64,
     ) -> Result<ThreadId, SqliteError> {
@@ -3296,14 +3298,17 @@ impl Write<'_> {
             .tx
             .prepare_cached(
                 "INSERT INTO threads (id, ordinal, session, kind, agent, parent, forked_at, last_seq, working_directory)
-                 SELECT ?6, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?3), t.session, ?1, ?2, e.thread, e.seq, 0, CASE WHEN ?1='main' THEN t.working_directory END FROM entries e JOIN threads t ON t.id=e.thread
+                 SELECT ?6, (SELECT COALESCE(MAX(ordinal),0)+1 FROM threads WHERE session=?3), t.session, ?1, ?2, e.thread, e.seq, 0,
+                        CASE WHEN ?1='main' THEN src.working_directory END
+                 FROM entries e JOIN threads t ON t.id=e.thread
+                 JOIN threads src ON src.id=?7 AND src.session=t.session
                  WHERE t.session = ?3 AND e.seq = ?4 AND e.thread = ?5
-                   AND (?1 = 'main' OR NOT t.history_only)",
+                   AND NOT src.history_only AND (?1 != 'main' OR src.kind='main')",
             )?
-            .execute(params![kind, agent, self.session, integer(local)?, thread,id])?;
+            .execute(params![kind, agent, self.session, integer(local)?, thread, id, source])?;
         if started != 1 {
             return Err(SqliteError::Invalid(format!(
-                "session {:?} has no entry at position {at} of thread {thread} to continue from",
+                "session {:?} cannot start a thread from {source} at position {at} of thread {thread}",
                 self.metadata.id
             )));
         }

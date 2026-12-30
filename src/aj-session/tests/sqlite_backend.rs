@@ -3722,6 +3722,7 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
         "owner",
         "kind",
         "parent",
+        "subagent_parent",
         "cycle",
         "tag",
         "thread_tag",
@@ -3744,6 +3745,12 @@ fn invalid_interchange_is_atomic_and_never_reconstructed_as_legacy() {
             "owner" => bad[1]["thread"] = 999.into(),
             "kind" => bad[0]["threads"][1]["kind"] = "sub".into(),
             "parent" => bad[0]["threads"][1]["parent"][1] = 999.into(),
+            "subagent_parent" => {
+                bad[0]["threads"][0]["kind"] = "sub".into();
+                bad[0]["threads"][0]["agent"] = 1.into();
+                bad[1]["entry"]["thread"] = "subagent".into();
+                bad[1]["entry"]["agent_id"] = 1.into();
+            }
             "cycle" => bad[0]["threads"][1]["parent"][0] = 2.into(),
             "tag" => bad[0]["annotations"]["tag"] = " unnormalized ".into(),
             "thread_tag" => bad[0]["threads"][1]["tag"] = " unnormalized ".into(),

@@ -5,7 +5,60 @@ use aj_session::{LogEntryKind, ProjectSessions, ThreadLog, TurnState, WriterLock
 const ID: &str = "2000-01-01-00-00-00-001";
 
 #[test]
-fn legacy_subagent_root_does_not_steal_mains_name() {
+fn fork_at_an_inherited_entry_uses_the_source_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let project = |name: &str| {
+        ProjectSessions::for_project(
+            root.path().join("sessions.sqlite3"),
+            root.path().join("sessions").join(name),
+            name.to_owned(),
+        )
+    };
+    let backend = root.path().join("backend");
+    let frontend = root.path().join("frontend");
+    std::fs::create_dir(&backend).unwrap();
+    std::fs::create_dir(&frontend).unwrap();
+    let store = project("local").with_working_directory(backend);
+    let message = |text: &str| LogEntryKind::Message {
+        message: AgentMessage::wire(Message::User(UserMessage::text(text))),
+    };
+    let mut log = ThreadLog::create(&store).unwrap();
+    let at = log.append(AgentId::Main, message("shared")).unwrap().id;
+    let ancestor = log.thread_id().unwrap();
+    let session = log.session_id().to_owned();
+    let source = log.fork(&at, vec![message("source")], None).unwrap();
+    drop(log);
+
+    // Legacy threads adopt their directories independently on first resume.
+    let db = rusqlite::Connection::open(store.sqlite_path()).unwrap();
+    db.execute(
+        "UPDATE threads SET working_directory=NULL WHERE id=?1",
+        [source],
+    )
+    .unwrap();
+    let store = store.with_working_directory(frontend.clone());
+    let log = ThreadLog::open_thread(&store, &session, source).unwrap();
+    assert_eq!(log.working_directory(), frontend);
+    drop(log);
+
+    let remote = project("other").owning_project(&session).unwrap().unwrap();
+    let mut log = ThreadLog::fork_source(&remote, &session, source).unwrap();
+    for missing in [false, true] {
+        if missing {
+            db.execute(
+                "UPDATE threads SET working_directory=NULL WHERE id=?1",
+                [ancestor],
+            )
+            .unwrap();
+        }
+        let fork = log.fork(&at, vec![message("child")], None).unwrap();
+        let child = ThreadLog::open_thread(&remote, &session, fork).unwrap();
+        assert_eq!(child.working_directory(), frontend);
+    }
+}
+
+#[test]
+fn legacy_subagent_root_cannot_parent_a_user_thread() {
     let root = tempfile::tempdir().unwrap();
     let source = ProjectSessions::new(root.path().join("source"));
     let target = ProjectSessions::new(root.path().join("target"));
@@ -41,32 +94,12 @@ fn legacy_subagent_root_does_not_steal_mains_name() {
     records[2]["thread"] = 2.into();
     let bytes: String = records.iter().map(|record| format!("{record}\n")).collect();
     std::fs::write(&file, bytes).unwrap();
-    target.import_jsonl(&file).unwrap();
-    let main = target.thread_summaries(&id).unwrap()[0].id;
-    assert_eq!(
-        target.read_thread_tag(&id, main).unwrap().as_deref(),
-        Some("visible")
+    let error = target.import_jsonl(&file).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot fork from a sub-agent"),
+        "{error}"
     );
-    assert_eq!(target.read_tag(&id).unwrap().as_deref(), Some("visible"));
-    target
-        .write_thread_tag(&id, main, Some("renamed Main"))
-        .unwrap();
-    assert_eq!(
-        target.read_tag(&id).unwrap().as_deref(),
-        Some("renamed Main")
-    );
-    target.write_tag(&id, Some("Main projection")).unwrap();
-    assert_eq!(
-        target.read_thread_tag(&id, main).unwrap().as_deref(),
-        Some("Main projection")
-    );
-    let exported = target
-        .export_jsonl(&id, &root.path().join("roundtrip"))
-        .unwrap();
-    let bytes = std::fs::read_to_string(exported).unwrap();
-    let header: serde_json::Value = serde_json::from_str(bytes.lines().next().unwrap()).unwrap();
-    assert_eq!(header["threads"][0]["tag"], "child name");
-    assert_eq!(header["threads"][1]["tag"], "Main projection");
+    assert!(target.list_sessions().unwrap().is_empty());
 }
 
 #[test]

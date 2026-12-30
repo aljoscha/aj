@@ -110,7 +110,7 @@ impl Interchange {
             return Err(bad("incomplete session interchange history"));
         }
         crate::sqlite::validate_tag(self.header.annotations.tag.as_deref())?;
-        let mut threads = HashMap::new();
+        let mut threads: HashMap<_, &ExportThread> = HashMap::new();
         for (index, thread) in self.header.threads.iter().enumerate() {
             crate::sqlite::validate_tag(thread.tag.as_deref())?;
             let valid_id = match thread.id {
@@ -130,8 +130,13 @@ impl Interchange {
                 return Err(bad("invalid thread identity or kind"));
             }
             if let Some((parent, at)) = thread.parent {
-                if !threads.contains_key(&parent)
-                    || at == 0
+                let owner = threads
+                    .get(&parent)
+                    .ok_or_else(|| bad("invalid thread ancestry"))?;
+                if thread.kind == "main" && owner.kind != "main" {
+                    return Err(bad("a user thread cannot fork from a sub-agent"));
+                }
+                if at == 0
                     || self
                         .entries
                         .get(
@@ -199,8 +204,6 @@ impl Interchange {
                 ThreadKind::Sub => "sub",
                 _ => "main",
             };
-            // Legacy import permits a sub-agent root. Meta entries still live
-            // beside that root, independently of its agent identity.
             let wrong_owner = if entry.thread == ThreadKind::Meta {
                 thread.parent.is_some() || entry.agent_id.is_some()
             } else {
