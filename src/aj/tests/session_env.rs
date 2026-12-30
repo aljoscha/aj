@@ -194,6 +194,14 @@ fn cli_migrates_jsonl_sessions_into_the_global_database() {
         "{listed}"
     );
 
+    // Listing is local, but an explicit session ID addresses the whole store.
+    let output = run_aj(&home, &cwd, &["export-session", &other_id, "exported"]);
+    assert!(output.status.success(), "{output:?}");
+    let path = cwd.path().join(format!("exported/{other_id}.jsonl"));
+    let jsonl = std::fs::read_to_string(path).unwrap();
+    let header: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(header["session"], other_id);
+
     // Exactly one of an ID or --all selects what to migrate.
     for args in [&["migrate-session"][..], &["migrate-session", &id, "--all"]] {
         assert_eq!(run_aj(&home, &cwd, args).status.code(), Some(2));

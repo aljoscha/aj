@@ -48,7 +48,8 @@ malformed line, a parent link that names no earlier entry or an unreadable
 sidecar refuses the import. `import-session` also refuses an interrupted
 final line and an ID the project already uses.
 
-Export writes one self-contained `ID.jsonl` and refuses to replace an existing
+`export-session` accepts a session UUID from any project in the store.
+It writes one self-contained `ID.jsonl` and refuses to replace an existing
 file. It reads a consistent SQLite snapshot. The first line is a JSON header
 with `format: "aj-session"`, `version: 4`, `session`, `entry_count`,
 `annotations: {archived}` and `threads`. The entry count detects a file
@@ -67,7 +68,8 @@ destination store and commits no partial history. Threads with
 Version 3 already preserved thread UUIDs but could contain older session and
 entry IDs. Import replaces those older IDs and rewrites references.
 Versions 1 and 2 have file-local integer thread IDs. AJ assigns new UUIDs
-to those threads on import.
+to those threads on import. In every version, a user thread can fork only
+from another user thread, never from a sub-agent.
 
 Import preserves entry IDs, order within each user thread and its sub-agents, exact
 thread ownership, ancestry, empty threads, labels and archive flags. Invalid or unsupported new-format files fail atomically, without

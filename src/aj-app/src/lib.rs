@@ -147,7 +147,9 @@ pub fn handle_migrate_session(session_id: Option<&str>, dry_run: bool) -> Result
 }
 
 pub fn handle_export_session(session_id: &str, directory: &std::path::Path) -> Result<()> {
-    let store = project_persistence(Config::sessions_dir_path()?)?;
+    let store = project_persistence(Config::sessions_dir_path()?)?
+        .owning_project(session_id)?
+        .ok_or_else(|| aj_session::SessionError::NotStored(session_id.into()))?;
     let path = store.export_jsonl(session_id, directory)?;
     println!("{session_id}: exported to {}", path.display());
     Ok(())
