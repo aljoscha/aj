@@ -499,18 +499,8 @@ impl ProjectSessions {
         Ok(None)
     }
 
-    /// Get the latest session ID, if any exist.
-    ///
-    /// Archived sessions are passed over. Archiving puts a session away
-    /// without closing it, so an explicit id still resumes one; this is the
-    /// thread that picks a session nobody named, which is where "put away"
-    /// has to mean something. Same rule as bare `aj connect`, which filters
-    /// the peer's rows for the same reason. The filter belongs here rather
-    /// than in [`Self::list_sessions`], because every listing depends on the
-    /// unfiltered read.
-    ///
-    /// An unreadable listing is an error, not permission to select a
-    /// session whose archive state is unknown.
+    /// The newest unarchived session by creation time. This says nothing
+    /// about which thread was last active.
     pub fn get_latest_session_id(&self) -> Result<Option<String>, SessionError> {
         Ok(self
             .listing()?
@@ -1338,11 +1328,9 @@ mod tests {
         }
     }
 
-    /// The default pick passes over an archived session, and archiving is not
-    /// closing: the row still lists, and only the pick filters. Bare `aj connect` already reads its peer's rows this way, and
-    /// this is the local analogue.
+    /// An archived session still lists but isn't the newest visible one.
     #[test]
-    fn the_default_pick_passes_over_an_archived_session() {
+    fn newest_visible_session_passes_over_an_archived_session() {
         let (_dir, persistence) = fixture();
         let (older, _) = legacy_session(&persistence, "older", "hi");
 

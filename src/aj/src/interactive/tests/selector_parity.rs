@@ -278,7 +278,12 @@ async fn selector_parity_host_catalog_and_confirmations_local_direct_gateway() {
                     .borrow()
                     .as_ref()
                     .and_then(|draft| draft.changes.settings.model.clone());
-                if disposition != "stage" {
+                if disposition == "switch" {
+                    // Switching parks the opening draft. A delayed choice
+                    // still belongs there, never in the newly focused editor.
+                    assert!(shell.borrow().view().fork_draft.borrow().is_none());
+                }
+                if disposition == "rearm" {
                     assert!(
                         staged.is_none(),
                         "a different draft must not receive this choice"

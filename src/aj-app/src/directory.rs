@@ -6,7 +6,7 @@
 //! - A row per session the peer reports, from the `list` frames. This is all
 //!   a client knows about a session it has never opened, and it is where the
 //!   unseen-output glyph comes from.
-//! - A [`ThreadClient`] plus a transcript per session in the working set.
+//! - A [`ThreadClient`] plus a transcript per user thread in the working set.
 //!   Live frames keep arriving for these while they sit in the background,
 //!   which is what makes switching to one a view swap rather than a rebuild.
 //!
@@ -134,7 +134,7 @@ impl Attached {
 
 /// Every session a peer offers, plus the fold state for the working set.
 ///
-/// Each supplied model cell belongs to one session. Callers must release model
+/// Each supplied model cell belongs to one user thread. Callers must release model
 /// borrows before mutating the directory, which may fold frames or reset cells
 /// on detachment.
 pub struct SessionDirectory {
@@ -147,6 +147,9 @@ pub struct SessionDirectory {
     /// step, and ordering by recency here is what makes "the focused session
     /// is never detached" true by construction.
     attached: Vec<Attached>,
+    /// Removing a view cannot mark its discarded client for reattachment.
+    /// The stream still names that view until its replacement opens.
+    subscriptions_changed: bool,
     /// The last `list` frame's rows, in the order the peer sent them.
     rows: Vec<SessionSummary>,
     /// The hosts the last `list` frame named, empty on a plain host's frames.
@@ -184,6 +187,7 @@ impl SessionDirectory {
     /// type having already opened its first stream.
     pub fn new(session: String, chat: Rc<RefCell<ChatState>>) -> Self {
         Self {
+            subscriptions_changed: false,
             attached: vec![Attached {
                 client: ThreadClient::new(session.clone()),
                 session,
@@ -514,9 +518,8 @@ impl SessionDirectory {
                 // A session archived from anywhere else lands here, so this is
                 // where it leaves the set. The session on screen stays: it is
                 // the one the user is in, and it goes when they leave it.
-                let focused = self.focused_entry().key();
-                let retired = self.retire_archived(&focused);
-                Redraw(changed || !retired.is_empty() || rejoined)
+                self.retire_archived();
+                Redraw(changed || rejoined)
             }
             // `heartbeat` exists to keep the connection warm, so it is not the
             // directory's to hold.
@@ -588,7 +591,7 @@ impl SessionDirectory {
                 );
             }
         }
-        self.retire_archived(&target);
+        self.retire_archived();
         while self.attached.len() > WORKING_SET {
             let evicted = self.attached.pop().expect("working set exceeds its bound");
             Self::clear_detached(&evicted);
@@ -602,48 +605,29 @@ impl SessionDirectory {
         attached.chat.borrow_mut().reset(&mut Default::default());
     }
 
-    /// Whether the working set may hold `session` while `keep` is the one the
-    /// user is on: everything but an archived session the user is not in.
-    ///
-    /// The one place the rule is written. [`Self::attach_requests`] names the
-    /// set the peer should serve and [`Self::retire_archived`] lands the set on
-    /// it, so the two answering differently would leave the client folding a
-    /// session no stream feeds, or holding a lock for one it has dropped.
-    ///
-    /// Archived is off the rows and nothing else: the bit is the peer's to
-    /// publish, so a session the client has seen no row for is one
-    /// it keeps holding.
-    fn held(&self, target: &ViewKey, keep: &ViewKey) -> bool {
-        target == keep
-            || !self
-                .rows
-                .iter()
-                .find(|row| row.id == target.session)
-                .is_some_and(|row| {
-                    row.archived
-                        || target
-                            .thread
-                            .and_then(|id| row.threads.iter().find(|thread| thread.id == id))
-                            .is_some_and(|thread| thread.archived)
-                })
-    }
-
-    fn retire_archived(&mut self, keep: &ViewKey) -> Vec<ViewKey> {
-        let retiring: Vec<_> = self
-            .attached
-            .iter()
-            .map(Attached::key)
-            .filter(|key| !self.held(key, keep))
-            .collect();
-        self.attached.retain(|attached| {
-            if retiring.contains(&attached.key()) {
-                Self::clear_detached(attached);
-                false
-            } else {
-                true
+    /// The focused view always stays. Absence from a list is not proof
+    /// of archival, particularly when a gateway cannot reach a host.
+    fn retire_archived(&mut self) {
+        let focused = self.focused_entry().key();
+        self.attached.retain(|entry| {
+            let archived = entry.key() != focused
+                && self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == entry.session)
+                    .is_some_and(|row| {
+                        row.archived
+                            || row
+                                .threads
+                                .iter()
+                                .any(|t| Some(t.id) == entry.client.thread() && t.archived)
+                    });
+            if archived {
+                self.subscriptions_changed |= Self::requested(entry);
+                Self::clear_detached(entry);
             }
+            !archived
         });
-        retiring
     }
 
     /// Drop cached attachments and attention for a confirmed deletion. Move
@@ -663,7 +647,7 @@ impl SessionDirectory {
         } else {
             self.rows.retain(|row| row.id != session);
         }
-        self.client_mut().owe_reattach();
+        self.subscriptions_changed = true;
     }
 
     /// Record the archive bit the peer accepted for `session`.
@@ -681,37 +665,7 @@ impl SessionDirectory {
             return;
         };
         row.archived = archived;
-        let focused = self.focused_entry().key();
-        self.retire_archived(&focused);
-    }
-
-    /// Whether focusing `session` would drop anything from the working set.
-    ///
-    /// The caller reopens its stream on a focus that changes the set, and a
-    /// focus onto a session already in the set is otherwise served by the
-    /// stream it has. Without this the archived session the user just left
-    /// would stay named on that stream, and the host would go on holding it
-    /// for a client that has stopped drawing it.
-    pub fn would_retire(&self, session: &str) -> bool {
-        let keep = self
-            .attached
-            .iter()
-            .find(|entry| entry.session == session)
-            .map(Attached::key)
-            .unwrap_or_else(|| ViewKey {
-                session: session.to_owned(),
-                thread: None,
-            });
-        self.attached
-            .iter()
-            .any(|attached| !self.held(&attached.key(), &keep))
-    }
-
-    pub fn thread_would_retire(&self, address: &ThreadAddress) -> bool {
-        let keep = ViewKey::stored(address);
-        self.attached
-            .iter()
-            .any(|attached| !self.held(&attached.key(), &keep))
+        self.retire_archived();
     }
 
     pub fn mark_thread_archived(&mut self, address: &ThreadAddress, archived: bool) -> bool {
@@ -729,8 +683,7 @@ impl SessionDirectory {
         } else {
             return false;
         }
-        let focused = self.focused_entry().key();
-        self.retire_archived(&focused);
+        self.retire_archived();
         true
     }
 
@@ -839,9 +792,11 @@ impl SessionDirectory {
     /// fold filters out, so its transcript would freeze on the abandoned thread
     /// and a switch onto it would paint that.
     pub fn needs_reattach(&self) -> bool {
-        self.attached
-            .iter()
-            .any(|attached| attached.client.needs_reattach())
+        self.subscriptions_changed
+            || self
+                .attached
+                .iter()
+                .any(|attached| attached.client.needs_reattach())
     }
 
     /// Record that a stream was opened over [`Self::attach_requests`], which
@@ -851,6 +806,7 @@ impl SessionDirectory {
     /// Covers exactly the set the requests named, in one call, so a caller
     /// cannot discharge a session it did not ask for.
     pub fn attach_requested(&mut self) {
+        self.subscriptions_changed = false;
         for attached in self.attached.iter_mut() {
             if Self::requested(attached) {
                 attached.client.attach_requested();
@@ -2170,7 +2126,7 @@ mod tests {
             "a session the peer has published no row for was left off the stream",
         );
         assert!(
-            !directory.would_retire("session-0"),
+            !directory.needs_reattach(),
             "leaving would drop a session nothing says is archived",
         );
         assert!(

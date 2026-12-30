@@ -547,7 +547,9 @@ backfill boundary, even when several share a session and connection.
 
 The `session=<id>[@<epoch>:<seq>]` parameter can attach an unsaved draft.
 For a stored session, it selects the default thread, never the most recently
-used sibling. The opening state supplies the thread ID when available.
+used sibling. A request may name several explicit siblings but cannot mix
+a session shortcut and an explicit thread of that session. The opening
+state supplies the thread ID when available.
 A draft publishes its ID on its first committed action without changing epoch.
 The cursor splits at its last `:`, so an opaque epoch may contain colons.
 
@@ -1827,12 +1829,14 @@ Gateways forward the map to the owning host without interpreting it.
 
 Session selection asks for one of three things:
 
-- Bare `aj connect <url>` attaches the host's most recently active
-  unarchived session. If none exists, it fails and suggests `--new`.
-  Local `aj continue` follows the same rule and suggests `aj` when no
-  unarchived session exists. Naming a nonexistent session fails too.
-- `aj connect <url> <session-id> [input...]` attaches that session
-  whatever its archived bit says. Launch input follows the id.
+- Bare `aj connect <url>` and local `aj continue` resume the most recently
+  active user thread in the startup project. Both skip archived threads
+  and archived sessions. If none qualifies, connect suggests `--new`
+  and continue suggests `aj`.
+- `aj connect <url> <id> [input...]` accepts a thread UUID, an unambiguous
+  suffix or a session ID. Resolution uses the fresh directory returned for
+  the request, including through a gateway. A session ID opens its default
+  thread. Explicit selection ignores archive flags. Launch input follows the ID.
 - `aj connect <url> --new [input...]` creates a session. Under `--new`
   every positional after the url is launch input.
 
@@ -1912,8 +1916,9 @@ before submission.
   threads leave first. The focused thread is never detached. Each user
   thread keeps its own writer until its runtime retires.
 - **Archived threads leave the set**, except the focused thread. Archiving
-  one thread does not archive siblings or stop work. Revealing archived rows
-  is client state.
+  one thread does not archive siblings or stop work. When an archive removes a
+  background subscription, the client reopens the stream with the remaining
+  threads. Revealing archived rows is client state.
 - **Navigation and forking are allowed while work runs.** An environment
   change still requires its owning thread to be idle.
 - **Rows stay in stable order.** Activity changes status, not the location

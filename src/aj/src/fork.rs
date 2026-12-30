@@ -6,7 +6,7 @@ use aj_app::host::{SettingsAxis, SettingsChange};
 use aj_app::settings::PersistAction;
 use aj_wire::{ForkPoint, RecordedSettings, ThreadChanges};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadDraft {
     pub(crate) target: ForkPoint,
     pub(crate) inherited: Option<RecordedSettings>,

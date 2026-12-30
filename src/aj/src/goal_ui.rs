@@ -28,12 +28,13 @@ pub(crate) fn open_goal(
     handles: OverlayHandles,
     control: Control,
     target: (String, Option<ThreadId>),
-    draft: Option<crate::fork::ThreadDraft>,
+    source_draft: Rc<RefCell<Option<crate::fork::ThreadDraft>>>,
     chat: Rc<RefCell<ChatState>>,
     redraw: UnboundedSender<()>,
     entry: bool,
 ) -> futures::future::LocalBoxFuture<'static, ()> {
     let (session, thread) = target;
+    let draft = source_draft.borrow().clone();
     let navigation = Rc::clone(&handles.session_request);
     let (requests, mut receiver) = unbounded_channel::<GoalRequest>();
     let toasts = Rc::clone(&handles.toasts);
@@ -76,6 +77,10 @@ pub(crate) fn open_goal(
                 control.fork(&source, request).await.map(|created| {
                     if let Some(reason) = created.incomplete {
                         show_toast(&toasts, format!("Thread saved, but not started: {reason}"));
+                    }
+                    // The editor may have been parked or rearmed while saving.
+                    if *source_draft.borrow() == draft {
+                        source_draft.borrow_mut().take();
                     }
                     let address = created.address;
                     *navigation.borrow_mut() =

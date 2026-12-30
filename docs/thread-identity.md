@@ -105,3 +105,18 @@ pair at the boundary before dispatching by thread ID.
 23. **Opening the switcher.** Show cached rows immediately. Replace them
     with the fresh listing, preserving the search text, archive toggle and
     selected thread by identity. If the read fails, keep cached rows usable.
+24. **Fork drafts.** The thread view owns the prompt, selected fork point
+    and staged settings together. Switching away and back preserves all three.
+    Clear the fork intent on explicit cancellation or successful fork creation,
+    never on navigation.
+25. **Implicit continuation.** Bare `aj continue` and `aj connect <url>`
+    resume the most recently active user thread in the relevant project,
+    skipping archived threads and archived sessions. Explicit addresses
+    still work regardless of archive state. An explicit session ID opens
+    its default thread.
+26. **Gateway resolution.** Resolve addresses from the fresh directory
+    returned by the gateway. Reject ambiguous suffixes in that directory.
+    Do not add a separate resolution policy for unreachable hosts.
+27. **Attachment membership.** The client directory owns the working set.
+    Retiring an archived background thread updates the subscription without
+    another navigation gesture. Keep the focused thread, even if archived.

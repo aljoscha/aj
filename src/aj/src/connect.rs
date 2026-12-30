@@ -164,27 +164,16 @@ async fn resolve_session(
             None,
             true,
         )),
-        ConnectSession::Latest => {
-            let list = control
-                .sessions()
-                .await
-                .context("could not read the host's session list")?;
-            // Most recently modified, with the id as the tie-break: ids are
-            // minted as timestamps, so the higher one is the younger session.
-            // Only an explicit address can select an archived session
-            // or one outside its host's startup project.
-            let latest = list
-                .sessions
-                .iter()
-                .filter(|summary| !summary.other_project && !summary.archived)
-                .max_by_key(|summary| (summary.last_activity, summary.id.clone()))
-                .map(|summary| summary.id.clone());
-            latest.map(|session| (session, None, false)).ok_or_else(|| {
+        ConnectSession::Latest => control
+            .latest_target()
+            .await
+            .context("could not read the host's thread list")?
+            .map(|(session, thread)| (session, thread, false))
+            .ok_or_else(|| {
                 anyhow!(
                     "no sessions to resume; use `aj connect <url> --new` to start a new session"
                 )
-            })
-        }
+            }),
     }
 }
 

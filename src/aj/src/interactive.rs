@@ -240,49 +240,6 @@ struct ProcessNotices {
     tmux_warning: Option<String>,
 }
 
-/// Which session the process opens with.
-#[derive(Debug, PartialEq, Eq)]
-enum StartupSession {
-    /// Mint a fresh one.
-    Create,
-    /// Resume the identified one from disk.
-    Resume(String),
-}
-
-/// Which session the command line opens, before anything is minted or
-/// attached.
-///
-/// A named session is resumed as named, including one that has been
-/// archived: archiving puts a session away without closing it, so naming it
-/// is still the way back in. Unnamed resume takes the default pick, which
-/// passes archived sessions over. Nothing to resume is an error, not an
-/// implicit request to create a session. Store read failures are propagated.
-fn startup_session(
-    command: Option<&CliCommand>,
-    persistence: &ProjectSessions,
-) -> Result<StartupSession> {
-    Ok(match command {
-        Some(CliCommand::Continue {
-            session_id: Some(id),
-            prompt: _,
-            ..
-        }) => StartupSession::Resume(id.clone()),
-        Some(CliCommand::Continue {
-            session_id: None,
-            prompt: _,
-            ..
-        }) => match persistence.get_latest_session_id()? {
-            Some(latest) => StartupSession::Resume(latest),
-            None => {
-                return Err(anyhow!(
-                    "no sessions to resume; invoke `aj` to start a new session"
-                ));
-            }
-        },
-        _ => StartupSession::Create,
-    })
-}
-
 /// Validate explicit addresses before terminal setup or launch submission.
 async fn startup_directory(
     requested: Option<ThreadId>,
@@ -325,14 +282,11 @@ async fn build_world(
     let keybinding_problems = aj_app::actions::install_keybindings(config.keybindings.clone());
     let process_notices = ProcessNotices::at_launch(diagnostics, &keybinding_problems);
 
-    let startup = startup_session(args.command.as_ref(), persistence)?;
-
     let ComposedHost { host, catalog, .. } =
         compose_host(args, layers, auth, persistence, idle_grace)?;
 
     // A resume attaches, which materializes the session on the way in. A
     // create mints one and holds it live.
-    let fresh = matches!(startup, StartupSession::Create);
     // Refused before the host is asked to mint anything, so an illegal label
     // costs no session and reports on the normal screen.
     let tag = args.launch_tag().map_err(|err| anyhow!("--tag: {err}"))?;
@@ -343,8 +297,17 @@ async fn build_world(
     // remedy is to retag rather than to create another one.
     let mut partial_create = None;
     let control = Control::local(host.clone());
-    let (session, thread) = match startup {
-        StartupSession::Create => (
+    let (session, thread, fresh) = match &args.command {
+        Some(CliCommand::Continue { session_id, .. }) => {
+            let (session, thread) = match session_id {
+                Some(id) => control.resolve_target(id).await?,
+                None => control.latest_target().await?.ok_or_else(|| {
+                    anyhow!("no sessions to resume; invoke `aj` to start a new session")
+                })?,
+            };
+            (session, thread, false)
+        }
+        _ => (
             match host.create_with(None, None, tag, launch_env.clone()).await {
                 Ok(session) => session,
                 Err(CreateError::Incomplete(partial)) => {
@@ -355,8 +318,8 @@ async fn build_world(
                 Err(err) => return Err(err.into()),
             },
             None,
+            true,
         ),
-        StartupSession::Resume(id) => control.resolve_target(&id).await?,
     };
     let chat = Rc::new(RefCell::new(ChatState::new(unknown_settings())));
     let mut directory = startup_directory(thread, &control, &session, Rc::clone(&chat)).await?;
@@ -1428,19 +1391,6 @@ async fn focus_target(
         || world.directory.is_attached(&session),
         |address| world.directory.is_thread_attached(address),
     );
-    let reopening = attaching
-        || world.stream.is_none()
-        || address.as_ref().map_or_else(
-            || world.directory.would_retire(&session),
-            |address| world.directory.thread_would_retire(address),
-        )
-        || address
-            .as_ref()
-            .map_or_else(
-                || world.directory.client_for(&session),
-                |address| world.directory.thread_client(address),
-            )
-            .is_some_and(|client| client.needs_reattach() || client.withheld().is_some());
     let startup = match &transition {
         PendingTransition::Create { partial, .. } => Some(PendingStartup {
             fresh: true,
@@ -1482,7 +1432,11 @@ async fn focus_target(
     // A swap reads the session's handles now; a reopen reads them once the
     // target proves usable. A swap whose handles cannot be read has lost its
     // host, which the reopen path is the one that knows how to report.
-    let swapped = !reopening && refresh_local_handles(world).await.is_ok();
+    let swapped = !attaching
+        && world.stream.is_some()
+        && !world.directory.needs_reattach()
+        && world.client().withheld().is_none()
+        && refresh_local_handles(world).await.is_ok();
     if !swapped {
         // Selection is the gesture's commit point. Dropping the stream keeps the
         // transition one-stream-at-a-time and makes failure leave no hidden
@@ -1503,7 +1457,6 @@ async fn focus_target(
         world.connection = Connection::Connected;
     }
     world.transition = Some(transition);
-    shell.borrow().disarm_fork();
     shell.borrow_mut().select_session(world);
     world.status = Rc::clone(&shell.borrow().view().status);
     sync_status(world);
@@ -3986,7 +3939,7 @@ async fn apply_command_action(
                 shell.borrow().overlay_handles(),
                 world.control.clone(),
                 world.view_key(),
-                shell.borrow().view().fork_draft.borrow().clone(),
+                Rc::clone(&shell.borrow().view().fork_draft),
                 Rc::clone(&world.chat),
                 redraw_tx.clone(),
                 false,
@@ -5753,11 +5706,14 @@ async fn fill_host_skills(fetch: SkillsFetch) {
     }
 }
 
-/// A history fetch's answer, with the session it was asked for.
-type HistoryFetched = (
-    (String, Option<ThreadId>),
-    Result<aj_wire::HistoryPage, ControlError>,
-);
+/// Only the viewport that asked for a page may be paused by its failure.
+struct HistoryFetched {
+    session: (String, Option<ThreadId>),
+    agent: AgentId,
+    before: u64,
+    generation: u64,
+    page: Result<aj_wire::HistoryPage, ControlError>,
+}
 
 /// Fetch the page of the shown agent's history before what the focused
 /// transcript shows, when its view wants one and no fetch is in flight. The transcript decides
@@ -5784,10 +5740,10 @@ fn fetch_wanted_history(
     {
         shell.borrow().show_toast("Loading earlier history…");
     }
-    let (agent, before) = {
-        let chat = world.directory.chat();
-        let chat = chat.borrow();
-        (chat.active_view(), chat.history_start(chat.active_view()))
+    let (agent, before, generation) = {
+        let chat = world.chat.borrow();
+        let agent = chat.active_view();
+        (agent, chat.history_start(agent), chat.generation())
     };
     let (control, session, tx) = (world.control.clone(), world.view_key(), tx.clone());
     *fetching = true;
@@ -5808,7 +5764,13 @@ fn fetch_wanted_history(
             }
             None => control.history(&session.0, agent, before, limit).await,
         };
-        let _ = tx.send((session, page));
+        let _ = tx.send(HistoryFetched {
+            session,
+            agent,
+            before,
+            generation,
+            page,
+        });
     });
 }
 
@@ -5816,8 +5778,14 @@ fn fetch_wanted_history(
 /// session, epoch or position this client has moved on from is dropped by
 /// the fold. A failure stops further fetches until the reader scrolls again.
 fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched: HistoryFetched) {
-    let (session, page) = fetched;
-    match page {
+    let session = fetched.session;
+    let current = session == world.view_key() && {
+        let chat = world.chat.borrow();
+        chat.generation() == fetched.generation
+            && chat.active_view() == fetched.agent
+            && chat.history_start(fetched.agent) == fetched.before
+    };
+    match fetched.page {
         Ok(page) => {
             // A dropped page answers a question this client no longer asks
             // (another epoch or position). Asking again at once would get
@@ -5832,7 +5800,7 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
                 ),
                 None => world.directory.apply_history(&session.0, page),
             };
-            if !applied && session == world.view_key() {
+            if !applied && current {
                 shell
                     .borrow()
                     .view()
@@ -5842,7 +5810,7 @@ fn apply_fetched_history(world: &mut World, shell: &Rc<RefCell<Shell>>, fetched:
             }
         }
         Err(err) => {
-            if session != world.view_key() {
+            if !current {
                 return;
             }
             shell
@@ -6139,6 +6107,7 @@ struct SessionView {
     image_store: Rc<RefCell<ImageStore>>,
     image_generation: Cell<u64>,
     recall_generation: Cell<Option<u64>>,
+    autocomplete_root: RefCell<PathBuf>,
     autocomplete_rx: RefCell<UnboundedReceiver<AutocompleteDelivery>>,
 }
 
@@ -6241,6 +6210,7 @@ impl SessionView {
             image_store,
             image_generation,
             recall_generation: Cell::new(None),
+            autocomplete_root: RefCell::new(cwd),
             autocomplete_rx: RefCell::new(autocomplete_rx),
         }
     }
@@ -7161,10 +7131,20 @@ impl Shell {
         self.restyle();
     }
 
-    /// Refresh the focused thread's identity and host directory in the chrome.
+    /// A view can be created before its host has reported the thread's directory.
     fn rebind_working_directory(&mut self, world: &World) {
-        self.view()
-            .footer
+        let view = self.view();
+        if *view.autocomplete_root.borrow() != world.working_directory {
+            view.editor.borrow_mut().set_autocomplete_provider(Arc::new(
+                crate::autocomplete::CombinedAutocompleteProvider::new(
+                    world.working_directory.clone(),
+                ),
+            ));
+            view.autocomplete_root
+                .borrow_mut()
+                .clone_from(&world.working_directory);
+        }
+        view.footer
             .borrow_mut()
             .set_working_directory(world.working_directory.display().to_string());
         let suffix = thread_suffix(world);
@@ -8338,7 +8318,7 @@ async fn drive(
                     shell.borrow().overlay_handles(),
                     world.control.clone(),
                     world.view_key(),
-                    shell.borrow().view().fork_draft.borrow().clone(),
+                    Rc::clone(&shell.borrow().view().fork_draft),
                     Rc::clone(&world.chat),
                     redraw_tx.clone(),
                     true,
@@ -9925,6 +9905,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn autocomplete_follows_a_directory_learned_after_editor_creation() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell, mut app, mut writer, _root) =
+            world_shell_app(&dir, "streaming-text", default_layers()).await;
+        let next = TempDir::new().unwrap();
+        assert_ne!(world.working_directory, next.path());
+        std::fs::write(next.path().join("new-project.md"), "").unwrap();
+        world.working_directory = next.path().to_owned();
+        shell.borrow_mut().rebind_working_directory(&world);
+        type_autocomplete(&mut app, &mut writer, &shell, b"@", 1).await;
+        // A routine refresh must not cancel an already open popup.
+        shell.borrow_mut().rebind_working_directory(&world);
+        type_autocomplete(&mut app, &mut writer, &shell, b"\t", 0).await;
+        assert_eq!(
+            shell.borrow().view().editor.borrow().text(),
+            "@new-project.md "
+        );
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
+    async fn a_history_error_pauses_only_the_requesting_viewport() {
+        let dir = TempDir::new().unwrap();
+        let (mut world, shell) = world_and_shell(&dir, "streaming-text").await;
+        let view = shell.borrow().view();
+        world.chat.borrow_mut().set_history_start(10);
+        let failed = |agent, before, world: &World| HistoryFetched {
+            session: world.view_key(),
+            agent,
+            before,
+            generation: world.chat.borrow().generation(),
+            page: Err(ControlError::Preview("test history failure".into())),
+        };
+        let stale = failed(AgentId::Main, 10, &world);
+        let child = AgentId::Sub(1);
+        world.chat.borrow_mut().set_active_view(child);
+        view.transcript.borrow_mut().reconcile_model();
+        view.transcript
+            .borrow_mut()
+            .scroll_to_top(&mut EventContext::new());
+        let wanted = view.transcript.borrow().history_wanted();
+        assert!(wanted.is_some());
+        let notices = main_notices(&world);
+        for reply in [stale, failed(child, 11, &world)] {
+            apply_fetched_history(&mut world, &shell, reply);
+            assert_eq!(view.transcript.borrow().history_wanted(), wanted);
+            assert_eq!(main_notices(&world), notices);
+        }
+        let current = failed(child, 10, &world);
+        apply_fetched_history(&mut world, &shell, current);
+        assert!(view.transcript.borrow().history_wanted().is_none());
+        shut_down(&world).await;
+    }
+
+    #[tokio::test]
     async fn at_file_autocomplete_end_to_end_through_the_shell() {
         // End-to-end host wiring: `Shell::new` installs the `@`-file provider
         // rooted at the session cwd, typing `@` opens the streaming popup, the
@@ -10985,15 +11020,55 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// Bare `aj continue` opens the newest session that is not archived, all
-    /// the way through the composed build.
-    ///
-    /// The policy is unit-tested at `startup_session`, but a regression in how
-    /// `build_world` consumes its answer would survive that. This drives real
-    /// argv into the real composed path and asks the built world which session
-    /// it opened.
     #[tokio::test]
-    async fn bare_continue_opens_the_newest_unarchived_session_through_the_composed_build() {
+    async fn bare_continue_follows_activity_not_session_creation_or_default_thread() {
+        use aj_agent::message::AgentMessage;
+        use aj_models::types::{Message, UserMessage};
+
+        let dir = TempDir::new().unwrap();
+        let store = store_in(&dir);
+        let mut log = aj_session::ThreadLog::create(&store).unwrap();
+        seed(&mut log);
+        let session = log.session_id().to_owned();
+        let original = log.thread_id().unwrap();
+        let newer = seed_session(&store);
+        let at = log.head().unwrap().clone();
+        let fork = log
+            .fork(
+                &at,
+                vec![aj_session::LogEntryKind::Message {
+                    message: AgentMessage::wire(Message::User(UserMessage::text("recent work"))),
+                }],
+                None,
+            )
+            .unwrap();
+        drop(log);
+        let args = ["aj", "--scripted", "streaming-text", "continue"];
+        let world = world_from_argv(&dir, &args).await.unwrap();
+        let opened = world.view_key();
+        shut_down(&world).await;
+        assert_eq!(opened, (session.clone(), Some(fork)));
+
+        store.write_thread_archived(&session, fork, true).unwrap();
+        let world = world_from_argv(&dir, &args).await.unwrap();
+        let opened = world.session().to_owned();
+        shut_down(&world).await;
+        assert_eq!(opened, newer);
+
+        store
+            .write_thread_archived(&session, original, true)
+            .unwrap();
+        let mut named = args.to_vec();
+        named.push(&session);
+        let world = world_from_argv(&dir, &named).await.unwrap();
+        let opened = world.client().thread();
+        shut_down(&world).await;
+        assert_eq!(opened, Some(original));
+    }
+
+    /// Drive real argv through the host and inspect the selected thread.
+    #[tokio::test]
+    async fn bare_continue_skips_archived_sessions() {
         let dir = TempDir::new().expect("tempdir");
         let persistence = store_in(&dir);
         let older = seed_session(&persistence);
@@ -18545,7 +18620,7 @@ mod tests {
             ThemeHandle::new(Theme::bundled_dark_with_mode(ColorMode::Truecolor)),
             "aj".to_string(),
             world.session(),
-            PathBuf::from("/tmp"),
+            world.working_directory.clone(),
         )));
         let root: WidgetRef = to_widget_ref(Rc::clone(&shell));
         let (reader, mut writer) = std::io::pipe().expect("pipe");
@@ -24452,6 +24527,45 @@ mod tests {
                 .any(|entry| entry.id == world.session() && entry.live),
             "and the focused session is live too",
         );
+
+        // An external archive must retire the subscription too. No further
+        // navigation should be needed to let the host release this writer.
+        world
+            .control
+            .command(&outgoing, Command::Archive { archived: true })
+            .await
+            .unwrap();
+        tokio::time::timeout(SETTLE_DEADLINE, async {
+            while world.directory.is_attached(&outgoing) {
+                let ControlFrame::Frame(frame) = world.stream_mut().recv().await else {
+                    panic!("stream closed before archive");
+                };
+                let _ = world.apply_frame(frame);
+            }
+        })
+        .await
+        .expect("received archive");
+        assert!(world.directory.needs_reattach());
+        world.resume = Some(Resume::new());
+        assert_eq!(
+            settle_pending_transition(&mut app, &shell, &mut world).await,
+            CatchUp::Caught
+        );
+        assert!(!world.directory.needs_reattach());
+        tokio::time::timeout(SETTLE_DEADLINE, async {
+            while world
+                .host()
+                .published_directory()
+                .sessions
+                .iter()
+                .any(|row| row.id == outgoing && row.live)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the archived writer was released");
+        assert_ne!(world.session(), outgoing);
         shut_down(&world).await;
     }
 
@@ -24812,23 +24926,22 @@ mod tests {
         shut_down(&world).await;
     }
 
-    /// A real session change (here onto a fresh session) clears the armed
-    /// thread anchor, so it can never resolve against a different session's
-    /// log. This drives `focus_session` rather than calling `disarm_fork`
-    /// directly, so a regression removing the clear fails here.
     #[tokio::test]
-    async fn focusing_a_session_clears_the_armed_anchor() {
+    async fn navigating_away_parks_the_complete_fork_draft_on_its_source() {
         let dir = TempDir::new().expect("tempdir");
         let (mut world, shell, mut app, _writer, _root) =
             world_shell_app(&dir, "streaming-text", default_layers()).await;
-        {
-            let sh = shell.borrow();
-            arm_fork(&sh.view().fork_draft, "m1".to_string());
-        }
-        assert!(
-            shell.borrow().view().fork_draft.borrow().is_some(),
-            "armed before the change"
-        );
+        persist_session(&mut world).await;
+        let source = world.directory.focused_address().unwrap();
+        let view = shell.borrow().view();
+        arm_fork(&view.fork_draft, "m1".to_string());
+        view.editor.borrow_mut().set_text("try this instead");
+        let changes = {
+            let mut slot = view.fork_draft.borrow_mut();
+            let draft = slot.as_mut().unwrap();
+            draft.changes.settings.speed = Some("fast".into());
+            draft.changes.clone()
+        };
 
         let moved = apply_focus_request(
             &mut app,
@@ -24839,10 +24952,22 @@ mod tests {
         .await;
         assert!(matches!(moved, Focus::Moved));
 
-        assert!(
-            shell.borrow().view().fork_draft.borrow().is_none(),
-            "the change clears the armed anchor"
-        );
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        assert!(shell.borrow().view().fork_draft.borrow().is_none());
+        apply_focus_request(
+            &mut app,
+            &shell,
+            &mut world,
+            FocusRequest::ResumeThread(source),
+        )
+        .await;
+        settle_pending_transition(&mut app, &shell, &mut world).await;
+        let returned = shell.borrow().view();
+        assert_eq!(returned.editor.borrow().text(), "try this instead");
+        let draft = returned.fork_draft.borrow().clone().unwrap();
+        assert_eq!(draft.target, ForkPoint::Before("m1".into()));
+        assert_eq!(draft.changes, changes);
+        assert!(editor_top_bar_text(&shell).contains("forking"));
         shut_down(&world).await;
     }
 

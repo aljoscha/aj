@@ -740,13 +740,46 @@ impl Control {
         }
     }
 
+    /// A gateway's periodic directory can miss threads created by another
+    /// writer. Ask for a fresh listing before resolving a launch address.
+    async fn launch_directory(&self) -> Result<SessionList, ControlError> {
+        match self {
+            Self::Local(_) => self.sessions().await,
+            Self::Remote(_) => Ok(self.thread_listing(&[]).await?.directory),
+        }
+    }
+
+    /// Bare continue and connect follow the most recently active eligible
+    /// thread. A remote host can also have an unsaved draft with no thread ID.
+    pub(crate) async fn latest_target(
+        &self,
+    ) -> Result<Option<(String, Option<ThreadId>)>, ControlError> {
+        let list = self.launch_directory().await?;
+        Ok(list
+            .sessions
+            .into_iter()
+            .filter(|row| !row.other_project && !row.archived)
+            .filter_map(|row| {
+                if row.threads.is_empty() {
+                    return Some((row.last_activity, row.id, None));
+                }
+                row.threads
+                    .iter()
+                    .filter(|thread| !thread.archived)
+                    .max_by_key(|thread| thread.last_activity)
+                    .map(|thread| (thread.last_activity, row.id, Some(thread.id)))
+            })
+            .max()
+            .map(|(_, session, thread)| (session, thread)))
+    }
+
     /// Resolve within a single directory snapshot. Keep the host-qualified
     /// session address for wire requests, even for an unqualified thread ID.
     pub(crate) async fn resolve_target(
         &self,
         id: &str,
     ) -> anyhow::Result<(String, Option<ThreadId>)> {
-        let list = self.sessions().await?;
+        let list = self.launch_directory().await?;
         resolve_target(&list.sessions, id)
     }
 
@@ -1225,6 +1258,60 @@ mod thread_listing_tests {
     use crate::remote::tests::{HostHandles, addr, bounded, scripted, scripted_host};
     use crate::remote::{IdentityGate, RemoteServer};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn continuation_resolves_against_fresh_gateway_membership() {
+        use axum::{Json, Router, routing::get};
+        let cached = ThreadId::from_u128(0x1_dead_beef);
+        let fresh = ThreadId::from_u128(0x2_dead_beef);
+        let row = serde_json::json!({
+            "id": "host:session", "host":"host", "live":false, "working":false,
+            "last_activity":"2026-01-03T00:00:00Z",
+            "threads":[{"id":cached, "last_activity":"2026-01-03T00:00:00Z","archived":true}]
+        });
+        let mut updated = row.clone();
+        updated["threads"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id":fresh, "last_activity":"2026-01-01T00:00:00Z"
+            }));
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                get(move || async move { Json(serde_json::json!({"sessions":[row]})) }),
+            )
+            .route(
+                "/v1/threads",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "directory":{"sessions":[updated]}, "previews":[],
+                        "incomplete":[{"host":"other","message":"offline"}]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(addr("127.0.0.1:0"))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let control = Control::remote(RemoteClient::new(&url).unwrap());
+        assert!(
+            control
+                .resolve_target("deadbeef")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        let target = ("host:session".to_owned(), Some(fresh));
+        assert_eq!(
+            control.resolve_target(&fresh.to_string()).await.unwrap(),
+            target
+        );
+        assert_eq!(control.latest_target().await.unwrap(), Some(target));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn thread_listing_reads_archived_and_locked_threads_without_materializing() {

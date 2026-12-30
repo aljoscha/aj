@@ -590,8 +590,7 @@ pub enum ConnectSession<'a> {
     Named(&'a str),
     /// `--new`: a session this run creates, whatever the host already holds.
     Fresh,
-    /// Nothing named: the host's most recently modified session that is not
-    /// archived. Fails when no such session exists.
+    /// Nothing named: resume the most recently active unarchived thread.
     Latest,
 }
 
@@ -716,7 +715,8 @@ pub enum Command {
     /// session, and whether each process is still alive. Exits with an error
     /// when the store has a problem. Changes nothing and repairs nothing.
     Doctor,
-    /// Resume a user thread. Without an ID, open the default thread of this project's newest unarchived session.
+    /// Resume a user thread. Without an ID, open this project's most recently
+    /// active thread, skipping archived threads and archived sessions.
     ///
     /// Arguments after the ID are sent as the next message.
     Continue {
@@ -740,8 +740,8 @@ pub enum Command {
     Serve,
     /// Open a user thread on a remote aj host in the interactive UI.
     ///
-    /// Without an ID, open the default thread of the most recently active
-    /// unarchived session in the host's startup project. Fails if none exists.
+    /// Without an ID, open the most recently active thread in the host's
+    /// startup project, skipping archived threads and archived sessions.
     /// Use `--new` to create a session.
     ///
     /// Arguments after the ID are sent as the next message:

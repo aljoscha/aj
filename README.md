@@ -69,8 +69,8 @@ Listings and unnamed continuation default to the project you start AJ in:
 ```bash
 aj list-threads        # list this project's user threads grouped by session
 aj list-threads --full # include full session and thread UUIDs
-aj continue            # resume the most recent session that is not archived
-aj continue <id>       # resume a specific session, archived or not
+aj continue            # resume the most recently active unarchived thread
+aj continue <id>       # open a thread or a session’s default thread, archived or not
 ```
 
 To reopen an exact user thread, use its UUID or a unique suffix of at
